@@ -8,11 +8,13 @@ A flag overrides the configuration file, which overrides the recipe. Every
 resolved setting carries the source that supplied it.
 """
 
+import ipaddress
 import math
 import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ignition.errors import UsageError
 from ignition.parameters import AUTOTUNE_EFFORTS
@@ -21,21 +23,24 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
-    "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "advertise": bool,
+    "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list, "advertise": bool,
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
-               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool},
+               "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool,
+               "prefill_servers": list, "prefill_handoff_policy": str, "prefill_api_key_file": str},
     "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
     "memory": {"reserve": str, "limit": str, "kv_cache_limit": str,
                "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str, "checkout": str},
     "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str, "background_batch_bytes": str,
-                     "pool": str, "pool_ca": str},
+                     "pool": str, "pool_ca": str, "pool_cert": str, "pool_key": str,
+                     "pool_token_file": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
               "prefix_cache": str, "video_dir": str, "audio_voices_dir": str, "cuda": str,
               "embedding_table_share": str},
     "roce": {"devices": list, "traffic_class": int},
+    "updates": {"auto": bool},
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
 _MAX_ROCE_DEVICES = 4
@@ -43,6 +48,7 @@ _MODEL_KEYS = {"max_concurrency": int, "served_model_name": str, "embedding_tabl
 # Empty prefix-cache values leave the decision to Flare, which derives them from the host.
 _BUILT_IN = {
     "server.host": "127.0.0.1", "server.port": 8000, "server.api_key": "", "server.api_key_file": "",
+    "server.allowed_origins": (),
     "server.advertise": True,
     "server.scheduler_policy": "balanced",
     "server.thinking_token_budget": None,
@@ -50,6 +56,9 @@ _BUILT_IN = {
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
+    "server.prefill_servers": (),
+    "server.prefill_handoff_policy": "fallback",
+    "server.prefill_api_key_file": "",
     "defaults.embedding_table_storage": "auto",
     "memory.reserve": "0",
     "memory.limit": "",
@@ -65,6 +74,8 @@ _BUILT_IN = {
     "prefix_cache.compression": "off",
     "prefix_cache.background_batch_bytes": "",
     "prefix_cache.pool": "", "prefix_cache.pool_ca": "",
+    "prefix_cache.pool_cert": "", "prefix_cache.pool_key": "",
+    "prefix_cache.pool_token_file": "",
     "paths.hub_cache": "~/.cache/huggingface/hub", "paths.kernel_cache": "~/.cache/flare/kernels",
     "paths.core_cache": "~/.cache/flare/cores",
     "paths.export_staging": "",
@@ -75,21 +86,89 @@ _BUILT_IN = {
     "paths.embedding_table_share": "",
     "roce.devices": (),
     "roce.traffic_class": 0,
+    "updates.auto": True,
 }
-_SIZE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:([KMGT])(?:iB|B)?)?", re.IGNORECASE)
+
+
+_PY_ONLY_SPACE = frozenset("\x1c\x1d\x1e\x1f")
+
+
+def _is_rust_space(ch: str) -> bool:
+    return ch.isspace() and ch not in _PY_ONLY_SPACE
+
+
+def _trim_rust(text: str) -> str:
+    start = 0
+    end = len(text)
+    while start < end and _is_rust_space(text[start]):
+        start += 1
+    while end > start and _is_rust_space(text[end - 1]):
+        end -= 1
+    return text[start:end]
+
+
+def _parse_size(text: str, what: str = "memory size", *, require_unit: bool = False) -> int:
+    def invalid() -> UsageError:
+        return UsageError(
+            f'{what} {text!r} must be a number with an optional B, K, M, G, or T suffix, such as "16G"'
+        )
+
+    value = _trim_rust(text)
+    end = 0
+    for ch in value:
+        if ch != "." and not (ch.isascii() and ch.isdigit()):
+            break
+        end += 1
+    num, suffix = value[:end], _trim_rust(value[end:])
+    int_part, _, frac_part = num.partition(".")
+    if (not int_part and not frac_part) or "." in frac_part:
+        raise invalid()
+    if not suffix.isascii() or (require_unit and not suffix):
+        raise invalid()
+    match suffix.upper():
+        case "" | "B":
+            shift = 0
+        case "K" | "KB" | "KIB":
+            shift = 10
+        case "M" | "MB" | "MIB":
+            shift = 20
+        case "G" | "GB" | "GIB":
+            shift = 30
+        case "T" | "TB" | "TIB":
+            shift = 40
+        case _:
+            raise invalid()
+    if shift == 0 and "." in num:
+        raise invalid()
+
+    # A u64 has at most 20 significant digits, regardless of leading zeros.
+    int_part = int_part.lstrip("0")
+    if len(int_part) > 20:
+        raise invalid()
+    int_val = int(int_part) if int_part else 0
+    if int_val > ((1 << 64) - 1) >> shift:
+        raise invalid()
+    int_bytes = int_val << shift
+
+    # Multiply from right to left. Only the carry reaches the whole-byte column.
+    scale = 1 << shift
+    carry = 0
+    for ch in reversed(frac_part):
+        carry = ((ord(ch) - 48) * scale + carry) // 10
+    nbytes = int_bytes + carry
+    if nbytes >= (1 << 64) or (nbytes == 0 and any("1" <= ch <= "9" for ch in num)):
+        raise invalid()
+    return nbytes
 
 
 def parse_size(text: str, what: str = "memory size") -> int:
-    """Parse a byte count with an optional binary K, M, G, or T suffix."""
-    match = _SIZE.fullmatch(text.strip())
-    if match is None:
-        raise UsageError(f'{what} {text!r} must be a number with an optional K, M, G, or T suffix, such as "16G"')
-    return int(float(match[1]) * (1 << 10 * " KMGT".index((match[2] or " ").upper())))
+    """Parse integer bytes with an optional B or a binary K, M, G, or T size rounded down to bytes."""
+    return _parse_size(text, what, require_unit=False)
 
 
 def _validate_pool_memory_limit(text: str, what: str) -> None:
     """Validate a `[memory] pool_vram` or `pool_ram` limit matching `PoolMemoryLimit`."""
-    value = text.strip()
+    value = _trim_rust(text)
     if not value or value == "0":
         return
     message = (
@@ -98,15 +177,15 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
     )
     reserve = value.startswith("-")
     number = value[1:] if reserve else value
+    if reserve and (not number or _is_rust_space(number[0])):
+        raise UsageError(message)
     if any(ch.isascii() and ch.isalpha() for ch in number):
         try:
-            nbytes = parse_size(number, what)
-        except (UsageError, OverflowError) as error:
+            _parse_size(number, what, require_unit=True)
+        except UsageError as error:
             raise UsageError(message) from error
-        if nbytes >= (1 << 64):
-            raise UsageError(message)
         return
-    if reserve or not number or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
+    if reserve or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
         raise UsageError(message)
     try:
         fraction = float(number)
@@ -118,24 +197,26 @@ def _validate_pool_memory_limit(text: str, what: str) -> None:
 
 def _validate_memory_limit(text: str, what: str) -> None:
     """Validate `[memory] limit` matching `MemoryLimit`."""
-    value = text.strip()
-    if not value:
+    value = _trim_rust(text)
+    if not value or (value.isascii() and value.lower() == "greedy"):
         return
     message = (
-        f"{what} {text!r} must be a positive size (30G), a reserve (-30G), "
+        f"{what} {text!r} must be greedy, a positive size (30G), a reserve (-30G), "
         "or a fraction greater than zero and at most one (0.8)"
     )
     reserve = value.startswith("-")
     number = value[1:] if reserve else value
+    if reserve and (not number or _is_rust_space(number[0])):
+        raise UsageError(message)
     if any(ch.isascii() and ch.isalpha() for ch in number):
         try:
-            nbytes = parse_size(number, what)
-        except (UsageError, OverflowError) as error:
+            nbytes = _parse_size(number, what, require_unit=True)
+        except UsageError as error:
             raise UsageError(message) from error
-        if nbytes >= (1 << 64) or (nbytes == 0 and not reserve):
+        if nbytes == 0 and not reserve:
             raise UsageError(message)
         return
-    if reserve or not number or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
+    if reserve or not all(ch.isascii() and (ch.isdigit() or ch == ".") for ch in number):
         raise UsageError(message)
     try:
         fraction = float(number)
@@ -147,24 +228,85 @@ def _validate_memory_limit(text: str, what: str) -> None:
 
 def _validate_kv_cache_limit(text: str, what: str) -> None:
     """Validate `[memory] kv_cache_limit` matching `KvCacheLimit`."""
-    value = text.strip()
-    if not value or value in ("auto", "memory", "context", "concurrency"):
+    value = _trim_rust(text)
+    if not value or (value.isascii() and value.lower() in ("auto", "memory", "context", "concurrency")):
         return
     if value.isascii() and value.isdigit():
-        count = int(value)
-        if 1 <= count < (1 << 64):
+        digits = value.lstrip("0")
+        if digits and len(digits) <= 20 and int(digits) < (1 << 64):
             return
     raise UsageError(
         f"{what} {text!r} must be auto, memory, context, concurrency, or a positive token count"
     )
 
 
+def _validate_browser_origin(text: str, what: str) -> None:
+    """Validate an exact browser origin matching Helios's `normalize_browser_origin`."""
+    if not text:
+        raise UsageError(f"{what}: origin must not be empty")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        raise UsageError(f"{what}: origin {text!r} must not contain whitespace or control characters")
+    if text.lower() == "null":
+        raise UsageError(f'{what}: origin "null" is not allowed')
+    if "*" in text:
+        raise UsageError(f"{what}: wildcard origins are not allowed")
+    if "://" not in text:
+        raise UsageError(f"{what}: origin {text!r} must use http:// or https://")
+    raw_scheme, authority = text.split("://", 1)
+    if raw_scheme.lower() not in ("http", "https"):
+        raise UsageError(f"{what}: origin scheme {raw_scheme!r} must be http or https")
+    if not authority or any(ch in "/?#@\\" for ch in authority):
+        raise UsageError(f"{what}: invalid authority {authority!r} in origin")
+
+    def _check_port(port_str: str) -> None:
+        if (
+            not port_str
+            or len(port_str) > 5
+            or port_str.startswith("0")
+            or not (port_str.isascii() and port_str.isdigit())
+            or not (1 <= int(port_str) <= 65535)
+        ):
+            raise UsageError(f"{what}: invalid port {port_str!r} in origin")
+
+    if authority.startswith("["):
+        if "]" not in authority:
+            raise UsageError(f"{what}: unclosed IPv6 literal in origin {authority!r}")
+        addr_str, after = authority[1:].split("]", 1)
+        if "%" in addr_str:
+            raise UsageError(f"{what}: invalid IPv6 address {addr_str!r} in origin")
+        try:
+            ipaddress.IPv6Address(addr_str)
+        except ValueError as error:
+            raise UsageError(f"{what}: invalid IPv6 address {addr_str!r} in origin") from error
+        if after:
+            if not after.startswith(":"):
+                raise UsageError(f"{what}: invalid suffix {after!r} after IPv6 literal in origin")
+            _check_port(after[1:])
+        return
+
+    if ":" in authority:
+        host, port_str = authority.split(":", 1)
+        if ":" in port_str:
+            raise UsageError(f"{what}: IPv6 literal must be bracketed in origin {authority!r}")
+        _check_port(port_str)
+    else:
+        host = authority
+    if (
+        not host
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or not all(ch.isascii() and (ch.isalnum() or ch in ".-_") for ch in host)
+    ):
+        raise UsageError(f"{what}: invalid host {host!r} in origin")
+
+
 def _validate_kv_cache_extend(text: str, what: str) -> None:
     """Validate `[memory] kv_cache_extend` matching `KvCacheExtend`."""
-    value = text.strip()
+    value = _trim_rust(text)
     if not value:
         return
-    lower = value.lower()
+    lower = value.lower() if value.isascii() else ""
     if lower in ("off", "auto", "ram"):
         return
     message = (
@@ -181,7 +323,10 @@ def _validate_kv_cache_extend(text: str, what: str) -> None:
         raise UsageError(message)
     if not digits or not all(ch.isascii() and ch.isdigit() for ch in digits):
         raise UsageError(message)
-    count = int(digits) * mult
+    digits_norm = digits.lstrip("0")
+    if not digits_norm or len(digits_norm) > 20:
+        raise UsageError(message)
+    count = int(digits_norm) * mult
     if count <= 0 or count >= (1 << 64):
         raise UsageError(message)
 
@@ -228,39 +373,49 @@ class Configuration:
                 raise UsageError(f"{resolved}: api_key and api_key_file in [server] are mutually exclusive")
         memory_tbl = values.get("memory", {})
         if isinstance(memory_tbl, dict):
-            if str(memory_tbl.get("reserve", "")).strip() and str(memory_tbl.get("limit", "")).strip():
+            if _trim_rust(str(memory_tbl.get("reserve", ""))) and _trim_rust(str(memory_tbl.get("limit", ""))):
                 raise UsageError(f"{resolved}: limit and reserve in [memory] are mutually exclusive")
         prefix_tbl = values.get("prefix_cache", {})
         if isinstance(prefix_tbl, dict):
             pool_val = str(prefix_tbl.get("pool", "")).strip()
             pool_ca_val = str(prefix_tbl.get("pool_ca", "")).strip()
+            pool_cert_val = str(prefix_tbl.get("pool_cert", "")).strip()
+            pool_key_val = str(prefix_tbl.get("pool_key", "")).strip()
+            pool_token_val = str(prefix_tbl.get("pool_token_file", "")).strip()
             if pool_ca_val and not pool_val.startswith("tls:"):
                 raise UsageError(f"{resolved}: pool_ca in [prefix_cache] requires a tls: pool address")
+            if bool(pool_cert_val) != bool(pool_key_val):
+                raise UsageError(
+                    f"{resolved}: pool_cert and pool_key in [prefix_cache] must be set together"
+                )
+            if pool_cert_val and not pool_val.startswith("tls:"):
+                raise UsageError(
+                    f"{resolved}: pool_cert and pool_key in [prefix_cache] require a tls: pool address"
+                )
+            if pool_token_val and (not pool_val or pool_val.startswith("unix:")):
+                raise UsageError(
+                    f"{resolved}: pool_token_file in [prefix_cache] requires a network pool address"
+                )
         parse_size(configuration.get("memory.reserve").value)
         mem_limit = configuration.get("memory.limit").value
-        if mem_limit.strip():
+        if _trim_rust(mem_limit):
             _validate_memory_limit(mem_limit, "memory limit")
         kv_limit = configuration.get("memory.kv_cache_limit").value
-        if kv_limit.strip():
+        if _trim_rust(kv_limit):
             _validate_kv_cache_limit(kv_limit, "memory kv_cache_limit")
         for key in ("memory.pool_vram", "memory.pool_ram"):
             value = configuration.get(key).value
-            if value.strip():
+            if _trim_rust(value):
                 _validate_pool_memory_limit(value, key.replace(".", " "))
         kv_extend = configuration.get("memory.kv_cache_extend").value
-        if kv_extend.strip():
+        if _trim_rust(kv_extend):
             _validate_kv_cache_extend(kv_extend, "memory kv_cache_extend")
         for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
-            if configuration.get(key).value:
+            if _trim_rust(configuration.get(key).value):
                 parse_size(configuration.get(key).value, key.replace(".", " "))
         background_batch = configuration.get("prefix_cache.background_batch_bytes").value
-        if background_batch.strip():
-            try:
-                batch_bytes = parse_size(background_batch, "prefix_cache background_batch_bytes")
-            except OverflowError as error:
-                raise UsageError(
-                    f"prefix_cache background_batch_bytes {background_batch!r} must be between 1M and 16M"
-                ) from error
+        if _trim_rust(background_batch):
+            batch_bytes = parse_size(background_batch, "prefix_cache background_batch_bytes")
             if not (1 << 20) <= batch_bytes <= (16 << 20):
                 raise UsageError(
                     f"prefix_cache background_batch_bytes {background_batch!r} must be between 1M and 16M"
@@ -326,6 +481,40 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be at least 1")
             if key == "traffic_class" and not 0 <= value <= 255:
                 raise UsageError(f"{path}: traffic_class in [{section}] must be 0 through 255")
+            if key == "allowed_origins":
+                for origin in value:
+                    if type(origin) is not str:
+                        raise UsageError(f"{path}: allowed_origins in [{section}] must contain strings")
+                    _validate_browser_origin(origin, f"{path}: allowed_origins in [{section}]")
+            if key == "prefill_servers":
+                for entry in value:
+                    if type(entry) is not str:
+                        raise UsageError(f"{path}: prefill_servers in [{section}] must contain strings")
+                    trimmed = entry.strip()
+                    if not trimmed or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL"
+                        )
+                    try:
+                        parsed = urlsplit(trimmed)
+                        _ = parsed.port
+                    except ValueError as error:
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL: {error}"
+                        ) from error
+                    host = parsed.hostname
+                    if parsed.scheme.lower() not in ("http", "https") or not host:
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} must be an http:// or https:// URL with a host"
+                        )
+                    if "%" in host:
+                        raise UsageError(
+                            f"{path}: prefill_servers in [{section}] entry {trimmed!r} is not a valid URL: zone IDs are not supported"
+                        )
+            if key == "prefill_handoff_policy" and value.strip().lower() not in ("", "fallback", "strict"):
+                raise UsageError(
+                    f"{path}: prefill_handoff_policy in [{section}] must be fallback or strict"
+                )
             if key == "devices":
                 if len(value) > _MAX_ROCE_DEVICES:
                     raise UsageError(f"{path}: devices in [{section}] names {len(value)} devices; "

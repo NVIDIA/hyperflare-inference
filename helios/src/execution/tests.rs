@@ -1780,6 +1780,7 @@ fn mixed_graph_sampling_rows_and_grammar_delivery_validation_cover_decode_only_c
         .unwrap();
         m.grammar_delivery = Some(crate::grammar_delivery::Binding {
             controller,
+            rank: 0,
             event: 0x1234,
         });
         let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();
@@ -1877,6 +1878,7 @@ fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
         .unwrap();
         m.grammar_delivery = Some(crate::grammar_delivery::Binding {
             controller,
+            rank: 0,
             event: 0x1234,
         });
         let mb_words = crate::grammar_delivery::mailbox_words(req_cap, commit_cap).unwrap();

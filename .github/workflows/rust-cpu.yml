@@ -4,7 +4,6 @@ on:
   push:
     branches:
       - main
-      - 'pull-request/[0-9]+'
   workflow_dispatch:
 
 concurrency:
@@ -16,6 +15,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
 
 jobs:
   changes:
@@ -35,24 +35,20 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
-            git fetch --no-tags origin main
-            changed="$(git diff --name-only origin/main...HEAD)"
-          else
-            before="${{ github.event.before }}"
-            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-              echo "run=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            changed="$(git diff --name-only "$before" "${{ github.sha }}")"
+          before="${{ github.event.before }}"
+          if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
+          changed="$(git diff --name-only "$before" "${{ github.sha }}")"
+          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-code|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|packaging/install\.ps1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
           fi
 
   native:
+    name: native (${{ matrix.target }}, ${{ matrix.helios_features }})
     needs: changes
     if: needs.changes.outputs.run == 'true'
     timeout-minutes: 60
@@ -70,6 +66,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             helios_features: runtime-core,server
     runs-on: ${{ matrix.os }}
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -124,6 +125,20 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server on Linux
+        if: runner.os == 'Linux'
+        run: sccache --stop-server >/dev/null 2>&1 || true
+      - name: Reset sccache server on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & sccache --stop-server 2>$null
+          $global:LASTEXITCODE = 0
       - name: Prepare external frontend test fixtures
         run: |
           python -m pip install huggingface-hub==1.33.0
@@ -213,11 +228,23 @@ jobs:
         run: cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
       - name: Test Windows desktop launcher
         if: runner.os == 'Windows'
-        run: cargo test --locked --manifest-path flare-winui/launcher/Cargo.toml --lib --target-dir flare-cli/target
+        run: |
+          cargo test --locked --manifest-path flare-winui/launcher/Cargo.toml --lib --target-dir flare-cli/target
+          cargo check --locked --manifest-path flare-winui/launcher/Cargo.toml --bins --target-dir flare-cli/target
       - name: Test native CLI
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare-cli/Cargo.toml
+      - name: Test built-in coding agent on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != "0" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -r /proc/sys/kernel/unprivileged_userns_clone ] && [ "$(cat /proc/sys/kernel/unprivileged_userns_clone)" != "1" ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+          cargo test --locked --release --manifest-path flare-code/Cargo.toml --target-dir flare-cli/target
       - name: Exercise native Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
@@ -232,12 +259,112 @@ jobs:
           & $exe run C:\nonexistent\model.safetensors --rank 0 --rendezvous 127.0.0.1:29630 --prestaged
           if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported --prestaged multi-host serving" }
           $global:LASTEXITCODE = 0
+      - name: Verify install.ps1 on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @'
+          import hashlib, http.server, io, json, pathlib, platform, socketserver, subprocess, tempfile, threading, zipfile
+
+          exe = pathlib.Path("flare-cli/target/release/flare.exe")
+          version_line = subprocess.check_output([str(exe), "--version"], text=True).strip()
+          version = version_line.split()[-1]
+          tag = f"v{version}"
+          machine = platform.machine().lower()
+          arch = "arm64" if machine in ("arm64", "aarch64") else "amd64"
+          archive_name = f"flare-windows-{arch}.zip"
+
+          buf = io.BytesIO()
+          with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.writestr("flare/flare.exe", exe.read_bytes())
+              zf.writestr("flare/LICENSE", b"Apache-2.0\n")
+              zf.writestr("flare/NOTICE", b"NVIDIA\n")
+          archive_bytes = buf.getvalue()
+          sums = f"{hashlib.sha256(archive_bytes).hexdigest()}  {archive_name}\n".encode()
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_HEAD(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+              def do_GET(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/download/{tag}/SHA256SUMS":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(sums)))
+                      self.end_headers()
+                      self.wfile.write(sums)
+                  elif self.path == f"/releases/download/{tag}/{archive_name}":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(archive_bytes)))
+                      self.end_headers()
+                      self.wfile.write(archive_bytes)
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              port = httpd.server_address[1]
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      install_dir = pathlib.Path(tmp) / "Flare"
+                      base_url = f"http://127.0.0.1:{port}/releases"
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-ReleaseBaseUrl", base_url,
+                              "-NoPath",
+                              "-NoShortcut",
+                          ],
+                          check=True,
+                      )
+                      meta = json.loads((install_dir / "install.json").read_text(encoding="utf-8"))
+                      assert meta["method"] == "installer", meta
+                      assert meta["installed_version"] == version, meta
+                      reported = subprocess.check_output([str(install_dir / "flare.exe"), "--version"], text=True).strip()
+                      assert reported == f"flare {version}", reported
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-Uninstall",
+                          ],
+                          check=True,
+                      )
+                      assert not install_dir.exists()
+              finally:
+                  httpd.shutdown()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 verification failed with exit code $LASTEXITCODE." }
 
   rdma:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-cpu16
+    env:
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -265,6 +392,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-cargo-registry-
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server
+        run: sccache --stop-server >/dev/null 2>&1 || true
       - name: Install RDMA build dependencies
         run: |
           sudo apt-get -o Acquire::Languages=none update

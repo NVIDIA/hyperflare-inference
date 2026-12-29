@@ -263,12 +263,15 @@ def _inspect_indexed_checkpoint(
     tensors, shards = {}, []
     for shard in shard_names:
         record, entries = _read_header(snapshot / shard, shard)
-        for name in entries:
+        for name, entry in entries.items():
+            mapped = weight_map.get(name)
+            if mapped is None:
+                raise CheckpointError(f"index/shard mismatch for {name}: found in {shard}")
+            if mapped != shard:
+                continue
             if name in tensors:
                 raise CheckpointError(f"duplicate tensor across shards: {name}")
-            if weight_map.get(name) != shard:
-                raise CheckpointError(f"index/shard mismatch for {name}: found in {shard}")
-        tensors.update(entries)
+            tensors[name] = entry
         shards.append(record)
     missing = weight_map.keys() - tensors.keys()
     if missing:

@@ -73,6 +73,96 @@ struct LoadCatalog {
     embedding_table_sharing: Option<crate::engram::SharedResident>,
 }
 
+pub(super) type EmbeddingGroup = (crate::engram::Index, Vec<usize>);
+
+pub(super) fn embedding_groups(
+    cores: &[Core],
+    mut decode: impl FnMut(usize, &Core) -> Result<crate::engram::Index>,
+) -> Result<Vec<EmbeddingGroup>> {
+    let mut groups: Vec<EmbeddingGroup> = Vec::new();
+    for (local, core) in cores.iter().enumerate() {
+        let index = decode(local, core)?;
+        if let Some((_, ranks)) = groups
+            .iter_mut()
+            .find(|(existing, _)| existing.shares_delivery_with(&index))
+        {
+            ranks.push(local);
+        } else {
+            groups.push((index, vec![local]));
+        }
+    }
+    Ok(groups)
+}
+
+pub(super) fn embedding_geometry(
+    engram: &[EmbeddingGroup],
+    cores: &[Core],
+) -> Result<(Vec<usize>, u64)> {
+    let engram_tokens = engram.iter().map(|(_, ranks)| {
+        ranks.iter().flat_map(|rank| cores[*rank].execution.iter().flat_map(|exec| &exec.graphs))
+            .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
+                .is_ok_and(crate::engram::consumes))
+            .map(|graph| super::protobuf::size(graph.packed_tokens()))
+            .collect::<Result<Vec<_>>>()?.into_iter().max()
+            .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
+    }).collect::<Result<Vec<_>>>()?;
+    let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
+        |total, ((index, ranks), tokens)| {
+            total
+                .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
+                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+        })?;
+    Ok((engram_tokens, staging_bytes))
+}
+
+pub(super) fn embedding_profile(
+    engram: &[EmbeddingGroup],
+    has_scale_planes: bool,
+    staging_bytes: u64,
+    any_integrated: bool,
+    options: &LoadOptions,
+) -> Result<(super::policy::EmbeddingProfile, u64)> {
+    let engram_weight_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .try_fold(0u64, |bytes, table| {
+            bytes
+                .checked_add(table.planes.weights.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })?;
+    let engram_scale_bytes = engram
+        .iter()
+        .flat_map(|(index, _)| &index.tables)
+        .filter_map(|table| table.planes.scales.as_ref())
+        .try_fold(0u64, |bytes, plane| {
+            bytes
+                .checked_add(plane.resident_bytes()? as u64)
+                .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+        })?;
+    let engram_prefetch_queue_bytes =
+        engram.iter().try_fold(0u64, |total, (index, ranks)| {
+            total
+                .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
+                .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
+        })?;
+    let disk_resident_scales = has_scale_planes
+        && options
+            .embedding_table_resident_scales
+            .unwrap_or(!any_integrated);
+    let smallest_table_weight_bytes =
+        crate::engram::smallest_logical_table_promo_bytes(engram, disk_resident_scales)?;
+    let embedding_profile = super::policy::EmbeddingProfile {
+        has_tables: !engram.is_empty(),
+        has_scale_planes,
+        has_prefetch_mailboxes: engram_prefetch_queue_bytes > 0,
+        weight_bytes: engram_weight_bytes,
+        scale_bytes: engram_scale_bytes,
+        smallest_table_weight_bytes,
+        staging_and_queue_bytes: staging_bytes.saturating_add(engram_prefetch_queue_bytes),
+    };
+    Ok((embedding_profile, engram_prefetch_queue_bytes))
+}
+
 struct StagedCatalog {
     prepared: crate::model::PreparedContract,
     peer_readers: Vec<std::collections::HashMap<u64, Vec<usize>>>,
@@ -223,19 +313,37 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
-fn validate_grammar_delivery_topology(
-    cores: &[Core],
-    cluster: Option<&ClusterRank>,
-) -> Result<()> {
-    let has_grammar_delivery = cores.iter().any(|core| {
-        core.execution
+/// Validates that all local ranks in a loaded single-host core agree on `grammar_delivery`
+/// descriptor geometry and per-graph flags. Multi-host cross-rank agreement is enforced at
+/// `HELLO` via `wire::layout` because each remote host loads only its local rank.
+fn validate_grammar_delivery_topology(cores: &[Core]) -> Result<()> {
+    let Some(first) = cores.first() else {
+        return Ok(());
+    };
+    let expected = first
+        .execution
+        .as_ref()
+        .and_then(|execution| execution.grammar_delivery.as_ref());
+    let expected_graphs: Vec<bool> = first
+        .execution
+        .as_ref()
+        .map(|execution| execution.graphs.iter().map(|g| g.grammar_delivery).collect())
+        .unwrap_or_default();
+    for core in &cores[1..] {
+        let actual = core
+            .execution
             .as_ref()
-            .is_some_and(|execution| execution.grammar_delivery.is_some())
-    });
-    if has_grammar_delivery && (cores.len() > 1 || cluster.is_some()) {
-        return Err(invalid(
-            "grammar_delivery is only supported on single-rank cores",
-        ));
+            .and_then(|execution| execution.grammar_delivery.as_ref());
+        let actual_graphs: Vec<bool> = core
+            .execution
+            .as_ref()
+            .map(|execution| execution.graphs.iter().map(|g| g.grammar_delivery).collect())
+            .unwrap_or_default();
+        if actual != expected || actual_graphs != expected_graphs {
+            return Err(invalid(
+                "grammar_delivery configuration must match across all tensor-parallel ranks",
+            ));
+        }
     }
     Ok(())
 }
@@ -356,10 +464,13 @@ pub struct RankNeeds {
 /// Every rank bundle's needs, in index order: one entry per host of a multi-host core, or
 /// one per GPU of a single-host tensor-parallel core.
 pub fn rank_needs(core: &AuthorizedCore) -> Vec<RankNeeds> {
-    let index = match &core.kind {
-        AuthorizedKind::Legacy { index, .. } => index,
-        AuthorizedKind::Payload(payload) => return payload.rank_needs(),
-    };
+    match &core.kind {
+        AuthorizedKind::Legacy { index, .. } => legacy_rank_needs(index),
+        AuthorizedKind::Payload(payload) => payload.rank_needs(),
+    }
+}
+
+pub(super) fn legacy_rank_needs(index: &protobuf::wire::ModelIndex) -> Vec<RankNeeds> {
     index
         .ranks
         .iter()
@@ -525,30 +636,15 @@ impl LoadCatalog {
         authorized.require_loadable()?;
         let core_envelope_digest = authorized.envelope_digest();
         let mut options = options.clone();
-        if options.embedding_table_share_directory.is_some() {
-            let missing = if !cfg!(target_os = "linux") {
-                Some("Linux")
-            } else if options.embedding_table_storage != Some(crate::engram::Storage::Ram) {
-                Some("RAM table storage")
-            } else {
-                None
-            };
-            if let Some(requirement) = missing {
-                if options.embedding_table_share_from_config {
-                    // A host-wide `config.toml` key is advisory: loads that cannot share (other
-                    // models, per-invocation storage overrides, non-Linux hosts) fall back to
-                    // private tables instead of failing. An explicit CLI flag stays fail-closed.
-                    ignore_advisory_embedding_table_share(
-                        &mut options.embedding_table_share_directory,
-                        &mut options.embedding_table_share_from_config,
-                        format_args!("shared embedding tables require {requirement}."),
-                    );
-                } else if cfg!(target_os = "linux") {
-                    return Err(invalid("shared embedding tables require RAM table storage"));
-                } else {
-                    return Err(invalid("shared resident embedding tables require Linux"));
-                }
+        if let Some(reason) = options.embedding_share_requirement(false) {
+            if !options.embedding_table_share_from_config {
+                return Err(invalid(reason));
             }
+            ignore_advisory_embedding_table_share(
+                &mut options.embedding_table_share_directory,
+                &mut options.embedding_table_share_from_config,
+                format_args!("{reason}."),
+            );
         }
         #[cfg(target_os = "linux")]
         let embedding_table_sharing = match options
@@ -656,7 +752,7 @@ impl LoadCatalog {
             Files::validate(&files, core)?;
         }
         validate_persistent_worker_topology(&cores, cluster.as_ref())?;
-        validate_grammar_delivery_topology(&cores, cluster.as_ref())?;
+        validate_grammar_delivery_topology(&cores)?;
         let roce = transports
             .into_iter()
             .zip(&cores)
@@ -675,10 +771,14 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-        let diffusion_only = serving
-            .model_contract
-            .as_ref()
-            .is_some_and(crate::core::schema::is_diffusion_only_contract);
+        let zero_kv = match serving.model_contract.as_ref() {
+            Some(model) => matches!(
+                crate::core::schema::validate_contract_mode(model)?,
+                crate::core::schema::ContractMode::DiffusionOnly
+                    | crate::core::schema::ContractMode::Encode
+            ),
+            None => false,
+        };
         let mut server_config = protobuf::serving_contract(
             serving,
             cores
@@ -689,7 +789,7 @@ impl LoadCatalog {
         )?;
         if let Some(defaults) = descriptor.sampling_defaults.take() {
             server_config["sampling_defaults"] = protobuf::sampling_defaults(defaults)?;
-        } else if !diffusion_only {
+        } else if !zero_kv {
             return Err(invalid("model core lacks sampling defaults"));
         }
         server_config["frontend"] = protobuf::frontend_settings_for(
@@ -697,7 +797,7 @@ impl LoadCatalog {
                 .frontend
                 .take()
                 .ok_or_else(|| invalid("model core lacks frontend settings"))?,
-            diffusion_only,
+            zero_kv,
         )?;
         let mut assets = serde_json::Map::new();
         for asset in descriptor.assets {
@@ -747,29 +847,24 @@ impl LoadCatalog {
         } = self;
         let files = &*files;
         let table_count = tables.as_ref().map_or(0, |catalog| catalog.tables.len());
-        let mut engram: Vec<(crate::engram::Index, Vec<usize>)> = Vec::new();
-        if let Some(catalog) = tables.as_ref() {
-            for (local, core) in cores.iter().enumerate() {
+        let engram = if let Some(catalog) = tables.as_ref() {
+            let mut prefetch = vec![None; table_count];
+            embedding_groups(cores, |local, core| {
                 let (rank, world) = cluster
                     .as_ref()
                     .map_or((local, cores.len()), |c| (c.rank, c.world));
-                let index = super::engram::decode(
+                super::engram::decode_rank(
                     catalog.clone(),
                     files,
-                    std::slice::from_ref(core),
+                    core,
                     rank,
                     world,
-                )?;
-                if let Some((_, ranks)) = engram
-                    .iter_mut()
-                    .find(|(existing, _)| existing.shares_delivery_with(&index))
-                {
-                    ranks.push(local);
-                } else {
-                    engram.push((index, vec![local]));
-                }
-            }
-        }
+                    &mut prefetch,
+                )
+            })?
+        } else {
+            Vec::new()
+        };
         if options
             .embedding_table_cache_bytes
             .is_some_and(|bytes| bytes != 0)
@@ -793,20 +888,7 @@ impl LoadCatalog {
             // Advisory host key with no planes to share: load_catalog drops the inert
             // share context with a startup note, so the load is provably private-tables.
         }
-        let engram_tokens = engram.iter().map(|(_, ranks)| {
-            ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
-                .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
-                    .is_ok_and(crate::engram::consumes))
-                .map(|graph| super::protobuf::size(graph.packed_tokens()))
-                .collect::<Result<Vec<_>>>()?.into_iter().max()
-                .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
-        }).collect::<Result<Vec<_>>>()?;
-        let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
-            |total, ((index, ranks), tokens)| {
-                total
-                    .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
-            })?;
+        let (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
         let prepared: crate::model::PreparedContract =
             serde_json::from_value(server_config["model_contract"].clone())
                 .map_err(|error| invalid(format!("invalid prepared contract: {error}")))?;
@@ -818,73 +900,7 @@ impl LoadCatalog {
         {
             return Err(invalid("graph requires an absent embedding-table resource"));
         }
-        let state_rows = server_config["state_rows"]
-            .as_u64()
-            .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
-            .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
-        for core in cores.iter() {
-            core.validate()?;
-            let pool = core
-                .execution
-                .as_ref()
-                .unwrap()
-                .buffers
-                .iter()
-                .find(|buffer| buffer.name == "state_pool")
-                .ok_or_else(|| invalid("rank lacks continuation pool geometry"))?;
-            if pool.dtype != "uint8"
-                || pool.shape.len() != 2
-                || pool.shape[0] != state_rows + 1
-                || pool.shape[1] == 0
-                || pool.strides != [pool.shape[1], 1]
-                || pool.nbytes != pool.shape[0].checked_mul(pool.shape[1]).unwrap_or(0)
-            {
-                return Err(invalid(
-                    "rank continuation pool differs from its serving capacity",
-                ));
-            }
-            let reference = pool
-                .reference
-                .as_ref()
-                .filter(|r| r.offset == 0)
-                .ok_or_else(|| invalid("continuation storage must start at its allocation base"))?;
-            if !core.allocations.iter().any(|a| {
-                a.name == reference.allocation
-                    && a.sizing.as_ref().is_some_and(|s| {
-                        s.capacity == 0
-                            && s.unit_bytes == pool.shape[1]
-                            && s.maximum >= pool.shape[0]
-                    })
-            }) {
-                return Err(invalid(
-                    "continuation storage requires a matching runtime-sized allocation",
-                ));
-            }
-            let capacity = core
-                .execution
-                .as_ref()
-                .unwrap()
-                .buffers
-                .iter()
-                .find(|b| b.name == "memory_capacity")
-                .filter(|b| {
-                    b.dtype == "int64" && b.shape == [2] && b.strides == [1] && b.nbytes == 16
-                })
-                .and_then(|b| b.reference.as_ref())
-                .ok_or_else(|| invalid("model requires a runtime memory capacity binding"))?;
-            if !core.allocations.iter().any(|a| {
-                a.name == capacity.allocation
-                    && a.sizing.is_none()
-                    && capacity
-                        .offset
-                        .checked_add(16)
-                        .is_some_and(|n| n <= a.nbytes as u64)
-            }) {
-                return Err(invalid(
-                    "runtime memory capacity must fit a fixed allocation",
-                ));
-            }
-        }
+        validate_staged_state_geometry(&prepared, server_config, cores)?;
         let mut allocations = Vec::new();
         let mut ranges = Vec::new();
         for core in cores.iter_mut() {
@@ -946,6 +962,116 @@ impl LoadCatalog {
             staging_bytes,
         })
     }
+}
+
+/// Validate continuation state-row pool and `memory_capacity` bindings for every staged rank.
+/// Stateless `GraphOperation::ENCODE` cores declare zero state rows and omit both `state_pool`
+/// and `memory_capacity`; all other contracts require a matching `Capacity::STATE_ROWS` pool and
+/// fixed `memory_capacity` binding.
+fn validate_staged_state_geometry(
+    prepared: &crate::model::PreparedContract,
+    server_config: &serde_json::Value,
+    cores: &[Core],
+) -> Result<()> {
+    if prepared.is_encode_only() {
+        if server_config["state_rows"].as_u64() != Some(0) {
+            return Err(invalid(
+                "stateless encode core cannot declare continuation state rows",
+            ));
+        }
+        for core in cores {
+            core.validate()?;
+            if core.allocations.iter().any(|a| {
+                a.sizing
+                    .as_ref()
+                    .is_some_and(|s| s.capacity == 0 || s.capacity == 1)
+            }) {
+                return Err(invalid(
+                    "stateless encode core cannot declare continuation-row or KV page allocations",
+                ));
+            }
+            if core
+                .execution
+                .as_ref()
+                .unwrap()
+                .buffers
+                .iter()
+                .any(|buffer| buffer.name == "state_pool")
+            {
+                return Err(invalid(
+                    "stateless encode core cannot declare a continuation pool buffer",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    let state_rows = server_config["state_rows"]
+        .as_u64()
+        .filter(|rows| *rows > 0 && *rows < i32::MAX as u64)
+        .ok_or_else(|| invalid("model configuration requires a shared state-row pool"))?;
+    for core in cores {
+        core.validate()?;
+        let pool = core
+            .execution
+            .as_ref()
+            .unwrap()
+            .buffers
+            .iter()
+            .find(|buffer| buffer.name == "state_pool")
+            .ok_or_else(|| invalid("rank lacks continuation pool geometry"))?;
+        if pool.dtype != "uint8"
+            || pool.shape.len() != 2
+            || pool.shape[0] != state_rows + 1
+            || pool.shape[1] == 0
+            || pool.strides != [pool.shape[1], 1]
+            || pool.nbytes != pool.shape[0].checked_mul(pool.shape[1]).unwrap_or(0)
+        {
+            return Err(invalid(
+                "rank continuation pool differs from its serving capacity",
+            ));
+        }
+        let reference = pool
+            .reference
+            .as_ref()
+            .filter(|r| r.offset == 0)
+            .ok_or_else(|| invalid("continuation storage must start at its allocation base"))?;
+        if !core.allocations.iter().any(|a| {
+            a.name == reference.allocation
+                && a.sizing.as_ref().is_some_and(|s| {
+                    s.capacity == 0 && s.unit_bytes == pool.shape[1] && s.maximum >= pool.shape[0]
+                })
+        }) {
+            return Err(invalid(
+                "continuation storage requires a matching runtime-sized allocation",
+            ));
+        }
+        let capacity = core
+            .execution
+            .as_ref()
+            .unwrap()
+            .buffers
+            .iter()
+            .find(|b| b.name == "memory_capacity")
+            .filter(|b| {
+                b.dtype == "int64" && b.shape == [2] && b.strides == [1] && b.nbytes == 16
+            })
+            .and_then(|b| b.reference.as_ref())
+            .ok_or_else(|| invalid("model requires a runtime memory capacity binding"))?;
+        if !core.allocations.iter().any(|a| {
+            a.name == capacity.allocation
+                && a.sizing.is_none()
+                && capacity
+                    .offset
+                    .checked_add(16)
+                    .is_some_and(|n| n <= a.nbytes as u64)
+        }) {
+            return Err(invalid(
+                "runtime memory capacity must fit a fixed allocation",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Drop an advisory `[paths] embedding_table_share` this load cannot honor and note why,
@@ -1024,6 +1150,12 @@ fn format_engram_startup_summary(summary: &EngramStartupSummary) -> String {
     }
 }
 impl NativeModel {
+    pub(super) fn host_memory_class(&self) -> super::policy::DeviceMemoryClass {
+        super::policy::most_conservative_memory_class(
+            self.ranks.iter().map(|rank| rank.memory_class),
+        )
+    }
+
     /// Load as [`NativeModel::load`] does, sizing caches through `agree`.
     ///
     /// # Safety
@@ -1169,9 +1301,15 @@ impl NativeModel {
         self.parallel(cores, files, |rank, core, files| unsafe {
             rank.prepare_graphs(files, core, &phase)
         })?;
+        self.attach_grammar_delivery(cores)?;
         let loaded: usize = self.ranks.iter().map(|rank| rank.names.len()).sum();
         phase.finish(format!("concurrency {active} · {} graphs uploaded", loaded - loaded_before));
         Ok(())
+    }
+
+    fn attach_grammar_delivery(&mut self, cores: &[Core]) -> Result<()> {
+        let is_remote_peer = self.cluster.as_ref().is_some_and(|c| c.rank > 0);
+        super::attach_grammar_delivery_ranks(&mut self.ranks, cores, is_remote_peer)
     }
 
     /// The smallest graph set belongs to every candidate. Its measured CUDA footprint
@@ -1321,7 +1459,7 @@ impl NativeModel {
         devices: &[i32],
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
-        active: usize,
+        mut active: usize,
         phase: crate::startup::Phase,
     ) -> Result<ControlFlow<Self, usize>> {
         progress.check_cancelled()?;
@@ -1329,9 +1467,9 @@ impl NativeModel {
             prepared,
             peer_readers,
             mut engram,
-            engram_tokens,
+            mut engram_tokens,
             has_scale_planes,
-            staging_bytes,
+            mut staging_bytes,
         } = catalog.stage(devices, phase)?;
         let LoadCatalog {
             core_envelope_digest,
@@ -1419,20 +1557,6 @@ impl NativeModel {
             #[cfg(feature = "server")]
             preloaded_frontend: None,
         };
-        #[cfg(feature = "server")]
-        let frontend_preload = FrontendPreloadGuard::new(
-            model
-                .cluster
-                .is_none()
-                .then(|| {
-                    let snapshot = model.server_config.clone();
-                    thread::Builder::new()
-                        .name("flare-frontend-preload".into())
-                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
-                        .ok()
-                })
-                .flatten(),
-        );
         // Keep ownership outside the fallible load so cancellation can report
         // whether every rank drained after the scoped loaders joined.
         let mut share_downgraded = false;
@@ -1446,18 +1570,28 @@ impl NativeModel {
                 },
                 None,
             );
-            let before_contexts = if matches!(
-                options.memory_limit,
-                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_))
-            ) {
-                Some(
+            // Only occupied limits charge context creation. Discover the device memory class
+            // before taking the baseline when shared unified-memory automatic limits can apply.
+            let before_contexts = match options.memory_limit {
+                Some(super::MemoryLimit::Bytes(_) | super::MemoryLimit::Fraction(_)) => Some(
                     devices
                         .iter()
                         .map(|&device| NativeResources::memory_before_context(device))
                         .collect::<Result<Vec<_>>>()?,
-                )
-            } else {
-                None
+                ),
+                None if cores.iter().any(|c| {
+                    super::device_memory::probe_device_memory_class(true, c.architecture)
+                        == super::policy::DeviceMemoryClass::UnifiedShared
+                }) =>
+                {
+                    let caps = NativeResources::visible_device_capabilities(devices)?;
+                    caps.iter()
+                        .any(|cap| {
+                            cap.memory_class == super::policy::DeviceMemoryClass::UnifiedShared
+                        })
+                        .then(|| caps.into_iter().map(|cap| cap.memory).collect())
+                }
+                _ => None,
             };
             let reserve_codec_partition = options.prefix_cache.enabled()
                 && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
@@ -1469,9 +1603,9 @@ impl NativeModel {
                     reserve_codec_partition,
                 )?);
             }
-            if options.embedding_table_share_directory.is_some()
-                && model.ranks.iter().any(|rank| rank.integrated)
-            {
+            if let Some(reason) = options.embedding_share_requirement(
+                model.ranks.iter().any(|rank| rank.is_unified()),
+            ) {
                 if options.embedding_table_share_from_config {
                     // Sharing is qualified on discrete GPUs only; a host-wide key must not
                     // break integrated loads, so it degrades to private tables here. The
@@ -1482,14 +1616,12 @@ impl NativeModel {
                         *embedding_table_sharing = None;
                     }
                     eprintln!(
-                        "Ignoring [paths] embedding_table_share for this load: shared resident embedding tables require discrete GPUs."
+                        "Ignoring [paths] embedding_table_share for this load: {reason}."
                     );
                     share_downgraded = true;
                     embedding_table_shared = false;
                 } else {
-                    return Err(invalid(
-                        "shared resident embedding tables require discrete GPUs",
-                    ));
+                    return Err(invalid(reason));
                 }
             }
             let rank_devices: Vec<_> = model.ranks.iter().map(|rank| rank.device).collect();
@@ -1524,31 +1656,35 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
+            let host_class = model.host_memory_class();
+            if options.max_concurrency.is_none() && active > 1 {
+                let local_cap = (active as u64).min(
+                    super::policy::automatic_concurrency_ceiling(
+                        host_class,
+                        options.memory_limit,
+                        active as u64,
+                    ),
+                ) as usize;
+                let agreed_cap = if model.cluster.is_some() {
+                    agree.caches((1, local_cap as u64))?.1 as usize
+                } else {
+                    local_cap
+                };
+                let capped = agreed_cap.clamp(1, active);
+                if capped < active {
+                    active = capped;
+                    for core in cores.iter_mut() {
+                        super::selection::reduce_batch_catalog(
+                            core,
+                            active,
+                            codec_gpu_module.as_deref(),
+                        )?;
+                    }
+                    (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
+                }
+            }
             let has_engram = !engram.is_empty();
-            let engram_weight_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .try_fold(0u64, |bytes, table| {
-                    bytes
-                        .checked_add(table.planes.weights.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_scale_bytes = engram
-                .iter()
-                .flat_map(|(index, _)| &index.tables)
-                .filter_map(|table| table.planes.scales.as_ref())
-                .try_fold(0u64, |bytes, plane| {
-                    bytes
-                        .checked_add(plane.resident_bytes()? as u64)
-                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
-                })?;
-            let engram_prefetch_queue_bytes =
-                engram.iter().try_fold(0u64, |total, (index, ranks)| {
-                    total
-                        .checked_add(crate::engram::prefetch_queue_bytes(index, ranks.len())?)
-                        .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
-                })?;
-            let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model
@@ -1557,28 +1693,20 @@ impl NativeModel {
                     .map(|rank| rank.memory_snapshot())
                     .collect::<Result<Vec<_>>>()?,
             };
-            let disk_resident_scales = has_scale_planes
-                && options
-                    .embedding_table_resident_scales
-                    .unwrap_or(!any_integrated);
-            let smallest_table_weight_bytes =
-                crate::engram::smallest_logical_table_promo_bytes(&engram, disk_resident_scales)?;
-            let embedding_profile = super::policy::EmbeddingProfile {
-                has_tables: has_engram,
+            let (embedding_profile, engram_prefetch_queue_bytes) = embedding_profile(
+                &engram,
                 has_scale_planes,
-                has_prefetch_mailboxes: engram_prefetch_queue_bytes > 0,
-                weight_bytes: engram_weight_bytes,
-                scale_bytes: engram_scale_bytes,
-                smallest_table_weight_bytes,
-                staging_and_queue_bytes: staging_bytes.saturating_add(engram_prefetch_queue_bytes),
-            };
+                staging_bytes,
+                any_integrated,
+                options,
+            )?;
             let resolved_embedding = if !has_engram {
                 super::policy::ResolvedEmbeddingPlan::default()
             } else if any_integrated {
                 let fixed_model_bytes = cores
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |acc, (core, _)| {
                         Ok::<u64, crate::Error>(
                             acc.saturating_add(super::memory::fixed_bytes(core, true)?),
@@ -1587,7 +1715,7 @@ impl NativeModel {
                 let min_device_pool_bytes = cores
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .try_fold(0u64, |acc, (core, _)| {
                         Ok::<u64, crate::Error>(
                             acc.saturating_add(super::memory::min_device_pool_bytes(core)?),
@@ -1596,14 +1724,14 @@ impl NativeModel {
                 let min_free = initial
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.free)
                     .min()
                     .unwrap_or(0);
                 let min_total = initial
                     .iter()
                     .zip(&model.ranks)
-                    .filter(|(_, r)| r.integrated)
+                    .filter(|(_, r)| r.is_unified())
                     .map(|(m, _)| m.total)
                     .min()
                     .unwrap_or(0);
@@ -1613,19 +1741,22 @@ impl NativeModel {
                     .as_u64()
                     .unwrap_or(0);
                 let rank_integrated: Vec<bool> =
-                    model.ranks.iter().map(|r| r.integrated).collect();
+                    model.ranks.iter().map(|r| r.is_unified()).collect();
                 let draft_page_offset = super::memory::draft_page_offset(&prepared);
                 let kv_concurrency_bytes = unified_kv_priority_bytes(
                     cores,
                     &rank_integrated,
+                    host_class,
+                    options.memory_limit,
                     options.kv_cache_limit,
                     options.max_concurrency,
-                    prepared_active,
+                    active,
                     context_tokens,
                     prepared.cache.page_tokens as u64,
                     draft_page_offset,
                 );
                 match super::policy::plan_unified_memory(super::policy::UnifiedMemoryRequest {
+                    memory_class: host_class,
                     memory: super::memory::MemorySnapshot {
                         free: min_free,
                         total: min_total,
@@ -1663,7 +1794,7 @@ impl NativeModel {
                 let wddm_non_local_budget = model
                     .ranks
                     .iter()
-                    .filter(|r| !r.integrated)
+                    .filter(|r| !r.is_unified())
                     .filter_map(|rank| {
                         rank.wddm_adapter
                             .get_or_init(|| super::wddm::Adapter::open(rank.device))
@@ -1685,7 +1816,7 @@ impl NativeModel {
                     !has_kv_planes && raw_page_tokens == 0 && prepared.cache.page_tokens == 0;
                 let page_width = prepared.cache.page_tokens as u64;
                 let page_tokens = if zero_kv { 0 } else { raw_page_tokens };
-                let active_slots = options.max_concurrency.unwrap_or(prepared_active) as u64;
+                let active_slots = options.max_concurrency.unwrap_or(active) as u64;
                 let context_tokens = model.server_config["max_sequence_tokens"]
                     .as_u64()
                     .unwrap_or(0);
@@ -1716,7 +1847,8 @@ impl NativeModel {
                 let ceiling = if !zero_kv && context_tokens > 0 && page_width > 0 {
                     match super::memory::page_ceiling(
                         options.kv_cache_limit,
-                        false,
+                        super::policy::DeviceMemoryClass::Discrete,
+                        options.memory_limit,
                         context_tokens,
                         active_slots,
                         &prepared,
@@ -1728,7 +1860,8 @@ impl NativeModel {
                         {
                             super::memory::page_ceiling(
                                 options.kv_cache_limit,
-                                false,
+                                super::policy::DeviceMemoryClass::Discrete,
+                                options.memory_limit,
                                 context_tokens,
                                 1,
                                 &prepared,
@@ -1766,7 +1899,7 @@ impl NativeModel {
                     options.kv_cache_extend,
                 );
                 let rank_integrated: Vec<bool> =
-                    model.ranks.iter().map(|r| r.integrated).collect();
+                    model.ranks.iter().map(|r| r.is_unified()).collect();
                 let os_reserve = flare_selene::offload::host_reserve_bytes(host.total);
                 let host_avail_pinned = {
                     let base = host
@@ -1785,13 +1918,18 @@ impl NativeModel {
                     super::memory::headroom(&model.server_config, Some(&prepared))?;
                 let est_avail: Vec<u64> = cores
                     .iter()
+                    .zip(&model.ranks)
                     .zip(&initial)
-                    .map(|(core, snap)| {
+                    .map(|((core, rank), snap)| {
                         let fixed = super::memory::fixed_bytes(core, false).unwrap_or(0);
                         super::memory::limited_budget(
                             *snap,
                             0,
-                            options.memory_limit,
+                            super::policy::ServingMemoryBudget::for_device(
+                                options.memory_limit,
+                                rank.memory_class,
+                                snap.total,
+                            ),
                             default_headroom,
                             false,
                             fixed,
@@ -1815,6 +1953,7 @@ impl NativeModel {
                         host_avail_pinned,
                         host.total,
                         options,
+                        None,
                     )
                     .unwrap_or(0)
                 } else {
@@ -1858,8 +1997,8 @@ impl NativeModel {
             let base_engram_plan = super::memory::engram_host_plan_from_resolved(
                 has_engram,
                 resolved_embedding,
-                engram_weight_bytes,
-                engram_scale_bytes,
+                embedding_profile.weight_bytes,
+                embedding_profile.scale_bytes,
                 staging_bytes,
                 engram_prefetch_queue_bytes,
             )?;
@@ -2082,6 +2221,8 @@ impl NativeModel {
                     cancel,
                 })
             };
+            #[cfg(feature = "server")]
+            let mut frontend_preload = FrontendPreloadGuard::new(None);
             let mut engram_loader = EngramBgGuard::none();
             model.check_memory_limit(cores, &prepared, options, &initial, embedding_host_bytes)?;
             model.parallel(cores, files, |rank, core, path| {
@@ -2156,13 +2297,24 @@ impl NativeModel {
                     host_bytes as f64 / (1u64 << 30) as f64,
                 ));
             }
-            // Spawn the background Engram loader only after all fixed `Memory::Device` and
-            // `Memory::MappedHost` VAs are claimed and unified-DRAM `allocate_device()`
-            // headroom checks have completed, while keeping full overlap with device/host
-            // payload loading, mapped-host pre-faulting, kernel loading, and graph preparation.
+            // Spawn background Engram and frontend loaders only after baseline memory
+            // sampling, `--memory-limit` preflight, fixed `Memory::Device` and
+            // `Memory::MappedHost` VA reservation, and `allocate_device()` headroom
+            // checks complete; integrated-GPU loads join `frontend_preload` before
+            // page-cache eviction, heap trimming, and cache sizing.
             if has_engram {
                 engram_loader =
                     spawn_engram_loader(&mut engram, &mut engram_group_plans, &engram_tokens)?;
+            }
+            #[cfg(feature = "server")]
+            if model.cluster.is_none() {
+                let snapshot = model.server_config.clone();
+                frontend_preload = FrontendPreloadGuard::new(
+                    thread::Builder::new()
+                        .name("flare-frontend-preload".into())
+                        .spawn(move || crate::server::preload_frontend(&snapshot).ok())
+                        .ok(),
+                );
             }
             if let Some(pool) = &options.prefix_cache.pool {
                 let phase = progress.phase("Reach prefix cache pool", None);
@@ -2242,7 +2394,7 @@ impl NativeModel {
                 && !options.prefix_cache.enabled()
                 && model.cluster().is_none()
                 && model.ranks.len() == 1
-                && !model.ranks[0].integrated
+                && !model.ranks[0].is_unified()
                 && super::selection::fixed_batch_staging(
                     cores[0].execution.as_ref().unwrap(),
                     &prepared,
@@ -2488,7 +2640,12 @@ impl NativeModel {
                                           stage_progress: &StartupProgress|
                  -> Result<ControlFlow<PreparedRuntime, usize>> {
                     stage_progress.check_cancelled()?;
+                    #[cfg(feature = "server")]
+                    if any_integrated && model.preloaded_frontend.is_none() {
+                        model.preloaded_frontend = frontend_preload.join_in_place();
+                    }
                     Files::release_page_cache(files);
+                    flare_eos::trim_host_heap();
                     use super::memory::{CacheSizing, CacheSizingMode};
                     let mut slots = match selected.get() {
                         ControlFlow::Continue(upper) => return Ok(ControlFlow::Continue(upper)),
@@ -2558,11 +2715,26 @@ impl NativeModel {
                     };
                     if slots != prepared_active {
                         model.server_config["max_active"] = slots.into();
+                        let class_cap = super::policy::automatic_concurrency_ceiling(
+                            host_class,
+                            options.memory_limit,
+                            prepared_active as u64,
+                        ) as usize;
+                        let summary = if options.max_concurrency.is_none()
+                            && slots == class_cap
+                            && class_cap < prepared_active
+                        {
+                            let effective_class =
+                                host_class.with_memory_limit(options.memory_limit);
+                            format!(
+                                "automatic {slots} of {prepared_active} for {effective_class} memory class"
+                            )
+                        } else {
+                            format!("automatic {slots} of {prepared_active} for KV cache")
+                        };
                         stage_progress
                             .phase("Select concurrency", None)
-                            .finish(format!(
-                                "automatic {slots} of {prepared_active} for KV cache"
-                            ));
+                            .finish(summary);
                     }
                     stage_progress.check_cancelled()?;
                     model.prepare_offload(
@@ -2570,6 +2742,7 @@ impl NativeModel {
                         stage_progress,
                         slots,
                         planned.offload_host,
+                        planned.integrated_memory,
                         planned.max_sequence_pages,
                     )?;
                     Ok(ControlFlow::Break(PreparedRuntime {
@@ -2824,7 +2997,7 @@ impl NativeModel {
                 &prepared.capacity_publication,
             )?;
             #[cfg(feature = "server")]
-            {
+            if model.preloaded_frontend.is_none() {
                 model.preloaded_frontend = frontend_preload.join();
             }
             progress.check_cancelled()?;
@@ -2851,16 +3024,64 @@ impl NativeModel {
         }
         #[cfg(target_os = "linux")]
         {
+            let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
+            let mut seen_ranges = std::collections::BTreeSet::new();
+            let mut resident_ranges = Vec::new();
+            let mut has_shared_resident = false;
+            let mut any_disk_tables = false;
+            for (shared, _) in &model.engram {
+                has_shared_resident |= shared.has_shared_resident();
+                any_disk_tables |= shared.has_disk_tables();
+                for &range in shared.resident_ranges() {
+                    if seen_ranges.insert(range) {
+                        resident_ranges.push(range);
+                    }
+                }
+            }
+            let process_vm_swap = super::memory::read_process_vm_swap().unwrap_or(0);
+            // `/proc/self/status` `VmSwap` excludes `MAP_SHARED` `memfd` swap entries,
+            // so also check `/proc/meminfo` system swap usage when shared resident
+            // tables are active while preserving the zero-swap fast path.
+            let should_scan_resident = !resident_ranges.is_empty()
+                && (process_vm_swap > 0
+                    || (has_shared_resident
+                        && super::memory::read_system_swap_used().unwrap_or(0) > 0));
+            let remaining_resident_swapped = if should_scan_resident {
+                // SAFETY: `model.engram` keeps every `Shared` (and its worker threads
+                // owning the resident mappings) alive across this call.
+                unsafe { super::memory::recover_resident_engram_swap(&resident_ranges) }
+            } else {
+                0
+            };
+            let post_vm_swap = if should_scan_resident {
+                super::memory::read_process_vm_swap().unwrap_or(process_vm_swap)
+            } else {
+                process_vm_swap
+            };
+            let resident_total_bytes: u64 = resident_ranges
+                .iter()
+                .fold(0u64, |acc, &(_, nbytes)| acc.saturating_add(nbytes as u64));
             let engram_cache_bytes: u64 = model
                 .engram
                 .iter()
                 .filter(|(_, rank)| *rank == 0)
                 .map(|(shared, _)| shared.cache_bytes())
                 .sum();
-            let any_integrated = model.ranks.iter().any(|rank| rank.integrated);
-            if let Some(warning) = super::memory::read_process_vm_swap().and_then(|vm_swap| {
-                super::memory::engram_swap_warning(vm_swap, engram_cache_bytes, any_integrated)
-            }) {
+            let resident_mode = if any_disk_tables
+                || options.embedding_table_storage == Some(crate::engram::Storage::Disk)
+            {
+                super::memory::ResidentSwapMode::DiskPromotedOrScales
+            } else {
+                super::memory::ResidentSwapMode::FullRam
+            };
+            if let Some(warning) = super::memory::engram_startup_swap_warning(
+                post_vm_swap,
+                remaining_resident_swapped,
+                resident_total_bytes,
+                engram_cache_bytes,
+                resident_mode,
+                any_integrated,
+            ) {
                 eprintln!("{warning}");
             }
         }
@@ -2884,8 +3105,14 @@ impl<T> FrontendPreloadGuard<T> {
         Self(handle)
     }
 
+    fn join_in_place(&mut self) -> Option<T> {
+        self.0
+            .take()
+            .and_then(|handle| handle.join().ok().flatten())
+    }
+
     fn join(mut self) -> Option<T> {
-        self.0.take().and_then(|handle| handle.join().ok().flatten())
+        self.join_in_place()
     }
 }
 
@@ -3189,6 +3416,7 @@ impl NativeModel {
         progress: &StartupProgress,
         max_active: usize,
         planned_host_budget: Option<u64>,
+        integrated: Option<u64>,
         max_sequence_pages: Option<NonZeroU64>,
     ) -> Result<()> {
         if !options.prefix_cache.enabled() {
@@ -3227,7 +3455,6 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
-        let integrated = self.ranks.iter().any(|rank| rank.integrated);
         struct PhaseScanObserver(crate::startup::PhaseReporter);
         impl crate::offload::ScanObserver for PhaseScanObserver {
             fn start(&self, label: &str, total: usize) {
@@ -3492,7 +3719,8 @@ impl NativeModel {
             } else {
                 Some(super::sleep::ColdWakeReplayPlan {
                     graphs: cold_wake_graphs,
-                    reference_addresses: rank.fixed_reference_addresses(),
+                    reference_allocations: rank.fixed_reference_allocations(),
+                    host_vmm: rank.host_vmm,
                     compute_partition: rank.compute_partition_cluster(),
                     device_sms: rank.device_sm_count()?,
                 })
@@ -3864,15 +4092,19 @@ fn validate_peer_memory(cores: &[Core], peers: &[protobuf::wire::PeerMemory]) ->
 
 /// Compute the unified-memory KV bytes prioritized ahead of automatic embedding promotion.
 ///
-/// Maps `KvCacheLimit::Memory` to `KvCacheLimit::Concurrency` so unified-memory runs retain
+/// Maps `KvCacheLimit::Memory` (and `KvCacheLimit::Auto` on `UnifiedDedicated`) to
+/// `KvCacheLimit::Concurrency` at the class-capped concurrency so unified-memory runs retain
 /// `concurrency * max_sequence_tokens + draft_pages` KV priority instead of collapsing `Uncapped`
-/// to zero. When `KvCacheLimit::Tokens(_)` fails at `prepared_active` while `max_concurrency` is
-/// omitted, retries at `active = 1` (mirroring `size_caches` automatic concurrency step-down); if
-/// sizing still fails, reserves `u64::MAX` so doomed runs do not eagerly promote embeddings.
+/// to zero, while `KvCacheLimit::Auto` on `UnifiedShared` reserves its bounded shared KV ceiling.
+/// When `KvCacheLimit::Tokens(_)` fails at `active_slots` while `max_concurrency` is omitted,
+/// retries at `active = 1` (mirroring `size_caches` automatic concurrency step-down); if sizing
+/// still fails, reserves `u64::MAX` so doomed runs do not eagerly promote embeddings.
 #[allow(clippy::too_many_arguments)]
-fn unified_kv_priority_bytes(
+pub(super) fn unified_kv_priority_bytes(
     cores: &[Core],
     rank_integrated: &[bool],
+    memory_class: super::policy::DeviceMemoryClass,
+    memory_limit: Option<super::MemoryLimit>,
     kv_cache_limit: KvCacheLimit,
     max_concurrency: Option<usize>,
     prepared_active: usize,
@@ -3883,15 +4115,26 @@ fn unified_kv_priority_bytes(
     if context_tokens == 0 || page_tokens == 0 {
         return 0;
     }
-    let active_slots = max_concurrency.unwrap_or(prepared_active) as u64;
-    let effective_limit = if kv_cache_limit == KvCacheLimit::Memory {
-        KvCacheLimit::Concurrency
-    } else {
-        kv_cache_limit
+    let active_slots = match max_concurrency {
+        Some(explicit) => explicit as u64,
+        None => super::policy::automatic_concurrency_ceiling(
+            memory_class,
+            memory_limit,
+            prepared_active as u64,
+        ),
+    };
+    let effective_class = memory_class.with_memory_limit(memory_limit);
+    let effective_limit = match kv_cache_limit {
+        KvCacheLimit::Memory => KvCacheLimit::Concurrency,
+        KvCacheLimit::Auto if effective_class != super::policy::DeviceMemoryClass::UnifiedShared => {
+            KvCacheLimit::Concurrency
+        }
+        other => other,
     };
     let ceiling = match super::memory::page_ceiling_for_draft(
         effective_limit,
-        true,
+        memory_class,
+        memory_limit,
         context_tokens,
         active_slots,
         page_tokens,
@@ -3904,7 +4147,8 @@ fn unified_kv_priority_bytes(
         {
             match super::memory::page_ceiling_for_draft(
                 effective_limit,
-                true,
+                memory_class,
+                memory_limit,
                 context_tokens,
                 1,
                 page_tokens,
@@ -4082,7 +4326,9 @@ mod tests {
                 ..Default::default()
             };
             unsafe {
-                model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)).unwrap();
+                model
+                    .prepare_offload(&options, &progress, 1, None, None, Some(NonZeroU64::MIN))
+                    .unwrap();
             }
             assert!(model.offload.shared().is_none());
         }
@@ -4093,8 +4339,10 @@ mod tests {
             },
             ..Default::default()
         };
-        let error =
-            unsafe { model.prepare_offload(&options, &progress, 1, None, Some(NonZeroU64::MIN)) }.unwrap_err();
+        let error = unsafe {
+            model.prepare_offload(&options, &progress, 1, None, None, Some(NonZeroU64::MIN))
+        }
+        .unwrap_err();
         assert!(error.to_string().contains("lacks an identity"));
     }
 
@@ -4831,6 +5079,36 @@ mod identity_tests {
         );
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn frontend_preload_guard_joins_in_place_once_and_drops_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let worker_runs = Arc::clone(&runs);
+        let mut guard = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(42usize)
+        })));
+        assert_eq!(guard.join_in_place(), Some(42));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(guard.join_in_place(), None);
+        assert_eq!(guard.join(), None);
+
+        let drop_runs = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_runs = Arc::clone(&drop_runs);
+        let unjoined = FrontendPreloadGuard::new(Some(thread::spawn(move || {
+            rx.recv().unwrap();
+            worker_runs.fetch_add(1, Ordering::SeqCst);
+            Some(7usize)
+        })));
+        tx.send(()).unwrap();
+        drop(unjoined);
+        assert_eq!(drop_runs.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn overlap_preparation_failure_preserves_failed_stage_as_final_observer_snapshot() {
         use crate::startup::{StartupStage, StartupStatus};
@@ -5035,9 +5313,13 @@ mod identity_tests {
                 total: total_ram,
             };
             let loaded = fixed_model.max(initial_free.saturating_sub(memory.free));
-            let budget =
-                super::super::memory::limited_budget(memory, loaded, limit, headroom, true, 0)
-                    .unwrap();
+            let policy = super::super::policy::ServingMemoryBudget::for_device(
+                limit,
+                super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+                memory.total,
+            );
+            let budget = super::super::memory::limited_budget(memory, loaded, policy, headroom, true, 0)
+                .unwrap();
             budget / page_bytes
         };
 
@@ -5587,7 +5869,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn grammar_delivery_topology_rejects_multi_rank_topologies() {
+    fn grammar_delivery_topology_validates_local_multi_rank_agreement() {
         let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
@@ -5615,46 +5897,43 @@ mod identity_tests {
             commit_token_capacity: 8,
             readiness_interval: None,
         };
+        let mut mismatched_gd = replicated_gd.clone();
+        mismatched_gd.max_packed_rows = 16;
 
         // Single-rank cores accept grammar_delivery.
-        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
-            .unwrap();
+        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))]).unwrap();
 
         // Multi-rank cores without grammar_delivery continue to succeed.
-        validate_grammar_delivery_topology(&[make_core(None), make_core(None)], None).unwrap();
+        validate_grammar_delivery_topology(&[make_core(None), make_core(None)]).unwrap();
 
-        // Single-host multi-GPU TP rejects grammar_delivery on rank 0 or peer ranks.
-        assert!(validate_grammar_delivery_topology(
-            &[make_core(Some(replicated_gd.clone())), make_core(None)],
-            None,
-        )
-        .is_err());
-        assert!(validate_grammar_delivery_topology(
-            &[make_core(None), make_core(Some(replicated_gd.clone()))],
-            None,
-        )
-        .is_err());
+        // Single-host multi-GPU TP accepts matching grammar_delivery on all ranks.
+        validate_grammar_delivery_topology(&[
+            make_core(Some(replicated_gd.clone())),
+            make_core(Some(replicated_gd.clone())),
+        ])
+        .unwrap();
 
-        // Multi-host cluster rejects grammar_delivery on every rank.
-        let rank0 = ClusterRank {
-            world: 2,
-            rank: 0,
-            export_id: "cluster-export".into(),
-        };
-        let rank1 = ClusterRank {
-            world: 2,
-            rank: 1,
-            export_id: "cluster-export".into(),
-        };
-        validate_grammar_delivery_topology(&[make_core(None)], Some(&rank0)).unwrap();
-        assert!(validate_grammar_delivery_topology(
-            &[make_core(Some(replicated_gd.clone()))],
-            Some(&rank0),
-        )
-        .is_err());
+        // Single-host multi-GPU TP rejects asymmetric or mismatched grammar_delivery across ranks.
         assert!(
-            validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
-                .is_err()
+            validate_grammar_delivery_topology(&[
+                make_core(Some(replicated_gd.clone())),
+                make_core(None),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_grammar_delivery_topology(&[
+                make_core(None),
+                make_core(Some(replicated_gd.clone())),
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_grammar_delivery_topology(&[
+                make_core(Some(replicated_gd)),
+                make_core(Some(mismatched_gd)),
+            ])
+            .is_err()
         );
     }
 
@@ -5707,6 +5986,8 @@ mod identity_tests {
         let auto_bytes = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Auto,
             None,
             prepared_active,
@@ -5717,6 +5998,8 @@ mod identity_tests {
         let memory_bytes = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Memory,
             None,
             prepared_active,
@@ -5726,6 +6009,51 @@ mod identity_tests {
         );
         assert_eq!(auto_bytes, 32 * gib);
         assert_eq!(memory_bytes, auto_bytes);
+
+        // Dedicated unified cap (`C_max = 8`): a `prepared_active = 32` core reserves at most
+        // `8 * context` (64 GiB here, clamped by 32,768 virtual pages = 128 GiB) instead of `32 * context`.
+        let dedicated_32_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
+            KvCacheLimit::Auto,
+            None,
+            32,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(dedicated_32_bytes, 64 * gib);
+
+        // Shared unified cap (`C_max = 4`, `context + 3 * 32 Ki = 224 Ki` tokens = 3,584 pages = 14 GiB),
+        // promoted to `8 * context` (64 GiB) when `--memory-limit greedy` is specified.
+        let shared_32_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedShared,
+            None,
+            KvCacheLimit::Auto,
+            None,
+            32,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(shared_32_bytes, 14 * gib);
+        let greedy_32_bytes = unified_kv_priority_bytes(
+            &cores,
+            &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedShared,
+            Some(super::super::MemoryLimit::Greedy),
+            KvCacheLimit::Auto,
+            None,
+            32,
+            context_tokens,
+            page_tokens,
+            0,
+        );
+        assert_eq!(greedy_32_bytes, 64 * gib);
 
         // Feeding `plan_unified_memory` with 50 GiB available after fixed weights and 48 GiB
         // embedding tables keeps 32 GiB reserved for KV under `--kv-cache-limit memory` (18 GiB
@@ -5740,6 +6068,7 @@ mod identity_tests {
             staging_and_queue_bytes: 64 * mib,
         };
         let mem_plan = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,
@@ -5768,6 +6097,8 @@ mod identity_tests {
         let stepdown_bytes = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
             None,
             prepared_active,
@@ -5782,6 +6113,8 @@ mod identity_tests {
         let explicit_doomed = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
             Some(4),
             prepared_active,
@@ -5796,6 +6129,8 @@ mod identity_tests {
         let mtp_doomed = unified_kv_priority_bytes(
             &cores,
             &integrated,
+            super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+            None,
             KvCacheLimit::Tokens(std::num::NonZeroU64::new(128).unwrap()),
             None,
             prepared_active,
@@ -5805,6 +6140,7 @@ mod identity_tests {
         );
         assert_eq!(mtp_doomed, u64::MAX);
         let doomed_plan = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,
                 total: 128 * gib,
@@ -5829,6 +6165,8 @@ mod identity_tests {
             unified_kv_priority_bytes(
                 &cores,
                 &integrated,
+                super::super::policy::DeviceMemoryClass::UnifiedDedicated,
+                None,
                 KvCacheLimit::Auto,
                 None,
                 prepared_active,
@@ -5973,5 +6311,197 @@ mod identity_tests {
             }),
             "47.0 GiB · disk (all tables RAM)"
         );
+    }
+
+    #[test]
+    fn staged_state_geometry_accepts_stateless_encode_and_rejects_state_pool() {
+        use super::super::format::{Allocation, Core, Memory};
+        use super::super::protobuf::wire;
+        use crate::model::{
+            VisionCapabilities,
+            contract::{
+                CacheContract, FrontendContract, GraphContract, GraphOperation, InputIndexing,
+                OutputBinding, OutputKind, PreparedContract, ValueBinding, ValueSource,
+            },
+        };
+
+        let encode_contract = PreparedContract {
+            version: 3,
+            vocabulary: 0,
+            input_vocabulary: 32_000,
+            vision: VisionCapabilities::disabled(),
+            cache: CacheContract {
+                codec_layout: None,
+                page_tokens: 0,
+                regions: Vec::new(),
+                page_tables: Vec::new(),
+            },
+            graphs: vec![GraphContract {
+                graph: "encode_b4_t64_p256".into(),
+                kind: GraphOperation::Encode,
+                inputs: vec![ValueBinding {
+                    buffer: "token_ids".into(),
+                    source: ValueSource::PromptToken,
+                    indexing: InputIndexing::PackedToken,
+                    value_offset: 0,
+                    padding: 0,
+                    tensor: String::new(),
+                    parameter: String::new(),
+                }],
+                outputs: vec![OutputBinding {
+                    buffer: "embedding_out".into(),
+                    kind: OutputKind::EmbeddingF32,
+                    rate_hz: 0,
+                    default_variant: true,
+                }],
+                state: Vec::new(),
+                state_rows_per_request: 0,
+                embedding_tables: Vec::new(),
+                draft_cursor: None,
+                pending_token: None,
+                tuned_bindings: Vec::new(),
+            }],
+            frontend: FrontendContract {
+                tools: None,
+                reasoning: None,
+                image_preparation: None,
+                image_layout: None,
+                rejected_tokens: Vec::new(),
+                position_dimensions: 0,
+                assistant_marker: String::new(),
+                message_end_markers: Vec::new(),
+                prefix_boundary: None,
+                image_tokens: None,
+                speech: None,
+                reasoning_effort: None,
+                encode: None,
+            },
+            iteration_bounds: None,
+            core_parameters: Vec::new(),
+            audio_input: Default::default(),
+        };
+        let make_core = || Core {
+            resources: std::collections::HashMap::new(),
+            events: Vec::new(),
+            architecture: [12, 0],
+            modules: Vec::new(),
+            functions: Vec::new(),
+            graphs: vec![super::super::format::Graph {
+                name: "encode_b4_t64_p256".into(),
+                flags: 0,
+                resource: "graphs/encode.bin".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: Vec::new(),
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![super::super::format::Reservation {
+                address: 0x2000_0000_0000,
+                nbytes: 0x0200_0000,
+            }],
+            context: Default::default(),
+            strided_initializers: Vec::new(),
+            external_extents: Vec::new(),
+            allocations: vec![Allocation {
+                name: "weights".into(),
+                nbytes: 4096,
+                alignment: 256,
+                file: None,
+                data_spans: Vec::new(),
+                sources: Vec::new(),
+                relocations: Vec::new(),
+                address: Some(0x2000_0000_0000),
+                memory: Memory::Device,
+                sizing: None,
+            }],
+            execution: Some(wire::Execution {
+                max_active: 4,
+                buffers: vec![
+                    wire::Buffer {
+                        name: "token_ids".into(),
+                        dtype: "int32".into(),
+                        shape: vec![256],
+                        strides: vec![1],
+                        nbytes: 1024,
+                        reference: Some(wire::Reference {
+                            allocation: "weights".into(),
+                            offset: 0,
+                        }),
+                        ..Default::default()
+                    },
+                    wire::Buffer {
+                        name: "embedding_out".into(),
+                        dtype: "float32".into(),
+                        shape: vec![4, 16],
+                        strides: vec![16, 1],
+                        nbytes: 256,
+                        reference: Some(wire::Reference {
+                            allocation: "weights".into(),
+                            offset: 1024,
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                graphs: vec![wire::ExecutionGraph {
+                    name: "encode_b4_t64_p256".into(),
+                    kind: "encode".into(),
+                    batch_capacity: 4,
+                    token_capacity: 64,
+                    packed_token_capacity: 256,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+
+        let server_config = serde_json::json!({ "state_rows": 0 });
+        let core = make_core();
+        validate_staged_state_geometry(&encode_contract, &server_config, std::slice::from_ref(&core))
+            .expect("stateless encode core with state_rows=0 and no state_pool/memory_capacity must pass");
+
+        let bad_rows = serde_json::json!({ "state_rows": 4 });
+        assert!(validate_staged_state_geometry(&encode_contract, &bad_rows, std::slice::from_ref(&core)).is_err());
+
+        let mut with_state_alloc = make_core();
+        with_state_alloc.allocations.push(Allocation {
+            name: "state_rows".into(),
+            nbytes: 0,
+            alignment: 65536,
+            file: None,
+            data_spans: Vec::new(),
+            sources: Vec::new(),
+            relocations: Vec::new(),
+            address: Some(0x2000_0100_0000),
+            memory: Memory::Device,
+            sizing: Some(wire::Sizing {
+                capacity: 0,
+                unit_bytes: 4096,
+                minimum: 0,
+                maximum: 64,
+                pin_in_device: false,
+            }),
+        });
+        assert!(validate_staged_state_geometry(&encode_contract, &server_config, &[with_state_alloc]).is_err());
+
+        let mut with_state_pool = make_core();
+        with_state_pool
+            .execution
+            .as_mut()
+            .unwrap()
+            .buffers
+            .push(wire::Buffer {
+                name: "state_pool".into(),
+                dtype: "uint8".into(),
+                shape: vec![1, 64],
+                strides: vec![64, 1],
+                nbytes: 64,
+                reference: Some(wire::Reference {
+                    allocation: "weights".into(),
+                    offset: 2048,
+                }),
+                ..Default::default()
+            });
+        assert!(validate_staged_state_geometry(&encode_contract, &server_config, &[with_state_pool]).is_err());
     }
 }

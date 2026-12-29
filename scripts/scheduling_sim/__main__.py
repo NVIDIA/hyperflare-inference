@@ -5,12 +5,13 @@
 
 import argparse
 import csv
-from dataclasses import asdict
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 from .model import Graph, Value
 from .simulator import run
+from .trace import load_requests
 from .utility import UtilityConfig, UtilityScheduler
 from .workloads import catalog, workloads
 
@@ -18,7 +19,8 @@ from .workloads import catalog, workloads
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cases = workloads()
-    parser.add_argument("--workload", choices=["all", *cases], default="all")
+    parser.add_argument("--workload", choices=["all", *cases], default=None)
+    parser.add_argument("--requests", type=Path, help="JSONL or JSON request trace to replay")
     parser.add_argument("--decode-values", required=True, help="comma-separated values per emitted token")
     parser.add_argument("--policy", choices=("value", "utility"), default="value")
     parser.add_argument("--token-fairness", type=float)
@@ -29,9 +31,11 @@ def main():
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--catalog", type=Path, help="JSON array of Graph fields, durations in ms")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--horizon-ms", type=float, default=10_000)
+    parser.add_argument("--horizon-ms", type=float, default=None)
     parser.add_argument("--output", type=Path, help="summary.csv, requests.csv, and trace.jsonl")
     args = parser.parse_args()
+    if args.requests is not None and args.workload is not None:
+        parser.error("cannot combine --requests with --workload")
     preferences = (args.token_fairness, args.delivery_fairness, args.adaptation_ms, args.age_price)
     if args.policy == "utility" and any(v is None for v in preferences):
         parser.error("utility requires --token-fairness, --delivery-fairness, --adaptation-ms, and --age-price")
@@ -40,14 +44,22 @@ def main():
     config = UtilityConfig(*preferences, rate_history=args.rate_history or "exponential") if args.policy == "utility" else None
     graphs = tuple(Graph(**row) for row in json.loads(args.catalog.read_text())) if args.catalog else catalog(mixed=args.mixed)
     values = [Value(float(v)) for v in args.decode_values.split(",")]
-    selected = cases if args.workload == "all" else {args.workload: cases[args.workload]}
+    if args.requests is not None:
+        trace_requests = load_requests(args.requests)
+        selected = {args.requests.stem: trace_requests}
+        max_arrival = max((req.arrival_ms for req in trace_requests), default=0.0)
+        horizon_ms = args.horizon_ms if args.horizon_ms is not None else max(10_000.0, max_arrival + 3_600_000.0)
+    else:
+        workload = args.workload or "all"
+        selected = cases if workload == "all" else {workload: cases[workload]}
+        horizon_ms = 10_000.0 if args.horizon_ms is None else args.horizon_ms
     summaries, rows, traces = [], [], []
     print(f"{args.policy} policy; synthetic timings unless --catalog supplies measurements.")
     print("Preferences are experimental inputs; there is no hard output-gap guarantee.")
     for name, requests in selected.items():
         for value in values:
             scheduler = UtilityScheduler(value, config) if config is not None else None
-            result = run(requests, graphs, value, seed=args.seed, horizon_ms=args.horizon_ms,
+            result = run(requests, graphs, value, seed=args.seed, horizon_ms=horizon_ms,
                          scheduler=scheduler)
             case = {"workload": name, "decode_value": value.decode_value, "seed": args.seed,
                     "policy": args.policy} | (asdict(config) if config is not None else {})

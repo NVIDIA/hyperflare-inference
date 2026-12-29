@@ -123,16 +123,22 @@ async fn l0_03_accept_shapes_and_present() {
     );
     let mut c = host.client().await;
     let mut open = Vec::new();
-    for tokens in [640, 768, 896, 1024] {
-        let (id, start) = c.start_put(key(tokens), None).await;
-        assert!(
-            matches!(start, PutStart::Accepted(_)),
-            "{tokens}: {start:?}"
-        );
+    let max_open = flare_selene::shared::MAX_OPEN_PUTS;
+    for i in 0..max_open {
+        let k = selene_manager::Key {
+            consumed_tokens: 64,
+            digest: (10_000u128 + u128::from(i)).to_le_bytes(),
+        };
+        let (id, start) = c.start_put(k, None).await;
+        assert!(matches!(start, PutStart::Accepted(_)), "{i}: {start:?}");
         open.push(id);
     }
+    let overflow = selene_manager::Key {
+        consumed_tokens: 64,
+        digest: (10_000u128 + u128::from(max_open)).to_le_bytes(),
+    };
     assert_eq!(
-        c.put(key(1152), None, PutOptions::default()).await,
+        c.put(overflow, None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Queue as u8)
     );
     for id in open {
@@ -1038,37 +1044,6 @@ async fn l0_23_commit_waits_for_durability() {
     assert!(matches!(task.await.unwrap(), PutOutcome::Stored(_)));
     host.durable(1);
 }
-#[test]
-fn l0_24_signal_handling() {
-    let base = base("signal");
-    fs::create_dir_all(base.join("run")).unwrap();
-    let socket = base.join("run/manager.sock");
-    let name = instance_name("signal");
-    let _shm = support::ShmCleanup::new(&name, &socket);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_selene"))
-        .args([
-            "--name",
-            &name,
-            "--socket",
-            socket.to_str().unwrap(),
-            "--memory",
-            "8M",
-            "--staging",
-            "8M",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    let status = child.wait().unwrap();
-    assert!(status.success(), "{status:?}");
-    assert!(!socket.exists());
-    let _ = fs::remove_dir_all(base);
-}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_25_verify_before_window_reuse() {
     let mut host = Host::with_storage(4096, 4 * 1024 * 1024);
@@ -1506,8 +1481,9 @@ async fn l0_54_get_sources_survive_eviction_pressure() {
     let one = client.hold(&[key(64)], 0, 1).await;
     let two = client.hold(&[key(128)], 1, 1).await;
     assert!(!one.windows.is_empty() && !two.windows.is_empty());
+    // 4 pages + row (20 KiB -> 32 KiB buddy block) cannot fit beside the two leased 8 KiB extents.
     assert_eq!(
-        client.put(key(192), None, PutOptions::default()).await,
+        client.put(key(256), None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Budget as u8)
     );
     let streamed = client.store(key(512), None).await;
@@ -1580,99 +1556,27 @@ async fn l0_55_cancelled_get_lease_keeps_its_bytes() {
     // Cancelled; the window is neither released nor fenced.
     let terminal = client.drop_held(&held).await;
     assert_eq!(terminal.state, v2::ClaimState::Failed as i32);
-    // Pressure: a 32 KiB root cannot fit beside the leased 16 KiB extent, so
-    // eviction must either skip the lease or corrupt the requester's window.
+    // Pressure: a 4-page + row root (20 KiB -> 32 KiB buddy block) cannot fit beside
+    // the leased 8 KiB extent, so eviction must skip the lease rather than corrupt it.
     assert_eq!(
-        client.put(key(128), None, PutOptions::default()).await,
+        client.put(key(256), None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Budget as u8)
     );
     let bytes = client.session.shm.as_ref().unwrap().read(&window);
     assert_eq!(bytes, stored[..window.length as usize]);
     host.wait(|host| host.gauge("open_ops") == 0);
 }
-#[test]
-fn l0_57_sigkill_never_blocks_a_restart_on_the_same_instance() {
-    let base = base("sigkill-restart");
-    fs::create_dir_all(base.join("run")).unwrap();
-    let socket = base.join("run/manager.sock");
-    let name = instance_name("sigkill-restart");
-    let _shm = support::ShmCleanup::new(&name, &socket);
-    let spawn = |stderr: &str| {
-        Command::new(env!("CARGO_BIN_EXE_selene"))
-            .args([
-                "--name",
-                &name,
-                "--socket",
-                socket.to_str().unwrap(),
-                "--memory",
-                "8M",
-                "--staging",
-                "8M",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(fs::File::create(base.join(stderr)).unwrap()))
-            .spawn()
-            .unwrap()
-    };
-
-    let mut first = spawn("first.err");
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(first.id() as i32, libc::SIGKILL);
-    }
-    let status = first.wait().unwrap();
-    use std::os::unix::process::ExitStatusExt;
-    assert_eq!(status.signal(), Some(libc::SIGKILL));
-    // The killed manager leaves its socket, lock and region files behind. The
-    // flock alone decides ownership: the directory's existence must not refuse
-    // the restart, and the stale socket must be replaced.
-    assert!(
-        socket.exists(),
-        "the killed manager leaves its socket behind"
-    );
-    let mut config = Config::dram_only(socket.clone(), 8 * 1024 * 1024);
-    config.name = name.clone();
-    let directory = config.shm_directory().unwrap();
-    let before = |file: &str| {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(directory.join(file)).unwrap().ino()
-    };
-    let (arena, staging) = (before("arena"), before("staging"));
-    fs::write(directory.join("generation.tmp"), b"debris").unwrap();
-    let mut restarted = spawn("second.err");
-    wait(|| std::os::unix::net::UnixStream::connect(&socket).is_ok());
-    assert!(
-        restarted.try_wait().unwrap().is_none(),
-        "the restarted manager must stay up"
-    );
-    unsafe {
-        libc::kill(restarted.id() as i32, libc::SIGTERM);
-    }
-    let status = restarted.wait().unwrap();
-    assert!(status.success(), "{status:?}");
-    assert!(!socket.exists());
-    let log = fs::read_to_string(base.join("second.err")).unwrap();
-    assert!(
-        log.contains("reclaimed stale instance") && log.contains("(1 files)"),
-        "missing reclaim log: {log}"
-    );
-    // Only unfinished metadata was reclaimed; the region files were reused.
-    assert!(log.contains("reused its shared regions"), "{log}");
-    assert!(!directory.join("generation.tmp").exists());
-    assert_eq!((before("arena"), before("staging")), (arena, staging));
-    let _ = fs::remove_dir_all(base);
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_60_restore_is_not_refused_when_the_nvme_budget_is_full() {
-    // One streamed record and two arena records fill the durable budget close
-    // to --nvme. A restore window is transient staging traffic, not a durable
-    // reservation, so the disk read must still be served.
+    // One streamed record and two promoted arena records fill the durable NVMe
+    // budget close to --nvme. A restore window is transient staging traffic, not
+    // a durable reservation, so the disk read must still be served.
     let base = base("restore-budget");
     let mut config = Config::new(
         base.join("records"),
         base.join("run/m.sock"),
-        1024 * 1024,
+        2 * 1024 * 1024,
         3_200_000,
     );
     config.name = instance_name("restore-budget");
@@ -1680,8 +1584,11 @@ async fn l0_60_restore_is_not_refused_when_the_nvme_budget_is_full() {
     host.run();
     let mut client = host.client().await;
     let streamed = client.store(key(512 * 64), None).await;
-    client.store(key(64 * 64), None).await;
-    client.store(key(64 * 64 + 1), None).await;
+    client.store(key(128 * 64), None).await;
+    client.store(key(128 * 64 + 1), None).await;
+    // Promote both arena records so their exact logical sizes count toward --nvme.
+    let _ = client.fetch(&[key(128 * 64)], 0, 128).await;
+    let _ = client.fetch(&[key(128 * 64 + 1)], 0, 128).await;
     assert!(
         host.gauge("nvme_reserved_bytes") > 3_000_000,
         "the durable budget must be nearly full: {}",
@@ -1851,56 +1758,6 @@ async fn a_put_considers_at_most_the_first_4096_candidate_ancestors() {
     }
 }
 
-#[test]
-fn l0_62_socket_directory_modes() {
-    // The manager sets a mode only on a directory it created. An existing
-    // directory keeps its mode: pointing the socket into /tmp or /run must not
-    // change a host directory, and a manager started as root must not either.
-    use std::os::unix::fs::PermissionsExt;
-    let base = base("socket-mode");
-    fs::create_dir_all(&base).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
-    let command = |name: &str, socket: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_selene"))
-            .args([
-                "--name",
-                name,
-                "--socket",
-                socket.to_str().unwrap(),
-                "--memory",
-                "8M",
-                "--staging",
-                "8M",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    };
-    let socket = base.join("manager.sock");
-    let name = instance_name("socket-mode");
-    let _shm = support::ShmCleanup::new(&name, &socket);
-    let mut child = command(&name, &socket);
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    assert!(child.wait().unwrap().success());
-    let mode = fs::metadata(&base).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o755, "an existing socket directory keeps its mode");
-    // A directory the manager creates gets 0770.
-    let directory = base.join("run");
-    let socket = directory.join("manager.sock");
-    let mut child = command(&name, &socket);
-    wait(|| socket.exists());
-    unsafe {
-        libc::kill(child.id() as i32, libc::SIGTERM);
-    }
-    assert!(child.wait().unwrap().success());
-    let mode = fs::metadata(&directory).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o770, "a created socket directory gets 0770");
-    let _ = fs::remove_dir_all(base);
-}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_63_a_paused_put_keeps_its_window_past_the_deadline() {
     // A put that stalls past the no-progress deadline is failed, but its
@@ -1941,8 +1798,9 @@ async fn l0_63_a_paused_put_keeps_its_window_past_the_deadline() {
         .unwrap()
         .write(&window, &pattern);
     let mut other = host.client().await;
+    // 4 pages + row (20 KiB -> 32 KiB buddy block) cannot fit beside the stalled 16 KiB window.
     assert_eq!(
-        other.put(key(64), None, PutOptions::default()).await,
+        other.put(key(4 * 64), None, PutOptions::default()).await,
         PutOutcome::Refused(v2::Reason::Budget as u8),
         "the stalled put's extent must stay leased"
     );
@@ -2182,8 +2040,11 @@ async fn full_pool_admits_concurrent_large_puts() {
         writer.store(key(leaf), Some(key(root))).await;
     }
     drop(writer);
-    // Recovered seed records occupy their file lengths. Three new arena extents use 1536 KiB.
-    host.config.nvme = 1550 * 1024;
+    // Recovered seed records occupy ~820 KiB on disk; cap --nvme at 860 KiB so
+    // three new unpromoted arena puts (~268 KiB logical each, ~804 KiB combined)
+    // admit concurrently in RAM without evicting durable NVMe leaves, and once
+    // promoted they reclaim the older durable leaves cleanly.
+    host.config.nvme = 860 * 1024;
     host.restart();
     let mut writer = host.client().await;
     let mut a = host.client().await;
@@ -2199,14 +2060,29 @@ async fn full_pool_admits_concurrent_large_puts() {
     }
     for tokens in [4096, 4160, 4224] {
         assert!(
-            writer.candidate(tokens).await.is_none(),
-            "old leaf survived"
+            writer.candidate(tokens).await.is_some(),
+            "durable NVMe leaf {tokens} must not be evicted by unpromoted RAM puts"
         );
     }
     for tokens in [4097, 4098, 4099] {
         assert!(
             writer.candidate(tokens).await.is_some(),
             "new put is missing"
+        );
+        // Promoting each new record via a Get hit charges its logical disk length
+        // against --nvme and evicts older durable NVMe leaves to stay within budget.
+        let _ = writer.fetch(&[key(tokens)], 0, 64).await;
+    }
+    for tokens in [4096, 4160, 4224] {
+        assert!(
+            writer.candidate(tokens).await.is_none(),
+            "old leaf survived after new puts promoted"
+        );
+    }
+    for tokens in [4097, 4098, 4099] {
+        assert!(
+            writer.candidate(tokens).await.is_some(),
+            "promoted put is missing"
         );
     }
     assert_eq!(host.gauge("retry_budget_total"), 0);

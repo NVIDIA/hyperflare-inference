@@ -6,7 +6,7 @@
 use flare_selene::{CacheGeometry, Result, offload::*, pool::PoolOptions, slab};
 
 fn pool(address: &str) -> PoolOptions {
-    PoolOptions { address: address.into(), ca: None }
+    PoolOptions::new(address)
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn startup_keeps_registration_through_attachment_and_store_drain() {
             max_active: 1,
             input_staging: 0,
             shard: None,
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &flare_selene::testing::IdentityRegistrar,

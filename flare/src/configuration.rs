@@ -29,6 +29,7 @@ pub struct Configuration {
     pub paths: Paths,
     pub roce: Roce,
     pub preparation: Preparation,
+    pub updates: Updates,
 }
 
 #[derive(Default, Deserialize)]
@@ -38,6 +39,8 @@ pub struct Server {
     pub port: Option<std::num::NonZeroU16>,
     pub api_key: Option<String>,
     pub api_key_file: Option<String>,
+    /// Exact browser origins permitted for cross-origin requests and WebSocket upgrades.
+    pub allowed_origins: Vec<String>,
     /// Whether a non-loopback HTTP endpoint is advertised over mDNS. Unset, `flare run`
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
@@ -47,6 +50,9 @@ pub struct Server {
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
+    pub prefill_servers: Vec<String>,
+    pub prefill_handoff_policy: Option<String>,
+    pub prefill_api_key_file: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -86,6 +92,9 @@ pub struct PrefixCache {
     pub background_batch_bytes: Option<String>,
     pub pool: Option<String>,
     pub pool_ca: Option<String>,
+    pub pool_cert: Option<String>,
+    pub pool_key: Option<String>,
+    pub pool_token_file: Option<String>,
 }
 
 /// `[roce]`: which of this host's RDMA devices multi-host serving, core distribution, agent
@@ -119,6 +128,35 @@ pub struct Preparation {
     pub checkout: Option<String>,
 }
 
+/// `[updates]`: host-side standalone update policy for binaries installed via `install.sh` or `install.ps1`.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    /// Override background auto-updates for standalone installer-managed hosts (`true` or `false`).
+    pub auto: Option<bool>,
+}
+
+/// Validates a disaggregated `--prefill-server` / `[server].prefill_servers` URL
+/// using the same `http`/`https` + host rules across `flare` and `flare-cli`.
+pub fn validate_prefill_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(format!("entry {trimmed:?} is not a valid URL"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|error| format!("entry {trimmed:?} is not a valid URL: {error}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!(
+            "entry {trimmed:?} must be an http:// or https:// URL with a host"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 impl Configuration {
     pub fn load(path: &Path, required: bool) -> Result<Self, Failure> {
         let text = match fs::read_to_string(path) {
@@ -150,6 +188,9 @@ impl Configuration {
         }
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
+        configuration.allowed_origins()?;
+        configuration.prefill_servers()?;
+        configuration.prefill_handoff_policy()?;
         if let Some(value) = nonempty(configuration.defaults.embedding_table_storage.as_deref()) {
             parse_embedding_storage(value, "defaults.embedding_table_storage")?;
         }
@@ -219,6 +260,31 @@ impl Configuration {
             && !pool_addr.as_deref().is_some_and(|addr| addr.starts_with("tls:"))
         {
             return Err("prefix_cache.pool_ca requires a tls: prefix_cache.pool address".into());
+        }
+        let has_pool_cert = nonempty(configuration.prefix_cache.pool_cert.as_deref()).is_some();
+        let has_pool_key = nonempty(configuration.prefix_cache.pool_key.as_deref()).is_some();
+        if has_pool_cert != has_pool_key {
+            return Err(
+                "prefix_cache.pool_cert and prefix_cache.pool_key must be set together".into(),
+            );
+        }
+        if has_pool_cert
+            && !pool_addr.as_deref().is_some_and(|addr| addr.starts_with("tls:"))
+        {
+            return Err(
+                "prefix_cache.pool_cert and prefix_cache.pool_key require a tls: prefix_cache.pool address"
+                    .into(),
+            );
+        }
+        if nonempty(configuration.prefix_cache.pool_token_file.as_deref()).is_some()
+            && !pool_addr
+                .as_deref()
+                .is_some_and(|addr| !addr.starts_with("unix:"))
+        {
+            return Err(
+                "prefix_cache.pool_token_file requires a network (HOST:PORT or tls:HOST:PORT) prefix_cache.pool address"
+                    .into(),
+            );
         }
         configuration
             .roce_selection()
@@ -294,6 +360,63 @@ impl Configuration {
                 });
         }
         Ok(self.server.api_key.clone().unwrap_or_default())
+    }
+
+    pub fn prefill_servers(&self) -> Result<Vec<String>, Failure> {
+        let mut servers = Vec::with_capacity(self.server.prefill_servers.len());
+        for raw in &self.server.prefill_servers {
+            let url = validate_prefill_server_url(raw)
+                .map_err(|error| format!("server.prefill_servers: {error}"))?;
+            if !servers.contains(&url) {
+                servers.push(url);
+            }
+        }
+        Ok(servers)
+    }
+
+    pub fn prefill_handoff_policy(
+        &self,
+    ) -> Result<Option<flare_helios::server::HandoffPolicy>, Failure> {
+        let Some(raw) = nonempty(self.server.prefill_handoff_policy.as_deref()) else {
+            return Ok(None);
+        };
+        raw.parse::<flare_helios::server::HandoffPolicy>()
+            .map(Some)
+            .map_err(|error| format!("server.prefill_handoff_policy: {error}").into())
+    }
+
+    pub fn prefill_api_key_with_home(
+        &self,
+        file: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Result<Option<String>, Failure> {
+        if let Some(path) = file {
+            return fs::read_to_string(path)
+                .map(|value| Some(value.trim().to_owned()))
+                .map_err(|error| {
+                    format!(
+                        "cannot read prefill API key file {}: {error}",
+                        path.display()
+                    )
+                    .into()
+                });
+        }
+        if let Some(configured) = nonempty(self.server.prefill_api_key_file.as_deref()) {
+            let expanded = match home {
+                Some(h) => expand(h, Path::new(configured.trim())),
+                None => PathBuf::from(configured.trim()),
+            };
+            return fs::read_to_string(&expanded)
+                .map(|value| Some(value.trim().to_owned()))
+                .map_err(|error| {
+                    format!(
+                        "cannot read prefill API key file {}: {error}",
+                        expanded.display()
+                    )
+                    .into()
+                });
+        }
+        Ok(None)
     }
 
     pub fn scheduler_policy(&self) -> Result<Option<&str>, Failure> {
@@ -379,7 +502,19 @@ impl Configuration {
             parse_pool_address(raw).map_err(|error| format!("prefix_cache.pool: {error}"))?;
         let ca = nonempty(self.prefix_cache.pool_ca.as_deref())
             .map(|path| expand(home, Path::new(path.trim())));
-        Ok(Some(PoolOptions { address, ca }))
+        let cert = nonempty(self.prefix_cache.pool_cert.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())));
+        let key = nonempty(self.prefix_cache.pool_key.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())));
+        let token_file = nonempty(self.prefix_cache.pool_token_file.as_deref())
+            .map(|path| expand(home, Path::new(path.trim())));
+        Ok(Some(PoolOptions {
+            address,
+            ca,
+            cert,
+            key,
+            token_file,
+        }))
     }
 
     pub fn wake_on_request_override(&self) -> Option<bool> {
@@ -411,6 +546,18 @@ impl Configuration {
 
     pub fn wake_on_request(&self) -> bool {
         self.server.wake_on_request.unwrap_or(false)
+    }
+
+    pub fn allowed_origins(&self) -> Result<Vec<String>, Failure> {
+        let mut normalized = Vec::with_capacity(self.server.allowed_origins.len());
+        for origin in &self.server.allowed_origins {
+            let canonical = flare_helios::server::normalize_browser_origin(origin)
+                .map_err(|error| format!("server.allowed_origins: {error}"))?;
+            if !normalized.contains(&canonical) {
+                normalized.push(canonical);
+            }
+        }
+        Ok(normalized)
     }
 }
 
@@ -471,7 +618,7 @@ checkout = "  ~/src/hyperflare-inference  "
             format!(
                 r#"
 [server]
-api_key_file = "{}"
+api_key_file = {}
 scheduler_policy = "throughput"
 
 [defaults]
@@ -489,7 +636,7 @@ pool_ca = "~/ca.pem"
 served_model_name = "demo-alias"
 embedding_table_storage = "disk"
 "#,
-                key_file.display()
+                toml::Value::String(key_file.display().to_string())
             ),
         )
         .unwrap();
@@ -497,6 +644,17 @@ embedding_table_storage = "disk"
         assert_eq!(
             cfg.api_key_with_home(None, Some(dir.path())).unwrap(),
             "file-secret"
+        );
+        // Backslash-separated Windows paths (e.g., `C:\Users\...`) must serialize as valid TOML.
+        let windows_path = r"C:\Users\RUNNER~1\AppData\Local\Temp\.tmpTest\api.key";
+        let windows_cfg = Configuration::parse(&format!(
+            "[server]\napi_key_file = {}\n",
+            toml::Value::String(windows_path.to_owned())
+        ))
+        .unwrap();
+        assert_eq!(
+            windows_cfg.server.api_key_file.as_deref(),
+            Some(windows_path)
         );
         assert_eq!(cfg.scheduler_policy().unwrap(), Some("throughput"));
         assert_eq!(
@@ -518,6 +676,15 @@ embedding_table_storage = "disk"
         assert_eq!(cfg.served_model_name("demo"), Some("demo-alias"));
         let pool = cfg.prefix_cache_pool(dir.path()).unwrap().unwrap();
         assert_eq!(pool.ca, Some(dir.path().join("ca.pem")));
+        let auth_cfg = Configuration::parse(
+            "[prefix_cache]\npool = \"tls:127.0.0.1:9443\"\npool_ca = \"~/ca.pem\"\npool_cert = \"~/client.pem\"\npool_key = \"~/client.key\"\npool_token_file = \"~/pool.token\"\n",
+        )
+        .unwrap();
+        let auth_pool = auth_cfg.prefix_cache_pool(dir.path()).unwrap().unwrap();
+        assert_eq!(auth_pool.ca, Some(dir.path().join("ca.pem")));
+        assert_eq!(auth_pool.cert, Some(dir.path().join("client.pem")));
+        assert_eq!(auth_pool.key, Some(dir.path().join("client.key")));
+        assert_eq!(auth_pool.token_file, Some(dir.path().join("pool.token")));
     }
 
     #[test]
@@ -537,8 +704,36 @@ embedding_table_storage = "disk"
                 "[prefix_cache]\npool = \"unix:/tmp/selene.sock\"\npool_ca = \"/tmp/ca.pem\"\n",
             ),
             (
+                "cert_without_key.toml",
+                "[prefix_cache]\npool = \"tls:127.0.0.1:9443\"\npool_cert = \"/tmp/c.pem\"\n",
+            ),
+            (
+                "key_without_cert.toml",
+                "[prefix_cache]\npool = \"tls:127.0.0.1:9443\"\npool_key = \"/tmp/c.key\"\n",
+            ),
+            (
+                "cert_without_tls.toml",
+                "[prefix_cache]\npool = \"127.0.0.1:9443\"\npool_cert = \"/tmp/c.pem\"\npool_key = \"/tmp/c.key\"\n",
+            ),
+            (
+                "token_on_unix.toml",
+                "[prefix_cache]\npool = \"unix:/tmp/selene.sock\"\npool_token_file = \"/tmp/tok\"\n",
+            ),
+            (
+                "token_without_pool.toml",
+                "[prefix_cache]\npool_token_file = \"/tmp/tok\"\n",
+            ),
+            (
                 "hybrid_embedding_storage.toml",
                 "[defaults]\nembedding_table_storage = \"hybrid\"\n",
+            ),
+            (
+                "wildcard_allowed_origin.toml",
+                "[server]\nallowed_origins = [\"*\"]\n",
+            ),
+            (
+                "path_allowed_origin.toml",
+                "[server]\nallowed_origins = [\"http://localhost:3000/app\"]\n",
             ),
         ] {
             let path = dir.path().join(name);
@@ -548,6 +743,14 @@ embedding_table_storage = "disk"
                 "{name} should fail validation"
             );
         }
+        let origins_cfg = Configuration::parse(
+            "[server]\nallowed_origins = [\"HTTP://LOCALHOST:80\", \"http://localhost\", \"https://ui.example:443\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            origins_cfg.allowed_origins().unwrap(),
+            vec!["http://localhost", "https://ui.example"]
+        );
         // Empty `memory.limit = ""` matches Python Ignition's built-in unset default.
         let empty_limit = Configuration::parse("[memory]\nlimit = \"\"\n").unwrap();
         assert_eq!(empty_limit.memory_limit().unwrap(), None);

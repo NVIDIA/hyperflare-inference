@@ -212,10 +212,10 @@ impl VoiceStore {
 
     fn read_metadata_by_id(&self, id: &str) -> Result<Option<VoiceRecord>> {
         let meta_path = self.meta_path(id);
-        let meta_bytes = match fs::read(&meta_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::from(format!("failed to read voice metadata: {e}"))),
+        let Some(meta_bytes) = read_optional_file(&meta_path)
+            .map_err(|e| Error::from(format!("failed to read voice metadata: {e}")))?
+        else {
+            return Ok(None);
         };
         let record: VoiceRecord = serde_json::from_slice(&meta_bytes)
             .map_err(|e| Error::from(format!("corrupt voice metadata: {e}")))?;
@@ -227,10 +227,10 @@ impl VoiceStore {
 
     fn load_audio_by_id(&self, id: &str) -> Result<Option<PreparedAudioInput>> {
         let wav_path = self.wav_path(id);
-        let wav_bytes = match fs::read(&wav_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::from(format!("failed to read voice audio: {e}"))),
+        let Some(wav_bytes) = read_optional_file(&wav_path)
+            .map_err(|e| Error::from(format!("failed to read voice audio: {e}")))?
+        else {
+            return Ok(None);
         };
         let decoded = tinymp4::decode_wav(&wav_bytes)
             .map_err(|e| Error::from(format!("corrupt stored voice WAV: {e}")))?;
@@ -372,7 +372,7 @@ impl VoiceStore {
             .map_err(|e| Error::from(format!("failed to serialize voice metadata: {e}")))?;
         atomic_write(&wav_path, &wav_bytes)?;
         if let Err(error) = atomic_write(&meta_path, &meta_bytes) {
-            let _ = fs::remove_file(&wav_path);
+            remove_voice_file(&wav_path);
             return Err(error);
         }
         {
@@ -436,8 +436,13 @@ impl VoiceStore {
         if !meta_path.is_file() && !wav_path.is_file() {
             return Ok(None);
         }
-        let _ = fs::remove_file(&meta_path);
-        let _ = fs::remove_file(&wav_path);
+        {
+            let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
+            index.generation = index.generation.wrapping_add(1);
+            index.name_to_id.retain(|_, id| id != &target_id);
+        }
+        remove_voice_file(&meta_path);
+        remove_voice_file(&wav_path);
         {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             index.generation = index.generation.wrapping_add(1);
@@ -458,6 +463,60 @@ impl VoiceStore {
         }
         out
     }
+}
+
+fn read_optional_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        #[cfg(windows)]
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Windows reports `STATUS_DELETE_PENDING` as `ERROR_ACCESS_DENIED`
+            // (os error 5) when an unlink handle is still closing. Retry
+            // briefly so a concurrent external delete settles to `NotFound`
+            // while persistent ACL denials still surface as errors.
+            for attempt in 0..7 {
+                if attempt == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1 << (attempt - 1)));
+                }
+                match fs::read(path) {
+                    Ok(bytes) => return Ok(Some(bytes)),
+                    Err(retry) if retry.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(retry) if retry.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(retry) => return Err(retry),
+                }
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn remove_voice_file(path: &Path) {
+    #[cfg(windows)]
+    {
+        // Rename the live path to an unindexed `.del` tombstone before
+        // unlinking so concurrent readers never observe Windows
+        // `STATUS_DELETE_PENDING` (`os error 5`) on `<id>.json` or `<id>.wav`.
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("voice");
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tombstone = parent.join(format!(".{file_name}.{}.{seq}.del", std::process::id()));
+        match fs::rename(path, &tombstone) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tombstone);
+                return;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(_) => {}
+        }
+    }
+    let _ = fs::remove_file(path);
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -605,7 +664,7 @@ fn require_audio_speech(state: &HttpState) -> Result<&Arc<ModelRuntime>> {
     }
     match &state.runtime {
         ServingRuntime::Text { model, .. } => Ok(model),
-        ServingRuntime::Diffusion(_) => Err(Error::admission(
+        ServingRuntime::Diffusion(_) | ServingRuntime::Encode(_) => Err(Error::admission(
             AdmissionError::Feature,
             "autoregressive audio speech generation is not supported by this model core",
         )),
@@ -820,10 +879,20 @@ pub(super) async fn list_voices(State(state): State<Arc<HttpState>>) -> Response
     (StatusCode::OK, Json(body)).into_response()
 }
 
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// `POST /v1/audio/voices`
 pub(super) async fn create_voice(
     State(state): State<Arc<HttpState>>,
+    multipart: Multipart,
+) -> Response {
+    create_voice_with_timeout(state, multipart, BODY_READ_TIMEOUT).await
+}
+
+async fn create_voice_with_timeout(
+    state: Arc<HttpState>,
     mut multipart: Multipart,
+    body_read_timeout: std::time::Duration,
 ) -> Response {
     if let Err(error) = require_audio_speech(&state) {
         return error_response(&error);
@@ -847,94 +916,106 @@ pub(super) async fn create_voice(
         ));
     };
 
-    let mut name: Option<String> = None;
-    let mut audio_bytes: Option<Vec<u8>> = None;
-    let mut ref_text: Option<String> = None;
-    let mut total_bytes: usize = 0;
+    let deadline = tokio::time::Instant::now() + body_read_timeout;
+    let parsed_fields = tokio::time::timeout_at(deadline, async {
+        let mut name: Option<String> = None;
+        let mut audio_bytes: Option<Vec<u8>> = None;
+        let mut ref_text: Option<String> = None;
+        let mut total_bytes: usize = 0;
 
-    loop {
-        let field = match multipart.next_field().await {
-            Ok(Some(field)) => field,
-            Ok(None) => break,
-            Err(e) => {
-                return error_response(&Error::admission(
-                    AdmissionError::Invalid,
-                    format!("invalid multipart form data: {e}"),
-                ));
-            }
-        };
-        let Some(field_name) = field.name().map(str::to_owned) else {
-            return error_response(&Error::admission(
-                AdmissionError::Invalid,
-                "multipart field is missing a name",
-            ));
-        };
-        let bytes = match field.bytes().await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return error_response(&Error::admission(
-                    AdmissionError::Invalid,
-                    format!("failed reading multipart field {field_name:?}: {e}"),
-                ));
-            }
-        };
-        total_bytes = total_bytes.saturating_add(bytes.len());
-        if total_bytes > state.max_body_bytes {
-            return error_response(&Error::admission(
-                AdmissionError::Invalid,
-                "request body exceeds maximum allowed size",
-            ));
-        }
-        match field_name.as_str() {
-            "name" => match std::str::from_utf8(&bytes) {
-                Ok(text) => name = Some(text.trim().to_owned()),
+        loop {
+            let field = match multipart.next_field().await {
+                Ok(Some(field)) => field,
+                Ok(None) => break,
                 Err(e) => {
-                    return error_response(&Error::admission(
+                    return Err(error_response(&Error::admission(
                         AdmissionError::Invalid,
-                        format!("invalid name: {e}"),
-                    ));
+                        format!("invalid multipart form data: {e}"),
+                    )));
                 }
-            },
-            "audio_sample" | "audio" => {
-                if audio_bytes.is_some() {
-                    return error_response(&Error::admission(
+            };
+            let Some(field_name) = field.name().map(str::to_owned) else {
+                return Err(error_response(&Error::admission(
+                    AdmissionError::Invalid,
+                    "multipart field is missing a name",
+                )));
+            };
+            let bytes = match field.bytes().await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    return Err(error_response(&Error::admission(
                         AdmissionError::Invalid,
-                        "only one audio sample field is supported",
-                    ));
+                        format!("failed reading multipart field {field_name:?}: {e}"),
+                    )));
                 }
-                audio_bytes = Some(bytes.to_vec());
+            };
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > state.max_body_bytes {
+                return Err(error_response(&Error::admission(
+                    AdmissionError::Invalid,
+                    "request body exceeds maximum allowed size",
+                )));
             }
-            "ref_text" => match std::str::from_utf8(&bytes) {
-                Ok(text) => {
-                    let trimmed = text.trim().to_owned();
-                    if !trimmed.is_empty() {
-                        ref_text = Some(trimmed);
+            match field_name.as_str() {
+                "name" => match std::str::from_utf8(&bytes) {
+                    Ok(text) => name = Some(text.trim().to_owned()),
+                    Err(e) => {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid name: {e}"),
+                        )));
+                    }
+                },
+                "audio_sample" | "audio" => {
+                    if audio_bytes.is_some() {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            "only one audio sample field is supported",
+                        )));
+                    }
+                    audio_bytes = Some(bytes.to_vec());
+                }
+                "ref_text" => match std::str::from_utf8(&bytes) {
+                    Ok(text) => {
+                        let trimmed = text.trim().to_owned();
+                        if !trimmed.is_empty() {
+                            ref_text = Some(trimmed);
+                        }
+                    }
+                    Err(e) => {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid ref_text: {e}"),
+                        )));
+                    }
+                },
+                // Accepted for OpenAI SDK compatibility; require valid UTF-8.
+                "type" | "consent" => {
+                    if let Err(e) = std::str::from_utf8(&bytes) {
+                        return Err(error_response(&Error::admission(
+                            AdmissionError::Invalid,
+                            format!("invalid {field_name}: {e}"),
+                        )));
                     }
                 }
-                Err(e) => {
-                    return error_response(&Error::admission(
+                other => {
+                    return Err(error_response(&Error::admission(
                         AdmissionError::Invalid,
-                        format!("invalid ref_text: {e}"),
-                    ));
+                        format!("unknown multipart field {other:?}"),
+                    )));
                 }
-            },
-            // Accepted for OpenAI SDK compatibility; require valid UTF-8.
-            "type" | "consent" => {
-                if let Err(e) = std::str::from_utf8(&bytes) {
-                    return error_response(&Error::admission(
-                        AdmissionError::Invalid,
-                        format!("invalid {field_name}: {e}"),
-                    ));
-                }
-            }
-            other => {
-                return error_response(&Error::admission(
-                    AdmissionError::Invalid,
-                    format!("unknown multipart field {other:?}"),
-                ));
             }
         }
-    }
+        Ok((name, audio_bytes, ref_text))
+    })
+    .await;
+    let (name, audio_bytes, ref_text) = match parsed_fields {
+        Ok(Ok(fields)) => fields,
+        Ok(Err(response)) => return response,
+        Err(_) => {
+            return super::error(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+        }
+    };
 
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         return error_response(&Error::admission(
@@ -1019,12 +1100,27 @@ pub(super) async fn create_speech(
     Extension(ingress): Extension<Arc<tokio::sync::OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
-    let body = match axum::body::to_bytes(request.into_body(), state.max_body_bytes).await {
+    create_speech_with_timeout(state, model_catalog, ingress, request, BODY_READ_TIMEOUT).await
+}
+
+async fn create_speech_with_timeout(
+    state: Arc<HttpState>,
+    model_catalog: Arc<super::models::ModelCatalog>,
+    ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
+    request: Request,
+    body_read_timeout: std::time::Duration,
+) -> Response {
+    let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
+    let body = match super::read_bounded_body(
+        request.into_body(),
+        state.max_body_bytes,
+        body_read_timeout,
+    )
+    .await
+    {
         Ok(bytes) => bytes,
-        Err(e) => {
-            return error_response(
-                &Error::admission(AdmissionError::Invalid, format!("invalid request body: {e}")),
-            );
+        Err((status, message)) => {
+            return super::error(status, message);
         }
     };
     let req: SpeechRequest = match serde_json::from_slice(&body) {
@@ -1035,10 +1131,27 @@ pub(super) async fn create_speech(
             );
         }
     };
-    match handle_speech(state, &model_catalog, ingress, req).await {
+    match handle_speech(state, &model_catalog, ingress, req, cache_write_policy).await {
         Ok(response) => response,
         Err(error) => error_response(&error),
     }
+}
+
+fn default_speech_max_tokens(
+    max_sequence_tokens: usize,
+    prompt_tokens: usize,
+    input_tokens: usize,
+    per_input: u32,
+    offset: u32,
+) -> u32 {
+    let remaining = max_sequence_tokens.saturating_sub(prompt_tokens).clamp(1, 4096);
+    if per_input == 0 && offset == 0 {
+        return remaining as u32;
+    }
+    input_tokens
+        .saturating_mul(per_input as usize)
+        .saturating_add(offset as usize)
+        .clamp(1, remaining) as u32
 }
 
 async fn handle_speech(
@@ -1046,6 +1159,7 @@ async fn handle_speech(
     model_catalog: &super::models::ModelCatalog,
     ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
     req: SpeechRequest,
+    cache_write_policy: crate::cache::PrefixCacheWritePolicy,
 ) -> Result<Response> {
     let runtime = require_audio_speech(&state)?.clone();
     if let Some(model) = req.model.as_deref()
@@ -1235,19 +1349,21 @@ async fn handle_speech(
     };
     sampling.validate()?;
 
-    let mut prompt_text = req.input;
-    if let Some(ref_text) = resolved_ref_text.as_deref().filter(|s| !s.is_empty()) {
-        prompt_text = format!("{ref_text}\n{prompt_text}");
-    }
-    if let Some(inst) = req.instructions.as_deref().filter(|s| !s.is_empty()) {
-        prompt_text = format!("{inst}\n{prompt_text}");
-    }
-    let encoding = state
-        .frontend
-        .tokenizer()
-        .encode(prompt_text, true)
-        .map_err(|e| Error::admission(AdmissionError::Invalid, format!("tokenization failed: {e}")))?;
-    let tokens: Vec<u32> = encoding.get_ids().to_vec();
+    let instructions = req.instructions.as_deref().filter(|s| !s.is_empty());
+    let ref_text = resolved_ref_text.as_deref().filter(|s| !s.is_empty());
+    let conditioned = match (instructions, ref_text) {
+        (Some(inst), Some(text)) => Some(format!("{inst}\n{text}\n{}", req.input)),
+        (Some(prefix), None) | (None, Some(prefix)) => Some(format!("{prefix}\n{}", req.input)),
+        (None, None) => None,
+    };
+    let encode = |text: &str| {
+        state.frontend.tokenizer().encode(text, true).map_err(|e| {
+            Error::admission(AdmissionError::Invalid, format!("tokenization failed: {e}"))
+        })
+    };
+    let tokens = encode(conditioned.as_deref().unwrap_or(&req.input))?
+        .get_ids()
+        .to_vec();
     if tokens.is_empty() {
         return Err(Error::admission(
             AdmissionError::Invalid,
@@ -1263,15 +1379,26 @@ async fn handle_speech(
             ));
         }
         Some(limit) => limit,
-        None => runtime
-            .config()
-            .limits
-            .max_sequence_tokens
-            .saturating_sub(tokens.len())
-            .min(4096)
-            .max(1) as u32,
+        None => {
+            let per_input = speech.map_or(0, |s| s.default_max_tokens_per_input_token);
+            // Conditioning consumes context but is not spoken.
+            let input_tokens = if per_input != 0 && conditioned.is_some() {
+                encode(&req.input)?.len()
+            } else {
+                tokens.len()
+            };
+            default_speech_max_tokens(
+                runtime.config().limits.max_sequence_tokens,
+                tokens.len(),
+                input_tokens,
+                per_input,
+                speech.map_or(0, |s| s.default_max_tokens_offset),
+            )
+        }
     };
 
+    drop(conditioned);
+    drop(req.input);
     let prompt = Prompt {
         tokens,
         message_boundaries: Vec::new(),
@@ -1292,11 +1419,16 @@ async fn handle_speech(
         tml_guard: None,
         ignore_eos: false,
         cache_salt: None,
+        cache_write_policy,
         logprobs: false,
         logprob_token_ids: Vec::new(),
         prompt_logprobs: false,
+        prefill_only: false,
         preserve_message_anchor: false,
         defer_uneconomical_anchor: false,
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: None,
     };
 
     let mut generation = runtime.generate(prompt)?;
@@ -1677,6 +1809,8 @@ mod tests {
             languages: vec![],
             default_language: String::new(),
             supports_instructions: false,
+            default_max_tokens_per_input_token: 0,
+            default_max_tokens_offset: 0,
             supports_ref_text: false,
             voice_cloning: true,
             audio_input_sample_rate: 24_000,
@@ -1726,8 +1860,13 @@ mod tests {
             logprobs: false,
             logprob_token_ids: vec![],
             prompt_logprobs: false,
+            prefill_only: false,
             preserve_message_anchor: false,
             defer_uneconomical_anchor: false,
+            cache_write_policy: Default::default(),
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
         };
 
         // Ordinary non-speech salt borrows without allocation.
@@ -1881,6 +2020,8 @@ mod tests {
         fail_on_decode_step: Option<usize>,
         /// Optional gate that stalls `poll()` while `true`.
         hold_poll: Option<Arc<std::sync::atomic::AtomicBool>>,
+        /// Optional gate that stalls `poll()` on a failing completion (`status == 3`) while `true`.
+        hold_before_fail: Option<Arc<std::sync::atomic::AtomicBool>>,
     }
 
     impl Default for MockAudioConfig {
@@ -1889,6 +2030,7 @@ mod tests {
                 decode_steps: 2,
                 fail_on_decode_step: None,
                 hold_poll: None,
+                hold_before_fail: None,
             }
         }
     }
@@ -2197,8 +2339,18 @@ mod tests {
         }
 
         fn poll(&mut self) -> Result<Option<crate::execution::FrameCompletion>> {
-            if let Some(gate) = &self.cfg.lock().unwrap().hold_poll
+            let cfg = self.cfg.lock().unwrap();
+            if let Some(gate) = &cfg.hold_poll
                 && gate.load(Ordering::Acquire)
+            {
+                return Ok(None);
+            }
+            if let Some(gate) = &cfg.hold_before_fail
+                && gate.load(Ordering::Acquire)
+                && self
+                    .pending
+                    .front()
+                    .is_some_and(|frame| frame.records.iter().any(|r| r.status == 3))
             {
                 return Ok(None);
             }
@@ -2260,6 +2412,7 @@ mod tests {
             eos_token_ids: Vec::new(),
             template_encoding: crate::frontend::TemplateEncoding::default(),
             image: None,
+            video: None,
         };
         let frontend = crate::frontend::Frontend::load_with_settings(
             crate::frontend::FrontendAssets {
@@ -2326,6 +2479,7 @@ mod tests {
             languages: languages.into_iter().map(str::to_owned).collect(),
             default_language: String::new(),
             supports_instructions,
+            ..Default::default()
         });
         if let Some(speech) = cfg.contract.frontend.speech.as_mut() {
             if let Some(first) = speech.languages.first() {
@@ -2686,6 +2840,16 @@ mod tests {
                 supports_instructions,
                 supports_ref_text,
             );
+            Self::start_with_config(manifest, config, event_capacity, max_body_bytes, ingress_capacity).await
+        }
+
+        async fn start_with_config(
+            manifest: crate::execution::ExecutionManifest,
+            config: crate::model::ModelConfig,
+            event_capacity: usize,
+            max_body_bytes: usize,
+            ingress_capacity: usize,
+        ) -> Self {
             let capabilities =
                 Arc::new(crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap());
             let frontend = Arc::new(test_audio_frontend());
@@ -2729,15 +2893,19 @@ mod tests {
                 images: None,
                 frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
                 ingress_slots: Arc::new(tokio::sync::Semaphore::new(ingress_capacity)),
+                websockets: Arc::default(),
                 max_body_bytes,
                 frontend_capacity: 2,
                 ingress_capacity,
                 run: super::super::run_id(),
                 ids: AtomicU64::new(1),
                 api_key: None,
+                allowed_origins: Vec::new(),
                 videos: None,
                 voice_store: Some(store),
                 responses: Arc::new(crate::server::responses::ResponseStore::default()),
+                continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+                served_names: served_names.clone(),
                 thinking_token_budget: None,
                 context_hint: String::new(),
                 capacity_hint: String::new(),
@@ -2754,6 +2922,7 @@ mod tests {
                 admin_lock: Arc::new(tokio::sync::Mutex::new(())),
                 in_flight_wake: Mutex::new(None),
                 chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+                prefill_pool: std::sync::OnceLock::new(),
             });
             let app = super::super::router(state.clone(), &served_names, max_body_bytes);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2929,6 +3098,61 @@ mod tests {
         assert_eq!(st, 400);
 
         srv.shutdown();
+    }
+
+    #[test]
+    fn speech_defaults_respect_context_and_saturate_before_clamping() {
+        assert_eq!(default_speech_max_tokens(8192, 2, 2, 0, 0), 4096);
+        assert_eq!(default_speech_max_tokens(256, 17, 2, 0, 0), 239);
+        assert_eq!(default_speech_max_tokens(8192, 500, 500, 10, 128), 4096);
+        assert_eq!(default_speech_max_tokens(256, 200, 2, 10, 128), 56);
+        assert_eq!(default_speech_max_tokens(256, 257, 2, 0, 0), 1);
+        assert_eq!(default_speech_max_tokens(256, 256, 2, 10, 128), 1);
+        assert_eq!(default_speech_max_tokens(256, 20, 2, 0, 64), 64);
+        assert_eq!(default_speech_max_tokens(256, 20, 2, 10, 0), 20);
+        assert_eq!(default_speech_max_tokens(256, 20, 0, 10, 0), 1);
+        assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX / 2 + 1, 2, 0), 4096);
+        assert_eq!(default_speech_max_tokens(8192, 1, usize::MAX, 1, 1), 4096);
+    }
+
+    #[tokio::test]
+    async fn speech_without_eos_stops_at_the_spoken_input_bound_or_explicit_limit() {
+        let wav = base64::engine::general_purpose::STANDARD.encode(make_wav(24_000, 1, 64, 0.5));
+        for (rate, offset, mut request, expected) in [
+            (0, 0, json!({"input": "hi"}), 510),
+            (10, 128, json!({"input": "hi"}), 148),
+            (10, 128, json!({"input": "hi", "instructions": "whisper"}), 148),
+            (10, 128, json!({"input": "hi", "ref_text": "sample"}), 148),
+            (10, 128, json!({"input": "hi", "instructions": "soft", "ref_text": "sample"}), 148),
+            (10, 128, json!({"input": "x".repeat(40)}), 472),
+            (10, 128, json!({"input": "hi", "instructions": "x".repeat(450)}), 59),
+            (10, 128, json!({"input": "hi", "max_tokens": 160}), 160),
+        ] {
+            let (manifest, mut config) = audio_speech_manifest_and_config(true, vec![], true, true);
+            config.limits.max_sequence_tokens = 512;
+            let speech = config.contract.frontend.speech.as_mut().unwrap();
+            speech.default_max_tokens_per_input_token = rate;
+            speech.default_max_tokens_offset = offset;
+            let srv = AudioTestServer::start_with_config(manifest, config, 64, 16 * 1024, 2).await;
+            srv.mock_cfg.lock().unwrap().decode_steps = 600;
+            request["ref_audio"] = json!(wav);
+            request["stream_format"] = json!("sse");
+            request["response_format"] = json!("pcm");
+            let (status, _, body) = http_call(
+                srv.addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&request).unwrap(),
+            ).await;
+            srv.shutdown();
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            let sse = String::from_utf8(decode_chunked_body(&body).unwrap()).unwrap();
+            let last = sse.lines().rev().find_map(|line| line.strip_prefix("data: ")).unwrap();
+            let done: serde_json::Value = serde_json::from_str(last).unwrap();
+            assert_eq!(done["type"], "speech.audio.done", "{done}");
+            assert_eq!(done["usage"]["output_tokens"], expected, "{done}");
+        }
     }
 
     #[tokio::test]
@@ -3458,8 +3682,13 @@ mod tests {
 
         // Raw chunked streaming must abort visibly (incomplete chunked framing) on device error
         // instead of terminating cleanly as truncated HTTP 200 audio.
-        minimal.mock_cfg.lock().unwrap().decode_steps = 4;
-        minimal.mock_cfg.lock().unwrap().fail_on_decode_step = Some(2);
+        let fail_gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let mut cfg = minimal.mock_cfg.lock().unwrap();
+            cfg.decode_steps = 4;
+            cfg.fail_on_decode_step = Some(2);
+            cfg.hold_before_fail = Some(fail_gate.clone());
+        }
         let fail_stream_body = serde_json::to_vec(&json!({
             "input": "fail midstream",
             "ref_audio": wav_b64,
@@ -3468,17 +3697,68 @@ mod tests {
             "stream_format": "audio"
         }))
         .unwrap();
-        let (st, _, raw_aborted) = http_call(
-            minimal.addr,
-            "POST",
-            "/v1/audio/speech",
-            &[("Content-Type", "application/json")],
-            &fail_stream_body,
-        )
-        .await;
+        let (st, raw_aborted) = {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(minimal.addr).await.unwrap();
+            let req = format!(
+                "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                fail_stream_body.len()
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            stream.write_all(&fail_stream_body).await.unwrap();
+
+            // Wait until the HTTP 200 headers and initial streamed audio chunk reach the socket
+            // before releasing the failing decode step; otherwise hyper can observe the body
+            // error while buffering headers and abort the connection with zero bytes written.
+            let mut resp = Vec::new();
+            let mut buf = [0u8; 4096];
+            let split = match tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(
+                        n > 0,
+                        "connection closed before HTTP headers and initial audio chunk arrived: {:?}",
+                        String::from_utf8_lossy(&resp)
+                    );
+                    resp.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = resp.windows(4).position(|w| w == b"\r\n\r\n")
+                        && resp.len() > pos + 4
+                    {
+                        break pos;
+                    }
+                }
+            })
+            .await
+            {
+                Ok(pos) => pos,
+                Err(_) => {
+                    fail_gate.store(false, Ordering::Release);
+                    panic!("timed out waiting for HTTP headers and initial audio chunk");
+                }
+            };
+
+            fail_gate.store(false, Ordering::Release);
+            stream.read_to_end(&mut resp).await.unwrap();
+            let head = std::str::from_utf8(&resp[..split]).unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, resp[split + 4..].to_vec())
+        };
+        {
+            let mut cfg = minimal.mock_cfg.lock().unwrap();
+            cfg.fail_on_decode_step = None;
+            cfg.hold_before_fail = None;
+        }
         assert_eq!(st, 200);
         assert!(
-            decode_chunked_body(&raw_aborted).is_err(),
+            !raw_aborted.is_empty() && decode_chunked_body(&raw_aborted).is_err(),
             "raw audio stream error must abort chunked transfer instead of ending cleanly"
         );
 
@@ -3681,5 +3961,234 @@ mod tests {
             msg.contains("AUDIO_PCM_F32 output") && msg.contains("is not bound in ExecutionManifest"),
             "unexpected error message: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn audio_speech_idle_sleep_and_wake_on_request() {
+        use crate::execution::{SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome};
+        use std::sync::atomic::AtomicUsize;
+
+        struct AudioMockSleep {
+            sleep_calls: AtomicUsize,
+            wake_calls: AtomicUsize,
+            state: Mutex<SleepStatus>,
+        }
+        impl SleepController for AudioMockSleep {
+            fn validate(&self, _level: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn status(&self) -> SleepStatus {
+                *self.state.lock().unwrap()
+            }
+            fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+                self.sleep_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                s.is_sleeping = true;
+                s.level = Some(level.as_u8());
+                s.reclaimed_bytes = 8u64 << 30;
+                Ok(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 8u64 << 30,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 8u64 << 30,
+                })
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                self.wake_calls.fetch_add(1, Ordering::AcqRel);
+                let mut s = self.state.lock().unwrap();
+                *s = SleepStatus::default();
+                Ok(WakeOutcome {
+                    restored_bytes: 8u64 << 30,
+                })
+            }
+        }
+
+        let (manifest, config) = audio_speech_manifest_and_config(true, vec!["en"], false, false);
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let frontend = Arc::new(test_audio_frontend());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mock_cfg = Arc::new(Mutex::new(MockAudioConfig::default()));
+        let runtime = Arc::new(
+            ModelRuntime::start_with_executor(
+                manifest,
+                config,
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| Ok(MockAudioExecutor::new(m, recorded, mock_cfg, 64)),
+            )
+            .unwrap(),
+        );
+        let mock_sleep = Arc::new(AudioMockSleep {
+            sleep_calls: AtomicUsize::new(0),
+            wake_calls: AtomicUsize::new(0),
+            state: Mutex::new(SleepStatus::default()),
+        });
+        runtime.attach_sleep_controller(mock_sleep.clone());
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-audio-wake-voices-{}-{}",
+            std::process::id(),
+            super::super::images::os_random_seed()
+        ));
+        let store = Arc::new(VoiceStore::new(dir.clone()).unwrap());
+        let served_names = vec!["tts-alias".to_owned()];
+        let response_model =
+            super::super::models::response_name(runtime.config(), &served_names).to_owned();
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            max_body_bytes: 256 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 4,
+            run: super::super::run_id(),
+            ids: AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: Vec::new(),
+            videos: None,
+            voice_store: Some(store),
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            websockets: Arc::default(),
+            served_names: served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model,
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: Some(std::time::Duration::from_millis(80)),
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: true,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: shutdown_tx.clone(),
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let idle_state = state.clone();
+        let idle_task = tokio::spawn(async move {
+            super::super::idle_sleep_loop(idle_state, std::time::Duration::from_millis(80)).await;
+        });
+        let app = super::super::router(state.clone(), &served_names, 256 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !runtime.sleep_status().is_sleeping && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(runtime.sleep_status().is_sleeping);
+        assert_eq!(mock_sleep.sleep_calls.load(Ordering::Acquire), 1);
+
+        let wav = make_wav(24_000, 1, 64, 0.25);
+        let wav_b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let body = serde_json::to_vec(&json!({
+            "model": "tts-alias",
+            "input": "hello",
+            "ref_audio": wav_b64,
+            "language": "en",
+            "response_format": "wav"
+        }))
+        .unwrap();
+        let (st, _, bytes) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &body,
+        )
+        .await;
+        assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&bytes));
+        assert!(!runtime.sleep_status().is_sleeping);
+        assert_eq!(mock_sleep.wake_calls.load(Ordering::Acquire), 1);
+
+        let _ = shutdown_tx.send(true);
+        let _ = idle_task.await;
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_speech_and_voice_bodies_return_request_timeout() {
+        use axum::body::Body;
+        use futures_util::stream;
+
+        let server = AudioTestServer::start(true, vec!["english"], false, false, 16, 4096, 4).await;
+        let catalog = Arc::new(super::super::models::ModelCatalog::new(
+            server.runtime.config(),
+            &server.state.capabilities,
+            &["tts-alias".to_owned()],
+            None,
+        ));
+        let permit = server
+            .state
+            .ingress_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let stalled_speech = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/speech")
+            .header("content-type", "application/json")
+            .body(Body::from_stream(stream::pending::<
+                std::result::Result<axum::body::Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let response = create_speech_with_timeout(
+            server.state.clone(),
+            catalog,
+            Arc::new(permit),
+            stalled_speech,
+            std::time::Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+
+        let stalled_voice = Request::builder()
+            .method("POST")
+            .uri("/v1/audio/voices")
+            .header("content-type", "multipart/form-data; boundary=BOUNDARY")
+            .body(Body::from_stream(stream::pending::<
+                std::result::Result<axum::body::Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let multipart = <Multipart as axum::extract::FromRequest<Arc<HttpState>>>::from_request(
+            stalled_voice,
+            &server.state,
+        )
+        .await
+        .unwrap();
+        let response = create_voice_with_timeout(
+            server.state.clone(),
+            multipart,
+            std::time::Duration::from_millis(40),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        server.shutdown();
     }
 }

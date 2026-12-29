@@ -4,14 +4,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Records retained as files, moved through registered host staging.
+//! Records retained as files, moved through host staging.
 //!
 //! [`DiskStore`] indexes the record files under one directory, accounts their
 //! bytes against a limit, and evicts under the tree policy of the index: the
 //! least recently used unpinned leaf is unlinked, and when every leaf is pinned
 //! the least recently used single-child ancestor is compacted by truncating its
 //! file at the row segment. Every byte movement goes through a [`DiskTransport`].
-//! [`Staged`] streams records between GPU ids and files through a registered
+//! [`Staged`] streams records between GPU ids and files through a
 //! shared slot pool, the shared transfer threads, and the disk thread, in windows of
 //! at most [`WINDOW_PAGES`] pages. Outbound and caller-buffer pipelines stage at
 //! most [`WINDOWS_IN_FLIGHT`] windows per record. Each device `fetch` holds at
@@ -304,17 +304,36 @@ impl Resources {
         lock(&self.transfers).codec_profile().is_some()
     }
 
+    fn separate_row(&self) -> bool {
+        self.pool.as_ref().is_some_and(SlabPool::pageable)
+    }
+
     /// Free slots in the shared pool; zero when this transport has no pool.
     fn free_slots(&self) -> usize {
-        self.pool.as_ref().map_or(0, SlabPool::free_slots)
+        self.pool.as_ref().map_or(0, |pool| {
+            let free = pool.free_slots();
+            // Partial windows must drain before another can take the row's slots.
+            if pool.pageable() && free != pool.slot_count() {
+                0
+            } else {
+                free
+            }
+        })
+    }
+
+    fn allocate_slots(&self, needed: usize) -> Option<(&SlabPool, Vec<Slot>)> {
+        if self.separate_row() && self.free_slots() == 0 {
+            return None;
+        }
+        let pool = self.pool.as_ref()?;
+        Some((pool, pool.allocate(needed)?))
     }
 
     /// Slots for `pages` page records and, when `row`, all row pieces;
     /// `None` leaves the pool unchanged when it cannot supply all of them.
     fn allocate(&mut self, pages: usize, row: bool) -> Option<Buffers> {
-        let pool = self.pool.as_mut()?;
         let needed = lock(&self.transfers).layout().record_slots(pages, row);
-        let mut slots = pool.allocate(needed)?;
+        let (pool, mut slots) = self.allocate_slots(needed)?;
         let row_slots = slots.split_off(pages);
         let row = row.then_some(row_slots);
         Some(Buffers {
@@ -363,6 +382,19 @@ enum Source {
     },
 }
 
+fn units_ordered(units: &[crate::shared::wire::PackedUnit]) -> bool {
+    units.windows(2).all(|w| {
+        (w[0].kind, w[0].logical_index, w[0].stored_rank)
+            <= (w[1].kind, w[1].logical_index, w[1].stored_rank)
+    })
+}
+
+fn any_packet_unit(units: &[crate::shared::wire::PackedUnit]) -> bool {
+    units
+        .iter()
+        .any(|u| u.representation == crate::shared::wire::packed_unit::Representation::Packet as i32)
+}
+
 fn build_packed_write_pinned(
     disk: JobId,
     temporary: PathBuf,
@@ -372,7 +404,6 @@ fn build_packed_write_pinned(
     spans: Vec<(usize, usize)>,
     row: bool,
 ) -> Result<disk::Job> {
-    use crate::shared::wire::{PackedOffer, packed_unit::Representation};
     let expected_bytes: usize = units
         .iter()
         .try_fold(0usize, |acc, u| {
@@ -387,17 +418,8 @@ fn build_packed_write_pinned(
             "pinned packed payload spans total {actual_bytes} bytes; units expect {expected_bytes}"
         )));
     }
-    let ordered = units
-        .windows(2)
-        .all(|w| (w[0].kind, w[0].logical_index, w[0].stored_rank) <= (w[1].kind, w[1].logical_index, w[1].stored_rank));
-    let any_packet = units
-        .iter()
-        .any(|u| u.representation == Representation::Packet as i32);
-    if any_packet && ordered {
-        let first_page = header
-            .parent
-            .map_or(0, |p| p.consumed_tokens / header.page_tokens);
-        let packed_header = header.with_packed(PackedOffer { first_page, units })?;
+    if any_packet_unit(&units) && units_ordered(&units) {
+        let packed_header = header.with_packed_units(units)?;
         let metadata = packed_header.packed_metadata()?;
         return Ok(disk::Job::WritePacked {
             id: disk,
@@ -437,21 +459,15 @@ fn build_packed_write(
     mut slots: Vec<crate::codec_copy::CaptureSlot>,
     row: bool,
 ) -> Result<disk::Job> {
-    use crate::shared::wire::{
-        PackedOffer,
-        packed_unit::{Kind, Representation},
-    };
+    use crate::shared::wire::packed_unit::{Kind, Representation};
     slots.sort_by_key(|s| (s.unit.kind, s.unit.logical_index, s.unit.stored_rank));
     crate::codec_copy::dedup_capture_slots(&mut slots);
     let any_packet = slots
         .iter()
         .any(|s| s.unit.representation == Representation::Packet as i32);
     if any_packet {
-        let first_page = header
-            .parent
-            .map_or(0, |p| p.consumed_tokens / header.page_tokens);
         let units = slots.iter().map(|s| s.unit.clone()).collect();
-        let packed_header = header.with_packed(PackedOffer { first_page, units })?;
+        let packed_header = header.with_packed_units(units)?;
         let metadata = packed_header.packed_metadata()?;
         let payloads = disk::PackedPayload::Owned(slots.into_iter().map(|s| s.bytes).collect());
         return Ok(disk::Job::WritePacked {
@@ -471,8 +487,7 @@ fn build_packed_write(
             return Err(Error::carrying(crate::shared::packed::Checksum::Stored));
         }
     }
-    let mut raw_header = header;
-    raw_header.set_replication(Default::default())?;
+    let mut raw_header = header.into_raw()?;
     let ranks = raw_header.ranks.len();
     let tail = raw_header.tail_pages as usize;
     let (page_slots, row_slots): (Vec<_>, Vec<_>) = slots
@@ -599,9 +614,12 @@ impl OutboundRecord {
         path: PathBuf,
         source: Source,
         packed: bool,
+        separate_row: bool,
     ) -> Self {
         let windows = if matches!(source, Source::HostPacked { .. }) {
             0
+        } else if separate_row && !packed && matches!(source, Source::Device { .. }) {
+            (header.tail_pages as usize).div_ceil(WINDOW_PAGES) as u32 + 1
         } else {
             (header.tail_pages as usize).div_ceil(WINDOW_PAGES).max(1) as u32
         };
@@ -878,7 +896,7 @@ impl OutboundRecord {
     /// or queue space free up.
     fn start_window(&mut self, id: JobId, resources: &mut Resources) -> Result<bool> {
         let index = self.next_window;
-        let first = index as usize * WINDOW_PAGES;
+        let first = (index as usize * WINDOW_PAGES).min(self.header.tail_pages as usize);
         let count = (self.header.tail_pages as usize - first).min(WINDOW_PAGES);
         let last = index + 1 == self.windows;
         let (buffers, phase, referenced) = match &self.source {
@@ -1905,7 +1923,15 @@ impl Staged {
         self.owners.insert(disk, Owner::Outbound(id));
         self.outbound.insert(
             id,
-            OutboundRecord::new(disk, header, temporary, path, source, packed),
+            OutboundRecord::new(
+                disk,
+                header,
+                temporary,
+                path,
+                source,
+                packed,
+                self.resources.separate_row(),
+            ),
         );
         self.pump_outbound(id);
     }
@@ -2208,7 +2234,8 @@ impl DiskTransport for Staged {
                 }
             }
         }
-        self.device.start_fetch(id, plan, ticket)?;
+        self.device
+            .start_fetch(id, plan, ticket, self.resources.separate_row())?;
         self.pump_device_inbound();
         Ok(())
     }
@@ -2419,6 +2446,7 @@ pub struct DiskStore {
     stats: StoreStats,
     next_job: u64,
     geometry: Vec<CacheGeometry>,
+    rank_sizes: Vec<record::RankSizes>,
     layout: Layout,
     outbound: HashMap<JobId, Outbound>,
     inbound: HashMap<JobId, Inbound>,
@@ -2444,8 +2472,10 @@ pub struct DiskStore {
     /// Records held in place until their move ends, with the bytes freed when
     /// they go.
     held: HashMap<PrefixKey, u64>,
-    /// Records whose moves ended and that leave once nothing reads them.
-    finishing: Vec<PrefixKey>,
+    /// Retired records and page-only or failed remnants awaiting pins or maintenance slots.
+    finishing: HashSet<PrefixKey>,
+    /// Expired leaves and childless page-only ancestors waiting for maintenance headroom.
+    expiring: VecDeque<PrefixKey>,
     largest: u64,
     maintenance_progress: u64,
     /// Parked spills and streamed captures write to the same filesystem.
@@ -2453,9 +2483,13 @@ pub struct DiskStore {
     #[cfg(test)]
     pub(crate) test_now: Option<Instant>,
     /// Committed children made these parents eligible for row truncation.
-    thinning: HashSet<PrefixKey>,
-    /// Pool spill destination level and measured restore rate when attached to a pool.
-    pool_spill_policy: Option<crate::store::PoolSpillPolicy>,
+    thinning: crate::shared::index::ThinningQueue,
+    /// When owned by `CompositeStore`, forward index branch collapses so both
+    /// tiers observe every `2 -> 1` collapse regardless of drain order.
+    composite_mode: bool,
+    composite_collapsed_parents: HashSet<PrefixKey>,
+    #[cfg(test)]
+    thinning_sort_count: std::cell::Cell<usize>,
     pub directory_lock: record::DirectoryLock,
 }
 
@@ -2463,80 +2497,6 @@ pub struct DiskStore {
 struct Announce {
     view: TierView,
     releases: Releases,
-}
-
-/// Uncompressed logical chain bytes restored from the pool when starting at zero
-/// resident tokens, matching pool admission's byte-rate denominator.
-fn disk_pool_chain_bytes_for_node(layout: &Layout, node: &Node<DiskRecord>) -> u64 {
-    let pages = node.key.consumed_tokens / layout.page_tokens;
-    layout.record_bytes_for(pages, node.row)
-}
-
-fn disk_pool_eligible_node(
-    layout: &Layout,
-    policy: Option<crate::store::PoolSpillPolicy>,
-    index: &Index<DiskRecord>,
-    node: &Node<DiskRecord>,
-) -> bool {
-    if policy.is_none() {
-        return true;
-    }
-    let mut ancestors = Vec::new();
-    let mut cursor = node.parent;
-    while let Some(anc_key) = cursor {
-        let Some(anc) = index.node(&anc_key) else {
-            break;
-        };
-        ancestors.push(anc);
-        cursor = anc.parent;
-    }
-    let mut covered_pages = 0u64;
-    let mut has_row_ancestor = false;
-    for anc in ancestors.into_iter().rev() {
-        has_row_ancestor |= anc.row;
-        if !has_row_ancestor {
-            continue;
-        }
-        let anc_pages = anc.key.consumed_tokens / layout.page_tokens;
-        let anc_eligible = policy.is_none_or(|p| {
-            p.standalone_profitable(
-                disk_pool_chain_bytes_for_node(layout, anc),
-                anc.prefill_saved_ns,
-            )
-        }) || (anc.children() >= 2
-            && crate::store::fork_dedup_profitable(
-                anc_pages.saturating_sub(covered_pages),
-                anc.children(),
-                layout.page_record_bytes,
-                layout.row_record_bytes,
-            ));
-        if anc_eligible {
-            covered_pages = anc_pages;
-        }
-    }
-    has_row_ancestor |= node.row;
-    if !has_row_ancestor {
-        return false;
-    }
-    if policy.is_none_or(|p| {
-        p.standalone_profitable(
-            disk_pool_chain_bytes_for_node(layout, node),
-            node.prefill_saved_ns,
-        )
-    }) {
-        return true;
-    }
-    if node.children() < 2 {
-        return false;
-    }
-    let marginal_pages =
-        (node.key.consumed_tokens / layout.page_tokens).saturating_sub(covered_pages);
-    crate::store::fork_dedup_profitable(
-        marginal_pages,
-        node.children(),
-        layout.page_record_bytes,
-        layout.row_record_bytes,
-    )
 }
 
 /// The layout fingerprint omits codec fields. Keep readable records in parent-first order
@@ -2652,6 +2612,7 @@ impl DiskStore {
             transport,
             stats: StoreStats::default(),
             next_job: 1,
+            rank_sizes: record::rank_sizes(&geometry),
             geometry,
             layout,
             outbound: HashMap::new(),
@@ -2670,14 +2631,24 @@ impl DiskStore {
             drain_eviction: None,
             retiring: Vec::new(),
             held: HashMap::new(),
-            finishing: Vec::new(),
+            finishing: HashSet::new(),
+            expiring: VecDeque::new(),
             largest: scanned.iter().map(|r| r.bytes).max().unwrap_or(0),
             maintenance_progress: 0,
             retry_after: None,
             #[cfg(test)]
             test_now: None,
-            thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
-            pool_spill_policy: None,
+            thinning: {
+                let mut queue = crate::shared::index::ThinningQueue::default();
+                for parent in scanned.iter().filter_map(|r| r.header.parent) {
+                    queue.queue(parent);
+                }
+                queue
+            },
+            composite_mode: false,
+            composite_collapsed_parents: HashSet::new(),
+            #[cfg(test)]
+            thinning_sort_count: std::cell::Cell::new(0),
             directory_lock,
         })
     }
@@ -2754,40 +2725,82 @@ impl DiskStore {
         })
     }
 
-    /// Release finished exports' pins and announce what changed.
+    /// Release finished exports' pins, advance deferred unlinks, and announce what changed.
     pub fn flush_announcements(&mut self) {
-        let Some(a) = self.announce.as_mut() else {
-            return;
-        };
-        for key in a.releases.drain() {
-            if self.index.unpin(&key).is_ok()
-                && self.index.node(&key).is_none_or(|node| !node.pinned())
-            {
-                self.stats.progress += 1;
-            }
-        }
-        for notice in a.view.drain() {
-            match notice.event {
-                NodeEvent::Ready | NodeEvent::RowDropped => {
-                    if let Some(node) = self
-                        .index
-                        .node(&notice.key)
-                        .filter(|n| !n.location.header.replicated())
-                    {
-                        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
-                            + if notice.row {
-                                self.layout.row_record_bytes
-                            } else {
-                                0
-                            };
-                        let packed = node.location.announced_packed(notice.row, raw_bytes);
-                        a.view.announce_packed(&notice, notice.parent, packed);
-                    }
+        if let Some(a) = self.announce.as_mut() {
+            for key in a.releases.drain() {
+                if self.index.unpin(&key).is_ok()
+                    && self.index.node(&key).is_none_or(|node| !node.pinned())
+                {
+                    self.stats.progress += 1;
                 }
-                NodeEvent::Gone => a.view.retire(&notice.key),
             }
         }
+        // Flush is best effort: unlink accounts for submission failures inline.
+        // Keep publishing index changes even on failure. A poisoned sharded
+        // transport reports its error on the next poll.
         let _ = self.finish_retired();
+        let _ = self.drain_expiring();
+        if let Some(a) = self.announce.as_mut() {
+            for notice in a.view.drain() {
+                match notice.event {
+                    NodeEvent::Ready | NodeEvent::RowDropped => {
+                        if let Some(node) = self
+                            .index
+                            .node(&notice.key)
+                            .filter(|n| !n.location.header.replicated())
+                        {
+                            let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+                                + if notice.row {
+                                    self.layout.row_record_bytes
+                                } else {
+                                    0
+                                };
+                            let packed = node.location.announced_packed(notice.row, raw_bytes);
+                            a.view.announce_packed(&notice, notice.parent, packed);
+                        }
+                    }
+                    NodeEvent::Gone => a.view.retire(&notice.key),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn maintenance_saturated(&self) -> bool {
+        self.maintenance.len() >= MAINTENANCE_IN_FLIGHT
+    }
+
+    /// Remove `key` and cascade through unpinned page-only ancestors only while
+    /// in-flight maintenance remains within [`MAINTENANCE_IN_FLIGHT`]. Zero-byte
+    /// nodes submit no transport job and cascade without consuming headroom; every
+    /// file-backed ancestor (`location.bytes > 0`, including quarantined or
+    /// failed-replacement remnants) consumes one maintenance slot and returns as
+    /// the deferred stop point when headroom reaches zero.
+    fn remove_within_maintenance(
+        &mut self,
+        key: &PrefixKey,
+    ) -> Result<(Vec<Node<DiskRecord>>, Option<PrefixKey>)> {
+        let leaf_cost = usize::from(
+            self.index
+                .node(key)
+                .is_some_and(|node| node.location.bytes > 0),
+        );
+        let remaining = std::cell::Cell::new(
+            MAINTENANCE_IN_FLIGHT.saturating_sub(self.maintenance.len() + leaf_cost),
+        );
+        let deferred = std::cell::Cell::new(None);
+        let removed = self.index.remove(key, |parent| {
+            if parent.location.bytes == 0 {
+                return false;
+            }
+            if remaining.get() == 0 {
+                deferred.set(Some(parent.key));
+                return true;
+            }
+            remaining.set(remaining.get() - 1);
+            false
+        })?;
+        Ok((removed, deferred.get()))
     }
 
     /// Pin the chain of complete record files ending at `key` for an export
@@ -2860,6 +2873,7 @@ impl DiskStore {
             row_bytes: self.layout.row_record_bytes,
             keys,
             releases: a.releases.clone(),
+            packed_reader: Default::default(),
         }))
     }
 
@@ -3275,6 +3289,16 @@ impl DiskStore {
         row: bool,
         excluded: Option<&HashSet<PrefixKey>>,
     ) -> Result<Option<StoreOutcome>> {
+        self.store_status_with_min_record_bytes_excluding(checkpoint, row, excluded, None)
+    }
+
+    pub(crate) fn store_status_with_min_record_bytes_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        row: bool,
+        excluded: Option<&HashSet<PrefixKey>>,
+        min_record_bytes: Option<u64>,
+    ) -> Result<Option<StoreOutcome>> {
         if checkpoint.tail_pages > checkpoint.chain_pages.len() {
             return Err(invalid("published checkpoint tail exceeds its chain"));
         }
@@ -3300,34 +3324,142 @@ impl DiskStore {
         if self.outbound.len() >= RECORDS_IN_FLIGHT {
             return Ok(Some(StoreOutcome::Retry(StoreReason::Queue)));
         }
-        let (parent, tail) = self.plan_record_excluding(checkpoint, excluded);
-        let header = Header::new(
-            &self.geometry,
-            self.identity,
-            self.fingerprint,
-            checkpoint.key,
-            parent,
-            checkpoint.bucket,
-            tail.len() as u32,
-            SystemTime::now(),
-        )?;
-        let mut footprint = header.length(row);
+        let (parent, tail_len) = self.plan_record_meta_excluding(checkpoint, excluded);
+        let record_bytes = if let Some(min_bytes) = min_record_bytes {
+            min_bytes
+        } else {
+            let header = Header::new(
+                &self.geometry,
+                self.identity,
+                self.fingerprint,
+                checkpoint.key,
+                parent,
+                checkpoint.bucket,
+                tail_len as u32,
+                SystemTime::now(),
+            )?;
+            header.length(row)
+        };
+        let footprint = record_bytes.saturating_add(self.protected_ancestor_footprint(parent));
+        Ok((footprint > self.limit).then_some(StoreOutcome::Oversize))
+    }
+
+    /// Protected on-disk byte footprint of `parent` and its ancestors.
+    pub(crate) fn protected_ancestor_footprint(&self, parent: Option<PrefixKey>) -> u64 {
+        let mut footprint = 0u64;
         let mut cursor = parent;
         while let Some(key) = cursor {
-            let node = &self.index[&key];
+            let Some(node) = self.index.node(&key) else {
+                break;
+            };
             // Admission pins the immediate parent. Older protected rows still count.
+            let protected = Some(key) == parent
+                || node.parent.is_none()
+                || node.location.header.capture_role() != crate::CaptureRole::Endpoint;
             let bytes = if Some(key) == parent && node.location.bytes != 0 {
                 node.location.bytes
+            } else if !node.ready && node.location.bytes != 0 {
+                // Parked reserved v4 records retain a raw v3 header until commit;
+                // bound their footprint by their actual reserved bytes.
+                node.location
+                    .bytes
+                    .min(node.location.header.length(node.row && protected))
             } else {
-                let protected = Some(key) == parent
-                    || node.parent.is_none()
-                    || node.location.header.capture_role() != crate::CaptureRole::Endpoint;
                 node.location.header.length(node.row && protected)
             };
             footprint = footprint.saturating_add(bytes);
             cursor = node.parent;
         }
-        Ok((footprint > self.limit).then_some(StoreOutcome::Oversize))
+        footprint
+    }
+
+    /// Exact uncompressed record file size `reserve_capture` will request for
+    /// `tail_pages`, `row`, and `replication`.
+    pub(crate) fn capture_bytes(
+        &self,
+        tail_pages: usize,
+        row: bool,
+        replication: crate::record::Replication,
+    ) -> u64 {
+        let checksum_bytes = (tail_pages as u64)
+            .saturating_mul(8)
+            .div_ceil(crate::geometry::BLOCK_BYTES)
+            .saturating_mul(crate::geometry::BLOCK_BYTES);
+        (record::HEADER_BYTES as u64)
+            .saturating_add(checksum_bytes)
+            .saturating_add(self.layout.record_bytes_with_replication(
+                tail_pages as u64,
+                row,
+                replication,
+            ))
+    }
+
+    /// Exact on-disk file length `reserve_capture_with_bytes` / `start_write`
+    /// will emit for a capture given its raw `replication` flags and optional
+    /// already-encoded `packed` directory (including the v4 directory and the
+    /// all-literal fallback to unreplicated raw v3).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn planned_capture_bytes(
+        &self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+        packed: Option<&crate::memory::PackedMemory>,
+    ) -> Result<u64> {
+        let Some(packed) = packed else {
+            return Ok(self.capture_bytes(tail_pages, row, replication));
+        };
+        let has_row = row && packed.row.is_some();
+        let packet = crate::shared::wire::packed_unit::Representation::Packet as i32;
+        let any_packet = packed.pages.iter().any(|(u, _)| u.representation == packet)
+            || (has_row
+                && packed
+                    .row
+                    .as_ref()
+                    .is_some_and(|units| units.iter().any(|(u, _)| u.representation == packet)));
+        if !any_packet {
+            // All-literal fallback in `build_packed_write` emits unreplicated raw v3.
+            return Ok(self.capture_bytes(tail_pages, row, Default::default()));
+        }
+        let mut units = Vec::with_capacity(
+            packed.pages.len()
+                + if has_row {
+                    packed.row.as_ref().map_or(0, Vec::len)
+                } else {
+                    0
+                },
+        );
+        for (unit, _) in &packed.pages {
+            units.push(unit.clone());
+        }
+        if has_row && let Some(row_units) = &packed.row {
+            for (unit, _) in row_units {
+                units.push(unit.clone());
+            }
+        }
+        if !units_ordered(&units) {
+            units.sort_by_key(|u| (u.kind, u.logical_index, u.stored_rank));
+        }
+        let tail = u32::try_from(tail_pages)
+            .map_err(|_| invalid(format!("a record cannot hold {tail_pages} tail pages")))?;
+        let packed_header = Header::from_sizes(
+            self.layout.page_tokens,
+            self.rank_sizes.clone(),
+            self.identity,
+            self.fingerprint,
+            key,
+            parent,
+            bucket,
+            tail,
+            0,
+        )?
+        .with_capture_role(capture_role)
+        .with_packed_units(units)?;
+        Ok(packed_header.length(has_row))
     }
 
     /// With `reserve=false`, index only uncharged metadata for a DRAM copy.
@@ -3338,6 +3470,7 @@ impl DiskStore {
     /// The parent is pinned while room is made, so eviction neither
     /// unlinks nor compacts it, and removing its other children never cascades
     /// into it, before the record names it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn reserve_capture(
         &mut self,
         key: PrefixKey,
@@ -3347,6 +3480,33 @@ impl DiskStore {
         row: bool,
         reserve: bool,
         capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+    ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
+        self.reserve_capture_with_bytes(
+            key,
+            parent,
+            bucket,
+            tail_pages,
+            row,
+            reserve,
+            capture_role,
+            replication,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reserve_capture_with_bytes(
+        &mut self,
+        key: PrefixKey,
+        parent: Option<PrefixKey>,
+        bucket: [u8; 16],
+        tail_pages: usize,
+        row: bool,
+        reserve: bool,
+        capture_role: crate::CaptureRole,
+        replication: crate::record::Replication,
+        planned_bytes: Option<u64>,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
         if self.has_pending_reclaim(key) {
             return Ok(None);
@@ -3388,7 +3548,7 @@ impl DiskStore {
         }
         let tail = u32::try_from(tail_pages)
             .map_err(|_| invalid(format!("a record cannot hold {tail_pages} tail pages")))?;
-        let header = Header::new(
+        let mut header = Header::new(
             &self.geometry,
             self.identity,
             self.fingerprint,
@@ -3399,7 +3559,18 @@ impl DiskStore {
             SystemTime::now(),
         )?
         .with_capture_role(capture_role);
-        let bytes = header.length(row);
+        let effective_replication = crate::record::Replication {
+            pages: replication.pages,
+            row: replication.row && row,
+        };
+        if effective_replication != crate::record::Replication::default() {
+            header.set_replication(effective_replication)?;
+        }
+        let bytes = if reserve {
+            planned_bytes.unwrap_or_else(|| header.length(row))
+        } else {
+            0
+        };
         if let Some(parent) = &parent {
             self.index.pin(parent)?;
         }
@@ -3426,7 +3597,6 @@ impl DiskStore {
         {
             return Ok(None);
         }
-        let bytes = if reserve { bytes } else { 0 };
         let path = self.directory().join(record::file_name(&key));
         let temporary = self.directory().join(record::temporary_name(&key));
         let location = DiskRecord {
@@ -3533,7 +3703,7 @@ impl DiskStore {
             node.location.bytes = *bytes;
             node.row = node.location.header.row_present(*bytes);
             if let Some(parent) = node.parent {
-                self.thinning.insert(parent);
+                self.thinning.queue(parent);
             }
         }
         if let Some(old) = self.replacements.remove(&key) {
@@ -3543,6 +3713,11 @@ impl DiskStore {
             self.reserved_bytes -= reserved_bytes;
             let ready = if result.is_ok() {
                 self.thinning.remove(&key);
+                // Deferred removals belong to the prior file. The composite
+                // expiry queue rechecks the disk index's last-use timestamp.
+                self.finishing.remove(&key);
+                self.expiring.retain(|queued| *queued != key);
+                self.index.touch_ancestors(&key);
                 self.used -= old.location.bytes;
                 self.committed_records += 1;
                 self.committed_bytes += reserved_bytes;
@@ -3577,11 +3752,26 @@ impl DiskStore {
             };
             self.index.set_ready(&key, ready)?;
             self.index.unpin(&key)?;
+            if ready {
+                self.thinning.wake_writing(&key);
+                if self.index.node(&key).is_some_and(|n| n.row) {
+                    self.thinning
+                        .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+                }
+            } else {
+                self.thinning.remove(&key);
+            }
             if !prior_readable {
                 self.evicted.push(key);
-                if self.index.node(&key).unwrap().children() == 0 {
-                    let removed = self.index.remove(&key, |_| false)?;
-                    self.unlink_batch(removed)?;
+                let node = self.index.node(&key).unwrap();
+                if node.children() == 0 {
+                    if node.location.bytes > 0 && self.maintenance_saturated() {
+                        self.finishing.insert(key);
+                    } else {
+                        let (removed, deferred) = self.remove_within_maintenance(&key)?;
+                        self.finishing.extend(deferred);
+                        self.unlink_batch(removed)?;
+                    }
                 }
             }
             self.sync_budget();
@@ -3591,6 +3781,11 @@ impl DiskStore {
             Ok(bytes) => {
                 self.index.set_ready(&key, true)?;
                 self.index.unpin(&key)?;
+                self.thinning.wake_writing(&key);
+                if self.index.node(&key).is_some_and(|n| n.row) {
+                    self.thinning
+                        .wake_waiting_row_ancestors(&self.index, key, |n| n.ready && n.row);
+                }
                 if bytes > 0 {
                     self.reserved_records -= 1;
                     self.reserved_bytes -= bytes;
@@ -3716,15 +3911,63 @@ impl DiskStore {
             .saturating_sub(self.used)
     }
 
+    pub(crate) fn set_composite_mode(&mut self, enabled: bool) {
+        self.composite_mode = enabled;
+    }
+
+    pub(crate) fn sync_thinning_from_index(&mut self) {
+        for key in self.index.drain_unpinned() {
+            self.thinning.wake_unpinned(&key);
+        }
+        let collapsed: Vec<PrefixKey> = self.index.drain_collapsed_parents().collect();
+        for parent in collapsed {
+            if self.composite_mode {
+                self.composite_collapsed_parents.insert(parent);
+            }
+            self.thinning.wake_collapsed_parent(
+                &self.index,
+                parent,
+                |node| {
+                    node.row
+                        && node.parent.is_some()
+                        && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                },
+                |node| node.ready && node.row,
+            );
+        }
+    }
+
+    pub(crate) fn drain_composite_collapsed_parents(
+        &mut self,
+    ) -> std::collections::hash_set::Drain<'_, PrefixKey> {
+        self.sync_thinning_from_index();
+        self.composite_collapsed_parents.drain()
+    }
+
+    pub(crate) fn pending_collapsed_parents(&self) -> impl Iterator<Item = &PrefixKey> {
+        self.composite_collapsed_parents
+            .iter()
+            .chain(self.index.collapsed_parents().iter())
+    }
+
     fn thin_rows_for(&mut self, headroom: u64) {
-        if self.free_retention_bytes() > headroom {
+        self.sync_thinning_from_index();
+        self.thinning.wake_drain_blocked();
+        if self.thinning.ready_is_empty()
+            || self.maintenance.len() >= MAINTENANCE_IN_FLIGHT
+            || self.free_retention_bytes() > headroom
+        {
             return;
         }
-        let mut queued = self.index.thinning_order(&mut self.thinning);
-        while self.maintenance.len() < MAINTENANCE_IN_FLIGHT {
-            let Some(key) = queued.next() else {
+        #[cfg(test)]
+        self.thinning_sort_count
+            .set(self.thinning_sort_count.get() + 1);
+        let mut queued = self.index.thinning_order(self.thinning.ready_mut());
+        for key in queued.by_ref() {
+            if self.maintenance.len() >= MAINTENANCE_IN_FLIGHT {
+                self.thinning.ready_mut().insert(key);
                 break;
-            };
+            }
             if self.index[&key].location.header.capture_role() != crate::CaptureRole::Endpoint
                 || !self.index.row_redundant(&key, true)
                 || !self.index[&key].row
@@ -3733,11 +3976,15 @@ impl DiskStore {
             }
             let node = &self.index[&key];
             if !self.index.has_row_below(&key, |n| n.ready && n.row) {
-                self.thinning.insert(key);
+                self.thinning.defer_waiting_row(key);
                 continue;
             }
-            if !node.ready || node.pinned() || !self.drain_node_reclaimable(node) {
-                self.thinning.insert(key);
+            if !node.ready {
+                self.thinning.defer_writing(key);
+            } else if node.pinned() {
+                self.thinning.defer_pinned(key);
+            } else if !self.drain_node_reclaimable(node) {
+                self.thinning.defer_drain_blocked(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
                 self.stats.rows_thinned[1] += 1;
@@ -3746,7 +3993,7 @@ impl DiskStore {
                 break;
             }
         }
-        self.thinning.extend(queued);
+        self.thinning.ready_mut().extend(queued);
     }
 
     /// Evict until `bytes` more fit under the limit; false when nothing
@@ -3773,11 +4020,16 @@ impl DiskStore {
             if self.drain_eviction.is_none() && self.spill && self.retire_for(bytes) {
                 return Ok(false);
             }
-            // At the truncate cap, whole-record eviction can precede further row reclaim.
+            if self.maintenance_saturated() {
+                return Ok(false);
+            }
+            // Bound both outer eviction passes and single-pass page-only ancestor cascades
+            // so outstanding truncates and unlinks never exceed `MAINTENANCE_IN_FLIGHT`.
+            let ancestor_budget =
+                std::cell::Cell::new(MAINTENANCE_IN_FLIGHT - self.maintenance.len() - 1);
+            let deferred_unready = std::cell::Cell::new(None);
             let spill = self.spill;
             let announce = self.announce.as_ref();
-            let layout = &self.layout;
-            let policy = self.pool_spill_policy;
             let drain = self.drain_eviction.as_ref();
             match self.index.evict(
                 true,
@@ -3790,38 +4042,27 @@ impl DiskStore {
                                 == crate::CaptureRole::Endpoint))
                 },
                 |node| {
-                    drain.is_some_and(|d| {
+                    if drain.is_some_and(|d| {
                         node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
-                    }) || (spill
-                        && announce.is_some_and(|a| a.view.contains(&node.key))
-                        && policy.is_none_or(|p| {
-                            p.standalone_profitable(
-                                disk_pool_chain_bytes_for_node(layout, node),
-                                node.prefill_saved_ns,
-                            )
-                        }))
+                    }) || (spill && announce.is_some_and(|a| a.view.contains(&node.key)))
+                    {
+                        return true;
+                    }
+                    if node.location.bytes == 0 {
+                        return false;
+                    }
+                    if ancestor_budget.get() == 0 {
+                        if !node.ready {
+                            deferred_unready.set(Some(node.key));
+                        }
+                        return true;
+                    }
+                    ancestor_budget.set(ancestor_budget.get() - 1);
+                    false
                 },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
-                    if self.spill
-                        && let Some(announce) = self.announce.as_ref()
-                    {
-                        for node in &nodes {
-                            if announce.view.contains(&node.key)
-                                && self.pool_spill_policy.is_some_and(|p| {
-                                    !p.standalone_profitable(
-                                        disk_pool_chain_bytes_for_node(&self.layout, node),
-                                        node.prefill_saved_ns,
-                                    )
-                                })
-                            {
-                                self.stats.spill_skipped_unprofitable[1] += 1;
-                                self.stats.spill_skipped_unprofitable_bytes[1] +=
-                                    self.layout
-                                        .record_bytes_for(node.tail_pages as u64, node.row);
-                            }
-                        }
-                    }
+                    self.finishing.extend(deferred_unready.get());
                     self.stats.dropped[3] += nodes.len() as u64;
                     self.unlink_batch(nodes)?;
                 }
@@ -3896,7 +4137,7 @@ impl DiskStore {
             let announce = self.announce.as_ref();
             let Some(key) = self.index.candidate(false, |node| {
                 announce.is_some_and(|a| a.view.contains(&node.key))
-                    && self.spill_eligible_pool_node(node)
+                    && !self.finishing.contains(&node.key)
             }) else {
                 break;
             };
@@ -3942,22 +4183,27 @@ impl DiskStore {
         self.stats.held[1] += u64::from(how == Retirement::Failed);
         self.stats.progress += 1;
         if how != Retirement::Failed {
-            self.finishing.push(*key);
+            self.finishing.insert(*key);
             self.finish_retired()?;
         }
         Ok(())
     }
 
     /// Unlink the records whose moves ended, once no export pin still reads
-    /// them. A record that gained a child meanwhile stays.
+    /// them and maintenance slots are available. A record that gained a child meanwhile stays.
     fn finish_retired(&mut self) -> Result<()> {
         let mut finishing = std::mem::take(&mut self.finishing);
+        let mut deferred_ancestors = Vec::new();
         let mut result = Ok(());
         finishing.retain(|key| {
-            if self.index.node(key).is_some_and(|node| node.pinned()) {
+            let Some(node) = self.index.node(key) else {
+                return false;
+            };
+            if node.pinned() || (node.location.bytes > 0 && self.maintenance_saturated()) {
                 return true;
             }
-            if let Ok(removed) = self.index.remove(key, |_| false) {
+            if let Ok((removed, deferred)) = self.remove_within_maintenance(key) {
+                deferred_ancestors.extend(deferred);
                 for node in removed {
                     if let Err(error) = self.unlink(node) {
                         result = Err(error);
@@ -3967,6 +4213,7 @@ impl DiskStore {
             }
             false
         });
+        finishing.extend(deferred_ancestors);
         self.finishing = finishing;
         result
     }
@@ -4059,7 +4306,10 @@ impl DiskStore {
     }
 
     pub(crate) fn expire(&mut self, key: PrefixKey) -> Result<()> {
-        let removed = self.index.remove(&key, |_| false)?;
+        let (removed, deferred) = self.remove_within_maintenance(&key)?;
+        if let Some(ancestor) = deferred {
+            self.expiring.push_front(ancestor);
+        }
         for node in &removed {
             if node.location.bytes == 0 {
                 self.evicted.push(node.key);
@@ -4068,6 +4318,27 @@ impl DiskStore {
             self.stats.expired[usize::from(node.ready)] += 1;
         }
         self.unlink_batch(removed)
+    }
+
+    pub(crate) fn drain_expiring(&mut self) -> Result<()> {
+        let now = SystemTime::now();
+        let max_age = self.index.max_age;
+        while !self.maintenance_saturated() {
+            let Some(key) = self.expiring.pop_front() else {
+                break;
+            };
+            let eligible = self.index.node(&key).is_some_and(|node| {
+                node.children() == 0
+                    && !node.pinned()
+                    && (!node.row
+                        || (!max_age.is_zero()
+                            && now.duration_since(node.last_used).unwrap_or_default() >= max_age))
+            });
+            if eligible {
+                self.expire(key)?;
+            }
+        }
+        Ok(())
     }
 
     /// Remove an uncharged, unready metadata node (such as an evicted DRAM-only entry)
@@ -4148,17 +4419,6 @@ impl DiskStore {
         Ok(removed)
     }
 
-    /// Uncompressed logical chain bytes restored from the pool when starting at zero
-    /// resident tokens, matching pool admission's byte-rate denominator.
-    #[cfg(test)]
-    fn pool_chain_bytes_for_node(&self, node: &Node<DiskRecord>) -> u64 {
-        disk_pool_chain_bytes_for_node(&self.layout, node)
-    }
-
-    fn spill_eligible_pool_node(&self, node: &Node<DiskRecord>) -> bool {
-        disk_pool_eligible_node(&self.layout, self.pool_spill_policy, &self.index, node)
-    }
-
     /// Whether a standalone restore of `checkpoint` from local NVMe beats the
     /// write-side profitability threshold. When `composite_rates` is `Some((disk_rate, memory_rate))`,
     /// charges both disk read and DRAM-to-GPU upload to match composite cold admission.
@@ -4229,6 +4489,7 @@ impl DiskStore {
             row,
             true,
             checkpoint.capture_role,
+            crate::record::Replication::default(),
         )?
         else {
             self.stats.store_skipped += 1;
@@ -4315,6 +4576,7 @@ impl DiskStore {
         }
         let _ = self.index.set_ready(key, false);
         self.index.drop_row(key);
+        self.thinning.remove(key);
         if let Some(node) = self.index.node_mut(key) {
             node.location.failed = true;
         }
@@ -4339,7 +4601,8 @@ impl DiskStore {
         let _ = self.index.set_ready(key, false);
         self.used = self.used.saturating_sub(bytes);
         if children == 0 {
-            let removed = self.index.remove(key, |_| false)?;
+            let (removed, deferred) = self.remove_within_maintenance(key)?;
+            self.finishing.extend(deferred);
             self.unlink_batch(removed)?;
         } else {
             self.index.drop_row(key);
@@ -4652,6 +4915,16 @@ impl HostStore for DiskStore {
         Some(self.hit(chain))
     }
 
+    fn lookup_row(&mut self, history: &dyn History, key: PrefixKey) -> Option<HostHit> {
+        if history.key_at(key.consumed_tokens) != Some(key) {
+            return None;
+        }
+        let chain = self.index.row_match(&key, |node| node.ready)?;
+        self.stats.lookups += 1;
+        self.stats.hits += 1;
+        Some(self.hit(chain))
+    }
+
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         self.store_excluding(checkpoint, None, None)
     }
@@ -4735,9 +5008,11 @@ impl HostStore for DiskStore {
 
     fn poll(&mut self, events: &mut Vec<StoreEvent>) -> Result<()> {
         self.poll_write_backoff();
-        for key in self.index.expired(|node| !node.pinned()) {
-            self.expire(key)?;
+        if self.expiring.is_empty() {
+            self.expiring
+                .extend(self.index.expired(|node| !node.pinned()));
         }
+        self.drain_expiring()?;
         self.reclaim_inputs();
         let mut completed = Vec::new();
         let polled = self.transport.poll(&mut completed);
@@ -4811,17 +5086,6 @@ impl crate::store::TierStore for DiskStore {
         let enabled = enabled && self.announce.is_some();
         self.stats.progress += u64::from(self.spill != enabled);
         self.spill = enabled;
-    }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
-        if self.pool_spill_policy != policy {
-            self.pool_spill_policy = policy;
-            self.stats.progress += 1;
-        }
-    }
-    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
-        self.index
-            .node(&key)
-            .is_none_or(|node| self.spill_eligible_pool_node(node))
     }
     fn take_retiring(&mut self) -> Vec<Retiring> {
         std::mem::take(&mut self.retiring)
@@ -5217,7 +5481,7 @@ mod tests {
     #[test]
     fn thinning_queue_keeps_only_resident_records_after_removal_and_eviction() {
         for removal in ["expire", "evict", "discard", "retire"] {
-            let (mut store, _) = store_with(Vec::new(), 1 << 30);
+            let (mut store, log) = store_with(Vec::new(), 1 << 30);
             let _announcer = announced(&mut store);
             for salt in 1..=64 {
                 let mut full = PrefixHistory::new(IDENTITY);
@@ -5238,6 +5502,7 @@ mod tests {
                                 true,
                                 true,
                                 crate::CaptureRole::Endpoint,
+                                crate::record::Replication::default(),
                             )
                             .unwrap()
                             .is_some()
@@ -5276,10 +5541,17 @@ mod tests {
                         store.thinning.iter().all(|key| store.index.contains(key)),
                         "stale thinning keys after chain {salt}, removal={removal}"
                     );
-                    assert!(store.thinning.len() <= store.index.len());
+                    assert!(store.thinning.total_len() <= store.index.len());
                 }
                 assert!(store.index.is_empty());
                 assert!(store.thinning.is_empty());
+                log.borrow_mut().events.extend(
+                    store
+                        .maintenance
+                        .keys()
+                        .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+                );
+                store.poll(&mut Vec::new()).unwrap();
             }
         }
     }
@@ -5509,6 +5781,342 @@ mod tests {
     }
 
     #[test]
+    fn serving_eviction_waits_for_maintenance_completions_across_leaves_and_chains() {
+        let maintenance_limit = crate::shard::BACKLOG / 2;
+
+        // Case A: many small independent leaves evicted for one large store (#1232).
+        let leaves = 150u64;
+        let histories: Vec<_> = (0..leaves)
+            .map(|i| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                let toks: Vec<u32> = (0..PAGE_TOKENS as u32)
+                    .map(|t| (i as u32).wrapping_mul(1_000_003).wrapping_add(t))
+                    .collect();
+                h.append(&toks, &[]).unwrap();
+                h
+            })
+            .collect();
+        let leaf_headers: Vec<_> = histories
+            .iter()
+            .map(|h| endpoint_header(&geometry(), h, PAGE_TOKENS, None))
+            .collect();
+        let small_bytes = leaf_headers[0].length_with_row();
+        let limit = leaves * small_bytes;
+        let recovered: Vec<_> = leaf_headers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, true))
+            .collect();
+        let (mut store, log) = store_with(recovered, limit);
+        let budget = super::super::input::DiskBudget::new(limit, limit);
+        store.share_budget(budget);
+
+        let large_pages = 160u32;
+        let large_history = history(large_pages as u64 * PAGE_TOKENS + 1);
+        let mut ids = Ids::new();
+        let mut large = checkpoint(
+            &mut ids,
+            &large_history,
+            large_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..large_pages),
+            large_pages as usize,
+            StateSlotId(1),
+        );
+        large.prefill_saved_ns = 10_000_000_000;
+
+        assert_eq!(
+            store.store(&large).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(store.maintenance.len(), maintenance_limit);
+        assert_eq!(log.borrow().calls.len(), maintenance_limit);
+        assert_eq!(
+            store.store(&large).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(log.borrow().calls.len(), maintenance_limit);
+
+        let mut queued = false;
+        for _ in 0..10 {
+            log.borrow_mut().events.extend(
+                store
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            store.poll(&mut Vec::new()).unwrap();
+            assert!(store.maintenance.len() <= maintenance_limit);
+            match store.store(&large).unwrap() {
+                StoreOutcome::Queued => {
+                    queued = true;
+                    break;
+                }
+                StoreOutcome::Retry(StoreReason::Budget) => {
+                    assert!(store.maintenance.len() <= maintenance_limit);
+                }
+                other => panic!("unexpected store outcome: {other:?}"),
+            }
+        }
+        assert!(queued, "large checkpoint must queue once unlinks drain");
+        drop((store, log));
+
+        // Case B: one deep page-only ancestor chain must not cascade more than
+        // `maintenance_limit` unlinks in a single `evict` pass.
+        let depth = 90u64;
+        let chain_history = history(depth * PAGE_TOKENS + 1);
+        let chain_headers: Vec<_> = (1..=depth)
+            .map(|i| {
+                endpoint_header(
+                    &geometry(),
+                    &chain_history,
+                    i * PAGE_TOKENS,
+                    (i > 1).then(|| (i - 1) * PAGE_TOKENS),
+                )
+            })
+            .collect();
+        let chain_recovered: Vec<_> = chain_headers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, i + 1 == depth as usize))
+            .collect();
+        let chain_limit: u64 = chain_recovered.iter().map(|s| s.bytes).sum();
+        let (mut chain_store, chain_log) = store_with(chain_recovered, chain_limit);
+        chain_store.share_budget(super::super::input::DiskBudget::new(
+            chain_limit,
+            chain_limit,
+        ));
+
+        let mut other_history = PrefixHistory::new(IDENTITY);
+        let other_toks: Vec<u32> = (0..(depth * PAGE_TOKENS + 1) as u32)
+            .map(|t| t.wrapping_add(777_777))
+            .collect();
+        other_history.append(&other_toks, &[]).unwrap();
+        let replacement_pages = (depth - 5) as u32;
+        let mut big_branch = checkpoint(
+            &mut ids,
+            &other_history,
+            replacement_pages as u64 * PAGE_TOKENS,
+            None,
+            pages(0..replacement_pages),
+            replacement_pages as usize,
+            StateSlotId(2),
+        );
+        big_branch.prefill_saved_ns = 10_000_000_000;
+
+        assert_eq!(
+            chain_store.store(&big_branch).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(chain_store.maintenance.len(), maintenance_limit);
+        assert_eq!(chain_log.borrow().calls.len(), maintenance_limit);
+        let kept_ancestor = chain_headers[(depth as usize) - maintenance_limit - 1].key;
+        let kept_node = chain_store
+            .index
+            .node(&kept_ancestor)
+            .expect("stopped cascade leaf");
+        assert!(kept_node.ready && !kept_node.row && kept_node.children() == 0);
+
+        let mut branch_queued = false;
+        for _ in 0..10 {
+            chain_log.borrow_mut().events.extend(
+                chain_store
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            chain_store.poll(&mut Vec::new()).unwrap();
+            match chain_store.store(&big_branch).unwrap() {
+                StoreOutcome::Queued => {
+                    branch_queued = true;
+                    break;
+                }
+                StoreOutcome::Retry(StoreReason::Budget) => {
+                    assert!(chain_store.maintenance.len() <= maintenance_limit);
+                }
+                other => panic!("unexpected outcome on chain eviction: {other:?}"),
+            }
+        }
+        assert!(
+            branch_queued,
+            "branch checkpoint must queue after cascaded chain unlinks drain"
+        );
+        drop((chain_store, chain_log));
+
+        // Case C: quarantined (`!ready`, `bytes > 0`) ancestor chains must also respect
+        // `maintenance_limit` and finish unlinking via `finishing` without stranding remnants.
+        let qdepth = 60u64;
+        let qhistory = history(qdepth * PAGE_TOKENS + 1);
+        let qheaders: Vec<_> = (1..=qdepth)
+            .map(|i| {
+                endpoint_header(
+                    &geometry(),
+                    &qhistory,
+                    i * PAGE_TOKENS,
+                    (i > 1).then(|| (i - 1) * PAGE_TOKENS),
+                )
+            })
+            .collect();
+        let qrecovered: Vec<_> = qheaders
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, true))
+            .collect();
+        let qlimit: u64 = qrecovered.iter().map(|s| s.bytes).sum();
+        let (mut qstore, qlog) = store_with(qrecovered, qlimit);
+        qstore.share_budget(super::super::input::DiskBudget::new(qlimit, qlimit));
+        for h in &qheaders[..(qdepth as usize - 1)] {
+            qstore.quarantine_corrupt(&h.key);
+            assert!(!qstore.index[&h.key].ready);
+            assert!(qstore.record(&h.key).unwrap().bytes > 0);
+        }
+
+        let mut qbranch = checkpoint(
+            &mut ids,
+            &other_history,
+            (qdepth - 2) as u64 * PAGE_TOKENS,
+            None,
+            pages(0..(qdepth - 2) as u32),
+            (qdepth - 2) as usize,
+            StateSlotId(3),
+        );
+        qbranch.prefill_saved_ns = 10_000_000_000;
+
+        assert_eq!(
+            qstore.store(&qbranch).unwrap(),
+            StoreOutcome::Retry(StoreReason::Budget)
+        );
+        assert_eq!(qstore.maintenance.len(), maintenance_limit);
+        assert_eq!(qlog.borrow().calls.len(), maintenance_limit);
+
+        let mut qqueued = false;
+        for _ in 0..10 {
+            qlog.borrow_mut().events.extend(
+                qstore
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            qstore.poll(&mut Vec::new()).unwrap();
+            assert!(qstore.maintenance.len() <= maintenance_limit);
+            match qstore.store(&qbranch).unwrap() {
+                StoreOutcome::Queued => {
+                    qqueued = true;
+                    break;
+                }
+                StoreOutcome::Retry(StoreReason::Budget) => {
+                    assert!(qstore.maintenance.len() <= maintenance_limit);
+                }
+                other => panic!("unexpected outcome on quarantined chain eviction: {other:?}"),
+            }
+        }
+        assert!(
+            qqueued && qstore.index.len() == 1,
+            "quarantined ancestors must drain via finishing without stranding unready remnants"
+        );
+    }
+
+    #[test]
+    fn expiry_and_retirement_respect_maintenance_backlog_limit() {
+        let maintenance_limit = crate::shard::BACKLOG / 2;
+
+        // 1. Expiry sweep of 64 expired leaves submits at most `maintenance_limit` per wave.
+        let count = 64u64;
+        let histories: Vec<_> = (0..count)
+            .map(|i| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                let toks: Vec<u32> = (0..PAGE_TOKENS as u32)
+                    .map(|t| (i as u32).wrapping_mul(999_983).wrapping_add(t))
+                    .collect();
+                h.append(&toks, &[]).unwrap();
+                h
+            })
+            .collect();
+        let headers: Vec<_> = histories
+            .iter()
+            .map(|h| endpoint_header(&geometry(), h, PAGE_TOKENS, None))
+            .collect();
+        let recovered: Vec<_> = headers
+            .iter()
+            .map(|h| {
+                let mut s = scanned(&directory(), h.clone(), 0, true);
+                s.modified = SystemTime::now() - Duration::from_secs(10_800);
+                s
+            })
+            .collect();
+        let (mut store, log) = store_with(recovered, 1 << 30);
+        store.index_mut().max_age = Duration::from_secs(3600);
+
+        store.poll(&mut Vec::new()).unwrap();
+        assert_eq!(store.maintenance.len(), maintenance_limit);
+        assert_eq!(log.borrow().calls.len(), maintenance_limit);
+
+        for _ in 0..5 {
+            log.borrow_mut().events.extend(
+                store
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            store.poll(&mut Vec::new()).unwrap();
+            assert!(store.maintenance.len() <= maintenance_limit);
+            if store.index.is_empty() && store.maintenance.is_empty() {
+                break;
+            }
+        }
+        assert!(store.index.is_empty());
+        assert_eq!(store.stats().expired[1], count);
+        drop((store, log));
+
+        // 2. Retirement completion of a 50-node thinned chain bounds unlinks per wave.
+        let depth = 50u64;
+        let chain_history = history(depth * PAGE_TOKENS + 1);
+        let chain_headers: Vec<_> = (1..=depth)
+            .map(|i| {
+                endpoint_header(
+                    &geometry(),
+                    &chain_history,
+                    i * PAGE_TOKENS,
+                    (i > 1).then(|| (i - 1) * PAGE_TOKENS),
+                )
+            })
+            .collect();
+        let chain_recovered: Vec<_> = chain_headers
+            .iter()
+            .enumerate()
+            .map(|(i, h)| scanned(&directory(), h.clone(), i as u64, i + 1 == depth as usize))
+            .collect();
+        let (mut rstore, rlog) = store_with(chain_recovered, 1 << 30);
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        let announcer = crate::pool::Announcer::new(wake);
+        rstore.announce_records(announcer);
+        rstore.spill = true;
+        let tip = chain_headers.last().unwrap().key;
+        rstore.index.pin(&tip).unwrap();
+        rstore
+            .held
+            .insert(tip, chain_headers.last().unwrap().length_with_row());
+        rstore.retired(&tip, Retirement::Moved).unwrap();
+        assert_eq!(rstore.maintenance.len(), maintenance_limit);
+        assert_eq!(rlog.borrow().calls.len(), maintenance_limit);
+
+        for _ in 0..5 {
+            rlog.borrow_mut().events.extend(
+                rstore
+                    .maintenance
+                    .keys()
+                    .map(|&id| TransportEvent::Unlinked { id, result: Ok(()) }),
+            );
+            rstore.poll(&mut Vec::new()).unwrap();
+            assert!(rstore.maintenance.len() <= maintenance_limit);
+            if rstore.index.is_empty() && rstore.maintenance.is_empty() {
+                break;
+            }
+        }
+        assert!(rstore.index.is_empty());
+    }
+
+    #[test]
     fn thinning_submission_failure_rolls_back_bytes_and_preserves_poll_events() {
         let full = history(192);
         let headers = [
@@ -5613,6 +6221,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -5631,6 +6240,129 @@ mod tests {
         assert!(store.index[&parent.key].row);
         assert_eq!(store.index[&parent.key].children(), 0);
         assert_eq!(store.stats().rows_thinned, [0, 0]);
+    }
+
+    fn saturate_maintenance(store: &mut DiskStore, key: PrefixKey) -> JobId {
+        let id = store.inject_pending_reclaim_for_test(key);
+        for _ in 1..MAINTENANCE_IN_FLIGHT {
+            store.inject_pending_reclaim_for_test(key);
+        }
+        id
+    }
+
+    #[test]
+    fn only_committed_replacements_cancel_deferred_removal() {
+        for (success, release_slot) in [(true, true), (true, false), (false, true)] {
+            let (full, parent, child, mut store, log) = parent_child_store(true);
+            let key = child.key;
+            let pending = saturate_maintenance(&mut store, full.key_at(192).unwrap());
+            store.index.max_age = Duration::from_secs(3600);
+            store.index.node_mut(&parent.key).unwrap().last_used = UNIX_EPOCH;
+            store.index.node_mut(&key).unwrap().last_used = UNIX_EPOCH;
+            store.quarantine_corrupt(&key);
+            store.finishing.insert(key);
+            if success {
+                // Keep expiry queued through the pre-transport drain. On failure
+                // only retirement should be able to reclaim the quarantined file.
+                store.expiring.push_back(key);
+            }
+            let replacement = checkpoint(
+                &mut Ids::new(),
+                &full,
+                128,
+                Some(64),
+                pages(0..2),
+                1,
+                StateSlotId(1),
+            );
+            assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+            if release_slot {
+                log.borrow_mut().events.push(TransportEvent::Unlinked {
+                    id: pending,
+                    result: Ok(()),
+                });
+            }
+            let events = complete(
+                &log,
+                TransportEvent::Stored {
+                    id: last_job_id(&log),
+                    header: None,
+                    result: if success {
+                        Ok(child.length_with_row())
+                    } else {
+                        Err(invalid("write failed before rename"))
+                    },
+                },
+                &mut store,
+            );
+            assert!(matches!(
+                events.as_slice(),
+                [StoreEvent::Stored { result, .. }] if result.is_ok() == success
+            ));
+            assert!(!store.finishing.contains(&key));
+            assert!(!store.expiring.contains(&key));
+            if success {
+                let node = &store.index[&key];
+                assert!(node.ready && node.row && !node.pinned() && !node.location.failed);
+                assert!(node.last_used > UNIX_EPOCH);
+                assert_eq!(store.index[&parent.key].last_used, node.last_used);
+                assert!(unlinked(&log).is_empty());
+                assert_eq!(store.lookup(&full, 0, u64::MAX).unwrap().key, key);
+            } else {
+                assert!(!store.index.contains(&key));
+                assert_eq!(
+                    unlinked(&log),
+                    vec![directory().join(record::file_name(&key))]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalidated_replacement_waits_for_unlink_headroom() {
+        let (full, parent, child, mut store, log) = parent_child_store(false);
+        let mut replacement = checkpoint(
+            &mut Ids::new(),
+            &full,
+            128,
+            Some(64),
+            pages(0..2),
+            1,
+            StateSlotId(1),
+        );
+        replacement.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+        let pending = saturate_maintenance(&mut store, full.key_at(192).unwrap());
+        complete(
+            &log,
+            TransportEvent::StoreInvalidated {
+                id: last_job_id(&log),
+                error: invalid("partial replacement"),
+            },
+            &mut store,
+        );
+        assert_eq!(store.maintenance.len(), MAINTENANCE_IN_FLIGHT);
+        assert!(unlinked(&log).is_empty());
+        let node = &store.index[&child.key];
+        assert!(node.location.failed && !node.ready && !node.row && !node.pinned());
+        assert!(store.finishing.contains(&child.key));
+        assert_eq!(store.used(), parent.row_segment + child.length_with_row());
+
+        // Free one slot at a time. The page-only parent must wait for the leaf.
+        let mut id = pending;
+        for key in [child.key, parent.key] {
+            complete(
+                &log,
+                TransportEvent::Unlinked { id, result: Ok(()) },
+                &mut store,
+            );
+            assert_eq!(store.maintenance.len(), MAINTENANCE_IN_FLIGHT);
+            assert!(!store.index.contains(&key));
+            assert!(store.has_pending_reclaim(key));
+            id = last_job_id(&log);
+        }
+        assert!(store.finishing.is_empty());
+        assert_eq!(store.used(), 0);
     }
 
     #[test]
@@ -6033,7 +6765,8 @@ mod tests {
                     1,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6161,6 +6894,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -6510,6 +7244,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -6541,6 +7276,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -6678,6 +7414,74 @@ mod tests {
     }
 
     #[test]
+    fn lookup_row_can_fetch_and_fetch_plan_zero_page_row_only_segment() {
+        let geometry = geometry();
+        let directory = directory();
+        let full = history(2000);
+        let root = header(&geometry, &full, 700, None);
+        let child = endpoint_header(&geometry, &full, 1300, Some(700));
+        let records = vec![
+            scanned(&directory, root.clone(), 0, true),
+            scanned(&directory, child.clone(), 1, true),
+        ];
+        let total: u64 = records.iter().map(|record| record.bytes).sum();
+        let (mut store, log) = store_with(records, 2 * total);
+
+        let missing = full.key_at(300).unwrap();
+        assert!(store.lookup_row(&full, missing).is_none());
+        assert_eq!((store.stats().lookups, store.stats().hits), (0, 0));
+
+        let hit = store.lookup_row(&full, child.key).expect("row-only hit");
+        assert_eq!((store.stats().lookups, store.stats().hits), (1, 1));
+        assert_eq!(hit.key, child.key);
+        assert_eq!(hit.consumed_tokens, 1300);
+        assert_eq!(hit.resident_tokens, 1300);
+        assert_eq!(hit.pages, 0);
+        assert_eq!(hit.bytes, ROW_RECORD);
+        assert_eq!(hit.chain.nodes, [child.key]);
+        assert_eq!(hit.chain.skip_pages, child.tail_pages as usize);
+        assert!(store.can_fetch(&hit));
+
+        let ticket = InboundTicket {
+            key: child.key,
+            pages: Vec::new(),
+            slot: StateSlotId(7),
+        };
+        store.fetch(hit.clone(), ticket).unwrap();
+        match &log.borrow().calls[..] {
+            [Call::Fetch { id, plan, ticket }] => {
+                assert_eq!(*id, JobId(1));
+                assert!(ticket.pages.is_empty());
+                assert_eq!(ticket.slot, StateSlotId(7));
+                assert_eq!(
+                    *plan,
+                    [FetchSegment {
+                        path: directory.join(record::file_name(&child.key)),
+                        header: child.clone(),
+                        first_page: child.tail_pages,
+                        pages: 0,
+                        row: true,
+                    }]
+                );
+            }
+            other => panic!("unexpected calls {other:?}"),
+        }
+        assert_eq!(store.index().node(&root.key).unwrap().pins(), 0);
+        assert_eq!(store.index().node(&child.key).unwrap().pins(), 1);
+        let events = complete(
+            &log,
+            TransportEvent::Fetched {
+                id: JobId(1),
+                result: Ok(ROW_RECORD),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(store.index().node(&child.key).unwrap().pins(), 0);
+    }
+
+    #[test]
     fn fetch_plans_segments_after_skipped_pages_and_pins_the_chain() {
         let geometry = geometry();
         let directory = directory();
@@ -6764,7 +7568,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -6781,6 +7586,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7025,7 +7831,8 @@ mod tests {
                     10,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -7040,6 +7847,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .is_err()
         );
@@ -7088,6 +7896,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7142,7 +7951,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7198,6 +8008,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7277,7 +8088,8 @@ mod tests {
                     4,
                     true,
                     true,
-                    crate::CaptureRole::Endpoint
+                    crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -7333,6 +8145,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -7646,6 +8459,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -10007,13 +10821,28 @@ mod tests {
 
     #[test]
     fn integrated_two_window_intake_serializes_concurrent_unique_prefix_restores() {
-        let Some(directory) = test_directory("disk-store", "two-window-burst") else {
+        concurrent_prefix_restores("two-window-burst", geometry(), false);
+    }
+
+    #[test]
+    fn one_row_intake_reuses_the_same_slots_for_pages_and_concurrent_restores() {
+        for slots in [62, 77] {
+            let geometry = vec![rank(PAGE_TOKENS, &[("kv", 4096)], slots * 4096)];
+            concurrent_prefix_restores("one-row-burst", geometry, true);
+        }
+    }
+
+    fn concurrent_prefix_restores(name: &str, geometry: Vec<CacheGeometry>, separate_row: bool) {
+        let Some(directory) = test_directory("disk-store", name) else {
             return;
         };
-        let geometry = geometry();
         let layout = Layout::new(&geometry).unwrap();
-        let bounded_slots = crate::offload::intake_slots(&layout, 1);
-        let pool = SlabPool::new(layout.page_record_bytes, bounded_slots, bounded_slots).unwrap();
+        let pool = if separate_row {
+            SlabPool::compact(&layout).unwrap()
+        } else {
+            let slots = crate::offload::intake_slots(&layout, 1);
+            SlabPool::new(layout.page_record_bytes, slots, slots).unwrap()
+        };
         let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
         let guard = crate::testing::directory_lock(&directory).unwrap();
         let mut store = DiskStore::new(
@@ -10024,52 +10853,65 @@ mod tests {
             geometry,
             Vec::new(),
             Box::new(Staged::new(
-                Some(pool),
+                Some(pool.clone()),
                 copier,
-                DiskThread::start("two-window-burst").unwrap(),
+                DiskThread::start(name).unwrap(),
             )),
         )
         .unwrap();
 
-        // Each prefix spans two windows (`WINDOW_PAGES + 8`), so four concurrent restores
-        // require eight windows and serialize through `intake_slots(&layout, 1)`.
+        // Each prefix spans a full window, a partial tail, and a continuation row.
         const PREFIXES: usize = 4;
         const PAGES: usize = WINDOW_PAGES + 8;
         let page_fill = |prefix: usize, page: u32| ((prefix as u32 * 31 + page * 7 + 5) % 251) as u8;
         let row_fill = |prefix: usize| (prefix as u8).wrapping_mul(37).wrapping_add(9);
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut ids = Ids::new();
+        let stage_root =
+            |ids: &mut Ids, token: u32, base: u32, slot: u32, seed: usize, row_byte: u8| {
+                let mut h = PrefixHistory::new(IDENTITY);
+                h.append(&vec![token; PAGES * PAGE_TOKENS as usize], &[])
+                    .unwrap();
+                for page in 0..PAGES as u32 {
+                    gpu.pages.lock().unwrap().insert(
+                        base + page,
+                        vec![page_fill(seed, page); layout.page_record_bytes as usize],
+                    );
+                }
+                gpu.rows
+                    .lock()
+                    .unwrap()
+                    .insert(slot, vec![row_byte; layout.row_record_bytes as usize]);
+                let ckpt = checkpoint(
+                    ids,
+                    &h,
+                    PAGES as u64 * PAGE_TOKENS,
+                    None,
+                    pages(base..base + PAGES as u32),
+                    PAGES,
+                    StateSlotId(slot),
+                );
+                (h, ckpt)
+            };
+        let store_sync = |store: &mut DiskStore, ckpt: &PublishedCheckpoint| {
+            assert_eq!(store.store(ckpt).unwrap(), StoreOutcome::Queued);
+            assert!(matches!(
+                &poll_until(store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+                [StoreEvent::Stored { result: Ok(_), .. }]
+            ));
+        };
         let mut entries = Vec::with_capacity(PREFIXES);
 
         for prefix in 0..PREFIXES {
-            let mut h = PrefixHistory::new(IDENTITY);
-            h.append(&vec![(prefix + 11) as u32; PAGES * PAGE_TOKENS as usize], &[])
-                .unwrap();
-            let base = (prefix * PAGES) as u32;
-            for page in 0..PAGES as u32 {
-                gpu.pages.lock().unwrap().insert(
-                    base + page,
-                    vec![page_fill(prefix, page); layout.page_record_bytes as usize],
-                );
-            }
-            gpu.rows.lock().unwrap().insert(
-                prefix as u32,
-                vec![row_fill(prefix); layout.row_record_bytes as usize],
-            );
-            let ckpt = checkpoint(
+            let (h, ckpt) = stage_root(
                 &mut ids,
-                &h,
-                PAGES as u64 * PAGE_TOKENS,
-                None,
-                pages(base..base + PAGES as u32),
-                PAGES,
-                StateSlotId(prefix as u32),
+                (prefix + 11) as u32,
+                (prefix * PAGES) as u32,
+                prefix as u32,
+                prefix,
+                row_fill(prefix),
             );
-            assert_eq!(store.store(&ckpt).unwrap(), StoreOutcome::Queued);
-            assert!(matches!(
-                &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
-                [StoreEvent::Stored { result: Ok(_), .. }]
-            ));
+            store_sync(&mut store, &ckpt);
             entries.push((h, ckpt.key));
         }
 
@@ -10101,10 +10943,7 @@ mod tests {
             }
         }
         assert_eq!(store.stats().fetch_failed, 0);
-        assert_eq!(
-            store.transport.staged().unwrap().pool().unwrap().free_slots(),
-            bounded_slots
-        );
+        assert_eq!(pool.free_slots(), pool.slot_count());
 
         let (gpu_pages, gpu_rows) = (gpu.pages.lock().unwrap(), gpu.rows.lock().unwrap());
         for prefix in 0..PREFIXES {
@@ -10121,6 +10960,78 @@ mod tests {
             );
         }
         drop((gpu_pages, gpu_rows));
+
+        // Verify a zero-tail-page child endpoint stores and restores its row cleanly
+        // while another multi-window store contends for the same bounded pool.
+        let (parent_history, _) = &entries[0];
+        let parent_tokens = PAGES as u64 * PAGE_TOKENS;
+        let child_tokens = parent_tokens + PAGE_TOKENS / 2;
+        let mut child_history = parent_history.clone();
+        child_history
+            .append(&vec![99u32; (PAGE_TOKENS / 2) as usize], &[])
+            .unwrap();
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(50, vec![0xA7; layout.row_record_bytes as usize]);
+        let mut child_ckpt = checkpoint(
+            &mut ids,
+            &child_history,
+            child_tokens,
+            Some(parent_tokens),
+            pages(0..PAGES as u32),
+            0,
+            StateSlotId(50),
+        );
+        child_ckpt.capture_role = crate::CaptureRole::Message;
+        store_sync(&mut store, &child_ckpt);
+
+        // Contend a fresh multi-window store against a row-only restore of `child_ckpt`.
+        let (_, contend_ckpt) = stage_root(&mut ids, 77, 500, 51, 9, 0x5C);
+        let row_only_hit = store
+            .lookup(&child_history, parent_tokens, u64::MAX)
+            .unwrap();
+        assert_eq!(row_only_hit.pages, 0);
+        store
+            .fetch(
+                row_only_hit,
+                InboundTicket {
+                    key: child_ckpt.key,
+                    pages: Vec::new(),
+                    slot: StateSlotId(150),
+                },
+            )
+            .unwrap();
+        let contend_outcome = store.store(&contend_ckpt).unwrap();
+        assert!(matches!(
+            contend_outcome,
+            StoreOutcome::Queued | StoreOutcome::Retry(StoreReason::Queue)
+        ));
+        let mut saw_fetch = false;
+        let mut saw_store = contend_outcome != StoreOutcome::Queued;
+        while !saw_fetch || !saw_store {
+            for event in poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Fetched { .. } | StoreEvent::Stored { .. })
+            }) {
+                match event {
+                    StoreEvent::Fetched { result, .. } => {
+                        result.unwrap();
+                        saw_fetch = true;
+                    }
+                    StoreEvent::Stored { result, .. } => {
+                        result.unwrap();
+                        saw_store = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            gpu.rows.lock().unwrap()[&150],
+            vec![0xA7; layout.row_record_bytes as usize]
+        );
+        assert_eq!(pool.free_slots(), pool.slot_count());
+
         store.close().unwrap();
         drop(store);
         fs::remove_dir_all(directory).unwrap();
@@ -10189,6 +11100,7 @@ mod tests {
                 true,
                 true,
                 crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
             )
             .unwrap()
             .unwrap();
@@ -10632,6 +11544,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10699,6 +11612,7 @@ mod tests {
                     true,
                     true,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_none()
@@ -10842,70 +11756,6 @@ mod tests {
     }
 
     #[test]
-    fn disk_store_pool_spill_gate_keeps_pool_unprofitable_record_on_nvme_and_evicts_locally() {
-        use crate::store::TierStore;
-
-        let full = history(256);
-        let mut ids = Ids::new();
-        let header_size = endpoint_header(&geometry(), &full, 64, None).length_with_row();
-        // Limit fits exactly one 1-page record so storing a second record forces space pressure.
-        let (mut store, log) = store_with(Vec::new(), header_size);
-        let directory = store.directory().to_path_buf();
-        let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
-        store.announce_to(announcer);
-        store.set_spill(true);
-        // Remote pool at 400 MB/s (slow) vs local NVMe at 3 GB/s:
-        // 1 page (16 KiB) + row (4 KiB) = 20 KiB:
-        // - local NVMe @ 3 GB/s: ~6.8 us -> profitable at prefill_saved_ns = 40_000 ns (half = 20 us)
-        // - remote pool @ 400 MB/s: ~51.2 us -> unprofitable at prefill_saved_ns = 40_000 ns!
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 400_000_000.0,
-        }));
-
-        let mut cp1 = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
-        cp1.prefill_saved_ns = 40_000;
-        assert_eq!(store.store(&cp1).unwrap(), StoreOutcome::Queued);
-        let write1 = last_job_id(&log);
-        complete(
-            &log,
-            TransportEvent::Stored {
-                id: write1,
-                result: Ok(header_size),
-                header: None,
-            },
-            &mut store,
-        );
-        store.flush_announcements();
-        assert!(!store.spill_eligible_pool(cp1.key));
-
-        // Retirement / maintenance must NOT hand the pool-unprofitable record to the pool.
-        assert!(!store.retire_for(header_size));
-        assert!(store.take_retiring().is_empty());
-        assert!(store.index().contains(&cp1.key));
-        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 0]);
-
-        // Storing a second NVMe-profitable record forces local NVMe eviction of `cp1` instead of
-        // retiring `cp1` to the slow pool, and counts the skipped pool spill once.
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        h2.append(&vec![999u32; 64], &[]).unwrap();
-        let mut cp2 = checkpoint(&mut ids, &h2, 64, None, pages(1..2), 1, StateSlotId(2));
-        cp2.prefill_saved_ns = 40_000;
-        assert_eq!(store.store(&cp2).unwrap(), StoreOutcome::Queued);
-        assert!(store.take_retiring().is_empty());
-        assert!(!store.index().contains(&cp1.key));
-        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 1]);
-        assert_eq!(
-            store.stats().spill_skipped_unprofitable_bytes,
-            [0, PAGE_RECORD + ROW_RECORD]
-        );
-        store.assert_disk_accounting();
-
-        drop(store);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
     fn disk_store_remove_uncharged_preserves_rowless_committed_parent_without_unlink() {
         let full = history(192);
         let parent_header = endpoint_header(&geometry(), &full, 64, None);
@@ -10934,6 +11784,7 @@ mod tests {
                     true,
                     false,
                     crate::CaptureRole::Endpoint,
+                    crate::record::Replication::default(),
                 )
                 .unwrap()
                 .is_some()
@@ -10955,76 +11806,6 @@ mod tests {
         assert_eq!(store.stats().disk_reserved_records, 0);
         assert_eq!(store.stats().disk_reserved_bytes, 0);
         store.assert_disk_accounting();
-
-        drop(store);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
-    fn disk_store_packed_record_pool_profitability_uses_logical_bytes() {
-        use crate::shared::wire::{
-            PackedOffer, PackedUnit,
-            packed_unit::{Kind, Representation},
-        };
-        use crate::store::TierStore;
-
-        let full = history(128);
-        let base = endpoint_header(&geometry(), &full, 64, None);
-        let packed_header = base
-            .with_packed(PackedOffer {
-                first_page: 0,
-                units: vec![
-                    PackedUnit {
-                        kind: Kind::Page as i32,
-                        logical_index: 0,
-                        stored_rank: 0,
-                        representation: Representation::Packet as i32,
-                        profile: vec![0x42; 32],
-                        original_length: PAGE_RECORD,
-                        stored_length: 128,
-                        replicas: Vec::new(),
-                        stored_crc: 1,
-                        original_crc: 2,
-                        raw_xxh3: 0,
-                    },
-                    PackedUnit {
-                        kind: Kind::Row as i32,
-                        logical_index: 0,
-                        stored_rank: 0,
-                        representation: Representation::Packet as i32,
-                        profile: vec![0x42; 32],
-                        original_length: ROW_RECORD,
-                        stored_length: 128,
-                        replicas: Vec::new(),
-                        stored_crc: 3,
-                        original_crc: 4,
-                        raw_xxh3: 0,
-                    },
-                ],
-            })
-            .unwrap();
-        let key = packed_header.key;
-        let (mut store, _log) = store_with_profiles(
-            vec![scanned(&directory(), packed_header, 0, true)],
-            1 << 30,
-            vec![[0x42; 32]],
-        );
-        let directory = store.directory().to_path_buf();
-
-        // Logical size is PAGE_RECORD + ROW_RECORD (20 KiB); compressed payload is 256 B.
-        // At 1 MB/s logical pool rate:
-        // - logical restore takes 20.48 ms -> unprofitable for prefill_saved_ns = 10 ms (half = 5 ms)
-        // - compressed size (256 B) would falsely estimate 0.256 ms and pass!
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        store.index_mut().set_prefill_saved_ns(&key, 10_000_000);
-        assert_eq!(
-            store.pool_chain_bytes_for_node(store.index().node(&key).unwrap()),
-            PAGE_RECORD + ROW_RECORD
-        );
-        assert!(!store.spill_eligible_pool(key));
 
         drop(store);
         let _ = fs::remove_dir_all(directory);
@@ -11073,21 +11854,14 @@ mod tests {
         let initial = announcer.take_batch(32).unwrap();
         assert_eq!(initial.len(), 2);
         store.set_spill(true);
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        // Root A is unprofitable (1 ms vs 36 ms); rowless leaf B is profitable (1 s).
-        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000);
-        store
-            .index_mut()
-            .set_prefill_saved_ns(&b.key, 1_000_000_000);
 
-        // Pin disk limit to current usage so `retire_for(1)` must spill a record to make room.
+        // Pin disk limit to current usage so `retire_for(1)` spills leaf B, then restore headroom
+        // so `maintain()` during `poll()` leaves root A resident locally.
         let used = store.used();
         store.set_limit(used);
         assert!(store.retire_for(1));
         assert!(store.held.contains_key(&b.key));
+        store.set_limit(1 << 30);
 
         struct ColdManager {
             next_id: u64,
@@ -11136,7 +11910,9 @@ mod tests {
                 }
                 let first_page = linked.map_or(0, |p| (p.consumed_tokens / PAGE_TOKENS) as u32);
                 let tail_pages = req.chain_pages as u32 - first_page;
-                let PutSource::Host(mut bytes) = req.source;
+                let PutSource::Host(mut bytes) = req.source else {
+                    panic!("expected PutSource::Host");
+                };
                 let len = tail_pages as usize * PAGE_RECORD as usize
                     + usize::from(req.row) * ROW_RECORD as usize;
                 let mut dst = vec![0u8; len];
@@ -11191,189 +11967,6 @@ mod tests {
                 .iter()
                 .any(|call| matches!(call, Call::Unlink { path, .. } if *path == b_path)),
             "production DiskStore::retired must issue Call::Unlink for retired rowless NVMe leaf B"
-        );
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_pool_fork_promotion_credits_only_marginal_pages_above_profitable_ancestor() {
-        use crate::store::TierStore;
-
-        // Geometry with PAGE = 16 KiB, ROW = 64 KiB (4 * PAGE):
-        // - 1 marginal page with 2 children: (2 - 1) * 16 KiB = 16 KiB <= 64 KiB -> false
-        // - 101 total pages with 2 children: (2 - 1) * 101 * 16 KiB > 64 KiB -> true
-        let geom = vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 65_536)];
-        let Some(dir) = test_directory("disk", "pool-fork-marginal-pages") else {
-            return;
-        };
-
-        let base_toks: Vec<u32> = (0..(101 * PAGE_TOKENS) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(7))
-            .collect();
-        let mut h1 = PrefixHistory::new(IDENTITY);
-        let mut t1 = base_toks.clone();
-        t1.extend((0..PAGE_TOKENS as u32).map(|t| t + 100_000));
-        h1.append(&t1, &[]).unwrap();
-
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        let mut t2 = base_toks;
-        t2.extend((0..PAGE_TOKENS as u32).map(|t| t + 200_000));
-        h2.append(&t2, &[]).unwrap();
-
-        let p = endpoint_header(&geom, &h1, 100 * PAGE_TOKENS, None);
-        let a = endpoint_header(&geom, &h1, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
-        let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-        let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-
-        let log = Rc::new(RefCell::new(Log::default()));
-        let mut store = DiskStore::new(
-            crate::testing::directory_lock(&dir).unwrap(),
-            IDENTITY,
-            FINGERPRINT,
-            1 << 30,
-            geom.clone(),
-            vec![
-                scanned(&dir, p.clone(), 4, true),
-                scanned(&dir, a.clone(), 3, true),
-                scanned(&dir, c1.clone(), 2, true),
-                scanned(&dir, c2.clone(), 1, true),
-            ],
-            Box::new(Recorder(log)),
-        )
-        .unwrap();
-        // At 1 MB/s: 100 pages + 64 KiB row = 1_703_936 B -> ~1.70 s transfer.
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        store.index_mut().set_prefill_saved_ns(&p.key, 10_000_000_000); // 10 s -> profitable
-        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000); // 1 ms -> unprofitable
-        store.index_mut().set_prefill_saved_ns(&c1.key, 10_000_000_000);
-        store.index_mut().set_prefill_saved_ns(&c2.key, 10_000_000_000);
-
-        assert!(store.spill_eligible_pool(p.key));
-        assert_eq!(store.index().node(&a.key).unwrap().children(), 2);
-        assert!(
-            !store.spill_eligible_pool(a.key),
-            "fork child A with 1 marginal page above standalone-profitable P must not be promoted"
-        );
-
-        // If P itself is unprofitable with only 1 child, A has all 101 marginal pages above 0.
-        store.index_mut().set_prefill_saved_ns(&p.key, 1_000_000);
-        assert!(!store.spill_eligible_pool(p.key));
-        assert!(
-            store.spill_eligible_pool(a.key),
-            "without a profitable ancestor, A's 101 marginal pages justify fork promotion"
-        );
-
-        // Giving unprofitable P a second child promotes P via fork deduplication (100 pages),
-        // which reduces nested child fork A to 1 marginal page and stops double-counting P.
-        let mut hp_side = PrefixHistory::new(IDENTITY);
-        let mut tp_side: Vec<u32> = (0..(100 * PAGE_TOKENS) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(7))
-            .collect();
-        tp_side.extend((0..PAGE_TOKENS as u32).map(|t| t + 300_000));
-        hp_side.append(&tp_side, &[]).unwrap();
-        let p_side = endpoint_header(&geom, &hp_side, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
-        let p_side_path = dir.join("p_side.bin");
-        store
-            .index_mut()
-            .insert(
-                p_side.key,
-                Some(p.key),
-                p_side.bucket,
-                p_side.tail_pages as usize,
-                true,
-                true,
-                DiskRecord {
-                    header: p_side.clone(),
-                    shard_packed: crate::shared::packed::ShardPacked::default(),
-                    path: p_side_path,
-                    bytes: p_side.length_with_row(),
-                    failed: false,
-                },
-            )
-            .unwrap();
-        store
-            .index_mut()
-            .set_prefill_saved_ns(&p_side.key, 10_000_000_000);
-        assert_eq!(store.index().node(&p.key).unwrap().children(), 2);
-        assert!(
-            store.spill_eligible_pool(p.key),
-            "100-page fork P with 2 children is eligible via fork deduplication"
-        );
-        assert!(
-            !store.spill_eligible_pool(a.key),
-            "nested fork A must not double-count fork-eligible ancestor P's 100 pages"
-        );
-
-        drop(store);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn disk_rowless_root_does_not_cover_descendant_fork_dedup_credit() {
-        use crate::store::TierStore;
-
-        let Some(dir) = test_directory("disk", "rowless-root-coverage") else {
-            return;
-        };
-        let geom = vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 65_536)];
-
-        let base_toks: Vec<u32> = (0..(101 * PAGE_TOKENS) as u32)
-            .map(|t| t.wrapping_mul(2654435761).wrapping_add(19))
-            .collect();
-        let mut h1 = PrefixHistory::new(IDENTITY);
-        let mut t1 = base_toks.clone();
-        t1.extend((0..PAGE_TOKENS as u32).map(|t| t + 100_000));
-        h1.append(&t1, &[]).unwrap();
-
-        let mut h2 = PrefixHistory::new(IDENTITY);
-        let mut t2 = base_toks;
-        t2.extend((0..PAGE_TOKENS as u32).map(|t| t + 200_000));
-        h2.append(&t2, &[]).unwrap();
-
-        // Rowless root P (100 pages, high prefill_saved_ns so it would be standalone-profitable
-        // if it carried a row) above row-bearing fork A (101 pages, 2 children c1/c2).
-        let p = endpoint_header(&geom, &h1, 100 * PAGE_TOKENS, None);
-        let a = endpoint_header(&geom, &h1, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
-        let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-        let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
-
-        let log = Rc::new(RefCell::new(Log::default()));
-        let mut store = DiskStore::new(
-            crate::testing::directory_lock(&dir).unwrap(),
-            IDENTITY,
-            FINGERPRINT,
-            1 << 30,
-            geom,
-            vec![
-                scanned(&dir, p.clone(), 4, false),
-                scanned(&dir, a.clone(), 3, true),
-                scanned(&dir, c1.clone(), 2, true),
-                scanned(&dir, c2.clone(), 1, true),
-            ],
-            Box::new(Recorder(log)),
-        )
-        .unwrap();
-        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000.0,
-        }));
-        store.index_mut().set_prefill_saved_ns(&p.key, 10_000_000_000);
-        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000);
-        store.index_mut().set_prefill_saved_ns(&c1.key, 10_000_000_000);
-        store.index_mut().set_prefill_saved_ns(&c2.key, 10_000_000_000);
-
-        assert!(
-            !store.spill_eligible_pool(p.key),
-            "rowless root P cannot start a put on a cold manager and must not be eligible"
-        );
-        assert!(
-            store.spill_eligible_pool(a.key),
-            "rowless root P must not reduce descendant fork A's 101-page deduplication credit"
         );
 
         drop(store);
@@ -11497,5 +12090,93 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disk_thinning_latch_skips_redundant_sorts_and_bypasses_during_drain() {
+        let full = history(192);
+        let mut disjoint_hist = PrefixHistory::new(IDENTITY);
+        let disjoint_tokens: Vec<u32> = (0..64u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(77))
+            .collect();
+        disjoint_hist.append(&disjoint_tokens, &[]).unwrap();
+        let headers = [
+            endpoint_header(&geometry(), &full, 64, None),
+            endpoint_header(&geometry(), &full, 128, Some(64)),
+            endpoint_header(&geometry(), &full, 192, Some(128)),
+        ];
+        let disjoint_header = endpoint_header(&geometry(), &disjoint_hist, 64, None);
+        let mut records: Vec<_> = headers
+            .iter()
+            .map(|h| scanned(&directory(), h.clone(), 0, true))
+            .collect();
+        records.push(scanned(&directory(), disjoint_header.clone(), 0, true));
+        let (mut store, log) = store_with(records, 1 << 30);
+        let mid_key = headers[1].key;
+        store.index.pin(&mid_key).unwrap();
+
+        // First pass under pressure scans once and parks pinned `mid_key` in `thinning.pinned`.
+        store.thinning_sort_count.set(0);
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 1);
+        assert!(store.index[&mid_key].row);
+
+        // Repeated calls while pinned perform zero redundant `thinning_order` sorts.
+        for _ in 0..32 {
+            store.thin_rows_for(u64::MAX);
+        }
+        assert_eq!(store.thinning_sort_count.get(), 1);
+
+        // A real fetch on a disjoint key advances `stats.progress` and releases
+        // its read pin, yet must NOT invalidate the pinned thinning queue or trigger a sort.
+        let hit = store.lookup(&disjoint_hist, 0, u64::MAX).unwrap();
+        let fetch_bytes = hit.bytes;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: disjoint_header.key,
+                    pages: pages(0..1),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let fetch_id = last_job_id(&log);
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: fetch_id,
+                result: Ok(fetch_bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(
+            store.thinning_sort_count.get(),
+            1,
+            "disjoint-key fetch must not invalidate unrelated deferred thinning candidates"
+        );
+        assert!(store.index[&mid_key].row);
+
+        // Unpin `mid_key` while `drain_eviction` protects it: wakes `mid_key` once,
+        // defers it into `drain_blocked`, then clears drain so the next pass compacts it.
+        store.index.unpin(&mid_key).unwrap();
+        let mut protected = HashSet::new();
+        protected.insert(mid_key);
+        store.preserve_committed = true;
+        store.drain_eviction = Some(DrainEviction {
+            cutoff_accessed: u64::MAX,
+            protected,
+        });
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 2);
+        assert!(store.index[&mid_key].row);
+
+        store.drain_eviction = None;
+        store.preserve_committed = false;
+        store.thin_rows_for(u64::MAX);
+        assert_eq!(store.thinning_sort_count.get(), 3);
+        assert!(!store.index[&mid_key].row);
     }
 }

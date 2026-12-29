@@ -54,6 +54,9 @@ fn with_request_id(mut response: Response, id: &str) -> Response {
     response
 }
 pub(super) fn log_failure(id: &str, stage: &str, failure: &Error) {
+    if super::dashboard::is_visible() {
+        return;
+    }
     eprintln!("{}", failure_log(SystemTime::now(), id, stage, failure));
 }
 fn failure_log(at: SystemTime, id: &str, stage: &str, failure: &Error) -> String {
@@ -158,10 +161,12 @@ fn decode_request(
     encoding: &str,
     limit: usize,
     count: bool,
+    compaction: Option<&responses::CompactionCodec>,
 ) -> std::result::Result<protocol::Decoded, PreparationError> {
     let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
         .map_err(|(status, message)| PreparationError::Http(status, message))?;
-    let mut decoded = protocol::decode(protocol, body, count).map_err(preparation_error)?;
+    let mut decoded = protocol::decode_with_compaction(protocol, body, count, compaction)
+        .map_err(preparation_error)?;
     if decoded.request.tools.iter().any(|tool| tool.strict) {
         protocol::attach_raw_strict_tool_parameters(
             protocol,
@@ -278,6 +283,7 @@ fn finalize_cached_response(
     id: &str,
     capture_state: bool,
     store_response: bool,
+    is_compaction: bool,
     encoder: &Encoder,
     canonical_conversation: &mut Vec<inference::Message>,
     prefix: Option<Arc<crate::frontend::RenderedPrefix>>,
@@ -285,13 +291,27 @@ fn finalize_cached_response(
     if !capture_state {
         return None;
     }
-    if let Some(assistant) = encoder.assistant_message() {
-        push_or_merge_message(canonical_conversation, assistant);
-    }
+    let (conversation, prefix) = if is_compaction {
+        match encoder.compaction_summary() {
+            Some(summary) => (
+                vec![responses::compacted_context_message(summary.to_owned())],
+                None,
+            ),
+            // An incomplete compaction turn that hit max_output_tokens before emitting
+            // summary text still updates store/WebSocket state so the returned ID stays
+            // addressable, preserving pre-compaction history without the ephemeral prompt.
+            None => (std::mem::take(canonical_conversation), None),
+        }
+    } else {
+        if let Some(assistant) = encoder.assistant_message() {
+            push_or_merge_message(canonical_conversation, assistant);
+        }
+        (std::mem::take(canonical_conversation), prefix)
+    };
     let response = store_response.then(|| encoder.response());
     Some(Arc::new(CachedResponse::new(
         id.to_owned(),
-        std::mem::take(canonical_conversation),
+        conversation,
         prefix,
         response,
     )))
@@ -314,17 +334,95 @@ fn abort_choices(
     }
 }
 
+/// Parse RFC 9111 `Cache-Control` request headers (§5.2.1 / §5.2.3) into a
+/// per-request prefix-cache write policy.
+///
+/// Recognizes the standard argument-less `no-store` directive (case-insensitive,
+/// quote/escape-aware over raw header bytes, combining multiple header values).
+/// Non-ASCII `obs-text` bytes and other directives (including `no-cache`,
+/// `max-age`, argument-bearing forms such as `no-store=false`, and unknown
+/// extension tokens) are ignored so reverse proxies do not reject requests or
+/// disable prefix-cache reads. If a header contains an unterminated quoted
+/// string, the trailing slice after the opening quote is re-scanned for comma-
+/// separated `no-store` tokens so malformed quoting cannot silently suppress
+/// `no-store`.
+pub(super) fn parse_cache_control_write_policy(
+    headers: &axum::http::HeaderMap,
+) -> crate::cache::PrefixCacheWritePolicy {
+    use crate::cache::PrefixCacheWritePolicy;
+    for value in headers.get_all(axum::http::header::CACHE_CONTROL) {
+        let bytes = value.as_bytes();
+        let mut start = 0usize;
+        let mut in_quotes = false;
+        let mut quote_open = 0usize;
+        let mut escaped = false;
+        for i in 0..=bytes.len() {
+            let at_end = i == bytes.len();
+            if !at_end {
+                let b = bytes[i];
+                if in_quotes {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_quotes = false;
+                    }
+                    continue;
+                }
+                if b == b'"' {
+                    in_quotes = true;
+                    quote_open = i;
+                    continue;
+                }
+                if b != b',' {
+                    continue;
+                }
+            }
+            let part = bytes[start..i].trim_ascii();
+            start = i + 1;
+            if part.eq_ignore_ascii_case(b"no-store") {
+                return PrefixCacheWritePolicy::NoStore;
+            }
+        }
+        // Fail-safe on unterminated quoted-string: scan trailing comma-separated
+        // tokens after the unmatched quote so a malformed quote cannot hide `no-store`.
+        if in_quotes {
+            for part in bytes[quote_open + 1..].split(|&b| b == b',') {
+                if part.trim_ascii().eq_ignore_ascii_case(b"no-store") {
+                    return PrefixCacheWritePolicy::NoStore;
+                }
+            }
+        }
+    }
+    PrefixCacheWritePolicy::Default
+}
+
+pub(super) struct GenerationIngress {
+    pub(super) bytes: axum::body::Bytes,
+    pub(super) encoding: String,
+    pub(super) cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    pub(super) ingress: Arc<OwnedSemaphorePermit>,
+    pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
+    pub(super) admitted_at: Instant,
+    pub(super) ingress_ns: u64,
+}
+
 pub(super) async fn start_generation(
     state: Arc<HttpState>,
     protocol: Protocol,
     mode: StartMode,
-    bytes: axum::body::Bytes,
-    encoding: String,
-    ingress: Arc<OwnedSemaphorePermit>,
-    ws_local_cache: Option<Arc<CachedResponse>>,
-    admitted_at: Instant,
-    ingress_ns: u64,
+    request_ingress: GenerationIngress,
 ) -> StartGenerationResult {
+    let GenerationIngress {
+        bytes,
+        encoding,
+        cache_write_policy,
+        ingress,
+        ws_local_cache,
+        admitted_at,
+        ingress_ns,
+    } = request_ingress;
     let count = mode.is_count();
     let is_websocket = mode.is_websocket();
     let permit = match state.frontend_slots.clone().acquire_owned().await {
@@ -345,8 +443,15 @@ pub(super) async fn start_generation(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let mut decoded =
-            decode_request(protocol, &bytes, &encoding, prepare_state.max_body_bytes, count)?;
+        let mut decoded = decode_request(
+            protocol,
+            &bytes,
+            &encoding,
+            prepare_state.max_body_bytes,
+            count,
+            Some(prepare_state.responses.compaction().as_ref()),
+        )?;
+        decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
         }
@@ -381,6 +486,11 @@ pub(super) async fn start_generation(
                     let skip = usize::from(decoded.instructions.is_some());
                     canonical_conversation = messages.get(skip..).unwrap_or(&[]).to_vec();
                 }
+            }
+            if decoded.compaction
+                && let inference::Input::Conversation(messages) = &mut decoded.request.input
+            {
+                messages.push(responses::compaction_summarization_message());
             }
         }
         if protocol != Protocol::Completions {
@@ -441,7 +551,7 @@ pub(super) async fn start_generation(
             &decoded.request,
         )
         .map_err(preparation_error)?;
-        let capture_prefix = capture_state;
+        let capture_prefix = capture_state && !decoded.compaction;
         let chat_prefix_keys = (protocol == Protocol::Chat && !count)
             .then(|| chat_prefix_cache_keys(&decoded.request))
             .flatten();
@@ -471,10 +581,14 @@ pub(super) async fn start_generation(
                 } else {
                     None
                 },
-                (capture_prefix || chat_prefix_keys.is_some()) && base_index == 0,
+                (capture_prefix
+                    || (chat_prefix_keys.is_some()
+                        && cache_write_policy.allows_gpu_checkpoints()))
+                    && base_index == 0,
             )
             .map_err(preparation_error)?;
             if !capture_prefix
+                && cache_write_policy.allows_gpu_checkpoints()
                 && base_index == 0
                 && let Some((full_key, head_key)) = chat_prefix_keys
                 && let Some(prefix) = first.prefix.take()
@@ -501,7 +615,7 @@ pub(super) async fn start_generation(
             tool_grammars,
             strict_validators,
             canonical_conversation,
-            capture_prefix,
+            capture_state,
         ))
     })
     .await;
@@ -592,11 +706,23 @@ pub(super) async fn start_generation(
         Protocol::Messages => "msg",
         Protocol::Responses => "resp",
     };
-    let id = format!(
-        "{prefix}-{:016x}-{}",
-        state.run,
-        state.ids.fetch_add(1, Ordering::Relaxed)
-    );
+    let id = match protocol {
+        Protocol::Responses => match random_id_hex() {
+            Ok(hex) => format!("resp-{hex}"),
+            Err(message) => {
+                return StartGenerationResult::Error {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    body: protocol.error(StatusCode::INTERNAL_SERVER_ERROR, message),
+                    request_id: None,
+                };
+            }
+        },
+        _ => format!(
+            "{prefix}-{:016x}-{}",
+            state.run,
+            state.ids.fetch_add(1, Ordering::Relaxed)
+        ),
+    };
     let (model, _) = match state.text_runtime() {
         Ok(pair) => pair,
         Err(e) => {
@@ -611,6 +737,29 @@ pub(super) async fn start_generation(
             };
         }
     };
+    let handoff_pipeline = if !prompts.is_empty()
+        && let Some(pool) = state.prefill_pool.get()
+    {
+        match pool
+            .delegate_prompts(model, &mut prompts, state.runtime.metrics())
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(e) => {
+                if state.log_to_stderr {
+                    log_failure(&id, "prefill_handoff", &e);
+                }
+                let (status, body) = failure_body(&state, protocol, e);
+                return StartGenerationResult::Error {
+                    status,
+                    body,
+                    request_id: Some(id),
+                };
+            }
+        }
+    } else {
+        None
+    };
     let submitted = if prompts.is_empty() {
         Ok(vec![])
     } else {
@@ -619,7 +768,14 @@ pub(super) async fn start_generation(
         model.generate_for_output(prompts, observation)
     };
     let mut generation = match submitted {
-        Ok(g) => g,
+        Ok(mut g) => {
+            if let Some(permit) = handoff_pipeline {
+                for item in &mut g {
+                    item.attach_handoff_pipeline(Arc::clone(&permit));
+                }
+            }
+            g
+        }
         Err(e) => {
             if state.log_to_stderr {
                 log_failure(&id, "admission", &e);
@@ -674,8 +830,12 @@ pub(super) async fn start_generation(
         decoded.metadata,
     );
     let store_response = protocol == Protocol::Responses && decoded.store;
+    let is_compaction = protocol == Protocol::Responses && decoded.compaction;
     encoder.set_previous_response_id(decoded.previous_response_id);
     encoder.set_store(store_response);
+    if is_compaction {
+        encoder.set_compaction(state.responses.compaction().clone());
+    }
     encoder.set_text_format(decoded.text_format);
     encoder.set_logprobs(
         decoded.request.options.logprobs.clone(),
@@ -793,6 +953,7 @@ pub(super) async fn start_generation(
                             &id,
                             capture_state,
                             store_response,
+                            is_compaction,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -920,8 +1081,18 @@ pub(super) async fn start_generation(
                     stop_sequence,
                     ..
                 } => {
+                    let decoder_termination = if encoder.tool_limit_reached(index) {
+                        crate::output::Termination::Cancelled
+                    } else if is_compaction && termination == crate::output::Termination::Eos {
+                        // Compaction discards stray tool calls; treat EOS like a non-EOS
+                        // boundary for the output parser so an unclosed stray tool call
+                        // does not fail a turn that already produced summary text.
+                        crate::output::Termination::UserStop
+                    } else {
+                        termination
+                    };
                     let result = decoders[index]
-                        .finish(if encoder.tool_limit_reached(index) { crate::output::Termination::Cancelled } else { termination })
+                        .finish(decoder_termination)
                         .and_then(|events| encoder.apply(index, events))
                         .and_then(|mut frames| {
                             if let Some(generation) = &generations[index] {
@@ -973,6 +1144,7 @@ pub(super) async fn start_generation(
                             &id,
                             capture_state,
                             store_response,
+                            is_compaction,
                             &encoder,
                             &mut canonical_conversation,
                             captured_prefix.take(),
@@ -1093,6 +1265,11 @@ pub(super) async fn generate(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("identity")
         .to_owned();
+    let cache_write_policy = if count {
+        crate::cache::PrefixCacheWritePolicy::Default
+    } else {
+        parse_cache_control_write_policy(request.headers())
+    };
     let bytes = match tokio::time::timeout(
         std::time::Duration::from_secs(60),
         axum::body::to_bytes(request.into_body(), state.max_body_bytes),
@@ -1121,12 +1298,15 @@ pub(super) async fn generate(
         } else {
             StartMode::Http
         },
-        bytes,
-        encoding,
-        ingress,
-        None,
-        admitted_at,
-        ingress_ns,
+        GenerationIngress {
+            bytes,
+            encoding,
+            cache_write_policy,
+            ingress,
+            ws_local_cache: None,
+            admitted_at,
+            ingress_ns,
+        },
     )
     .await
     {
@@ -1417,7 +1597,8 @@ mod tests {
         let admit = |protocol: Protocol,
                      raw_body: &str|
          -> std::result::Result<_, PreparationError> {
-            let decoded = decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false)?;
+            let decoded =
+                decode_request(protocol, raw_body.as_bytes(), "identity", 65_536, false, None)?;
             request::compile_strict_validators_requiring_raw(&compiler, &decoded.request)
                 .map_err(preparation_error)
         };
@@ -1538,6 +1719,7 @@ mod tests {
             "identity",
             65_536,
             false,
+            None,
         )
         .ok()
         .expect("valid chat request must decode");
@@ -1557,6 +1739,59 @@ mod tests {
                 panic!("unexpected previous_response_not_found: {id}");
             }
         }
+    }
+
+    #[test]
+    fn parse_cache_control_write_policy_handles_rfc9111_directives_and_precedence() {
+        use crate::cache::PrefixCacheWritePolicy;
+        use axum::http::{HeaderMap, HeaderValue, header::CACHE_CONTROL};
+
+        let parse = |values: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(CACHE_CONTROL, HeaderValue::from_bytes(value).unwrap());
+            }
+            parse_cache_control_write_policy(&headers)
+        };
+
+        assert_eq!(parse(&[]), PrefixCacheWritePolicy::Default);
+        assert_eq!(
+            parse(&[b"no-cache, max-age=0, private, must-revalidate"]),
+            PrefixCacheWritePolicy::Default
+        );
+        assert_eq!(
+            parse(&[b"extension=\"no-store\", foo=\"a\\\"b, no-store\""]),
+            PrefixCacheWritePolicy::Default
+        );
+        // Non-standard extension directives and argument-bearing `no-store=...` are ignored.
+        assert_eq!(parse(&[b"vram-only"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store=false"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store=0"]), PrefixCacheWritePolicy::Default);
+        assert_eq!(parse(&[b"no-store"]), PrefixCacheWritePolicy::NoStore);
+        assert_eq!(
+            parse(&[b"no-cache, NO-STORE, max-age=60"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(
+            parse(&[b"no-cache", b"no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(
+            parse(&[b"no-store", b"no-cache"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        // Unterminated quoted string fails safe instead of swallowing `, no-store`.
+        assert_eq!(
+            parse(&[b"x=\"foo, no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(parse(&[b"x=\"foo, bar"]), PrefixCacheWritePolicy::Default);
+        // RFC 9110 obs-text in unrelated extension values must not fail the request.
+        assert_eq!(
+            parse(&[b"no-cache, note=\"caf\xc3\xa9\", no-store"]),
+            PrefixCacheWritePolicy::NoStore
+        );
+        assert_eq!(parse(&[b"\xff"]), PrefixCacheWritePolicy::Default);
     }
 }
 
@@ -1630,6 +1865,10 @@ fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::P
             1u8.hash(hasher);
             u.hash(hasher);
         }
+        inference::Part::Video(u) => {
+            6u8.hash(hasher);
+            u.hash(hasher);
+        }
         inference::Part::Reasoning(r) => {
             2u8.hash(hasher);
             r.hash(hasher);
@@ -1668,6 +1907,10 @@ fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::P
             for nested in content {
                 hash_part_for_prefix(hasher, nested);
             }
+        }
+        inference::Part::ToolReference(name) => {
+            7u8.hash(hasher);
+            name.hash(hasher);
         }
     }
 }
@@ -1741,12 +1984,14 @@ fn chat_prefix_cache_keys(request: &inference::Request) -> Option<(u64, u64)> {
             3u8.hash(&mut head);
             name.hash(&mut head);
         }
+        inference::ToolChoice::Allowed { .. } => 0u8.hash(&mut head),
     }
     request.tools.len().hash(&mut head);
     for tool in &request.tools {
         tool.name.hash(&mut head);
         tool.namespace.hash(&mut head);
         tool.description.hash(&mut head);
+        tool.defer_loading.hash(&mut head);
         tool.strict.hash(&mut head);
         match &tool.raw_parameters {
             Some(raw) => {
@@ -1865,6 +2110,7 @@ mod chat_prefix_cache_tests {
             parameters: serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: false,
             custom: false,
             grammar: None,

@@ -665,141 +665,6 @@ fn index_cached_initializers<'a>(
     })
 }
 
-fn ranges_overlap(sorted_ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
-    if start >= end {
-        return false;
-    }
-    let idx = sorted_ranges.partition_point(|&(_, stop)| stop <= start);
-    idx < sorted_ranges.len() && sorted_ranges[idx].0 < end
-}
-
-fn periodic_run_overlaps(
-    base: u64,
-    count: u64,
-    stride: u64,
-    width: u64,
-    run_start: u64,
-    run_end: u64,
-) -> Result<bool> {
-    if count == 0 || width == 0 || run_start >= run_end {
-        return Ok(false);
-    }
-    let first_end = base
-        .checked_add(width)
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    if count == 1 {
-        return Ok(run_start < first_end && base < run_end);
-    }
-    if stride < width {
-        return Err(invalid(
-            "cached strided initializer stride is smaller than field width",
-        ));
-    }
-    let last_start = (count - 1)
-        .checked_mul(stride)
-        .and_then(|span| base.checked_add(span))
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    let last_end = last_start
-        .checked_add(width)
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    if run_end <= base || run_start >= last_end {
-        return Ok(false);
-    }
-    if run_start <= base {
-        return Ok(true);
-    }
-    let rel = run_start - base;
-    let idx = (rel / stride).min(count - 1);
-    for candidate in [Some(idx), idx.checked_add(1).filter(|&n| n < count)]
-        .into_iter()
-        .flatten()
-    {
-        let rec_start = base + candidate * stride;
-        let rec_end = rec_start + width;
-        if run_start < rec_end && rec_start < run_end {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn strided_field_overlaps(
-    field: &pwire::StridedField,
-    record_count: u64,
-    run_start: u64,
-    run_end: u64,
-) -> Result<bool> {
-    if record_count == 0 || field.nbytes == 0 || run_start >= run_end {
-        return Ok(false);
-    }
-    let (inner_count, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
-        field.nbytes,
-        field.inner_count,
-        field.inner_source_stride,
-        field.inner_destination_stride,
-    )
-    .ok_or_else(|| invalid("cached strided initializer has invalid inner geometry"))?;
-    let inner_span = if inner_count == 1 {
-        field.nbytes
-    } else {
-        (inner_count - 1)
-            .checked_mul(inner_dst_stride)
-            .and_then(|span| span.checked_add(field.nbytes))
-            .ok_or_else(|| invalid("cached strided initializer inner extent overflow"))?
-    };
-    if record_count == 1 {
-        return periodic_run_overlaps(
-            field.destination_offset,
-            inner_count,
-            inner_dst_stride,
-            field.nbytes,
-            run_start,
-            run_end,
-        );
-    }
-    if field.destination_stride < inner_span {
-        return Err(invalid(
-            "cached strided initializer outer stride is smaller than inner span",
-        ));
-    }
-    let last_start = (record_count - 1)
-        .checked_mul(field.destination_stride)
-        .and_then(|span| field.destination_offset.checked_add(span))
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    let last_end = last_start
-        .checked_add(inner_span)
-        .ok_or_else(|| invalid("cached strided initializer extent overflow"))?;
-    if run_end <= field.destination_offset || run_start >= last_end {
-        return Ok(false);
-    }
-    let idx = if run_start <= field.destination_offset {
-        0
-    } else {
-        ((run_start - field.destination_offset) / field.destination_stride).min(record_count - 1)
-    };
-    for candidate in [Some(idx), idx.checked_add(1).filter(|&n| n < record_count)]
-        .into_iter()
-        .flatten()
-    {
-        let outer_start = field.destination_offset + candidate * field.destination_stride;
-        let outer_end = outer_start + inner_span;
-        if run_start < outer_end
-            && outer_start < run_end
-            && periodic_run_overlaps(
-                outer_start,
-                inner_count,
-                inner_dst_stride,
-                field.nbytes,
-                run_start,
-                run_end,
-            )?
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 struct CoverageSpan<'a> {
     start: u64,
     end: u64,
@@ -1195,14 +1060,24 @@ fn map_groups(
                 .checked_add(rel_end)
                 .ok_or_else(|| invalid("reused weight offset overflow"))?;
 
-            if ranges_overlap(old_non_weights, old_run_start, old_run_end) {
+            if weight_payload::sorted_ranges_overlap(
+                old_non_weights,
+                0,
+                old_run_start,
+                old_run_end,
+            ) {
                 return Err(invalid(format!(
                     "cached weight view {} overlaps non-weight initial state; export without --reuse-weights",
                     view.name
                 )));
             }
             for &(field, record_count) in old_strided {
-                if strided_field_overlaps(field, record_count, old_run_start, old_run_end)? {
+                if weight_payload::strided_field_overlaps_range(
+                    field,
+                    record_count,
+                    old_run_start,
+                    old_run_end,
+                )? {
                     return Err(invalid(format!(
                         "cached weight view {} overlaps a strided initializer; export without --reuse-weights",
                         view.name

@@ -171,6 +171,18 @@ impl RankExecutorInner {
         }
     }
 
+    #[cfg(feature = "server")]
+    fn coordinates_wake_tuning(&self) -> bool {
+        matches!(self, Self::Parallel(_)) && self.manifest().async_transfers.is_some()
+    }
+
+    fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(()),
+            Self::Parallel(executor) => executor.replay_wake_tuning(timeout),
+        }
+    }
+
     fn close(&mut self) -> Shutdown {
         match self {
             Self::Local(executor) => executor.close(),
@@ -360,8 +372,13 @@ impl RankExecutor {
     }
 
     #[cfg(feature = "server")]
-    pub(crate) fn is_multi_host(&self) -> bool {
-        matches!(self.inner, RankExecutorInner::Parallel(_))
+    pub(crate) fn coordinates_wake_tuning(&self) -> bool {
+        self.inner.coordinates_wake_tuning()
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
+        self.inner.replay_wake_tuning(timeout)
     }
 
     /// True when this executor supports copying KV pages between device VRAM and host-backed VMM tiers.
@@ -385,8 +402,7 @@ impl RankExecutor {
                 executor.start_kv_migration(pairs, priority, required_fence)
             }
             RankExecutorInner::Parallel(executor) => {
-                executor.migrate_kv_pages(pairs)?;
-                Ok(super::kv_migration::KvMigrationStart::Completed)
+                executor.start_kv_migration(pairs, priority, required_fence)
             }
         }
     }
@@ -412,7 +428,7 @@ impl RankExecutor {
                 Ok(outcome)
             }
             RankExecutorInner::Threaded(executor) => executor.poll_kv_migration(),
-            RankExecutorInner::Parallel(_) => Ok(None),
+            RankExecutorInner::Parallel(executor) => executor.poll_kv_migration(),
         }
     }
 

@@ -578,7 +578,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
     let gpu = |free_gib: u64, total_gib: u64| runtime_core::RankCapability {
         device: Some(runtime_core::DeviceCapability {
             architecture: [12, 0],
-            integrated: false,
+            memory_class: runtime_core::DeviceMemoryClass::Discrete,
             memory: runtime_core::MemorySnapshot {
                 free: free_gib * GIB,
                 total: total_gib * GIB,
@@ -691,8 +691,8 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
     let err = run_case("infeasible", gpu(94, 96), gpu(4, 32)).unwrap_err();
     assert!(err.contains("rank 1"), "{err}");
 
-    // Legacy v4 peer omitting capabilities (`RankCapability::default()`): root negotiates using
-    // rank 0's capabilities without rejecting the older peer.
+    // Peer omitting capabilities (`RankCapability::default()`): root negotiates using
+    // rank 0's capabilities without rejecting the peer.
     let (r0_dep, r1_dep) = run_case(
         "legacy-peer-96g",
         gpu(94, 96),
@@ -724,6 +724,57 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
     let reencoded = serde_json::to_value(&parsed).unwrap();
     assert!(reencoded.get("device").is_none());
     assert!(reencoded.get("host_ram").is_none());
+
+    // Version 4 peer must be rejected immediately at the bootstrap handshake.
+    let v4_dir = temp.path().join("v4-mismatch");
+    fs::create_dir_all(&v4_dir).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let mut head_args = args(&v4_dir, &primary, &publisher, 2, 0, &address);
+    head_args.prestaged = false;
+    let verified_r0 = runtime_core::VerifiedCore::open_deployment_id(
+        &primary,
+        std::slice::from_ref(&publisher),
+        "gb202-tp2-fixed",
+        None,
+    )
+    .unwrap();
+    let authorized_r0 = verified_r0.authorize(&publisher.namespace, false).unwrap();
+    let progress = StartupProgress::silent();
+    let err = thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            let mut stream = ControlSocket(flare_helios::execution::RankStream::Tcp(
+                TcpStream::connect(&address).unwrap(),
+            ));
+            let v4_join = serde_json::json!({
+                "version": 4,
+                "rank": 1,
+                "endpoint": { "record": [1, 2], "port": 12345 },
+                "device": {
+                    "architecture": [12, 1],
+                    "integrated": true,
+                    "memory": { "free": 112u64 << 30, "total": 128u64 << 30 }
+                }
+            });
+            write(&mut stream, &v4_join).unwrap();
+        });
+        let result = root_on(
+            authorized_r0,
+            &publisher,
+            &primary,
+            &head_args,
+            &progress,
+            listener,
+            network(),
+            runtime_core::RankCapability::default(),
+        );
+        peer.join().unwrap();
+        result
+            .err()
+            .expect("v4 Join must be rejected by v5 root")
+            .to_string()
+    });
+    assert!(err.contains("incompatible serving bootstrap version"), "{err}");
 }
 
 #[test]
@@ -784,7 +835,8 @@ fn pinned_peer_requires_a_plan_after_local_verification() {
     let (mut progress, observed) = StartupProgress::observed();
     thread::scope(|scope| {
         let root = scope.spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let mut socket = ControlSocket(flare_helios::execution::RankStream::Tcp(socket));
             let join: Join = read(&mut socket).unwrap();
             assert_eq!(join.rank, 1);
             let verified = observed.snapshot().unwrap();

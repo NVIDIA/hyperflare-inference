@@ -19,7 +19,7 @@ use crate::{
     engram::Storage,
     execution::roce_fabric::Shape,
     runtime_core::{
-        KvCacheExtend, KvCacheLimit, MemoryLimit,
+        KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit,
         memory::{DEFAULT_KV_TARGET, MemorySnapshot, limited_budget},
     },
 };
@@ -28,11 +28,95 @@ use std::time::Duration;
 /// Default per-request KV token floor used by automatic concurrency fitting.
 pub const AUTO_KV_FLOOR_TOKENS_PER_SLOT: u64 = 8_192;
 
+/// Preferred minimum concurrency floor retained before automatic fitting cuts `max_sequence_tokens`.
+pub const PREFERRED_MIN_CONCURRENCY: u64 = 2;
+
+/// Automatic concurrency ceiling on dedicated unified-memory hosts when `--max-concurrency` is omitted.
+pub const UNIFIED_DEDICATED_AUTO_CONCURRENCY_CAP: u64 = 8;
+
+/// Automatic concurrency ceiling on shared unified-memory workstations when `--max-concurrency` and `--memory-limit` are omitted.
+pub const UNIFIED_SHARED_AUTO_CONCURRENCY_CAP: u64 = 4;
+
+/// Additional KV cache tokens budgeted per extra concurrent slot beyond the first on shared unified-memory workstations under `--kv-cache-limit auto`.
+pub const UNIFIED_SHARED_EXTRA_SLOT_KV_TOKENS: u64 = 32_768;
+
 /// Maximum automatic disk row-cache size for auxiliary embedding tables on discrete GPUs (4 GiB).
 pub const DEFAULT_DISCRETE_EMBEDDING_CACHE_CAP: u64 = 4 << 30;
 
 /// Maximum automatic disk row-cache size for auxiliary embedding tables on unified-memory GPUs (1 GiB).
 pub const DEFAULT_UNIFIED_EMBEDDING_CACHE_CAP: u64 = 1 << 30;
+
+/// Device memory architecture and host sharing class governing automatic memory,
+/// concurrency, and KV-cache defaults.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceMemoryClass {
+    /// Dedicated accelerator VRAM with separate host system RAM.
+    #[default]
+    Discrete,
+    /// Dedicated inference host with a unified CPU/GPU physical DRAM pool (for example DGX Spark or Jetson).
+    UnifiedDedicated,
+    /// Unified CPU/GPU physical DRAM shared with an active interactive desktop (for example Windows SM121 workstations).
+    UnifiedShared,
+}
+
+impl DeviceMemoryClass {
+    /// True when CPU and GPU share one physical DRAM pool.
+    pub const fn is_unified(self) -> bool {
+        !matches!(self, Self::Discrete)
+    }
+
+    /// Explicit conservatism rank (`Discrete < UnifiedDedicated < UnifiedShared`) used to
+    /// select the most restrictive policy across heterogeneous ranks independently of enum
+    /// declaration order.
+    pub const fn conservatism_rank(self) -> u8 {
+        match self {
+            Self::Discrete => 0,
+            Self::UnifiedDedicated => 1,
+            Self::UnifiedShared => 2,
+        }
+    }
+
+    /// Promote `UnifiedShared` concurrency and KV policy to `UnifiedDedicated` when an explicit
+    /// `--memory-limit` (`greedy` or numeric) defines the serving memory envelope.
+    pub const fn with_memory_limit(self, limit: Option<MemoryLimit>) -> Self {
+        match (self, limit) {
+            (Self::UnifiedShared, Some(_)) => Self::UnifiedDedicated,
+            _ => self,
+        }
+    }
+}
+
+impl std::fmt::Display for DeviceMemoryClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Discrete => "discrete",
+            Self::UnifiedDedicated => "unified_dedicated",
+            Self::UnifiedShared => "unified_shared",
+        })
+    }
+}
+
+/// Return the most conservative memory class across a set of ranks (`UnifiedShared` > `UnifiedDedicated` > `Discrete`).
+pub fn most_conservative_memory_class(
+    classes: impl IntoIterator<Item = DeviceMemoryClass>,
+) -> DeviceMemoryClass {
+    classes
+        .into_iter()
+        .max_by_key(|class| class.conservatism_rank())
+        .unwrap_or(DeviceMemoryClass::Discrete)
+}
 
 /// One GPU visible to the process (already filtered by `CUDA_VISIBLE_DEVICES`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,10 +127,17 @@ pub struct VisibleGpu {
     pub architecture: [i32; 2],
     /// Flare hardware platform slug (for example `"gb202"`, `"gb10"`), or `None` if unsupported.
     pub platform: Option<&'static str>,
-    /// True on unified-memory SoCs where CPU and GPU share one physical DRAM pool.
-    pub integrated: bool,
+    /// Probed device memory architecture and host sharing class.
+    pub memory_class: DeviceMemoryClass,
     pub total_bytes: u64,
     pub free_bytes: u64,
+}
+
+impl VisibleGpu {
+    /// True on unified-memory SoCs where CPU and GPU share one physical DRAM pool.
+    pub const fn is_unified(&self) -> bool {
+        self.memory_class.is_unified()
+    }
 }
 
 /// Host GPU inventory and pairwise NVLink peer-to-peer connectivity over indices into `gpus`.
@@ -143,30 +234,84 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
+/// Resolved per-device serving memory budget combining explicit user limits with device-class
+/// defaults. Only numeric overrides replace the core, driver, and unified host reserves; the
+/// shared unified-memory 50% ceiling and available memory after reserves are independent bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ServingMemoryBudget {
+    pub(super) numeric: Option<NumericMemoryLimit>,
+    /// Maximum occupied bytes, shared across local ranks on integrated GPUs.
+    pub occupied: Option<u64>,
+}
+
+impl ServingMemoryBudget {
+    pub fn for_device(
+        limit: Option<MemoryLimit>,
+        memory_class: DeviceMemoryClass,
+        total: u64,
+    ) -> Self {
+        let numeric = limit.and_then(MemoryLimit::numeric);
+        let occupied = match (limit, numeric) {
+            (None, _) if memory_class == DeviceMemoryClass::UnifiedShared => Some(total / 2),
+            (_, Some(limit)) => limit.occupied_bytes(total),
+            _ => None,
+        };
+        Self { numeric, occupied }
+    }
+
+    /// Resolve the shared serving memory budget across all unified-memory ranks on one host,
+    /// combining their most conservative unified memory class with the smallest observed
+    /// `free` and `total` snapshots.
+    pub fn for_unified_host(
+        limit: Option<MemoryLimit>,
+        devices: impl IntoIterator<Item = (DeviceMemoryClass, MemorySnapshot)>,
+    ) -> Option<(DeviceMemoryClass, MemorySnapshot, Self)> {
+        let mut iter = devices.into_iter().filter(|(class, _)| class.is_unified());
+        let (mut unified_class, mut memory) = iter.next()?;
+        for (class, snap) in iter {
+            unified_class = most_conservative_memory_class([unified_class, class]);
+            memory.free = memory.free.min(snap.free);
+            memory.total = memory.total.min(snap.total);
+        }
+        let budget = Self::for_device(limit, unified_class, memory.total);
+        Some((unified_class, memory, budget))
+    }
+
+    pub fn shared_unified_ceiling(self) -> bool {
+        self.numeric.is_none() && self.occupied.is_some()
+    }
+
+    pub(super) fn ceiling_hint(self, required: u64) -> &'static str {
+        if self.shared_unified_ceiling() && self.occupied.is_some_and(|cap| required > cap) {
+            ". Use --memory-limit greedy to remove the 50% shared unified-memory ceiling"
+        } else {
+            ""
+        }
+    }
+
+    fn bound(self, bytes: u64) -> u64 {
+        match self.numeric {
+            Some(NumericMemoryLimit::Reserve(reserve)) => bytes.saturating_sub(reserve),
+            _ => bytes.min(self.occupied.unwrap_or(bytes)),
+        }
+    }
+}
+
+impl VisibleGpu {
+    fn serving_budget(&self, limit: Option<MemoryLimit>) -> ServingMemoryBudget {
+        ServingMemoryBudget::for_device(limit, self.memory_class, self.total_bytes)
+    }
+}
+
 /// Effective per-GPU upper ceiling from total memory and optional `--memory-limit`.
 fn effective_gpu_capacity(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    match limit {
-        None => gpu.total_bytes,
-        Some(MemoryLimit::Bytes(bytes)) => gpu.total_bytes.min(bytes),
-        Some(MemoryLimit::Fraction(frac)) => {
-            gpu.total_bytes
-                .min((gpu.total_bytes as f64 * frac).floor() as u64)
-        }
-        Some(MemoryLimit::Reserve(reserve)) => gpu.total_bytes.saturating_sub(reserve),
-    }
+    gpu.serving_budget(limit).bound(gpu.total_bytes)
 }
 
 /// Effective available memory on `gpu` right now under optional `--memory-limit`.
 fn effective_gpu_free(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    let free = gpu.free_bytes.min(gpu.total_bytes);
-    match limit {
-        None => free,
-        Some(MemoryLimit::Bytes(bytes)) => free.min(bytes),
-        Some(MemoryLimit::Fraction(frac)) => {
-            free.min((gpu.total_bytes as f64 * frac).floor() as u64)
-        }
-        Some(MemoryLimit::Reserve(reserve)) => free.saturating_sub(reserve),
-    }
+    gpu.serving_budget(limit)
+        .bound(gpu.free_bytes.min(gpu.total_bytes))
 }
 
 /// Enumerate all `k`-combinations of `items` in ascending lexicographical order.
@@ -230,6 +375,15 @@ pub fn select_deployment_and_gpus(
         });
     }
 
+    let ceiling_hint = |indices: &[usize], required: u64| {
+        indices.iter().find_map(|&index| {
+            let gpu = &topology.gpus[index];
+            let policy = gpu.serving_budget(memory_limit);
+            let hint = policy.ceiling_hint(required);
+            (required <= gpu.total_bytes && !hint.is_empty()).then_some(hint)
+        }).unwrap_or("")
+    };
+
     // If `--gpus` is explicit, restrict candidate TPs to that exact GPU count and evaluate those GPUs.
     if let Some(requested_ordinals) = explicit_gpus {
         if requested_ordinals.is_empty() {
@@ -279,9 +433,10 @@ pub fn select_deployment_and_gpus(
                 });
             }
             last_reason = format!(
-                "deployment {} needs {:.2} GiB per GPU",
+                "deployment {} needs {:.2} GiB per GPU{}",
                 cand.id,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
+                ceiling_hint(&selected_indices, cand.min_per_gpu_bytes),
             );
         }
         return Err(PlacementError::Infeasible {
@@ -344,10 +499,11 @@ pub fn select_deployment_and_gpus(
             .collect();
         if cap_fitting.is_empty() {
             last_infeasible = format!(
-                "deployment {} (TP{}) needs {:.2} GiB per GPU, exceeding device capacity/limit",
+                "deployment {} (TP{}) needs {:.2} GiB per GPU, exceeding device capacity/limit{}",
                 cand.id,
                 cand.tensor_parallel,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
+                ceiling_hint(&compatible, cand.min_per_gpu_bytes),
             );
             continue;
         }
@@ -514,6 +670,103 @@ pub fn select_hub_tp_sizes(
     ))
 }
 
+/// Maximum automatic concurrency (`--max-concurrency` omitted) for a device memory class.
+///
+/// Unified-memory LPDDR5x bandwidth saturates around batch size 4..8, so dedicated unified
+/// hosts cap automatic concurrency at 8 (bounding `STATE_ROWS`, CUDA graph uploads, and KV
+/// priority reservation ahead of optional embedding RAM promotion), while shared unified
+/// workstations cap automatic concurrency at 4 unless `--memory-limit` promotes the budget to
+/// `UnifiedDedicated`.
+pub const fn automatic_concurrency_ceiling(
+    memory_class: DeviceMemoryClass,
+    memory_limit: Option<MemoryLimit>,
+    prepared_active: u64,
+) -> u64 {
+    let prepared = if prepared_active == 0 {
+        1
+    } else {
+        prepared_active
+    };
+    match memory_class.with_memory_limit(memory_limit) {
+        DeviceMemoryClass::Discrete => prepared,
+        DeviceMemoryClass::UnifiedDedicated => {
+            if prepared < UNIFIED_DEDICATED_AUTO_CONCURRENCY_CAP {
+                prepared
+            } else {
+                UNIFIED_DEDICATED_AUTO_CONCURRENCY_CAP
+            }
+        }
+        DeviceMemoryClass::UnifiedShared => {
+            if prepared < UNIFIED_SHARED_AUTO_CONCURRENCY_CAP {
+                prepared
+            } else {
+                UNIFIED_SHARED_AUTO_CONCURRENCY_CAP
+            }
+        }
+    }
+}
+
+/// Whether automatic concurrency fitting (`--max-concurrency` omitted) steps concurrency down
+/// at `active` to preserve the sequence-length KV target before allowing KV capacity to shrink
+/// toward the `8,192`-token/slot survival floor.
+///
+/// Explicit `--kv-cache-limit <TOKENS>` enforces its token target down to concurrency 1; all
+/// other modes step concurrency down only while `active > PREFERRED_MIN_CONCURRENCY` (`2`),
+/// holding `active = 2` before cutting sequence length and dropping `2 -> 1` only when
+/// `minimum_pages(2)` cannot fit.
+pub const fn enforces_context_before_concurrency(mode: KvCacheLimit, active: u64) -> bool {
+    match mode {
+        KvCacheLimit::Tokens(_) => active > 1,
+        _ => active > PREFERRED_MIN_CONCURRENCY,
+    }
+}
+
+/// Desired KV pages during Stage-1 automatic concurrency fitting (`active > 2`, or `active > 1`
+/// for explicit `KvCacheLimit::Tokens`).
+///
+/// - Explicit `KvCacheLimit::Tokens(t)`: `t / page_width`.
+/// - Resident cores (`!has_device_pool`): one full `max_sequence_tokens` sequence plus
+///   `min(max_sequence_tokens, 8,192)` tokens for each additional concurrent slot
+///   (`context + (active - 1) * min(context, 8,192)`), plus `active * draft_page_offset`.
+/// - `DEVICE_POOL` cores without an explicit `--pool-vram-limit`: `min(context, 128 Ki)` tokens,
+///   matching the `DEFAULT_KV_TARGET` budget withheld from optional `DEVICE_POOL` growth.
+/// - `DEVICE_POOL` cores with an explicit `--pool-vram-limit`: `minimum_pages`.
+///
+/// Always clamped to `[minimum_pages, min(ceiling_pages, virtual_pages)]`.
+#[allow(clippy::too_many_arguments)]
+pub fn automatic_stage1_kv_target_pages(
+    mode: KvCacheLimit,
+    has_device_pool: bool,
+    has_explicit_pool_vram_limit: bool,
+    context: u64,
+    active: u64,
+    page_width: u64,
+    draft_page_offset: u64,
+    minimum_pages: u64,
+    ceiling_pages: Option<u64>,
+    virtual_pages: u64,
+) -> u64 {
+    if page_width == 0 || virtual_pages == 0 {
+        return 0;
+    }
+    let raw_pages = match mode {
+        KvCacheLimit::Tokens(tokens) => tokens.get() / page_width,
+        _ if has_device_pool && has_explicit_pool_vram_limit => minimum_pages,
+        _ if has_device_pool => DEFAULT_KV_TARGET.min(context).div_ceil(page_width),
+        _ => {
+            let extra_slots = active.saturating_sub(1);
+            let extra_tokens = extra_slots
+                .saturating_mul(AUTO_KV_FLOOR_TOKENS_PER_SLOT.min(context));
+            let total_tokens = context.saturating_add(extra_tokens);
+            total_tokens
+                .div_ceil(page_width)
+                .saturating_add(draft_page_offset.saturating_mul(active))
+        }
+    };
+    let cap = ceiling_pages.map_or(virtual_pages, |limit| limit.min(virtual_pages));
+    raw_pages.min(cap).max(minimum_pages.min(cap))
+}
+
 /// Resolved KV page bounds separating automatic concurrency floor from upper ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedKvLimit {
@@ -525,20 +778,42 @@ pub enum ResolvedKvLimit {
     Capped {
         minimum_pages: u64,
         maximum_pages: u64,
-        /// True when derived from `KvCacheLimit::Auto` on unified memory.
+        /// True when derived from `KvCacheLimit::Auto` on shared unified memory.
         from_unified_auto: bool,
     },
 }
 
+/// Effective KV limit label reported by `flare plan` and startup diagnostics.
+pub fn effective_kv_limit_label(
+    mode: KvCacheLimit,
+    memory_class: DeviceMemoryClass,
+    memory_limit: Option<MemoryLimit>,
+) -> String {
+    match mode {
+        KvCacheLimit::Auto => match memory_class.with_memory_limit(memory_limit) {
+            DeviceMemoryClass::Discrete | DeviceMemoryClass::UnifiedDedicated => "memory".into(),
+            DeviceMemoryClass::UnifiedShared => "shared".into(),
+        },
+        other => other.to_string(),
+    }
+}
+
 /// Resolve `--kv-cache-limit` into concrete minimum floor and optional upper ceiling pages.
 ///
-/// Key invariant: on unified-memory GPUs, `KvCacheLimit::Auto` caps growth at
-/// `active * max_sequence_tokens + draft_pages` while retaining the `8,192`-token/request
-/// progressive-concurrency floor (clamped when `context < 8,192`).
+/// Key invariants:
+/// - `Discrete` and `UnifiedDedicated` (including `UnifiedShared` promoted by `--memory-limit`):
+///   `KvCacheLimit::Auto` resolves to `Uncapped` (`memory` mode) with the `8,192`-token/slot
+///   minimum floor.
+/// - `UnifiedShared` (`--memory-limit` omitted): `KvCacheLimit::Auto` caps growth at
+///   `context + (active - 1) * min(context, 32,768)` tokens (`+ active * draft_pages`) so small
+///   models do not pin the entire 50% shared unified-memory ceiling at startup, while retaining
+///   the `8,192`-token/request progressive-concurrency floor (clamped when `context < 8,192`).
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_kv_cache_limit(
     mode: KvCacheLimit,
     zero_kv: bool,
-    integrated: bool,
+    memory_class: DeviceMemoryClass,
+    memory_limit: Option<MemoryLimit>,
     context: u64,
     active: u64,
     page_tokens: u64,
@@ -553,14 +828,11 @@ pub fn resolve_kv_cache_limit(
     if context == 0 || page_tokens == 0 {
         return Err("KV cache limit requires a positive context and page size".into());
     }
-    let effective_mode = match mode {
-        KvCacheLimit::Auto if integrated => KvCacheLimit::Concurrency,
-        KvCacheLimit::Auto => KvCacheLimit::Memory,
-        other => other,
-    };
-    let is_unified_auto = mode == KvCacheLimit::Auto && integrated;
+    let effective_class = memory_class.with_memory_limit(memory_limit);
+    let is_shared_auto =
+        mode == KvCacheLimit::Auto && effective_class == DeviceMemoryClass::UnifiedShared;
 
-    if effective_mode == KvCacheLimit::Memory {
+    if mode == KvCacheLimit::Memory || (mode == KvCacheLimit::Auto && !is_shared_auto) {
         let minimum_pages = active
             .checked_mul(AUTO_KV_FLOOR_TOKENS_PER_SLOT.div_ceil(page_tokens))
             .ok_or_else(|| "minimum KV storage overflows page capacity".to_owned())?;
@@ -570,7 +842,7 @@ pub fn resolve_kv_cache_limit(
     let draft_total = draft_page_offset
         .checked_mul(active)
         .ok_or_else(|| "KV draft storage overflows page capacity".to_owned())?;
-    let maximum_pages = match effective_mode {
+    let maximum_pages = match mode {
         KvCacheLimit::Tokens(tokens) => tokens.get() / page_tokens,
         KvCacheLimit::Context => context
             .div_ceil(page_tokens)
@@ -581,12 +853,24 @@ pub fn resolve_kv_cache_limit(
             .checked_mul(active)
             .and_then(|n| n.checked_add(draft_total))
             .ok_or_else(|| "KV cache limit overflows page capacity".to_owned())?,
-        KvCacheLimit::Auto | KvCacheLimit::Memory => unreachable!(),
+        KvCacheLimit::Auto => {
+            let extra_slots = active.saturating_sub(1);
+            let extra_tokens = extra_slots
+                .checked_mul(UNIFIED_SHARED_EXTRA_SLOT_KV_TOKENS.min(context))
+                .ok_or_else(|| "KV cache limit overflows page capacity".to_owned())?;
+            context
+                .checked_add(extra_tokens)
+                .ok_or_else(|| "KV cache limit overflows page capacity".to_owned())?
+                .div_ceil(page_tokens)
+                .checked_add(draft_total)
+                .ok_or_else(|| "KV cache limit overflows page capacity".to_owned())?
+        }
+        KvCacheLimit::Memory => unreachable!(),
     };
 
-    let minimum_pages = if is_unified_auto {
+    let minimum_pages = if is_shared_auto {
         // Retain the 8,192-token/slot automatic-concurrency floor (clamped when context < 8,192)
-        // so tight unified-memory hosts step down concurrency instead of thrashing.
+        // so tight shared unified-memory hosts step down concurrency instead of thrashing.
         let per_slot_tokens = AUTO_KV_FLOOR_TOKENS_PER_SLOT.min(context);
         let floor = active
             .checked_mul(per_slot_tokens.div_ceil(page_tokens))
@@ -612,7 +896,7 @@ pub fn resolve_kv_cache_limit(
     Ok(ResolvedKvLimit::Capped {
         minimum_pages,
         maximum_pages,
-        from_unified_auto: is_unified_auto,
+        from_unified_auto: is_shared_auto,
     })
 }
 
@@ -850,6 +1134,15 @@ pub struct DiscreteHostMemoryPlan {
 /// 2. `HOST_POOL` (`Execution.async_transfers`), bounded by remaining pinned budget.
 /// 3. `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache) from remaining general host RAM.
 pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHostMemoryPlan {
+    discrete_host_budgets(req, 0).0
+}
+
+/// A pre-load snapshot includes mandatory embedding storage. Keep it available to
+/// the embedding resolver, but exclude it from the bytes KV and transfers can spend.
+pub(super) fn discrete_host_budgets(
+    req: DiscreteHostMemoryRequest,
+    reserved_embedding_bytes: u64,
+) -> (DiscreteHostMemoryPlan, u64) {
     let ranks = req.local_ranks.max(1);
     let os_reserve = if req.apply_host_reserve {
         flare_selene::offload::host_reserve_bytes(req.host_ram_total)
@@ -864,7 +1157,8 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
         .wddm_non_local_budget
         .map_or(general_initial, |wddm| {
             general_initial.min(wddm.saturating_sub(req.fixed_mapped_host))
-        });
+        })
+        .saturating_sub(reserved_embedding_bytes);
 
     let bytes_per_page_total = req
         .spillable_bytes_per_page_per_rank
@@ -999,25 +1293,28 @@ pub fn plan_discrete_host_memory(req: DiscreteHostMemoryRequest) -> DiscreteHost
         req.no_embedding_prefetch,
     );
 
-    DiscreteHostMemoryPlan {
+    let plan = DiscreteHostMemoryPlan {
         kv_extend_active,
         kv_extend_host_bytes,
         kv_extend_target_pages,
         async_host_pool_budget_bytes,
         embedding,
-    }
+    };
+    (plan, general_for_embeddings)
 }
 
-/// Inputs to the unified-memory DRAM waterfall (DGX Spark / RTX Spark N1X).
+/// Inputs to the unified-memory DRAM waterfall (DGX Spark / Windows SM121 workstations).
 #[derive(Clone, Copy, Debug)]
 pub struct UnifiedMemoryRequest {
+    /// Probed unified device memory class (`UnifiedDedicated` or `UnifiedShared`).
+    pub memory_class: DeviceMemoryClass,
     /// Pre-allocation unified DRAM snapshot (`free` still includes `fixed_model_bytes`).
     pub memory: MemorySnapshot,
     pub memory_limit: Option<MemoryLimit>,
     pub default_headroom: u64,
     pub fixed_model_bytes: u64,
     pub min_device_pool_bytes: u64,
-    /// Exact bytes needed for KV cache up to `concurrency * max_sequence_tokens + draft_pages`.
+    /// Exact bytes needed for KV cache priority reserved ahead of optional embedding promotion.
     pub kv_concurrency_context_bytes: u64,
     pub embedding: EmbeddingProfile,
     pub explicit_embedding_storage: Option<Storage>,
@@ -1038,14 +1335,18 @@ pub struct UnifiedMemoryPlan {
 
 /// Execute the unified-memory DRAM waterfall inside `--memory-limit`:
 /// 1. Fixed weights + headroom / `--memory-limit`.
-/// 2. Mandatory `DEVICE_POOL` minima + strict KV priority up to `concurrency * max_context`.
+/// 2. Mandatory `DEVICE_POOL` minima + strict KV priority up to the resolved concurrency KV target.
 /// 3. Surplus DRAM above step 2 promotes `--embedding-table-storage auto` (`ram` -> `disk` with promotion or bounded row cache).
 /// 4. Warm DRAM prefix cache is always `0` (disk-only) and `--kv-cache-extend` is always `off`.
 pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPlan, String> {
     let budget_after_fixed = limited_budget(
         req.memory,
         0,
-        req.memory_limit,
+        ServingMemoryBudget::for_device(
+            req.memory_limit,
+            req.memory_class,
+            req.memory.total,
+        ),
         req.default_headroom,
         true,
         req.fixed_model_bytes,
@@ -1074,8 +1375,7 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
     })
 }
 
-/// Origin of a serving setting so diffusion/zero-KV cores distinguish explicit CLI flags from
-/// host `config.toml` defaults.
+/// Origin of a serving setting (default, host `config.toml`, or explicit CLI flag).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingSource {
     Default,
@@ -1093,51 +1393,14 @@ pub struct SleepWakePlan {
 
 /// Resolve `--sleep-on-idle` and `--[no-]wake-on-request`:
 /// - Enabling idle sleep implies `wake_on_request = true` unless explicitly disabled.
-/// - On diffusion-only cores, explicit CLI flags error, whereas host `config.toml` settings
-///   warn and skip cleanly.
+/// - Applies uniformly to autoregressive, multimodal, and diffusion-only cores.
 pub fn resolve_sleep_wake(
     sleep_on_idle: Option<Duration>,
-    sleep_source: SettingSource,
+    _sleep_source: SettingSource,
     explicit_wake: Option<bool>,
-    wake_source: SettingSource,
-    is_diffusion_only: bool,
+    _wake_source: SettingSource,
+    _is_diffusion_only: bool,
 ) -> Result<SleepWakePlan, String> {
-    if is_diffusion_only {
-        if sleep_on_idle.is_some() && sleep_source == SettingSource::Cli {
-            return Err(
-                "sleep_on_idle_seconds is not supported for diffusion-only runtimes".into(),
-            );
-        }
-        if explicit_wake == Some(true) && wake_source == SettingSource::Cli {
-            return Err("wake_on_request is not supported for diffusion-only runtimes".into());
-        }
-        if sleep_on_idle.is_some() {
-            return Ok(SleepWakePlan {
-                sleep_on_idle: None,
-                wake_on_request: false,
-                warning: Some(
-                    "ignoring [server] sleep_on_idle from host configuration for diffusion-only runtime"
-                        .into(),
-                ),
-            });
-        }
-        if explicit_wake == Some(true) {
-            return Ok(SleepWakePlan {
-                sleep_on_idle: None,
-                wake_on_request: false,
-                warning: Some(
-                    "ignoring [server] wake_on_request from host configuration for diffusion-only runtime"
-                        .into(),
-                ),
-            });
-        }
-        return Ok(SleepWakePlan {
-            sleep_on_idle: None,
-            wake_on_request: false,
-            warning: None,
-        });
-    }
-
     let wake_on_request = match (sleep_on_idle.is_some(), explicit_wake) {
         (true, Some(explicit)) => explicit,
         (true, None) => true,
@@ -1423,12 +1686,221 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
 
+    #[test]
+    fn shared_unified_memory_ceiling_applies_only_to_unified_shared_when_automatic() {
+        for memory_class in [
+            DeviceMemoryClass::Discrete,
+            DeviceMemoryClass::UnifiedDedicated,
+            DeviceMemoryClass::UnifiedShared,
+        ] {
+            for arch in [[12, 1], [8, 7], [11, 0], [12, 0]] {
+                for gib in [32, 48, 64, 128] {
+                    let mut device = gpu(0, arch, None, gib, gib - 1);
+                    device.memory_class = memory_class;
+                    let total = device.total_bytes;
+                    let shared = memory_class == DeviceMemoryClass::UnifiedShared;
+                    let resolve = |limit| device.serving_budget(limit);
+                    let auto = resolve(None);
+                    assert_eq!(auto.shared_unified_ceiling(), shared);
+                    assert_eq!(auto.occupied, shared.then_some(total / 2));
+                    assert_eq!(
+                        auto.bound(total - GIB),
+                        if shared { total / 2 } else { total - GIB }
+                    );
+                    assert_eq!(auto.bound(10 * GIB), 10 * GIB);
+                    let greedy = resolve(Some(MemoryLimit::Greedy));
+                    assert_eq!(greedy.numeric, None);
+                    assert_eq!(greedy.occupied, None);
+                    assert_eq!(greedy.bound(total - GIB), total - GIB);
+                    assert!(!greedy.shared_unified_ceiling());
+                    for (limit, expected) in [
+                        (MemoryLimit::Bytes(24 * GIB), 24 * GIB),
+                        (MemoryLimit::Fraction(0.75), total * 3 / 4),
+                        (MemoryLimit::Reserve(4 * GIB), total - 5 * GIB),
+                    ] {
+                        let policy = resolve(Some(limit));
+                        assert_eq!(policy.numeric, limit.numeric());
+                        assert_eq!(policy.bound(total - GIB), expected);
+                        assert!(!policy.shared_unified_ceiling());
+                    }
+                }
+            }
+        }
+        assert!(
+            DeviceMemoryClass::Discrete.conservatism_rank()
+                < DeviceMemoryClass::UnifiedDedicated.conservatism_rank()
+        );
+        assert!(
+            DeviceMemoryClass::UnifiedDedicated.conservatism_rank()
+                < DeviceMemoryClass::UnifiedShared.conservatism_rank()
+        );
+        assert_eq!(
+            most_conservative_memory_class([
+                DeviceMemoryClass::Discrete,
+                DeviceMemoryClass::UnifiedShared,
+                DeviceMemoryClass::UnifiedDedicated,
+            ]),
+            DeviceMemoryClass::UnifiedShared
+        );
+        assert_eq!(
+            most_conservative_memory_class([
+                DeviceMemoryClass::Discrete,
+                DeviceMemoryClass::UnifiedDedicated,
+            ]),
+            DeviceMemoryClass::UnifiedDedicated
+        );
+        assert_eq!(most_conservative_memory_class([]), DeviceMemoryClass::Discrete);
+        let (class, snap, budget) = ServingMemoryBudget::for_unified_host(
+            None,
+            [
+                (
+                    DeviceMemoryClass::Discrete,
+                    MemorySnapshot {
+                        free: 4 * GIB,
+                        total: 8 * GIB,
+                    },
+                ),
+                (
+                    DeviceMemoryClass::UnifiedDedicated,
+                    MemorySnapshot {
+                        free: 15 * GIB,
+                        total: 16 * GIB,
+                    },
+                ),
+                (
+                    DeviceMemoryClass::UnifiedShared,
+                    MemorySnapshot {
+                        free: 12 * GIB,
+                        total: 14 * GIB,
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(class, DeviceMemoryClass::UnifiedShared);
+        assert_eq!(
+            snap,
+            MemorySnapshot {
+                free: 12 * GIB,
+                total: 14 * GIB,
+            }
+        );
+        assert_eq!(budget.occupied, Some(7 * GIB));
+        assert!(
+            ServingMemoryBudget::for_unified_host(
+                None,
+                [(
+                    DeviceMemoryClass::Discrete,
+                    MemorySnapshot {
+                        free: 8 * GIB,
+                        total: 8 * GIB,
+                    },
+                )],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn automatic_concurrency_and_stage1_targets_reflect_three_device_classes() {
+        // 1. Concurrency ceilings across the three classes and `--memory-limit` promotion.
+        assert_eq!(
+            automatic_concurrency_ceiling(DeviceMemoryClass::Discrete, None, 32),
+            32
+        );
+        assert_eq!(
+            automatic_concurrency_ceiling(DeviceMemoryClass::UnifiedDedicated, None, 32),
+            8
+        );
+        assert_eq!(
+            automatic_concurrency_ceiling(DeviceMemoryClass::UnifiedDedicated, None, 4),
+            4
+        );
+        assert_eq!(
+            automatic_concurrency_ceiling(DeviceMemoryClass::UnifiedShared, None, 32),
+            4
+        );
+        assert_eq!(
+            automatic_concurrency_ceiling(
+                DeviceMemoryClass::UnifiedShared,
+                Some(MemoryLimit::Greedy),
+                32
+            ),
+            8
+        );
+        assert_eq!(
+            automatic_concurrency_ceiling(
+                DeviceMemoryClass::UnifiedShared,
+                Some(MemoryLimit::Bytes(48 * GIB)),
+                32
+            ),
+            8
+        );
+
+        // 2. Stage-1 context-before-concurrency gate stops at `PREFERRED_MIN_CONCURRENCY = 2`
+        // unless explicit `KvCacheLimit::Tokens` was requested.
+        assert!(enforces_context_before_concurrency(KvCacheLimit::Auto, 3));
+        assert!(!enforces_context_before_concurrency(KvCacheLimit::Auto, 2));
+        assert!(!enforces_context_before_concurrency(KvCacheLimit::Auto, 1));
+        let tok = KvCacheLimit::Tokens(NonZeroU64::new(65_536).unwrap());
+        assert!(enforces_context_before_concurrency(tok, 2));
+        assert!(!enforces_context_before_concurrency(tok, 1));
+
+        // 3. Stage-1 KV target curve: resident (`context + (active - 1) * 8 Ki + draft`) vs
+        // `DEVICE_POOL` (`min(context, 128 Ki)` without explicit `--pool-vram-limit`).
+        assert_eq!(
+            automatic_stage1_kv_target_pages(
+                KvCacheLimit::Auto,
+                false,
+                false,
+                131_072,
+                4,
+                64,
+                1,
+                4 * 128,
+                None,
+                16_384,
+            ),
+            (131_072 + 3 * 8_192) / 64 + 4
+        );
+        assert_eq!(
+            automatic_stage1_kv_target_pages(
+                KvCacheLimit::Auto,
+                true,
+                false,
+                262_144,
+                4,
+                64,
+                1,
+                4 * 128,
+                None,
+                16_384,
+            ),
+            131_072 / 64
+        );
+        assert_eq!(
+            automatic_stage1_kv_target_pages(
+                KvCacheLimit::Auto,
+                true,
+                true,
+                262_144,
+                4,
+                64,
+                1,
+                4 * 128,
+                None,
+                16_384,
+            ),
+            4 * 128
+        );
+    }
+
     fn gpu(ord: i32, arch: [i32; 2], platform: Option<&'static str>, total_gib: u64, free_gib: u64) -> VisibleGpu {
         VisibleGpu {
             ordinal: ord,
             architecture: arch,
             platform,
-            integrated: false,
+            memory_class: DeviceMemoryClass::Discrete,
             total_bytes: total_gib * GIB,
             free_bytes: free_gib * GIB,
         }
@@ -1439,7 +1911,7 @@ mod tests {
             ordinal: ord,
             architecture: [12, 1],
             platform: Some("gb10"),
-            integrated: true,
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             total_bytes: total_gib * GIB,
             free_bytes: free_gib * GIB,
         }
@@ -1458,6 +1930,61 @@ mod tests {
     // -------------------------------------------------------------------------
     // 1. GPU, Deployment & TP Placement Matrix
     // -------------------------------------------------------------------------
+
+    #[test]
+    fn discrete_and_dedicated_unified_classes_preserve_full_device_budgets() {
+        for (arch, memory_class) in [
+            ([12, 1], DeviceMemoryClass::Discrete),
+            ([12, 0], DeviceMemoryClass::Discrete),
+            ([11, 0], DeviceMemoryClass::UnifiedDedicated),
+            ([12, 1], DeviceMemoryClass::UnifiedDedicated),
+        ] {
+            let mut device = gpu(0, arch, None, 64, 56);
+            device.memory_class = memory_class;
+            let topology = GpuTopology {
+                gpus: vec![device],
+                ..Default::default()
+            };
+            let candidates = [cand("resident", 1, arch, true, 36)];
+            for limit in [None, Some(MemoryLimit::Greedy)] {
+                let choice = select_deployment_and_gpus(
+                    &topology, &candidates, None, None, None, limit,
+                ).unwrap();
+                assert_eq!(choice.gpus, [0]);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_unified_placement_explains_the_ceiling_and_honors_greedy() {
+        let candidates = [cand("resident", 1, [12, 1], true, 36)];
+        for memory_class in [
+            DeviceMemoryClass::UnifiedDedicated,
+            DeviceMemoryClass::UnifiedShared,
+        ] {
+            let topology = GpuTopology {
+                gpus: vec![VisibleGpu {
+                    memory_class,
+                    ..spark(0, 64, 56)
+                }],
+                ..Default::default()
+            };
+            for devices in [None, Some(&[0][..])] {
+                let select = |limit| {
+                    select_deployment_and_gpus(&topology, &candidates, devices, None, None, limit)
+                };
+                if memory_class == DeviceMemoryClass::UnifiedShared {
+                    let error = select(None).unwrap_err();
+                    assert!(error.to_string().contains("--memory-limit greedy"));
+                } else {
+                    assert_eq!(select(None).unwrap().gpus, [0]);
+                }
+                assert_eq!(select(Some(MemoryLimit::Greedy)).unwrap().gpus, [0]);
+                let error = select(Some(MemoryLimit::Fraction(0.5))).unwrap_err();
+                assert!(!error.to_string().contains("greedy"));
+            }
+        }
+    }
 
     #[test]
     fn skips_incompatible_display_gpu_at_ordinal_zero() {
@@ -1620,15 +2147,17 @@ mod tests {
     }
 
     // -------------------------------------------------------------------------
-    // 2. KvCacheLimit::Auto (Unified vs Discrete vs Zero-KV)
+    // 2. KvCacheLimit::Auto across Discrete, UnifiedDedicated, and UnifiedShared
     // -------------------------------------------------------------------------
 
     #[test]
-    fn kv_limit_auto_is_concurrency_ceiling_with_8192_floor_on_unified_memory() {
-        let resolved = resolve_kv_cache_limit(
+    fn kv_limit_auto_is_uncapped_on_dedicated_unified_and_bounded_on_shared_unified() {
+        // Dedicated unified host (for example Linux DGX Spark): `Auto` -> `Uncapped` (`memory`).
+        let dedicated = resolve_kv_cache_limit(
             KvCacheLimit::Auto,
             false,
-            true,
+            DeviceMemoryClass::UnifiedDedicated,
+            None,
             131_072,
             8,
             64,
@@ -1636,21 +2165,85 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            resolved,
-            ResolvedKvLimit::Capped {
+            dedicated,
+            ResolvedKvLimit::Uncapped {
                 minimum_pages: 8 * (8_192 / 64),
-                maximum_pages: 8 * (131_072 / 64) + 8,
+            }
+        );
+        assert_eq!(
+            effective_kv_limit_label(
+                KvCacheLimit::Auto,
+                DeviceMemoryClass::UnifiedDedicated,
+                None
+            ),
+            "memory"
+        );
+
+        // Shared unified workstation without `--memory-limit`: `Auto` -> `context + (C - 1) * 32 Ki + draft`.
+        let shared = resolve_kv_cache_limit(
+            KvCacheLimit::Auto,
+            false,
+            DeviceMemoryClass::UnifiedShared,
+            None,
+            131_072,
+            4,
+            64,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            shared,
+            ResolvedKvLimit::Capped {
+                minimum_pages: 4 * (8_192 / 64),
+                maximum_pages: (131_072 + 3 * 32_768) / 64 + 4,
                 from_unified_auto: true,
             }
         );
+        assert_eq!(
+            effective_kv_limit_label(KvCacheLimit::Auto, DeviceMemoryClass::UnifiedShared, None),
+            "shared"
+        );
+
+        // `--memory-limit greedy` and numeric `--memory-limit` promote `UnifiedShared` to `UnifiedDedicated` (`Uncapped`).
+        for limit in [
+            Some(MemoryLimit::Greedy),
+            Some(MemoryLimit::Bytes(48 * GIB)),
+        ] {
+            let promoted = resolve_kv_cache_limit(
+                KvCacheLimit::Auto,
+                false,
+                DeviceMemoryClass::UnifiedShared,
+                limit,
+                131_072,
+                8,
+                64,
+                1,
+            )
+            .unwrap();
+            assert_eq!(
+                promoted,
+                ResolvedKvLimit::Uncapped {
+                    minimum_pages: 8 * (8_192 / 64),
+                }
+            );
+            assert_eq!(
+                effective_kv_limit_label(
+                    KvCacheLimit::Auto,
+                    DeviceMemoryClass::UnifiedShared,
+                    limit
+                ),
+                "memory"
+            );
+        }
     }
 
     #[test]
-    fn kv_limit_auto_clamps_8192_floor_when_context_is_shorter() {
+    fn kv_limit_auto_clamps_shared_floor_and_extra_slot_tokens_when_context_is_shorter() {
         let resolved = resolve_kv_cache_limit(
             KvCacheLimit::Auto,
             false,
-            true,
+            DeviceMemoryClass::UnifiedShared,
+            None,
             4_096,
             4,
             64,
@@ -1672,7 +2265,8 @@ mod tests {
         let resolved = resolve_kv_cache_limit(
             KvCacheLimit::Auto,
             false,
-            false,
+            DeviceMemoryClass::Discrete,
+            None,
             131_072,
             8,
             64,
@@ -1690,11 +2284,45 @@ mod tests {
     #[test]
     fn kv_limit_auto_noops_on_zero_kv_diffusion_cores_while_explicit_rejects() {
         assert_eq!(
-            resolve_kv_cache_limit(KvCacheLimit::Auto, true, false, 0, 1, 0, 0).unwrap(),
+            resolve_kv_cache_limit(
+                KvCacheLimit::Auto,
+                true,
+                DeviceMemoryClass::Discrete,
+                None,
+                0,
+                1,
+                0,
+                0,
+            )
+            .unwrap(),
             ResolvedKvLimit::ZeroKvNoop
         );
-        assert!(resolve_kv_cache_limit(KvCacheLimit::Context, true, false, 0, 1, 0, 0).is_err());
-        assert!(resolve_kv_cache_limit(KvCacheLimit::Memory, true, false, 0, 1, 0, 0).is_err());
+        assert!(
+            resolve_kv_cache_limit(
+                KvCacheLimit::Context,
+                true,
+                DeviceMemoryClass::Discrete,
+                None,
+                0,
+                1,
+                0,
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_kv_cache_limit(
+                KvCacheLimit::Memory,
+                true,
+                DeviceMemoryClass::Discrete,
+                None,
+                0,
+                1,
+                0,
+                0,
+            )
+            .is_err()
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -1875,7 +2503,8 @@ mod tests {
         };
 
         // Case 1: Ample surplus above concurrency*context KV -> promotes full Ram.
-        let ample = plan_unified_memory(UnifiedMemoryRequest {
+        let request = UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: None,
             default_headroom: 64 * MIB,
@@ -1887,11 +2516,27 @@ mod tests {
             explicit_embedding_cache_bytes: None,
             explicit_resident_scales: None,
             no_embedding_prefetch: false,
+        };
+        let ample = plan_unified_memory(request).unwrap();
+        assert_eq!(ample.embedding.storage, Storage::Ram);
+        let shared = UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            ..request
+        };
+        let capped = plan_unified_memory(shared).unwrap();
+        assert_eq!(capped.budget_after_fixed, 34 * GIB);
+        assert_eq!(capped.embedding.storage, Storage::Disk);
+        let greedy = plan_unified_memory(UnifiedMemoryRequest {
+            memory_limit: Some(MemoryLimit::Greedy),
+            ..shared
         })
         .unwrap();
-        assert_eq!(ample.embedding.storage, Storage::Ram);
-        // Verify pre-allocation fixed weights are deducted even when `memory_limit` is `None`.
+        assert_eq!(greedy.budget_after_fixed, ample.budget_after_fixed);
+        assert_eq!(greedy.embedding.storage, Storage::Ram);
+
+        // The automatic budget charges fixed weights before promotion.
         let tight_unlimited = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 60 * GIB,
                 total: 64 * GIB,
@@ -1912,6 +2557,7 @@ mod tests {
 
         // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Disk with promotion budget!
         let promoted = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(80 * GIB)),
             default_headroom: 64 * MIB,
@@ -1931,6 +2577,7 @@ mod tests {
 
         // Case 3: Tight --memory-limit 74G leaves only 2 GiB (< 3 GiB table) -> Disk (capped, scales on disk)!
         let disk = plan_unified_memory(UnifiedMemoryRequest {
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(74 * GIB)),
             default_headroom: 64 * MIB,
@@ -1979,37 +2626,55 @@ mod tests {
     }
 
     #[test]
-    fn diffusion_core_skips_config_sleep_with_warning_but_rejects_cli_sleep() {
+    fn diffusion_core_resolves_sleep_and_wake_identically_to_text_cores() {
+        let idle = Some(Duration::from_secs(300));
         let from_config = resolve_sleep_wake(
-            Some(Duration::from_secs(300)),
+            idle,
             SettingSource::Config,
             None,
             SettingSource::Default,
             true,
         )
         .unwrap();
-        assert!(from_config.sleep_on_idle.is_none());
-        assert!(!from_config.wake_on_request);
-        assert!(from_config.warning.is_some());
+        assert_eq!(from_config.sleep_on_idle, idle);
+        assert!(from_config.wake_on_request);
+        assert!(from_config.warning.is_none());
 
         let from_cli = resolve_sleep_wake(
-            Some(Duration::from_secs(300)),
+            idle,
             SettingSource::Cli,
             None,
             SettingSource::Default,
             true,
-        );
-        assert!(from_cli.is_err());
+        )
+        .unwrap();
+        assert_eq!(from_cli.sleep_on_idle, idle);
+        assert!(from_cli.wake_on_request);
+        assert!(from_cli.warning.is_none());
 
-        // Explicit CLI `--wake-on-request` still errors even if `sleep_on_idle` came from config.
-        let mixed = resolve_sleep_wake(
-            Some(Duration::from_secs(300)),
-            SettingSource::Config,
+        let opt_out = resolve_sleep_wake(
+            idle,
+            SettingSource::Cli,
+            Some(false),
+            SettingSource::Cli,
+            true,
+        )
+        .unwrap();
+        assert_eq!(opt_out.sleep_on_idle, idle);
+        assert!(!opt_out.wake_on_request);
+        assert!(opt_out.warning.is_none());
+
+        let wake_only = resolve_sleep_wake(
+            None,
+            SettingSource::Default,
             Some(true),
             SettingSource::Cli,
             true,
-        );
-        assert!(mixed.is_err());
+        )
+        .unwrap();
+        assert_eq!(wake_only.sleep_on_idle, None);
+        assert!(wake_only.wake_on_request);
+        assert!(wake_only.warning.is_none());
     }
 
     // -------------------------------------------------------------------------
@@ -2185,7 +2850,8 @@ mod tests {
         let resolved = resolve_kv_cache_limit(
             KvCacheLimit::Tokens(NonZeroU64::new(65_536).unwrap()),
             false,
-            true,
+            DeviceMemoryClass::UnifiedShared,
+            None,
             131_072,
             4,
             64,
@@ -2203,25 +2869,27 @@ mod tests {
     }
 
     #[test]
-    fn spark_64gib_unified_handles_high_concurrency_model_safely() {
+    fn spark_64gib_shared_unified_caps_concurrency_and_kv_safely() {
         let _ = spark(0, 64, 60);
+        let capped_active =
+            automatic_concurrency_ceiling(DeviceMemoryClass::UnifiedShared, None, 16);
+        assert_eq!(capped_active, 4);
         let resolved = resolve_kv_cache_limit(
             KvCacheLimit::Auto,
             false,
-            true,
+            DeviceMemoryClass::UnifiedShared,
+            None,
             131_072,
-            16,
+            capped_active,
             64,
             0,
         )
         .unwrap();
-        // Floor is 16 * 128 = 2048 pages (131K tokens total), ceiling is 16 * 2048 = 32768 pages.
-        // If 64 GiB laptop only has 1024 pages left, progressive concurrency steps active down to 8!
         assert_eq!(
             resolved,
             ResolvedKvLimit::Capped {
-                minimum_pages: 2_048,
-                maximum_pages: 32_768,
+                minimum_pages: 4 * 128,
+                maximum_pages: (131_072 + 3 * 32_768) / 64,
                 from_unified_auto: true,
             }
         );
@@ -2358,8 +3026,17 @@ mod tests {
     #[test]
     fn kv_limit_modes_cover_context_concurrency_memory_and_draft_pages() {
         // Explicit `Context`: ceiling = 1 * max_sequence_tokens / page_tokens + active * draft_pages.
-        let ctx = resolve_kv_cache_limit(KvCacheLimit::Context, false, false, 131_072, 8, 64, 3)
-            .unwrap();
+        let ctx = resolve_kv_cache_limit(
+            KvCacheLimit::Context,
+            false,
+            DeviceMemoryClass::Discrete,
+            None,
+            131_072,
+            8,
+            64,
+            3,
+        )
+        .unwrap();
         assert_eq!(
             ctx,
             ResolvedKvLimit::Capped {
@@ -2373,7 +3050,8 @@ mod tests {
         let conc = resolve_kv_cache_limit(
             KvCacheLimit::Concurrency,
             false,
-            false,
+            DeviceMemoryClass::Discrete,
+            None,
             131_072,
             4,
             128,
@@ -2389,9 +3067,18 @@ mod tests {
             }
         );
 
-        // Explicit `Memory` on unified memory overrides unified `Auto` cap.
-        let mem = resolve_kv_cache_limit(KvCacheLimit::Memory, false, true, 131_072, 4, 64, 1)
-            .unwrap();
+        // Explicit `Memory` on shared unified memory overrides `UnifiedShared` `Auto` cap.
+        let mem = resolve_kv_cache_limit(
+            KvCacheLimit::Memory,
+            false,
+            DeviceMemoryClass::UnifiedShared,
+            None,
+            131_072,
+            4,
+            64,
+            1,
+        )
+        .unwrap();
         assert_eq!(
             mem,
             ResolvedKvLimit::Uncapped {

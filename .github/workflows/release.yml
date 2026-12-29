@@ -15,6 +15,7 @@ permissions:
 
 env:
   RUST_TOOLCHAIN: 1.94.1
+  SCCACHE_VERSION: v0.22.0
 
 jobs:
   version:
@@ -22,13 +23,17 @@ jobs:
     timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      epoch: ${{ steps.version.outputs.epoch }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Require the tagged commit on the default branch
         if: github.event_name == 'push'
-        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/${{ github.event.repository.default_branch }}"
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"
       - name: Resolve the release version
         id: version
         env:
@@ -45,6 +50,8 @@ jobs:
           fi
           python3 scripts/set_release_version.py --check 0.0.0
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git show -s --format=%ct HEAD)" >> "$GITHUB_OUTPUT"
 
   linux:
     needs: version
@@ -63,9 +70,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      SOURCE_COMMIT: ${{ needs.version.outputs.commit }}
+      SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
       ARCHIVE: flare-linux-${{ matrix.arch }}.tgz
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+      DEB_VERSION: ${{ needs.version.outputs.version }}-1
+      DEB_PACKAGE: flare-inference_${{ needs.version.outputs.version }}-1_${{ matrix.arch }}.deb
     steps:
       - uses: actions/checkout@v4
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+          disable_annotations: true
       - name: Install Rust toolchain
         run: |
           if [ -x "$HOME/.cargo/bin/rustup" ]; then
@@ -86,7 +103,15 @@ jobs:
       - name: Build and package the CLI in Ubuntu 22.04 (glibc 2.35)
         run: |
           docker run --rm --volume "$PWD:/src" --workdir /src \
+            --volume "$SCCACHE_PATH:/usr/local/bin/sccache:ro" \
             --env RUST_TOOLCHAIN \
+            --env RUSTC_WRAPPER=sccache \
+            --env CARGO_INCREMENTAL=0 \
+            --env SCCACHE_GHA_ENABLED=true \
+            --env SCCACHE_GHA_RW_MODE \
+            --env ACTIONS_CACHE_SERVICE_V2 \
+            --env ACTIONS_RESULTS_URL \
+            --env ACTIONS_RUNTIME_TOKEN \
             --env TARGET="${{ matrix.target }}" \
             --env ARCHIVE \
             --env BUILD_PACKAGES="${{ matrix.build-packages }}" \
@@ -102,10 +127,12 @@ jobs:
                 --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component rust-docs
               export PATH="$HOME/.cargo/bin:$PATH"
               export CARGO_TARGET_DIR=/tmp/target
-              cargo build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare
-              python3 packaging/archive.py --binary /tmp/target/release/flare \
+              cargo build --locked --profile dist --manifest-path flare-cli/Cargo.toml --bin flare
+              sccache --show-stats || true
+              python3 packaging/archive.py --binary /tmp/target/dist/flare \
                 --target "$TARGET" --output "$ARCHIVE"
-              chown "$HOST_UID:$HOST_GID" "$ARCHIVE"'
+              rustc --version > .release-rustc-version
+              chown "$HOST_UID:$HOST_GID" "$ARCHIVE" .release-rustc-version'
       - name: Verify ELF dependencies and check the archive in clean Ubuntu 22.04 and 24.04 containers
         run: |
           if ! command -v readelf >/dev/null 2>&1; then
@@ -130,7 +157,7 @@ jobs:
             exit 1
           fi
           python3 - <<'PY'
-          import re, subprocess, sys
+          import re, struct, subprocess, sys
           out = subprocess.check_output(["readelf", "--version-info", "check/flare/flare"], text=True)
           too_new = sorted({
               m.group(0)
@@ -139,6 +166,30 @@ jobs:
           })
           if too_new:
               print(f"::error::flare requires glibc newer than 2.35: {', '.join(too_new)}", file=sys.stderr)
+              sys.exit(1)
+          binary = open("check/flare/flare", "rb").read()
+          if binary[:6] != b"\x7fELF\x02\x01":
+              print("::error::flare is not a little-endian ELF64 binary", file=sys.stderr)
+              sys.exit(1)
+          shoff = struct.unpack_from("<Q", binary, 40)[0]
+          shentsize, shnum, shstrndx = struct.unpack_from("<HHH", binary, 58)
+          section = lambda i: struct.unpack_from("<IIQQQQIIQQ", binary, shoff + i * shentsize)
+          names_sec = section(shstrndx)
+          names = binary[names_sec[4]:names_sec[4] + names_sec[5]]
+          slots = [
+              sec for sec in (section(i) for i in range(shnum))
+              if (end := names.find(b"\0", sec[0])) >= 0 and names[sec[0]:end] == b".flare_publishers"
+          ]
+          if len(slots) != 1:
+              print(f"::error::expected exactly one .flare_publishers ELF section, found {len(slots)}", file=sys.stderr)
+              sys.exit(1)
+          _, kind, flags, _, offset, size, *_ = slots[0]
+          magic = b"FLARE-PUBLISHERS-V3".ljust(32, b"\0")
+          if kind != 1 or (flags & 4) or not (flags & 2) or size != 65536 or offset + size > len(binary):
+              print("::error::invalid .flare_publishers ELF section metadata", file=sys.stderr)
+              sys.exit(1)
+          if binary[offset:offset + 32] != magic or any(binary[offset + 32:offset + size]):
+              print("::error::.flare_publishers section is not an empty release slot", file=sys.stderr)
               sys.exit(1)
           PY
           # Both containers hold only base image libraries (no libibverbs1), proving
@@ -151,14 +202,155 @@ jobs:
                   echo "::error::flare --version printed \"$reported\"; expected \"flare $VERSION\"."
                   exit 1
                 fi
-                for command in run agent orbit; do
+                for command in run agent orbit update; do
                   /opt/flare/flare "$command" --help > /dev/null
                 done'
           done
+      - name: Verify install.sh against the packaged Linux archive
+        run: |
+          python3 - <<'PY'
+          import hashlib, http.server, json, os, pathlib, socketserver, subprocess, tempfile, threading
+
+          version = os.environ["VERSION"]
+          archive_name = os.environ["ARCHIVE"]
+          archive_bytes = pathlib.Path(archive_name).read_bytes()
+          digest = hashlib.sha256(archive_bytes).hexdigest()
+          sums = f"{digest}  {archive_name}\n".encode()
+          tag = f"v{version}"
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_HEAD(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/tag/{tag}":
+                      self.send_response(200)
+                      self.end_headers()
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+              def do_GET(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/tag/{tag}":
+                      self.send_response(200)
+                      self.end_headers()
+                  elif self.path == f"/releases/download/{tag}/SHA256SUMS":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(sums)))
+                      self.end_headers()
+                      self.wfile.write(sums)
+                  elif self.path == f"/releases/download/{tag}/{archive_name}":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(archive_bytes)))
+                      self.end_headers()
+                      self.wfile.write(archive_bytes)
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              port = httpd.server_address[1]
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      install_dir = pathlib.Path(tmp) / "install"
+                      bin_dir = pathlib.Path(tmp) / "bin"
+                      base_url = f"http://127.0.0.1:{port}/releases"
+                      subprocess.run(
+                          [
+                              "sh",
+                              "packaging/install.sh",
+                              "--install-dir", str(install_dir),
+                              "--bin-dir", str(bin_dir),
+                              "--release-base-url", base_url,
+                          ],
+                          check=True,
+                      )
+                      meta = json.loads((install_dir / "install.json").read_text())
+                      assert meta["method"] == "installer", meta
+                      assert meta["auto_update"] is True, meta
+                      assert meta["installed_version"] == version, meta
+                      reported = subprocess.check_output([str(bin_dir / "flare"), "--version"], text=True).strip()
+                      assert reported == f"flare {version}", reported
+                      assert (install_dir / "current" / "LICENSE").is_file()
+                      subprocess.run(
+                          [
+                              "sh",
+                              "packaging/install.sh",
+                              "--install-dir", str(install_dir),
+                              "--bin-dir", str(bin_dir),
+                              "--uninstall",
+                          ],
+                          check=True,
+                      )
+                      assert not (bin_dir / "flare").exists()
+                      assert not install_dir.exists()
+              finally:
+                  httpd.shutdown()
+          PY
+      - name: Build and verify the Debian package
+        env:
+          FLARE_DEB_MAINTAINER: ${{ vars.FLARE_DEB_MAINTAINER }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ -n "${FLARE_DEB_MAINTAINER:-}" ]]; then
+            maintainer=$FLARE_DEB_MAINTAINER
+          elif [[ "$EVENT_NAME" == "push" ]]; then
+            echo "::error::vars.FLARE_DEB_MAINTAINER must be set for tag releases (for example 'Name <email>')."
+            exit 1
+          else
+            echo "::notice::vars.FLARE_DEB_MAINTAINER is unset; using non-routable dry-run placeholder for workflow_dispatch."
+            maintainer="Flare Dispatch Dry-Run <dry-run@example.invalid>"
+          fi
+          rustc_version=$(cat .release-rustc-version)
+          mkdir -p dist/debian
+          docker run --rm --volume "$PWD:/src" --workdir /src \
+            --env PACKAGE_VERSION="$DEB_VERSION" \
+            --env SOURCE_COMMIT \
+            --env SOURCE_DATE_EPOCH \
+            --env PACKAGE_MAINTAINER="$maintainer" \
+            --env FLARE_BINARY=/src/check/flare/flare \
+            --env THIRD_PARTY_DIR=/src/check/flare/third_party \
+            --env RUSTC_VERSION="$rustc_version" \
+            --env OUTPUT_DIR=/src/dist/debian \
+            --env DEB_PACKAGE \
+            --env HOST_UID="$(id -u)" \
+            --env HOST_GID="$(id -g)" \
+            ubuntu:24.04 bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends dpkg-dev
+              packaging/debian/package.sh
+              chown "$HOST_UID:$HOST_GID" "/src/dist/debian/$DEB_PACKAGE"'
+          docker run --rm --volume "$PWD/dist/debian:/work:ro" \
+            --env VERSION --env DEB_PACKAGE ubuntu:24.04 bash -euc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends "/work/$DEB_PACKAGE"
+              reported=$(/usr/bin/flare --version)
+              if [[ "$reported" != "flare $VERSION" ]]; then
+                echo "::error::installed /usr/bin/flare --version printed \"$reported\"; expected \"flare $VERSION\"."
+                exit 1
+              fi
+              for command in run agent orbit update; do
+                /usr/bin/flare "$command" --help > /dev/null
+              done'
       - uses: actions/upload-artifact@v4
         with:
           name: flare-linux-${{ matrix.arch }}
           path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flare-deb-${{ matrix.arch }}
+          path: dist/debian/${{ env.DEB_PACKAGE }}
           if-no-files-found: error
 
   windows:
@@ -192,8 +384,21 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       ARCHIVE: flare-windows-${{ matrix.arch }}.zip
       CARGO_BUILD_JOBS: ${{ matrix.cargo-jobs }}
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: 0
+      SCCACHE_GHA_ENABLED: 'true'
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Reset sccache server for current job token
+        run: |
+          $ErrorActionPreference = 'Continue'
+          & sccache --stop-server 2>$null
+          $global:LASTEXITCODE = 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -247,18 +452,18 @@ jobs:
           python scripts/set_release_version.py "$env:VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Release version update failed.' }
       - name: Build the desktop client
-        run: ./scripts/build_winui.ps1 -Platform ${{ matrix.platform }} -SingleFile
+        run: ./scripts/build_winui.ps1 -Platform ${{ matrix.platform }} -SingleFile -Dist
       - name: Build the CLI
         run: |
           . ./scripts/dev_windows.ps1
           $env:CARGO_TARGET_DIR = Join-Path $localDev 'winui-target'
           cargo --config "target.${{ matrix.target }}.rustflags=['-C','target-feature=+crt-static']" `
-            build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare --target ${{ matrix.target }}
+            build --locked --profile dist --manifest-path flare-cli/Cargo.toml --bin flare --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { throw "CLI build failed with exit code $LASTEXITCODE." }
       - name: Package the CLI, desktop client, and license notices
         run: |
           . ./scripts/dev_windows.ps1
-          $cli = Join-Path $localDev 'winui-target\${{ matrix.target }}\release\flare.exe'
+          $cli = Join-Path $localDev 'winui-target\${{ matrix.target }}\dist\flare.exe'
           rustup component add rust-docs
           if ($LASTEXITCODE -ne 0) { throw 'Rust documentation component installation failed.' }
           python packaging/archive.py --binary $cli --desktop-binary .local-dev/winui/${{ matrix.platform }}/SingleFile/flare-app.exe --target ${{ matrix.target }} --winui-packages .local-dev/native-packages --output $env:ARCHIVE
@@ -287,7 +492,7 @@ jobs:
           $reported = (& $cli --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) { throw "flare.exe --version failed with exit code $LASTEXITCODE." }
           if ($reported -ne "flare $env:VERSION") { throw "flare.exe --version printed `"$reported`"; expected `"flare $env:VERSION`"." }
-          foreach ($command in @('run', 'download', 'models')) {
+          foreach ($command in @('run', 'download', 'models', 'update')) {
               & $cli $command --help | Out-Null
               if ($LASTEXITCODE -ne 0) { throw "flare.exe $command --help failed with exit code $LASTEXITCODE." }
           }
@@ -322,6 +527,93 @@ jobs:
               if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
               Stop-Process -Id $desktop.Id -Force
           }
+      - name: Verify install.ps1 against the packaged Windows archive
+        run: |
+          @'
+          import hashlib, http.server, json, os, pathlib, socketserver, subprocess, tempfile, threading
+
+          version = os.environ["VERSION"]
+          archive_name = os.environ["ARCHIVE"]
+          archive_bytes = pathlib.Path(archive_name).read_bytes()
+          digest = hashlib.sha256(archive_bytes).hexdigest()
+          sums = f"{digest}  {archive_name}\n".encode()
+          tag = f"v{version}"
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, fmt, *args):
+                  pass
+              def do_HEAD(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+              def do_GET(self):
+                  if self.path == "/releases/latest":
+                      self.send_response(302)
+                      self.send_header("Location", f"/releases/tag/{tag}")
+                      self.end_headers()
+                  elif self.path == f"/releases/download/{tag}/SHA256SUMS":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(sums)))
+                      self.end_headers()
+                      self.wfile.write(sums)
+                  elif self.path == f"/releases/download/{tag}/{archive_name}":
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(archive_bytes)))
+                      self.end_headers()
+                      self.wfile.write(archive_bytes)
+                  else:
+                      self.send_response(404)
+                      self.end_headers()
+
+          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
+              port = httpd.server_address[1]
+              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+              thread.start()
+              try:
+                  with tempfile.TemporaryDirectory() as tmp:
+                      install_dir = pathlib.Path(tmp) / "Flare"
+                      base_url = f"http://127.0.0.1:{port}/releases"
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-ReleaseBaseUrl", base_url,
+                              "-NoPath",
+                              "-NoShortcut",
+                          ],
+                          check=True,
+                      )
+                      meta = json.loads((install_dir / "install.json").read_text(encoding="utf-8"))
+                      assert meta["method"] == "installer", meta
+                      assert meta["auto_update"] is True, meta
+                      assert meta["installed_version"] == version, meta
+                      reported = subprocess.check_output([str(install_dir / "flare.exe"), "--version"], text=True).strip()
+                      assert reported == f"flare {version}", reported
+                      assert (install_dir / "flare-app.exe").is_file()
+                      assert (install_dir / "LICENSE").is_file()
+                      subprocess.run(
+                          [
+                              "powershell.exe",
+                              "-NoProfile",
+                              "-ExecutionPolicy", "Bypass",
+                              "-File", "packaging/install.ps1",
+                              "-InstallDir", str(install_dir),
+                              "-Uninstall",
+                          ],
+                          check=True,
+                      )
+                      assert not install_dir.exists()
+              finally:
+                  httpd.shutdown()
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 verification failed with exit code $LASTEXITCODE." }
       - uses: actions/upload-artifact@v4
         with:
           name: flare-windows-${{ matrix.arch }}
@@ -370,18 +662,99 @@ jobs:
           if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
           Stop-Process -Id $desktop.Id -Force
 
+  apt-repo:
+    needs: [version, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-deb-*
+          path: debs
+          merge-multiple: true
+      - name: Verify multi-arch APT repository build, signing, and apt-get install
+        env:
+          SOURCE_DATE_EPOCH: ${{ needs.version.outputs.epoch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gpg_tmp=$(mktemp -d)
+          chmod 0700 "$gpg_tmp"
+          gpg_home="$gpg_tmp/ephemeral-gnupg"
+          mkdir -p "$gpg_home"
+          chmod 0700 "$gpg_home"
+          cleanup() {
+            gpgconf --homedir "$gpg_home" --kill gpg-agent 2>/dev/null || true
+            rm -rf -- "$gpg_tmp"
+          }
+          trap cleanup EXIT
+
+          GNUPGHOME="$gpg_home" gpg --batch --passphrase '' --quick-generate-key \
+            "Flare Ephemeral Verification <verify@invalid>" rsa3072 sign 1d
+          python3 packaging/apt_repo.py build \
+            --output dist/apt \
+            --suite noble \
+            --component main \
+            --architectures amd64,arm64 \
+            --source-date-epoch "$SOURCE_DATE_EPOCH" \
+            --gpg-homedir "$gpg_home" \
+            --gpg-key "verify@invalid" \
+            debs/*.deb
+          python3 packaging/apt_repo.py verify dist/apt --suite noble --component main
+
+          # Verify real apt-get signature validation and package installation in clean Ubuntu 24.04.
+          docker run --rm --volume "$PWD/dist/apt:/apt:ro" --env VERSION ubuntu:24.04 bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            install -Dm644 /apt/flare-archive-keyring.gpg /etc/apt/keyrings/flare-archive-keyring.gpg
+            printf "deb [signed-by=/etc/apt/keyrings/flare-archive-keyring.gpg] file:///apt noble main\n" \
+              > /etc/apt/sources.list.d/flare.list
+            apt-get update
+            apt-cache policy flare-inference
+            apt-get install -y --no-install-recommends flare-inference
+            reported=$(/usr/bin/flare --version)
+            if [[ "$reported" != "flare $VERSION" ]]; then
+              echo "::error::APT-installed /usr/bin/flare --version printed \"$reported\"; expected \"flare $VERSION\"."
+              exit 1
+            fi'
+
   publish:
     if: github.event_name == 'push'
-    needs: [linux, windows, verify-windows-amd64-desktop]
+    needs: [version, linux, windows, verify-windows-amd64-desktop, apt-repo]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: flare-linux-*
           path: assets
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-windows-*
+          path: assets
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-deb-*
+          path: assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS and stage installers
+        run: |
+          (
+            cd assets
+            sha256sum \
+              flare-linux-amd64.tgz \
+              flare-linux-arm64.tgz \
+              flare-windows-amd64.zip \
+              flare-windows-arm64.zip > SHA256SUMS
+          )
+          cp packaging/install.sh assets/install.sh
+          cp packaging/install.ps1 assets/install.ps1
+          cat assets/SHA256SUMS
       # The release stays a draft until every asset is attached.
       - name: Publish the release
         env:
@@ -390,5 +763,133 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
             assets/flare-linux-amd64.tgz assets/flare-linux-arm64.tgz \
-            assets/flare-windows-amd64.zip assets/flare-windows-arm64.zip
+            assets/flare-windows-amd64.zip assets/flare-windows-arm64.zip \
+            assets/SHA256SUMS assets/install.sh assets/install.ps1 \
+            "assets/flare-inference_${VERSION}-1_amd64.deb" \
+            "assets/flare-inference_${VERSION}-1_arm64.deb"
           gh release edit "$GITHUB_REF_NAME" --draft=false
+
+  publish-apt:
+    if: github.event_name == 'push'
+    needs: [version, apt-repo, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: apt-repo-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: flare-deb-*
+          path: debs
+          merge-multiple: true
+      - name: Update and publish the signed APT repository branch
+        env:
+          APT_BRANCH: ${{ vars.FLARE_APT_BRANCH }}
+          APT_VALID_DAYS: ${{ vars.FLARE_APT_VALID_DAYS }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+          APT_GPG_KEY_ID: ${{ vars.FLARE_APT_GPG_KEY_ID }}
+          VERSION: ${{ needs.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [[ -z "${APT_GPG_PRIVATE_KEY:-}" || -z "${APT_BRANCH:-}" ]]; then
+            echo "::notice::APT_GPG_PRIVATE_KEY and vars.FLARE_APT_BRANCH must both be configured; skipping signed APT repository publication."
+            exit 0
+          fi
+          apt_branch=$APT_BRANCH
+          if [[ "$apt_branch" == refs/* || "$apt_branch" == *".."* || "$apt_branch" =~ [[:space:]] ]]; then
+            echo "::error::vars.FLARE_APT_BRANCH must be a plain branch name, got '$apt_branch'."
+            exit 1
+          fi
+          gpg_tmp=$(mktemp -d)
+          work_branch=$(mktemp -d)
+          chmod 0700 "$gpg_tmp"
+          chmod 0755 "$work_branch"
+          key_file="$gpg_tmp/signing.key"
+          cleanup() {
+            if [[ -f "$key_file" ]]; then
+              dd if=/dev/zero of="$key_file" bs=1 count="$(wc -c < "$key_file")" conv=notrunc 2>/dev/null || true
+            fi
+            rm -rf -- "$gpg_tmp" "$work_branch"
+          }
+          trap cleanup EXIT
+
+          (umask 077 && printf '%s\n' "$APT_GPG_PRIVATE_KEY" > "$key_file")
+          unset APT_GPG_PRIVATE_KEY
+
+          basic_auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git_with_auth() {
+            GIT_CONFIG_COUNT=1 \
+              GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic_auth" \
+              git -C "$work_branch" "$@"
+          }
+
+          git init -q "$work_branch"
+          git -C "$work_branch" remote add origin "https://github.com/${GH_REPO}.git"
+          git -C "$work_branch" config user.name "github-actions[bot]"
+          git -C "$work_branch" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          ls_rc=0
+          git_with_auth ls-remote --exit-code --heads origin "refs/heads/$apt_branch" >/dev/null || ls_rc=$?
+          if ((ls_rc == 0)); then
+            git_with_auth fetch --depth=1 origin "refs/heads/$apt_branch"
+            git -C "$work_branch" checkout -q -B "$apt_branch" FETCH_HEAD
+          elif ((ls_rc == 2)); then
+            git -C "$work_branch" checkout -q --orphan "$apt_branch"
+          else
+            echo "::error::git ls-remote failed with exit code $ls_rc while inspecting $apt_branch."
+            exit "$ls_rc"
+          fi
+
+          # Omit --source-date-epoch so Release Date and Valid-Until use live signing/publication
+          # time, preventing APT rollback protection from ignoring a newly signed index when an
+          # older commit is tagged or re-published.
+          build_args=(
+            packaging/apt_repo.py build
+            --output "$work_branch/apt"
+            --suite noble
+            --component main
+            --architectures amd64,arm64
+            --gpg-private-key-file "$key_file"
+          )
+          if [[ -e "$work_branch/apt" ]]; then
+            # Authenticates the existing repository against the active production signing key
+            # and rejects tampered or unindexed pool files before merging historical packages.
+            build_args+=(--existing "$work_branch/apt")
+          fi
+          if [[ -n "${APT_VALID_DAYS:-}" ]]; then
+            build_args+=(--valid-days "$APT_VALID_DAYS")
+          fi
+          if [[ -n "${APT_GPG_KEY_ID:-}" ]]; then
+            build_args+=(--gpg-key "$APT_GPG_KEY_ID")
+          fi
+          if [[ -n "${APT_GPG_PASSPHRASE:-}" ]]; then
+            build_args+=(--gpg-passphrase-env APT_GPG_PASSPHRASE)
+          fi
+
+          python3 "${build_args[@]}" debs/*.deb
+          unset APT_GPG_PASSPHRASE
+
+          # Re-verify real apt-get update and exact version indexing on the merged repository before pushing.
+          docker run --rm -e VERSION="$VERSION" --volume "$work_branch/apt:/apt:ro" ubuntu:24.04 bash -euc '
+            export DEBIAN_FRONTEND=noninteractive
+            install -Dm644 /apt/flare-archive-keyring.gpg /etc/apt/keyrings/flare-archive-keyring.gpg
+            printf "deb [signed-by=/etc/apt/keyrings/flare-archive-keyring.gpg] file:///apt noble main\n" \
+              > /etc/apt/sources.list.d/flare.list
+            apt-get -o Acquire::AllowInsecureRepositories=false \
+              -o Acquire::AllowDowngradeToInsecureRepositories=false update
+            policy=$(apt-cache policy flare-inference)
+            printf "%s\n" "$policy"
+            printf "%s\n" "$policy" | grep -Fq " ${VERSION}-1 "'
+
+          touch "$work_branch/.nojekyll"
+          git -C "$work_branch" add -f apt .nojekyll
+          if ! git -C "$work_branch" diff --cached --quiet; then
+            git -C "$work_branch" commit -m "Publish APT repository for Flare $VERSION"
+            git_with_auth push origin "HEAD:refs/heads/$apt_branch"
+          fi

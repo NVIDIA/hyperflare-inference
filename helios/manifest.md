@@ -78,11 +78,18 @@ both are enabled. `cuDevSmResourceSplit` rounds the worker group up to the
 device's co-scheduled SM alignment and assigns remaining co-scheduled SMs to an
 explicit structured compute group. Before reserving virtual addresses for a
 partitioned load, Helios resolves the maximum `min_compute_sms` and
-`max_cluster_size` across non-worker graphs. For each graph with zero
-`max_cluster_size`, it scans recorded regular cluster dimensions (attribute 4).
-Structured partitions must also satisfy the required co-scheduled alignment;
-both bounds and per-node cluster dimensions are also enforced against the
-physical device's SM count when no green context partition is active.
+`max_cluster_size` across non-worker graphs (at export time, `max_cluster_size`
+captures both explicit `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes and
+compile-time `CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_{WIDTH,HEIGHT,DEPTH}`
+requirements). For each graph with zero `max_cluster_size` or zero
+`min_compute_sms`, it scans recorded kernel node records, folding per-node
+`reserve_sms` and `min_compute_sms` requirements into `min_compute_sms` and
+(when `max_cluster_size` is zero) scanning recorded regular cluster dimensions
+(attribute 4). Structured partitions must also satisfy the required co-scheduled
+alignment; graph bounds, per-node SM bounds, and per-node explicit or
+compile-time required cluster dimensions are also enforced against the active
+partition or physical device SM count on structured-split, worker, and
+unpartitioned loads.
 
 Helios applies recorded CUDA context limits and cache configuration to the
 primary context and every active green context. Modules load on the primary
@@ -96,12 +103,26 @@ one null-stream retry in the same context. If setting a kernel-node attribute
 or instantiating a partitioned graph rejects the cluster size (912), the loader
 reports the graph and partition geometry.
 
-Cooperative capacity is `blocks_per_sm * available_sms`, limited further to
-`active_clusters * regular_cluster_size` for clustered cooperative nodes on a
-count-based compute partition. `FIXED` rejects oversized grids rather than
-changing them. `CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the
-largest axis; on the count-based clustered path its reduced extent must fit a
-positive multiple of the preferred (if effective) or regular cluster dimension.
+Cooperative capacity is `blocks_per_sm * usable_sms`, where `usable_sms =
+avail_sms - kernel.reserve_sms`, limited further to `active_clusters *
+regular_cluster_size` for clustered cooperative nodes on a count-based compute
+partition. Each `Kernel` node may declare per-launch `reserve_sms` (cooperative
+kernels only; SMs left unscheduled for concurrent side-stream work during
+clamping) and `min_compute_sms` (minimum compute-partition SMs required by that
+launch; defaults to `0` on legacy cores). Every kernel node must satisfy
+`avail_sms >= reserve_sms + max(1, min_compute_sms)` when `reserve_sms > 0` or
+`avail_sms >= min_compute_sms` otherwise. Helios resolves cooperative residency
+proactively when setting `CU_LAUNCH_ATTRIBUTE_COOPERATIVE` on both partitioned
+and unpartitioned loads. `FIXED` rejects oversized grids or
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` rather than changing them.
+`CLAMP_LARGEST_AXIS` and `UNSPECIFIED` may reduce only the largest axis; when a
+regular (or compile-time required) cluster dimension applies, Helios validates
+recorded grid divisibility before clamping and rounds the reduced extent down to
+a positive multiple of the effective preferred or regular cluster dimension
+across count-based, structured-split, and unpartitioned loads. If no valid
+reduced grid fits—or if CUDA still returns
+`CUDA_ERROR_COOPERATIVE_LAUNCH_TOO_LARGE` when estimated capacity does not
+shrink the grid—loading fails closed with a diagnostic.
 These checks finish before any persistent worker starts. Serving and copy
 streams open on the compute green context via
 `cuCtxFromGreenCtx`, GPU KV-codec streams open on the codec green context, and
@@ -198,10 +219,12 @@ D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel.
 The worker reserves 18 CUDA events so that every in-flight transfer can use
 its own event even when a batch falls back to individual copies.
 
-While the channel's CUDA context is current, the worker queries
+On Windows, `AsyncTransfer` H2D batching is disabled and the worker always
+submits individual `cuMemcpyHtoDAsync_v2` copies. On non-Windows hosts, while
+the channel's CUDA context is current, the worker queries
 `cuStreamGetGreenCtx` on the H2D stream immediately after creation. Only a
 successful query returning a null Green Context handle permits batching.
-Green Context streams, missing entry points and query failures use individual
+Green Context streams, missing entry points, and query failures use individual
 copies. R580 drivers can fault inside `cuMemcpyBatchAsync_v2` when copying
 from a mapped host alias into a `cuMemMap` VMM range on a Green Context stream.
 
@@ -266,9 +289,11 @@ Each rank's `GrammarDelivery` descriptor names:
   each packed target row to its compact mask row (`0..max_packed_rows - 1`) or
   `-1` when unconstrained.
 - `masks_buffer` (field 3): device `int32[max_packed_rows, mask_words]` storing
-  packed 32-bit little-bit-order vocabulary masks. `Execution.grammar_delivery`
-  is supported only on single-rank cores; multi-rank single-host and multi-host
-  topologies are rejected at load time.
+  packed 32-bit little-bit-order vocabulary masks. On single-host multi-rank
+  tensor-parallel cores (up to 16 local ranks), all local ranks share one `flare-grammar` worker and
+  portable mapped-host staging pair; on multi-host tensor-parallel cores, rank 0
+  runs `flare-grammar` and replicates compact masks to peer ranks over the
+  control channel while peer ranks bypass network waits on unconstrained steps.
 - `ready_event` (field 4): a named external CUDA event awaited inside each
   participating graph before logit masking (`ignition/components/grammar_delivery.py`).
 - `max_packed_rows` (field 5, `>= 1`), `mask_words` (field 6, `>= 1`),
@@ -320,7 +345,8 @@ must remain in the resource owner.
 
 Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 `scored_prefill`, `decode`, `speculative`, `mixed`, `resume`, `vision`,
-`audio_encode`, `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode`:
+`audio_encode`, `encode`, `diffusion_encode`, `diffusion_denoise`, and
+`diffusion_decode`:
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
@@ -347,6 +373,13 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
   `patches_per_feature`.
 - `audio_encode` uses `batch_capacity = 1` and `token_capacity = 1`, encoding
   one reference-audio input into a prepared speaker-embedding feature slot.
+- `encode` executes a stateless single-pass batch forward (`1 <= B <=
+  request_slots`, `1 <= T <= i32::MAX`, effective `P = packed_token_capacity`
+  when nonzero or `B * T` when zero, satisfying `max(B, T) <= P <= min(B * T,
+  i32::MAX)`, `draft_tokens == 0`, `prefill_capacity == 0`,
+  `speculation_enabled != true`), requires at least one `output_bindings` entry
+  backing an `EMBEDDING_F32` or `SCORE_F32` buffer, and drains before and after
+  each launch because its bulk readback buffers are single-buffered.
 - `diffusion_encode`, `diffusion_denoise`, and `diffusion_decode` use
   `batch_capacity` in `1..=request_slots` (at most 64), `speculation_enabled`
   disabled or absent, and positive `token_capacity` (prompt token capacity for
@@ -625,14 +658,21 @@ staging frames once per shared rank group.
 An `EngramTable` using GPU `request_buffer` delivery may optionally declare
 `prefetch_buffer` (field `16`, unique buffer name up to 64 bytes). Every rank
 must back it with a contiguous stride-`[1]` 1-D `int64` `MappedHost` allocation,
-8-byte aligned, with rank-uniform length `3 <= shape[0] <= max_tokens *
-staged_heads + 2`. Its layout holds `cap = shape[0] - 2` opaque row IDs from the
-buffer base, the active row count at `nbytes - 16` (`int64`), and the
-release-published submission sequence at `nbytes - 8` (`int64`). The reader
-snapshots the mailbox after observing the synchronous `request_buffer` sequence
-and before signaling staging ready, charging the `cap * 8`-byte per-table warm
-queue against the core's host memory budget. Cores without `prefetch_buffer`
-serve unchanged without advisory warming.
+8-byte aligned, with length `3 <= shape[0] <= workspace_rows + 2`.
+Each hash column represents one staged head on this rank. In row IDs,
+`workspace_rows` is the minimum of `hash_buffer.shape[0] * staged_heads`,
+the weight and optional scale buffers' first dimensions, and
+`request_buffer.shape[0] - 1` (excluding its sequence word).
+The first `shape[0] - 2` entries hold row IDs. The active row count stays at
+`nbytes - 16` and the release-published submission sequence at `nbytes - 8`,
+even when graph selection reduces the maximum packed token count.
+After observing the synchronous `request_buffer` sequence and before signaling
+staging ready, the reader snapshots at most
+`min(shape[0] - 2, selected_max_tokens * staged_heads)` IDs, where
+`selected_max_tokens` is the largest packed token count among selected
+consumers. Both the physical mailbox length and this queue capacity must
+match across local ranks for each table. The host budget charges eight bytes
+per ID per warm queue lane. Cores without `prefetch_buffer` skip advisory warming.
 
 Schemas live in `proto/runtime_core.proto` and `proto/core.proto`; `prost-build`
 generates Rust bindings when building with `runtime-core` (requiring `protoc`).

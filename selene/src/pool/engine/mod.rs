@@ -125,6 +125,7 @@ pub(crate) struct Session {
 pub(crate) enum Owner {
     Claim { claim: u64, window: u32 },
     Export { export: u64, window: u32 },
+    Put { put: u64, window: u32 },
 }
 
 /// Why the engine stopped serving a session.
@@ -135,6 +136,10 @@ pub(crate) enum Ended {
 }
 
 pub(crate) struct Engine {
+    /// Background workers are declared before mapped regions and pins so normal
+    /// drops (including unwinds) join them before releasing any mapping.
+    filler: Option<hostfill::HostFiller>,
+    meta_worker: Option<hostfill::MetaWorker>,
     pub(crate) st: Arc<Settings>,
     pub(crate) shared: Arc<Shared>,
     announce: Announcer,
@@ -159,8 +164,6 @@ pub(crate) struct Engine {
     quarantined: bool,
     drain_started: Option<Instant>,
     pub(crate) closing: bool,
-    filler: Option<hostfill::HostFiller>,
-    meta_worker: Option<hostfill::MetaWorker>,
     /// The registered slots windows of a session without shared memory pass through.
     pub(crate) net: Option<Arc<Staging>>,
     pub(crate) net_events: Arc<net::Events>,
@@ -291,6 +294,18 @@ impl Engine {
         self.announce
             .set_max_entries(limits.max_resync_entries as usize);
         self.shared.set_max_lookups(limits.max_concurrent_lookups);
+        // Remote TCP sessions cap concurrent puts at 4 to match their bounded
+        // `data-staging` registration budget; same-host SHM sessions use the full
+        // manager-advertised limit without additional host memory.
+        let effective_puts = if regions.is_some() {
+            limits.max_open_puts
+        } else {
+            limits.max_open_puts.min(4)
+        };
+        self.shared.set_max_open_puts(effective_puts);
+        if let Ok(scope_id) = <[u8; 32]>::try_from(opened.scope_id.as_slice()) {
+            self.shared.set_scope_id(scope_id);
+        }
         self.sess = Some(Session {
             codec: opened.codec.clone(),
             header: wire::Header {
@@ -563,6 +578,12 @@ impl Engine {
         }
         self.quarantined = true;
         self.shared.set_quarantined();
+        if let Some(filler) = self.filler.as_mut() {
+            filler.abandon();
+        }
+        if let Some(meta_worker) = self.meta_worker.as_mut() {
+            meta_worker.abandon();
+        }
         for regions in self.draining.drain(..) {
             std::mem::forget(regions);
         }
@@ -628,12 +649,25 @@ impl Engine {
         match owner {
             Owner::Claim { claim, window } => self.on_claim_job(claim, window, result),
             Owner::Export { export, window } => self.on_export_job(export, window, result),
+            Owner::Put { put, window } => self.on_put_job(put, window, result),
         }
     }
 
-    pub(crate) fn queue_job(&mut self, job: Job, owner: Owner) -> JobId {
+    pub(crate) fn queue_job(&mut self, mut job: Job, owner: Owner) -> JobId {
         if let Owner::Claim { claim, window } = owner {
             self.requester.note_claim_job_submitted(claim, window);
+            self.next_job += 1;
+            job.id = JobId(self.next_job);
+            let id = job.id;
+            // Prioritize urgent inbound H2D restores ahead of queued background
+            // D2H puts/exports while preserving FIFO order among claims.
+            let pos = self
+                .pending
+                .iter()
+                .position(|(_, o)| !matches!(o, Owner::Claim { .. }))
+                .unwrap_or(self.pending.len());
+            self.pending.insert(pos, (job, owner));
+            return id;
         }
         queue_job(&mut self.next_job, &mut self.pending, job, owner)
     }

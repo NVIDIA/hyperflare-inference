@@ -284,9 +284,13 @@ impl Layout {
         let group = if geometry.row_capacity == execution {
             geometry.page_capacity
         } else {
-            (geometry.row.unit_bytes / geometry.page_bytes() / 8).clamp(1, 32)
+            Self::pages_per_group(geometry)
         };
         Self::grouped(geometry, execution, row_alignment, group)
+    }
+
+    fn pages_per_group(geometry: &CacheGeometry) -> u64 {
+        (geometry.row.unit_bytes / geometry.page_bytes() / 8).clamp(1, 32)
     }
 
     fn grouped(
@@ -430,6 +434,37 @@ impl Layout {
             chunks,
             aliases,
         })
+    }
+
+    /// Coarse groups can exclude the unused tail of a shared snapshot's last
+    /// mapping. Try alignment-granule page runs (`alignment / plane.unit_bytes`),
+    /// retaining the original layout unless every conflict stays inside its
+    /// previous interval and single-rank handle charge does not increase.
+    fn tighten_shared_rows(&mut self, geometry: &CacheGeometry, execution: u64) -> Result<()> {
+        let [plane] = geometry.planes.as_slice() else {
+            return Ok(());
+        };
+        if self.aliases.is_empty() || plane.unit_bytes > self.alignment {
+            return Ok(());
+        }
+        let pages = self.alignment / plane.unit_bytes;
+        if pages >= Self::pages_per_group(geometry) {
+            return Ok(());
+        }
+        let mut fine = Self::grouped(geometry, execution, self.alignment, pages)?;
+        if fine.aliases != self.aliases
+            && fine
+                .aliases
+                .iter()
+                .zip(&self.aliases)
+                .all(|(new, old)| new.is_empty() || (new.start >= old.start && new.end <= old.end))
+        {
+            fine.pack_rows(geometry)?;
+            if fine.handle_charge(1, &[1])? <= self.handle_charge(1, &[1])? {
+                *self = fine;
+            }
+        }
+        Ok(())
     }
 
     /// Permute equal page spans, then merge adjacent backing inside one row.
@@ -801,7 +836,7 @@ pub(super) fn compact_cache_layouts(
                 .values()
                 .map(|a| (a.address, a.mappings.len() as u64))
                 .collect();
-            (&rank.peer_readers, fixed)
+            (rank.integrated, &rank.peer_readers, fixed)
         })
         .collect();
     compact_cache_layouts_with_readers(
@@ -816,7 +851,7 @@ pub(super) fn compact_cache_layouts(
 }
 
 fn compact_cache_layouts_with_readers(
-    ranks: &[(&HashMap<u64, Vec<(usize, i32)>>, Vec<(u64, u64)>)],
+    ranks: &[(bool, &HashMap<u64, Vec<(usize, i32)>>, Vec<(u64, u64)>)],
     geometry: &[CacheGeometry],
     layouts: &mut [Layout],
     execution: u64,
@@ -826,6 +861,11 @@ fn compact_cache_layouts_with_readers(
 ) -> Result<(u64, u64)> {
     if pinned_planes.len() != geometry.len() {
         return Err(invalid("pinned plane table must match rank geometry count"));
+    }
+    for (g, pins) in geometry.iter().zip(pinned_planes) {
+        if pins.len() != g.planes.len() {
+            return Err(invalid("pinned plane mask length must match KV plane count"));
+        }
     }
     // Multi-host agreement carries page and row capacities, not per-host VMM
     // charges. Its scheduler contract requires the same snapshot conflicts.
@@ -839,16 +879,18 @@ fn compact_cache_layouts_with_readers(
         }
         return Ok((0, 0));
     };
+    if let ([(true, _, _)], [g], [layout]) = (ranks, geometry, &mut *layouts)
+        && device_pages.is_none()
+    {
+        layout.tighten_shared_rows(g, execution)?;
+    }
     let mut before = 0u64;
     let mut counts = Vec::with_capacity(ranks.len());
     let mut split_reserve = 0u64;
     let mut fixed_total = 0u64;
-    for (((peer_readers, fixed_allocs), g), (layout, pins)) in
+    for (((_, peer_readers, fixed_allocs), g), (layout, pins)) in
         ranks.iter().zip(geometry).zip(layouts.iter().zip(pinned_planes))
     {
-        if pins.len() != g.planes.len() {
-            return Err(invalid("pinned plane mask length must match KV plane count"));
-        }
         let readers = |address| peer_readers.get(&address).map_or(1, |r| r.len() as u64);
         let row = readers(g.row.address);
         let planes: Vec<_> = g.planes.iter().map(|p| readers(p.address)).collect();
@@ -1278,6 +1320,150 @@ mod tests {
     }
 
     #[test]
+    fn finer_groups_preserve_each_admissible_snapshot_and_physical_budget() {
+        let a = 2 << 20;
+        for execution in [2, 3] {
+            for pages in 60..=400 {
+                let snapshots = pages * 1_638_400 / 92_038_400;
+                let g = geometry(92_038_400, &[1_638_400], pages, execution + snapshots);
+                let mut layout = Layout::new(&g, execution, &[a], a).unwrap();
+                let before = layout.aliases.clone();
+                let handles = layout.handle_charge(1, &[1]).unwrap();
+                let charged = layout.tier_bytes();
+                layout.tighten_shared_rows(&g, execution).unwrap();
+                layout.verify_physical_invariants(&g, execution);
+                assert_eq!(charged, layout.tier_bytes());
+                assert!(layout.handle_charge(1, &[1]).unwrap() <= handles);
+                assert_eq!(before.len(), layout.aliases.len());
+                for (old, new) in before.iter().zip(&layout.aliases) {
+                    assert!(new.start >= old.start && new.end <= old.end);
+                    assert!(!new.is_empty());
+                }
+                if pages == 192 {
+                    assert_eq!(before, [131..192, 76..140, 20..84]);
+                    assert_eq!(layout.aliases, [135..192, 79..137, 23..81]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finer_groups_skip_subgranule_runs_and_multiple_planes() {
+        for (row, units, pages, slots) in [
+            (2726, vec![43], 360, 7),
+            (32_768, vec![512, 256], 384, 6),
+            (32_768, vec![2048], 256, 5),
+            (32_768, vec![512], 64, 2),
+        ] {
+            let g = geometry(row, &units, pages, slots);
+            let mut layout = Layout::new(&g, 2, &vec![1024; units.len()], 1024).unwrap();
+            let old = layout.aliases.clone();
+            let readers = vec![1; units.len()];
+            let handles = layout.handle_charge(1, &readers).unwrap();
+            layout.tighten_shared_rows(&g, 2).unwrap();
+            layout.verify_physical_invariants(&g, 2);
+            assert_eq!(old, layout.aliases);
+            assert_eq!(handles, layout.handle_charge(1, &readers).unwrap());
+        }
+    }
+
+    #[test]
+    fn compact_cache_layouts_tightens_only_single_integrated_local_unsplit_rank() {
+        let a = 2 << 20;
+        let g = geometry(92_038_400, &[1_638_400], 192, 5);
+        let base = Layout::new(&g, 2, &[a], a).unwrap();
+        let coarse = [131..192, 76..140, 20..84];
+        let tight = [135..192, 79..137, 23..81];
+        assert_eq!(base.aliases, coarse);
+        let peer_readers: HashMap<u64, Vec<(usize, i32)>> = HashMap::new();
+        let unpinned = vec![vec![false]];
+
+        let mut integrated = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(true, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut integrated,
+            2,
+            Some(RM_HANDLE_RANGE),
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(integrated[0].aliases, tight);
+
+        let mut discrete = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(false, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut discrete,
+            2,
+            Some(RM_HANDLE_RANGE),
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(discrete[0].aliases, coarse);
+
+        let mut multi_rank = vec![base.clone(), base.clone()];
+        compact_cache_layouts_with_readers(
+            &[
+                (true, &peer_readers, Vec::new()),
+                (true, &peer_readers, Vec::new()),
+            ],
+            &[g.clone(), g.clone()],
+            &mut multi_rank,
+            2,
+            Some(RM_HANDLE_RANGE),
+            None,
+            &[vec![false], vec![false]],
+        )
+        .unwrap();
+        assert_eq!(multi_rank[0].aliases, coarse);
+        assert_eq!(multi_rank[1].aliases, coarse);
+
+        let mut clustered = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(true, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut clustered,
+            2,
+            None,
+            None,
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(clustered[0].aliases, coarse);
+
+        let mut split = vec![base.clone()];
+        compact_cache_layouts_with_readers(
+            &[(true, &peer_readers, Vec::new())],
+            std::slice::from_ref(&g),
+            &mut split,
+            2,
+            Some(RM_HANDLE_RANGE),
+            Some(128),
+            &unpinned,
+        )
+        .unwrap();
+        assert_eq!(split[0].aliases, coarse);
+
+        let mut bad_pins = vec![base.clone()];
+        assert!(
+            compact_cache_layouts_with_readers(
+                &[(true, &peer_readers, Vec::new())],
+                std::slice::from_ref(&g),
+                &mut bad_pins,
+                2,
+                Some(RM_HANDLE_RANGE),
+                None,
+                &[vec![false, false]],
+            )
+            .is_err()
+        );
+        assert_eq!(bad_pins[0].aliases, coarse);
+    }
+
+    #[test]
     fn full_size_dcp16_cache_preserves_each_admissible_kv_prefix() {
         let units = [vec![73_728; 24], vec![16_896; 24]].concat();
         let readers = [vec![16; 24], vec![1; 24]].concat();
@@ -1484,7 +1670,9 @@ mod tests {
                 }
             }
         }
-        let rank_specs: Vec<_> = (0..16).map(|_| (&peer_readers, vec![(0x9000u64, 110u64)])).collect();
+        let rank_specs: Vec<_> = (0..16)
+            .map(|_| (false, &peer_readers, vec![(0x9000u64, 110u64)]))
+            .collect();
         let make = || {
             geometries
                 .iter()
@@ -2457,7 +2645,7 @@ mod tests {
         let g = geometry(3 * align / 2, &units, 128, 8);
         let base = Layout::new(&g, 3, &vec![align; units.len()], align).unwrap();
         let peer_readers: HashMap<u64, Vec<(usize, i32)>> = HashMap::new();
-        let rank = (&peer_readers, Vec::new());
+        let rank = (false, &peer_readers, Vec::new());
         let pre_split_charge = base.handle_charge(1, &vec![1; units.len()]).unwrap();
         // 1. A limit barely above pre_split_charge cannot fit the post-split tier handles
         //    and must be rejected explicitly rather than silently exceeding RM_HANDLE_RANGE.
@@ -3851,6 +4039,347 @@ mod tests {
                 .iter()
                 .all(|p| p.chunks.iter().all(|c| c.shared_host_group.is_none() && !c.read_only))
         );
+    }
+
+    #[test]
+    #[ignore = "requires four assigned CUDA_VISIBLE_DEVICES GPUs"]
+    fn cuda_four_gpu_replicated_host_vmm_shared_mapping_and_peer_elision() {
+        use super::super::{
+            driver::Driver,
+            format::{Allocation, Context},
+        };
+        use crate::cache::PageId;
+        use crate::execution::kv_migration::{
+            KV_MIGRATION_QUANTUM_BYTES, KvMigrationStart, KvMigrationWorker,
+            expand_kv_migration_quanta,
+        };
+        use crate::offload::{CopyEngineGate, OffloadPriority};
+
+        const RANKS: usize = 4;
+        let driver = Driver::load().unwrap();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device_count = 0i32;
+            driver
+                .check("cuDeviceGetCount", (driver.device_count)(&mut device_count))
+                .unwrap();
+            if (device_count as usize) < RANKS {
+                eprintln!(
+                    "skipping: only {device_count} CUDA device(s) visible, need {RANKS}"
+                );
+                return;
+            }
+            let mut devices = [0i32; RANKS];
+            for (rank, dev) in devices.iter_mut().enumerate() {
+                driver
+                    .check("cuDeviceGet", (driver.device)(dev, rank as i32))
+                    .unwrap();
+            }
+            let Some((_host_props, host_granularity)) =
+                super::super::host::host_vmm_properties(&driver, devices[0]).unwrap()
+            else {
+                eprintln!("skipping: device 0 does not report host VMM support");
+                return;
+            };
+            let mut architecture = [0; 2];
+            for (value, attribute) in architecture.iter_mut().zip([75, 76]) {
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(value, attribute, devices[0]),
+                    )
+                    .unwrap();
+            }
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location {
+                    kind: 1,
+                    device: devices[0],
+                },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            let mut device_granularity = 0usize;
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut device_granularity, &properties, 0),
+                )
+                .unwrap();
+            let host_granularity = host_granularity as u64;
+            let mut alignment = device_granularity as u64;
+            if !alignment.is_multiple_of(host_granularity) {
+                let (mut a, mut b) = (alignment, host_granularity);
+                while b != 0 {
+                    (a, b) = (b, a % b);
+                }
+                alignment = (alignment / a) * host_granularity;
+            }
+
+            // Plane 0 (`plane0`): replicated MLA latent plane; Plane 1 (`plane1`): per-rank private plane.
+            let units = [alignment / 8, alignment / 16];
+            let rows = 4u64;
+            let total_pages = 96u64;
+            let device_pages = 32u64;
+
+            let mut cores = Vec::with_capacity(RANKS);
+            let mut owners = Vec::with_capacity(RANKS);
+            let mut geometries = Vec::with_capacity(RANKS);
+            let mut layouts = Vec::with_capacity(RANKS);
+
+            for rank in 0..RANKS {
+                let mut core = Core {
+                    resources: Default::default(),
+                    events: vec![],
+                    architecture,
+                    modules: vec![],
+                    functions: vec![],
+                    graphs: vec![],
+                    reservations: vec![],
+                    execution: None,
+                    context: Context::default(),
+                    allocations: vec![],
+                    strided_initializers: vec![],
+                    external_extents: vec![],
+                };
+                let mut owner = NativeResources::initialize(&core, rank as i32).unwrap();
+                let mut g = geometry(alignment, &units, total_pages, rows);
+                for plane in std::iter::once(&mut g.row).chain(&mut g.planes) {
+                    let count = if plane.name == "rows" {
+                        rows
+                    } else {
+                        total_pages
+                    };
+                    let bytes = (count * plane.unit_bytes).div_ceil(alignment) * alignment;
+                    driver
+                        .check(
+                            "cuMemAddressReserve",
+                            (driver.reserve)(&mut plane.address, bytes as usize, 0, 0, 0),
+                        )
+                        .unwrap();
+                    owner.reservations.push((plane.address, bytes as usize));
+                    core.allocations.push(Allocation {
+                        name: plane.name.clone(),
+                        nbytes: bytes as usize,
+                        alignment: alignment as usize,
+                        file: None,
+                        data_spans: vec![],
+                        sources: vec![],
+                        relocations: vec![],
+                        address: Some(plane.address),
+                        memory: Memory::Device,
+                        sizing: None,
+                    });
+                }
+                let alignments = vec![alignment; g.planes.len()];
+                let mut layout = Layout::new(&g, 2, &alignments, alignment).unwrap();
+                layout.split_host_tier(&g, device_pages).unwrap();
+                cores.push(core);
+                owners.push(owner);
+                geometries.push(g);
+                layouts.push(layout);
+            }
+
+            let replicated: std::collections::HashSet<String> =
+                ["plane-0".to_owned()].into_iter().collect();
+            let progress = crate::startup::StartupProgress::silent();
+            let phase = progress.phase("shared host KV", None);
+            NativeResources::allocate_shared_caches_across_ranks(
+                &mut owners,
+                &cores,
+                &geometries,
+                &layouts,
+                &replicated,
+                &phase,
+            )
+            .unwrap();
+
+            // Verify rank 0 owns writable shared backing and ranks 1..3 map shared chunks PROT_READ.
+            for rank in 0..RANKS {
+                let plan = owners[rank].shared_cache_plan.as_ref().unwrap();
+                let backing = plan.shared_host_kv.as_ref().unwrap();
+                assert_eq!(backing.is_writer_rank, rank == 0);
+                assert!(!backing.shared_byte_ranges[0].is_empty());
+                assert!(backing.shared_byte_ranges[1].is_empty());
+                assert!(
+                    plan.chunks
+                        .iter()
+                        .any(|c| c.shared_host_group.is_some() && c.read_only == (rank > 0))
+                );
+            }
+
+            let cold: Vec<u64> = (device_pages..total_pages)
+                .filter(|&p| !layouts[0].aliases.iter().any(|r| r.contains(&(p as u32))))
+                .collect();
+            assert!(cold.len() >= 16, "need unaliased host pages, got {}", cold.len());
+            let src_page = 4u64;
+            let host_page = cold[0];
+            let promoted_page = 12u64;
+
+            let pattern = |rank_salt: u8, plane: usize, page: u64, len: usize| -> Vec<u8> {
+                (0..len)
+                    .map(|i| {
+                        ((i ^ (i >> 7)) as u8)
+                            .wrapping_add(rank_salt.wrapping_mul(37))
+                            .wrapping_add((plane as u8).wrapping_mul(73))
+                            .wrapping_add((page as u8).wrapping_mul(19))
+                    })
+                    .collect()
+            };
+
+            let shared_expected = pattern(0xA5, 0, src_page, units[0] as usize);
+            let mut private_expected = Vec::with_capacity(RANKS);
+
+            // Seed device pages on every rank. Plane 0 on peers gets a distinct sentinel (0xEE)
+            // so if a peer wrote its own bytes or failed to read rank 0's shared host page, the
+            // promotion check below catches it immediately.
+            for rank in 0..RANKS {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(owners[rank].context))
+                    .unwrap();
+                let p0_bytes = if rank == 0 {
+                    shared_expected.clone()
+                } else {
+                    vec![0xEE; units[0] as usize]
+                };
+                let p1_bytes = pattern((rank + 1) as u8, 1, src_page, units[1] as usize);
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2(plane0)",
+                        (driver.upload)(
+                            geometries[rank].planes[0].address + src_page * units[0],
+                            p0_bytes.as_ptr().cast(),
+                            p0_bytes.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyHtoD_v2(plane1)",
+                        (driver.upload)(
+                            geometries[rank].planes[1].address + src_page * units[1],
+                            p1_bytes.as_ptr().cast(),
+                            p1_bytes.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check("cuCtxSynchronize", (driver.context_sync)())
+                    .unwrap();
+                private_expected.push(p1_bytes);
+            }
+
+            // Demote src_page -> host_page on all 4 ranks using KvMigrationWorker + CopyEngineGate.
+            let gate = std::sync::Arc::new(CopyEngineGate::new());
+            let mut workers: Vec<_> = (0..RANKS)
+                .map(|rank| {
+                    KvMigrationWorker::spawn(
+                        owners[rank].context as usize,
+                        devices[rank],
+                        Some(gate.clone()),
+                    )
+                    .unwrap()
+                })
+                .collect();
+
+            let demote_pairs = [(PageId(src_page as u32), PageId(host_page as u32))];
+            for rank in 0..RANKS {
+                let shared_backing = owners[rank]
+                    .shared_cache_plan
+                    .as_ref()
+                    .and_then(|p| p.shared_host_kv.as_ref());
+                let quanta = expand_kv_migration_quanta(
+                    &geometries[rank],
+                    shared_backing,
+                    &demote_pairs,
+                    KV_MIGRATION_QUANTUM_BYTES,
+                )
+                .unwrap();
+                let expected_bytes = if rank == 0 {
+                    (units[0] + units[1]) as usize
+                } else {
+                    // Peers elide plane0 writes targeting PROT_READ shared host VMM.
+                    units[1] as usize
+                };
+                let total_bytes: usize = quanta.iter().map(|q| q.bytes).sum();
+                assert_eq!(total_bytes, expected_bytes, "rank {rank} demote byte count");
+                assert_eq!(
+                    workers[rank].start(quanta, OffloadPriority::Background).unwrap(),
+                    KvMigrationStart::Pending
+                );
+            }
+            for (rank, worker) in workers.iter_mut().enumerate() {
+                let outcome = worker.wait().unwrap();
+                assert!(outcome.result.is_ok(), "rank {rank} demote failed: {:?}", outcome.result);
+                assert!(outcome.drained);
+            }
+
+            // Promote host_page -> promoted_page on all 4 ranks (all 4 read plane0 from shared host VMM).
+            let promote_pairs = [(PageId(host_page as u32), PageId(promoted_page as u32))];
+            for rank in 0..RANKS {
+                let shared_backing = owners[rank]
+                    .shared_cache_plan
+                    .as_ref()
+                    .and_then(|p| p.shared_host_kv.as_ref());
+                let quanta = expand_kv_migration_quanta(
+                    &geometries[rank],
+                    shared_backing,
+                    &promote_pairs,
+                    KV_MIGRATION_QUANTUM_BYTES,
+                )
+                .unwrap();
+                let total_bytes: usize = quanta.iter().map(|q| q.bytes).sum();
+                assert_eq!(total_bytes, (units[0] + units[1]) as usize);
+                assert_eq!(
+                    workers[rank].start(quanta, OffloadPriority::Urgent).unwrap(),
+                    KvMigrationStart::Pending
+                );
+            }
+            for (rank, worker) in workers.iter_mut().enumerate() {
+                let outcome = worker.wait().unwrap();
+                assert!(outcome.result.is_ok(), "rank {rank} promote failed: {:?}", outcome.result);
+                assert!(outcome.drained);
+                worker.close().unwrap();
+            }
+
+            // Read back promoted_page from every GPU and verify exact byte-for-byte contents.
+            for rank in 0..RANKS {
+                driver
+                    .check("cuCtxSetCurrent", (driver.context_set)(owners[rank].context))
+                    .unwrap();
+                let mut got_p0 = vec![0u8; units[0] as usize];
+                let mut got_p1 = vec![0u8; units[1] as usize];
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(plane0)",
+                        (driver.download)(
+                            got_p0.as_mut_ptr().cast(),
+                            geometries[rank].planes[0].address + promoted_page * units[0],
+                            got_p0.len(),
+                        ),
+                    )
+                    .unwrap();
+                driver
+                    .check(
+                        "cuMemcpyDtoH_v2(plane1)",
+                        (driver.download)(
+                            got_p1.as_mut_ptr().cast(),
+                            geometries[rank].planes[1].address + promoted_page * units[1],
+                            got_p1.len(),
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    got_p0, shared_expected,
+                    "rank {rank} replicated plane0 promoted bytes did not match rank 0's shared host page"
+                );
+                assert_eq!(
+                    got_p1, private_expected[rank],
+                    "rank {rank} private plane1 promoted bytes were corrupted"
+                );
+            }
+        }
     }
 }
 

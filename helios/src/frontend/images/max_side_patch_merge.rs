@@ -132,6 +132,7 @@ impl Envelope {
             token_ids,
             mm_token_type_ids,
             rope_delta: 0,
+            item_expansions: Vec::new(),
         })
     }
 }

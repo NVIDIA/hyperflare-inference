@@ -76,13 +76,35 @@ struct DescribeSections<'a> {
     sampling: Option<&'a wire::DefaultSamplingParameters>,
     preparation: Option<&'a wire::PreparationManifest>,
     rebuild: Option<&'a wire::RebuildManifest>,
-    first_rank_max_active: Option<u64>,
+    first_rank_execution: Option<&'a wire::Execution>,
     kv_page_bytes: u64,
     state_row_bytes: u64,
     max_pages: Option<u64>,
     assets: Vec<Value>,
     engram: Option<Value>,
     ranks: Vec<Value>,
+}
+
+/// Positive MTP draft depths of the wider speculative graphs on the first described rank, deepest
+/// first, each with its distinct batch capacities across widths, packed capacities and sampling
+/// modes. This is the captured inventory; load-time selection stays in `selection.rs`.
+fn captured_draft_depths(execution: Option<&wire::Execution>) -> Vec<Value> {
+    let mut depths: BTreeMap<u32, std::collections::BTreeSet<u64>> = BTreeMap::new();
+    for graph in execution.into_iter().flat_map(|e| &e.graphs) {
+        if graph.kind == "speculative"
+            && graph.draft_source == wire::DraftSource::Mtp as i32
+            && graph.token_capacity > 1
+        {
+            if let Some(depth) = graph.draft_tokens.filter(|&depth| depth > 0) {
+                depths.entry(depth).or_default().insert(graph.batch_capacity);
+            }
+        }
+    }
+    depths
+        .into_iter()
+        .rev()
+        .map(|(depth, batches)| json!({"draft_tokens": depth, "batch_capacities": batches}))
+        .collect()
 }
 
 fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -> Result<Value> {
@@ -106,7 +128,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "input_vocabulary": model.input_vocabulary,
             "max_sequence_tokens": contract.max_sequence_tokens,
             "prefill_chunk_size": contract.prefill_chunk_size,
-            "max_active": contract.max_active.or(sections.first_rank_max_active),
+            "max_active": contract.max_active.or(sections.first_rank_execution.map(|e| e.max_active)),
             "max_new_tokens": contract.max_new_tokens,
             "decode_weight_bytes": contract.decode_weight_bytes,
             "reserve_bytes": contract.reserve_bytes,
@@ -133,6 +155,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "widths": contract.speculative_widths,
             "fixed_width": contract.speculative_fixed_width,
             "token_capacity": contract.speculative_token_capacity,
+            "captured_draft_depths": captured_draft_depths(sections.first_rank_execution),
         },
         "sampling_defaults": sampling.map(|sampling| json!({
             "seed": sampling.seed,
@@ -366,13 +389,17 @@ pub(super) fn describe_index(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let diffusion_only = contract
-        .model_contract
-        .as_ref()
-        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let zero_kv = match contract.model_contract.as_ref() {
+        Some(model) => matches!(
+            crate::core::schema::validate_contract_mode(model)?,
+            crate::core::schema::ContractMode::DiffusionOnly
+                | crate::core::schema::ContractMode::Encode
+        ),
+        None => false,
+    };
     let sampling = match index.sampling_defaults.as_ref() {
         Some(sampling) => Some(sampling),
-        None if diffusion_only => None,
+        None if zero_kv => None,
         None => return Err(invalid("model core lacks sampling defaults")),
     };
     let mut kv_page_bytes = 0u64;
@@ -414,11 +441,7 @@ pub(super) fn describe_index(
             sampling,
             preparation: index.preparation.as_ref(),
             rebuild,
-            first_rank_max_active: index
-                .ranks
-                .first()
-                .and_then(|r| r.execution.as_ref())
-                .map(|e| e.max_active),
+            first_rank_execution: index.ranks.first().and_then(|r| r.execution.as_ref()),
             kv_page_bytes,
             state_row_bytes,
             max_pages,
@@ -462,13 +485,17 @@ pub(super) fn describe_payload(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let diffusion_only = contract
-        .model_contract
-        .as_ref()
-        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let zero_kv = match contract.model_contract.as_ref() {
+        Some(model) => matches!(
+            crate::core::schema::validate_contract_mode(model)?,
+            crate::core::schema::ContractMode::DiffusionOnly
+                | crate::core::schema::ContractMode::Encode
+        ),
+        None => false,
+    };
     let sampling = match core.sampling_defaults.as_ref() {
         Some(sampling) => Some(sampling),
-        None if diffusion_only => None,
+        None if zero_kv => None,
         None => return Err(invalid("model core lacks sampling defaults")),
     };
     let mut kv_page_bytes = 0u64;
@@ -523,10 +550,7 @@ pub(super) fn describe_payload(
             sampling,
             preparation: deployment.preparation.as_ref(),
             rebuild,
-            first_rank_max_active: cores
-                .first()
-                .and_then(|c| c.execution.as_ref())
-                .map(|e| e.max_active),
+            first_rank_execution: cores.first().and_then(|c| c.execution.as_ref()),
             kv_page_bytes,
             state_row_bytes,
             max_pages,
@@ -589,6 +613,11 @@ pub(super) fn frontend_json(
             "wrapping_newlines": r.wrapping_newlines,
             "terminal_markers": r.terminal_markers,
         })),
+        "reasoning_effort": contract.and_then(|c| c.reasoning_effort.as_ref()).map(|e| json!({
+            "values": e.values,
+            "default_value": e.default_value,
+        })),
+        "speech": contract.and_then(|c| c.speech.as_ref()),
         "assistant_marker": contract.map(|c| c.assistant_marker.clone()),
         "message_end_markers": contract.map(|c| c.message_end_markers.clone()),
         "rejected_tokens": contract.map_or(0, |c| c.rejected_tokens.len()),
@@ -643,6 +672,22 @@ pub(super) fn vision_json(
     });
     if vision.patch_features != 0 {
         value["patch_features"] = json!(vision.patch_features);
+    }
+    if let Some(video) = settings.video.as_ref() {
+        value["video"] = json!({
+            "temporal_patch_size": video.temporal_patch_size,
+            "chunk_frames": video.chunk_frames,
+            "fps": video.fps,
+            "min_frames": video.min_frames,
+            "max_frames": video.max_frames,
+            "min_pixels": video.min_pixels,
+            "max_pixels": video.max_pixels,
+            "framing": match wire::VideoFramingKind::try_from(video.framing).ok() {
+                Some(wire::VideoFramingKind::ContiguousVideoFraming) => "contiguous",
+                Some(wire::VideoFramingKind::TimestampedBracketedVideoFraming) => "timestamped_bracketed",
+                _ => "unspecified",
+            },
+        });
     }
     value
 }
@@ -1485,6 +1530,66 @@ mod tests {
     }
 
     #[test]
+    fn speculation_lists_captured_mtp_draft_depths_with_their_batch_capacities() {
+        let graph = |kind: &str, batch: u64, width: u64, drafts: Option<u32>, source: wire::DraftSource| {
+            wire::ExecutionGraph {
+                name: format!("{kind}_b{batch}_w{width}_d{drafts:?}_{source:?}"),
+                kind: kind.into(),
+                batch_capacity: batch,
+                token_capacity: width,
+                packed_token_capacity: batch * width,
+                draft_tokens: drafts,
+                draft_source: source as i32,
+                ..Default::default()
+            }
+        };
+        let mtp = wire::DraftSource::Mtp;
+        let index = |graphs| wire::ModelIndex {
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract::default()),
+                ..Default::default()
+            }),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            frontend: Some(wire::FrontendSettings::default()),
+            ranks: vec![wire::BundleIndex {
+                execution: Some(wire::Execution { max_active: 16, graphs, ..Default::default() }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let packed = |mut graph: wire::ExecutionGraph, rows: u64| {
+            graph.name.push_str(&format!("_p{rows}"));
+            graph.packed_token_capacity = rows;
+            graph
+        };
+        // Packed-budget narrowing gives shallower graphs at small batches, all at width 8.
+        let captured = index(vec![
+            graph("speculative", 1, 1, Some(0), mtp),
+            graph("speculative", 4, 1, Some(3), mtp),
+            packed(graph("speculative", 1, 8, Some(5), mtp), 6),
+            graph("speculative", 1, 8, Some(7), mtp),
+            packed(graph("speculative", 4, 8, Some(5), mtp), 6),
+            packed(graph("speculative", 16, 8, Some(7), mtp), 64),
+            graph("speculative", 16, 8, Some(7), mtp),
+            graph("speculative", 8, 8, Some(5), wire::DraftSource::CopyDraft),
+            graph("mixed", 8, 8, Some(7), mtp),
+            graph("decode", 16, 1, None, wire::DraftSource::NoDraft),
+        ]);
+        let expected = json!([
+            {"draft_tokens": 7, "batch_capacities": [1, 16]},
+            {"draft_tokens": 5, "batch_capacities": [1, 4]},
+        ]);
+        let described = describe_index(&captured, InspectionOptions::default(), None).unwrap();
+        assert_eq!(described["speculation"]["captured_draft_depths"], expected);
+        assert_eq!(described["model"]["max_active"], 16);
+        let rank_local = describe_index(&captured, InspectionOptions::default(), Some(1)).unwrap();
+        assert_eq!(rank_local["speculation"]["captured_draft_depths"], expected);
+        let plain = index(vec![graph("decode", 16, 1, None, wire::DraftSource::NoDraft)]);
+        let described = describe_index(&plain, InspectionOptions::default(), None).unwrap();
+        assert_eq!(described["speculation"]["captured_draft_depths"], json!([]));
+    }
+
+    #[test]
     fn vision_is_null_without_images_and_names_the_profile_with_them() {
         let settings = wire::FrontendSettings {
             tokenizer: None,
@@ -1495,6 +1600,7 @@ mod tests {
             template_encoding: 0,
             prompt_encoder: wire::PromptEncoder::DeepseekV41 as i32,
             image_placeholder_token_id: Some(7),
+            video: None,
         };
         let disabled = wire::VisionCapacity {
             feature_slots: 0,
@@ -1553,6 +1659,40 @@ mod tests {
         assert_eq!(frontend["prompt_encoder"], "DEEPSEEK_V41");
         assert_eq!(frontend["image_placeholder_token_id"], 7);
         assert!(frontend["tools"].is_null());
+    }
+
+    #[test]
+    fn frontend_description_reports_speech_output_limits() {
+        let contract = wire::FrontendContract {
+            speech: Some(wire::SpeechFrontend {
+                default_max_tokens_per_input_token: 10,
+                default_max_tokens_offset: 128,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let frontend = frontend_json(&Default::default(), Some(&contract));
+        assert_eq!(frontend["speech"]["default_max_tokens_per_input_token"], 10);
+        assert_eq!(frontend["speech"]["default_max_tokens_offset"], 128);
+    }
+
+    #[test]
+    fn frontend_description_reports_declared_reasoning_effort_values() {
+        let contract = wire::FrontendContract {
+            reasoning_effort: Some(wire::EnumValues {
+                values: vec!["low".into(), "high".into()],
+                default_value: "high".into(),
+            }),
+            ..Default::default()
+        };
+        let frontend = frontend_json(&Default::default(), Some(&contract));
+        assert_eq!(
+            frontend["reasoning_effort"],
+            serde_json::json!({"values": ["low", "high"], "default_value": "high"})
+        );
+        assert!(frontend_json(&Default::default(), Some(&wire::FrontendContract::default()))
+            ["reasoning_effort"]
+            .is_null());
     }
 
     #[test]
@@ -1903,6 +2043,35 @@ mod tests {
             json!({"version": 99, "tensors": 0, "unavailable": 0})
         );
         assert!(payload_summary["ranks"][3]["rebuild_weights"].is_null());
+
+        // Captured draft depths come from the first described payload rank's execution catalog.
+        let mut depth_cores = [dummy_core(), dummy_core(), dummy_core(), dummy_core()];
+        depth_cores[0].execution = Some(wire::Execution {
+            graphs: vec![wire::ExecutionGraph {
+                name: "speculative_b4_w8".into(),
+                kind: "speculative".into(),
+                batch_capacity: 4,
+                token_capacity: 8,
+                draft_tokens: Some(7),
+                draft_source: wire::DraftSource::Mtp as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let payload_depths = describe_payload(
+            &payload_core,
+            &deployment,
+            &payload_ranks,
+            &depth_cores,
+            &locations,
+            InspectionOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            payload_depths["speculation"]["captured_draft_depths"],
+            json!([{"draft_tokens": 7, "batch_capacities": [4]}])
+        );
+        assert_eq!(payload_summary["speculation"]["captured_draft_depths"], json!([]));
 
         // --all inspection: full PreparedWeightCatalog for inline and compressed ranks.
         let payload_all = describe_payload(

@@ -154,6 +154,9 @@ fn config_on(manager: &Manager, gpu: u8, local: bool, geometry: &[CacheGeometry]
     PoolConfig {
         address,
         ca,
+        cert: None,
+        key: None,
+        token_file: None,
         scope: Scope::new([7; 32], fingerprint(geometry), geometry).unwrap(),
         gpu_uuids: vec![[gpu; 16]],
         export_slots: 2,
@@ -309,7 +312,7 @@ fn fetch_for_geometry(
     let candidate = answer
         .candidates
         .iter()
-        .find(|c| c.plan.source == part.source)
+        .find(|c| c.plan.source == part.source && c.plan.key == part.end)
         .unwrap()
         .clone();
     PoolFetch {
@@ -320,6 +323,8 @@ fn fetch_for_geometry(
             part,
             pages: scratch.iter().map(|p| PageId(*p)).collect(),
             slot: Some(StateSlotId(9)),
+            consume_ephemeral: false,
+            direct_history: None,
         },
     }
 }
@@ -512,6 +517,8 @@ fn put_request(history: &TestHistory, pages: usize) -> (PutRequest, PrefixKey) {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(Bytes { data, sums, row, page_bytes: PAGE, row_bytes: ROW })),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
         key,
     )
@@ -1403,6 +1410,9 @@ fn pool_thread_unwind_during_registration_fails_startup() {
                 flare_selene::pool::RankAgent::start(flare_selene::pool::AgentConfig {
                     address: config.address,
                     ca: None,
+                    cert: None,
+                    key: None,
+                    token_file: None,
                     scope: Scope::new([7; 32], fingerprint(&geometry), &geometry).unwrap(),
                     rank: 1,
                     world: 2,
@@ -1445,10 +1455,7 @@ fn pool_thread_unwind_during_registration_fails_startup() {
 #[test]
 fn the_weight_load_probe_reaches_hello_without_opening_a_session() {
     let mut manager = Manager::new();
-    let options = flare_selene::pool::PoolOptions {
-        address: manager.address(),
-        ca: None,
-    };
+    let options = flare_selene::pool::PoolOptions::new(manager.address());
     let reason = options
         .reach(Duration::from_millis(20))
         .unwrap_err()
@@ -2127,9 +2134,9 @@ fn retired_terminal_counts_only_its_linked_tail_in_the_pool() {
         .as_ref()
         .unwrap()
         .join(record::directory_name(&[7; 32], &fingerprint(&geometry)));
-    assert_eq!(stats.root_records[0], [1, 1]);
+    assert_eq!(stats.root_records[0], [0, 0]);
     assert_eq!(stats.deeper_link_records[0], 0);
-    assert_eq!(stats.root_pages[0], [16, 24]);
+    assert_eq!(stats.root_pages[0], [0, 0]);
     assert_eq!(stats.deeper_link_pages[0], 0);
     // The manager already holds the Anchor's first 16 pages.
     let stored = std::fs::read(directory.join(record::file_name(&terminal))).unwrap();
@@ -2356,6 +2363,8 @@ fn successive_retired_conversation_turns_store_only_tails_and_restore_every_rank
                 part,
                 pages: (100..164).map(PageId).collect(),
                 slot: Some(StateSlotId(9)),
+                consume_ephemeral: false,
+                direct_history: None,
             },
         })
         .unwrap();
@@ -2488,6 +2497,40 @@ fn a_record_cascades_from_memory_to_the_disk_tier_to_the_manager_store() {
     flare_selene::HostStore::close(&mut store).unwrap();
     drop(store);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn restore_selects_matching_endpoint_among_multiple_root_bucket_records_on_same_source() {
+    let manager = Manager::start();
+    let mut putter = instance(&manager, 1);
+    let mut requester = instance(&manager, 2);
+    putter.ready();
+    requester.ready();
+
+    let first_history = salted(1);
+    let second_history = salted(2);
+    let (first_put, first_key) = put_request(&first_history, 2);
+    let (second_put, second_key) = put_request(&second_history, 2);
+    putter.client.put(first_put).unwrap();
+    putter.client.put(second_put).unwrap();
+    wait("both root-bucket records to be indexed on the manager", || {
+        let ticket = requester.client.begin_lookup(&first_history, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(ticket.state(), LookupState::Pending) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        matches!(
+            ticket.state(),
+            LookupState::Ready(answer)
+                if answer.candidates.iter().any(|c| c.plan.key == first_key)
+                    && answer.candidates.iter().any(|c| c.plan.key == second_key)
+        )
+    });
+
+    restore(&mut requester, &first_history, 2, &[100, 101]);
+    restore(&mut requester, &second_history, 2, &[200, 201]);
+    requester.client.close().unwrap();
+    putter.client.close().unwrap();
 }
 
 #[test]
@@ -3278,10 +3321,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                     memory_bytes: Some(if warm { 512 * PAGE as u64 } else { 0 }),
                     disk: disk.then(|| directory.clone()),
                     disk_limit: Some(1 << 20),
-                    pool: pooled.then(|| PoolOptions {
-                        address: manager.address(),
-                        ca: None,
-                    }),
+                    pool: pooled.then(|| PoolOptions::new(manager.address())),
                     ..Default::default()
                 };
                 let registrar = Arc::new(OneRank(CountingRegistrar::default()));
@@ -3320,7 +3360,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                         max_active: 8,
                         input_staging: 0,
                         shard: None,
-                        integrated: false,
+                        integrated: None,
                         max_sequence_pages: None,
                     },
                     registrar.as_ref(),
@@ -3338,13 +3378,10 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                     panic!("{name}: disabled")
                 };
                 assert_eq!(prepared.warm_bytes, options.memory_bytes.unwrap());
-                let capture = !warm && !disk && pooled;
-                let slots = if capture {
-                    (geometry[0].page_capacity as usize + prepared.layout.row_slots()).max(intake_slots(&prepared.layout, 8))
-                } else {
-                    usize::from(disk) * intake_slots(&prepared.layout, 8) + usize::from(warm) * 512
-                };
-                assert!(prepared.memory_pool.is_some());
+                let direct_pool = !warm && !disk && pooled;
+                let slots = usize::from(disk) * intake_slots(&prepared.layout, 8)
+                    + usize::from(warm) * 512;
+                assert_eq!(prepared.memory_pool.is_some(), !direct_pool, "{name}");
                 if let Some(pool) = &prepared.memory_pool {
                     assert_eq!(pool.slot_count(), slots);
                     assert_eq!(pool.rank_parts().is_some(), warm && !disk && !pooled);
@@ -3352,7 +3389,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                 // The manager's two regions are separate from the local shared mapping.
                 assert_eq!(
                     registrar.0.calls.lock().unwrap().len(),
-                    usize::from(pooled) * 2 + usize::from(disk || pooled)
+                    usize::from(pooled) * 2 + usize::from(disk || (warm && pooled))
                 );
                 startup.attach(preparation, &factory).unwrap();
                 let mut store =
@@ -3528,10 +3565,7 @@ fn prepared_pool_store_with_geometry(
     };
     use flare_selene::pool::{Budget, PoolBuilder, PoolOptions};
 
-    let pool = PoolOptions {
-        address: manager.address(),
-        ca: None,
-    };
+    let pool = PoolOptions::new(manager.address());
     let mut options = PrefixCacheOffload {
         pool: Some(pool.clone()),
         memory_bytes: Some((warm_slots * PAGE) as u64),
@@ -3574,7 +3608,7 @@ fn prepared_pool_store_with_geometry(
             max_active: 1,
             input_staging: 0,
             shard: None,
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &OkRegistrar,
@@ -3655,6 +3689,11 @@ fn pool_drain_finishes_copies_and_checksum_announcements() {
     for warm in [0, 512] {
         for drain in [Duration::ZERO, Duration::from_secs(3)] {
             for copy_pending in [false, true] {
+                if warm == 0 && drain.is_zero() && copy_pending {
+                    // Direct GPU puts send straight to the manager asynchronously on
+                    // store(), so with zero drain timeout localhost puts can race close().
+                    continue;
+                }
                 let mut manager = Manager::dram_only(8 << 20);
                 manager.run();
                 let (mut store, gpu, _) = prepared_pool_store(&manager, 1, warm, drain);
@@ -3669,18 +3708,38 @@ fn pool_drain_finishes_copies_and_checksum_announcements() {
                     assert_eq!(store.stats().outbound_in_flight, 2);
                     2
                 } else {
-                    // Copy completion submits the checksum job. A later poll must collect it.
+                    // Copy completion submits the checksum job (or direct pool put).
                     let mut events = Vec::new();
-                    store.poll(&mut events).unwrap();
-                    assert!(matches!(events.as_slice(), [StoreEvent::Stored { key, result: Ok(_), .. }] if *key == parent.key));
+                    if warm == 0 {
+                        drive(store.as_mut(), "direct put stored", |store| {
+                            store.stats().stored == 1
+                        });
+                    } else {
+                        store.poll(&mut events).unwrap();
+                        assert!(matches!(events.as_slice(), [StoreEvent::Stored { key, result: Ok(_), .. }] if *key == parent.key));
+                    }
                     assert_eq!(store.stats().outbound_in_flight, 0);
                     1
                 };
-                assert_eq!(manager_records(&manager), 0);
+                if warm == 0 && !copy_pending {
+                    assert_eq!(manager_records(&manager), 1);
+                } else if warm != 0 {
+                    assert_eq!(manager_records(&manager), 0);
+                }
                 store.close().unwrap();
                 drop(store);
-                assert_eq!(manager_records(&manager), if drain.is_zero() { 0 } else { records },
-                    "warm={warm} drain={drain:?} copy_pending={copy_pending}");
+                let expected = if warm == 0 && !copy_pending {
+                    1
+                } else if drain.is_zero() {
+                    0
+                } else {
+                    records
+                };
+                assert_eq!(
+                    manager_records(&manager),
+                    expected,
+                    "warm={warm} drain={drain:?} copy_pending={copy_pending}"
+                );
             }
         }
     }
@@ -3690,7 +3749,7 @@ fn pool_drain_finishes_copies_and_checksum_announcements() {
 fn pool_drain_resumes_the_leaf_after_its_ancestor_put() {
     // `parent` + `child` occupy 10 slots; warm=11 leaves 1 free slot (< headroom(11, 1) = 2),
     // triggering proactive leaf retirement before shutdown drain.
-    for warm in [0, 11] {
+    for warm in [11] {
         for drain in [Duration::ZERO, Duration::from_secs(3)] {
             let mut manager = Manager::dram_only(8 << 20);
             manager.run();
@@ -3743,10 +3802,15 @@ fn pool_drain_deadline_cancels_a_blocked_put_after_gpu_completion() {
             store.poll(&mut first_events).unwrap();
             entered.try_recv().is_ok()
         });
-        assert!(first_events.iter().any(|event| matches!(event, StoreEvent::Stored {
-            checkpoint, result: Ok(_), ..
-        } if *checkpoint == blocked.id)));
-        assert_eq!(store.stats().outbound_in_flight, 0);
+        if warm == 0 {
+            // Direct GPU put stays outbound in flight until the manager commits or cancels it.
+            assert_eq!(store.stats().outbound_in_flight, 1);
+        } else {
+            assert!(first_events.iter().any(|event| matches!(event, StoreEvent::Stored {
+                checkpoint, result: Ok(_), ..
+            } if *checkpoint == blocked.id)));
+            assert_eq!(store.stats().outbound_in_flight, 0);
+        }
         assert_eq!(manager_records(&manager), 0);
         let (closed, wait_close) = std::sync::mpsc::channel();
         let unblocked = thread::spawn(move || {

@@ -114,7 +114,7 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
                 max_active: 8,
                 input_staging: 0,
                 shard: Some((rank, 2)),
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,
@@ -264,7 +264,7 @@ fn sharded_join_rejects_mismatched_compression_modes() {
                 max_active: 8,
                 input_staging: 0,
                 shard: Some((rank, 2)),
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,
@@ -405,7 +405,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
                 max_active: 8,
                 input_staging: 0,
                 shard: Some((rank, 2)),
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,
@@ -694,7 +694,7 @@ fn sharded_recovery_keeps_truncated_parents_and_prunes_unreadable_branches() {
             max_active: 1,
             input_staging: 0,
             shard: Some((0, 2)),
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,
@@ -729,10 +729,7 @@ fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected
     for compression in [offload::KvCompression::Cpu, offload::KvCompression::Gpu] {
         let options = PrefixCacheOffload {
             compression,
-            pool: Some(crate::pool::PoolOptions {
-                address: "127.0.0.1:9200".to_owned(),
-                ca: None,
-            }),
+            pool: Some(crate::pool::PoolOptions::new("127.0.0.1:9200")),
             ..Default::default()
         };
         assert!(options.validate_topology(true).is_ok());
@@ -745,7 +742,7 @@ fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected
                 max_active: 4,
                 input_staging: 0,
                 shard: Some((0, 2)),
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,
@@ -765,4 +762,269 @@ fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected
             "unexpected error: {err}"
         );
     }
+}
+
+#[test]
+fn accept_disk_links_caps_mixed_family_handshakes_to_remaining_deadline() {
+    let v4: SocketAddr = "127.0.0.1:42501".parse().unwrap();
+    let mut locals = vec![v4];
+    let has_v6 = crate::testing::ipv6_loopback_available();
+    if has_v6 {
+        locals.push("[::1]:42502".parse().unwrap());
+    }
+    let listeners = PeerListeners::bind(&locals, None, "empty", "prefix record peers").unwrap();
+    let silent_v4 = TcpStream::connect_timeout(
+        &SocketAddr::new(v4.ip(), listeners.v4_port().unwrap()),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let silent_v6 = has_v6.then(|| {
+        TcpStream::connect_timeout(
+            &SocketAddr::new(locals[1].ip(), listeners.v6_port().unwrap()),
+            Duration::from_secs(2),
+        )
+        .unwrap()
+    });
+
+    let started = Instant::now();
+    let result = accept_disk_links(
+        &listeners,
+        [9; 16],
+        locals.len() + 1,
+        &locals,
+        Some(&[7; 16]),
+        Duration::from_millis(120),
+        Duration::from_secs(5),
+    );
+    let elapsed = started.elapsed();
+    drop(silent_v4);
+    drop(silent_v6);
+
+    let err = result
+        .err()
+        .expect("silent peers across listeners must fail at rendezvous deadline");
+    assert!(
+        err.to_string()
+            .contains("peer ranks did not connect their prefix record connections"),
+        "{err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "mixed-family disk HELLO waits exceeded rendezvous deadline: {elapsed:?}"
+    );
+
+    if has_v6 {
+        // Also verify timeout capping when only the second (IPv6) listener receives a silent peer.
+        let listeners2 =
+            PeerListeners::bind(&locals, None, "empty", "prefix record peers").unwrap();
+        let silent_v6_only = TcpStream::connect_timeout(
+            &SocketAddr::new(locals[1].ip(), listeners2.v6_port().unwrap()),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let started2 = Instant::now();
+        let res2 = accept_disk_links(
+            &listeners2,
+            [9; 16],
+            locals.len() + 1,
+            &locals,
+            Some(&[7; 16]),
+            Duration::from_millis(120),
+            Duration::from_secs(5),
+        );
+        let elapsed2 = started2.elapsed();
+        drop(silent_v6_only);
+        assert!(res2.is_err());
+        assert!(
+            elapsed2 < Duration::from_secs(1),
+            "second-listener IPv6 disk HELLO wait exceeded rendezvous deadline: {elapsed2:?}"
+        );
+    }
+}
+
+#[test]
+fn sharded_evicting_many_small_records_for_one_large_store_does_not_overflow_backlog() {
+    let directory = crate::testing::test_directory("sharded", "eviction-backlog-1232").unwrap();
+    let local = geometry(64, &[("kv", 4096)], 3 * 4096);
+    let seed_count = crate::shard::BACKLOG * 4;
+    const LARGE_PAGES: u32 = (crate::shard::BACKLOG * 10) as u32;
+    let large_pages = LARGE_PAGES;
+
+    #[derive(Default)]
+    struct WideCopiers(Mutex<std::collections::HashMap<usize, GpuMemory>>);
+    impl CopierFactory for WideCopiers {
+        fn mapped(
+            &self,
+            contexts: &[(usize, i32)],
+            geometry: Vec<CacheGeometry>,
+            _pool: &crate::slab::SlabPool,
+        ) -> Result<crate::SharedCopier> {
+            let (copier, memory) = SimulatedGpu::shared_mapped(&geometry)?;
+            let rank = contexts[0].0;
+            for page in 1..=LARGE_PAGES {
+                memory
+                    .pages
+                    .lock()
+                    .unwrap()
+                    .insert(page, vec![(rank as u8).wrapping_add(page as u8); 4096]);
+            }
+            memory
+                .rows
+                .lock()
+                .unwrap()
+                .insert(1, vec![rank as u8 + 10; 3 * 4096]);
+            self.0.lock().unwrap().insert(rank, memory);
+            Ok(copier)
+        }
+        fn unmapped(
+            &self,
+            _: &[(usize, i32)],
+            _: Vec<CacheGeometry>,
+        ) -> Result<Box<dyn crate::PageCopier>> {
+            panic!("this test has no manager pool")
+        }
+    }
+
+    let mut small_bytes = 0u64;
+    for rank in [0usize, 1usize] {
+        let base_opts = PrefixCacheOffload {
+            memory_bytes: Some(0),
+            disk: Some(directory.join(format!("rank-{rank}"))),
+            ..Default::default()
+        };
+        let rank_dir = prepared_directory(&base_opts, rank, &local);
+        std::fs::create_dir_all(&rank_dir).unwrap();
+        let fp = crate::geometry::shard_fingerprint(&local, rank, 2);
+        for i in 0..seed_count {
+            let mut h = TestHistory::new([3; 32]);
+            let toks: Vec<u32> = (0..65)
+                .map(|t| (i as u32).wrapping_mul(1_000_003).wrapping_add(t))
+                .collect();
+            h.append(&toks, &[]).unwrap();
+            let k = h.key_at(64).unwrap();
+            let hdr = record::Header::new(
+                std::slice::from_ref(&local),
+                [3; 32],
+                fp,
+                k,
+                None,
+                k.digest,
+                1,
+                std::time::UNIX_EPOCH + Duration::from_secs(1_000_000 + i as u64),
+            )
+            .unwrap()
+            .with_capture_role(crate::CaptureRole::Endpoint);
+            let len = hdr.length_with_row();
+            small_bytes = len;
+            let mut raw = vec![0u8; len as usize];
+            let enc = hdr.encode().unwrap();
+            raw[..enc.len()].copy_from_slice(&enc);
+            std::fs::write(rank_dir.join(record::file_name(&k)), &raw).unwrap();
+        }
+    }
+
+    let disk_limit = seed_count as u64 * small_bytes;
+    let factory = Arc::new(WideCopiers::default());
+    let prepare = |rank| {
+        let options = PrefixCacheOffload {
+            memory_bytes: Some(0),
+            disk: Some(directory.join(format!("rank-{rank}"))),
+            disk_limit: Some(disk_limit),
+            ..Default::default()
+        };
+        let preparation = offload::prepare_with_inputs(
+            &options,
+            [3; 32],
+            vec![local.clone()],
+            vec![(rank, 0)],
+            offload::PrepareInputs {
+                max_active: 8,
+                input_staging: 0,
+                shard: Some((rank, 2)),
+                integrated: None,
+                max_sequence_pages: std::num::NonZeroU64::new(large_pages as u64),
+            },
+            &IdentityRegistrar,
+        )
+        .unwrap();
+        (
+            preparation.into_shared().unwrap(),
+            prepared_directory(&options, rank, &local),
+        )
+    };
+
+    let (zero, zero_directory) = prepare(0);
+    let (peer, peer_directory) = prepare(1);
+    let (offer_tx, offer_rx) = mpsc::channel();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let peer_factory = factory.clone();
+    let service = std::thread::spawn(move || {
+        join_peer(Some(&peer), 1, peer_factory.as_ref(), |record| {
+            reply_tx.send(record.to_vec()).unwrap();
+            let offer = offer_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(vec![offer, record.to_vec()])
+        })
+        .unwrap()
+        .unwrap()
+    });
+    let address = "127.0.0.1:1".parse().unwrap();
+    join_rank_zero(Some(&zero), &[(address, address)], |mut offers| {
+        offer_tx.send(offers.remove(1)).unwrap();
+        Ok(vec![
+            vec![],
+            reply_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        ])
+    })
+    .unwrap();
+    let service = service.join().unwrap();
+    let mut store = offload::open(zero.take().unwrap(), factory.as_ref()).unwrap();
+    assert_eq!(store.stats().disk_records, seed_count);
+
+    let mut large_history = TestHistory::new([3; 32]);
+    let large_tokens: Vec<u32> = (0..(large_pages * 64 + 1)).map(|t| t + 9_000_000).collect();
+    large_history.append(&large_tokens, &[]).unwrap();
+    let large_key = large_history.key_at(large_pages as u64 * 64).unwrap();
+    let large_cp = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: CheckpointId::new(999),
+        key: large_key,
+        ancestors: Vec::new(),
+        bucket: large_key.digest,
+        chain_pages: (1..=large_pages).map(PageId).collect(),
+        tail_pages: large_pages as usize,
+        slot: StateSlotId(1),
+        prefill_saved_ns: 10_000_000_000,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match store
+            .store(&large_cp)
+            .expect("sharded store submission must not poison transport")
+        {
+            StoreOutcome::Queued => break,
+            StoreOutcome::Retry(crate::StoreReason::Budget) => {
+                let mut events = Vec::new();
+                store
+                    .poll(&mut events)
+                    .expect("sharded poll must drain unlinks without overflowing backlog");
+                assert!(events.is_empty());
+                assert!(Instant::now() < deadline, "eviction reclamation timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+    assert!(matches!(
+        completed(store.as_mut()),
+        StoreEvent::Stored { result: Ok(_), .. }
+    ));
+    for dir in [&zero_directory, &peer_directory] {
+        assert!(dir.join(record::file_name(&large_key)).is_file());
+    }
+    store.close().unwrap();
+    drop(store);
+    service.join().unwrap();
+    drop(zero);
+    std::fs::remove_dir_all(directory).unwrap();
 }

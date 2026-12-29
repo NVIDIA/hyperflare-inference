@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 from ignition.preparation.checkpoint_fabric import FabricSource, FabricTransport
 from ignition.preparation.checkpoint_source import BLOCK_BYTES, RemoteSource, RootSource, SourceServer, token
-from ignition.preparation.host_ranks import receive_object, send_object
+from ignition.preparation.host_ranks import receive_json, send_json
 
 
 def counters():
@@ -57,13 +57,18 @@ def run(args):
                     for _ in range(args.ranks - 1):
                         control, _ = listener.accept()
                         control.settimeout(120)
-                        rank, endpoint = receive_object(control)
+                        hello = receive_json(control)
+                        rank, endpoint = hello["rank"], hello["endpoint"]
                         assert 1 <= rank < args.ranks and rank not in peers
                         peers[rank] = (control, endpoint)
                 controls = [peers[rank][0] for rank in range(1, args.ranks)]
                 endpoints = [fabric.transport.endpoint, *(peers[rank][1] for rank in range(1, args.ranks))]
                 for control in controls:
-                    send_object(control, (endpoints, checkpoint))
+                    send_json(control, {
+                        "endpoints": endpoints,
+                        "repository": checkpoint.repository,
+                        "revision": checkpoint.revision,
+                    })
                 fabric.transport.configure(endpoints)
                 for rank, control in enumerate(controls, 1):
                     reader = SourceServer(source, control, key, rank, identity, transport={'streams': args.streams})
@@ -82,9 +87,9 @@ def run(args):
                     channel.send('validation-complete')
                 with ThreadPoolExecutor(max_workers=(args.ranks - 1) * args.streams) as pool:
                     list(pool.map(receive_export, fabric.readers.items()))
-                reports = [receive_object(control) for control in controls]
+                reports = [receive_json(control) for control in controls]
                 for control in controls:
-                    send_object(control, 'close')
+                    send_json(control, {"cmd": "close"})
                 print(json.dumps({'rank': 0, 'ring': args.ring, 'chain': args.chain, 'streams': args.streams, 'peers': reports}), flush=True)
             else:
                 fabric = FabricTransport(args.rank, args.ranks, ring=args.ring, chain=args.chain, streams=args.streams)
@@ -98,8 +103,10 @@ def run(args):
                             raise
                         time.sleep(0.2)
                 controls = [control]
-                send_object(control, (args.rank, fabric.endpoint))
-                endpoints, checkpoint = receive_object(control)
+                send_json(control, {"rank": args.rank, "endpoint": fabric.endpoint})
+                init = receive_json(control)
+                endpoints = init["endpoints"]
+                checkpoint = SimpleNamespace(repository=init["repository"], revision=init["revision"])
                 fabric.configure(endpoints)
                 client = RemoteSource(control, key, args.rank, identity, checkpoint, directory=directory, fabric=fabric)
                 extent = len(client.headers['weights.safetensors'])
@@ -120,9 +127,9 @@ def run(args):
                     channel.receive('validation-complete')
                 with ThreadPoolExecutor(max_workers=args.streams) as pool:
                     list(pool.map(export, client.channel_stats))
-                send_object(control, dict(rank=args.rank, bytes=blocks * BLOCK_BYTES, seconds=seconds,
-                                          gbps=blocks * BLOCK_BYTES * 8 / seconds / 1e9))
-                assert receive_object(control) == 'close'
+                send_json(control, dict(rank=args.rank, bytes=blocks * BLOCK_BYTES, seconds=seconds,
+                                        gbps=blocks * BLOCK_BYTES * 8 / seconds / 1e9))
+                assert receive_json(control) == {"cmd": "close"}
                 client.close_transport()
         finally:
             if client is not None:

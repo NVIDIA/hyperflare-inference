@@ -1512,7 +1512,7 @@ def test_export_unified_multi_host_tp3_tp4_plans_dispatches_and_assembles(tmp_pa
     child_cmds = []
 
     class FakeSession:
-        def __init__(self, address, world, *, identity, topology):
+        def __init__(self, address, world, *, identity, topology, checkpoint_token_file=None):
             self.world = world
             self.topology = topology
 
@@ -1658,7 +1658,7 @@ def test_export_unified_multi_host_mixed_tp1_strips_multi_host_flags_and_normali
     child_cmds = []
 
     class FakeSession:
-        def __init__(self, address, world, *, identity, topology):
+        def __init__(self, address, world, *, identity, topology, checkpoint_token_file=None):
             self.world = world
 
         def accept(self, *, report=None):
@@ -1793,7 +1793,7 @@ child_snippet = (
 serve_mod._child_command = lambda argv: [sys.executable, "-c", child_snippet, *argv]
 
 class FakeSession:
-    def __init__(self, address, world, *, identity, topology):
+    def __init__(self, address, world, *, identity, topology, checkpoint_token_file=None):
         self.world = world
 
     def accept(self, *, report=None):

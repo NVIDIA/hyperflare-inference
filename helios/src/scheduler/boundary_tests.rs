@@ -104,8 +104,10 @@ fn spec(system: Option<usize>, prompt: usize, output: u32) -> RequestSpec {
         max_new_tokens: output,
         grammar_constrained: false,
         prompt_logprobs: false,
+        prefill_only: false,
         growable_output: false,
         preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
     }
 }
 fn run_step(s: &mut RequestScheduler) -> ScheduledPlan {
@@ -349,6 +351,8 @@ fn completion_refreshes_restored_parent_without_refreshing_its_ancestors() {
                 key,
                 consumed_tokens: 200,
                 pages,
+                split_child: None,
+                ephemeral: false,
             }),
         )
         .unwrap();

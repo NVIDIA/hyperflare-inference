@@ -65,7 +65,8 @@ pub struct PolicyConfig {
     pub ttft_target_ms: f64,
     /// Largest prefill chunk a guarded round may use; zero allows the largest prepared one.
     pub ttft_max_chunk: usize,
-    /// Rounds other work may take between two guarded rounds of one overdue request.
+    /// Ordinary rounds other work may take between two guarded rounds of one overdue request
+    /// (refresh, acceptance, and discovery rounds do not consume the count).
     pub ttft_decode_interleave: u32,
     /// Which overdue request the guard serves: the oldest, or the one closest to its first token.
     pub ttft_order: TtftOrder,
@@ -1922,7 +1923,7 @@ impl RequestScheduler {
                 values[slot].age_ms = self.now_ns.saturating_add(window_ns).saturating_sub(
                     r.accounting.terminal_since_ns.expect("terminal retirement has a start time"),
                 ) as f64 / 1e6;
-                if let Some(reference) = references[slot] {
+                if !r.prefill_only && let Some(reference) = references[slot] {
                     values[slot].reference_delivery_ms = reference.excluded_wait_ms;
                     values[slot].age_price = self.policy.terminal_age_price;
                 }
@@ -1942,7 +1943,7 @@ impl RequestScheduler {
                 }
                 token_log[slot] = price.log_price(self.policy.token_fairness);
             }
-            if let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
+            if !r.prefill_only && let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
                 delivery_log[slot] = service
                     .deliveries
                     .unwrap_or_else(|| ServicePrice::initial(reference.served_share))
@@ -3622,7 +3623,7 @@ impl RequestScheduler {
                 self.slots[slot]
                     .request
                     .as_ref()
-                    .is_some_and(terminal_cleanup)
+                    .is_some_and(|r| !r.prefill_only && terminal_cleanup(r))
             }),
             _ => false,
         }
@@ -4403,12 +4404,13 @@ impl RequestScheduler {
             .div_ceil(self.limits.prefill_chunk_size.max(1) as u64)
     }
 
-    /// Rounds other work may take before the overdue request is forced again: refilled by a
-    /// prompt or image chunk of it, kept by its lifecycle steps, spent by any other round, and
-    /// cleared when nothing is overdue. Under `TtftOrder::Shortest` a prompt or image chunk of
-    /// a protected request other than the oldest overdue one owes the next guarded round to the
-    /// oldest; a chunk of the oldest repays it.
-    pub(super) fn note_ttft_round(&mut self, step: &ScheduledStep) {
+    /// Interleave rounds remaining before the overdue request is forced again: refilled by a
+    /// prompt or image chunk of it, kept by its lifecycle steps and non-ordinary probes or
+    /// discovery, spent by ordinary steps excluding it, and cleared when nothing is overdue.
+    /// Under `TtftOrder::Shortest` a prompt or image chunk of a protected request other than the
+    /// oldest overdue one owes the next guarded round to the oldest; a chunk of the oldest repays
+    /// it.
+    pub(super) fn note_ttft_round(&mut self, step: &ScheduledStep, origin: PlanOrigin) {
         if self.policy.ttft_target_ms <= 0.0 {
             return;
         }
@@ -4422,16 +4424,13 @@ impl RequestScheduler {
             .iter()
             .position(|lane| lane.request == overdue)
             .map(|row| step.lane_kind(row));
-        let chunk = matches!(role, Some(kind) if kind.is_prefill() || kind == GraphKind::Vision);
-        self.ttft_interleave = match role {
-            _ if chunk => self.policy.ttft_decode_interleave,
-            Some(GraphKind::Decode | GraphKind::Speculative) | None => {
-                self.ttft_interleave.saturating_sub(1)
+        if matches!(role, Some(kind) if kind.is_prefill() || kind == GraphKind::Vision) {
+            self.ttft_interleave = self.policy.ttft_decode_interleave;
+            if self.policy.ttft_order == TtftOrder::Shortest {
+                self.ttft_owe_oldest = self.ttft_oldest_overdue().map(|r| r.handle) != Some(overdue);
             }
-            Some(_) => self.ttft_interleave,
-        };
-        if chunk && self.policy.ttft_order == TtftOrder::Shortest {
-            self.ttft_owe_oldest = self.ttft_oldest_overdue().map(|r| r.handle) != Some(overdue);
+        } else if origin == PlanOrigin::Ordinary && role.is_none() {
+            self.ttft_interleave = self.ttft_interleave.saturating_sub(1);
         }
     }
 
@@ -4896,6 +4895,7 @@ impl RequestScheduler {
 /// Admitted and still before its first output token, excluding terminal cleanup.
 pub(super) fn awaiting_first_token(request: &LiveRequest) -> bool {
     request.generated_tokens == 0
+        && !request.prefill_only
         && matches!(
             request.phase,
             RequestPhase::Initialize

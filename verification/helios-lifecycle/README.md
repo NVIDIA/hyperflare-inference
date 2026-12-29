@@ -247,6 +247,43 @@ a peer serving after an undrained migration failure,
 closing a peer with a migration in flight, or dropping a drained migration error
 from `ThreadedCoordinator::close` is caught immediately.
 
+`ParallelProtocol.tla` checks `TensorParallelExecutor`'s socket-coordinated
+multi-host protocol (`ParallelCoordinator` and `serve_rank_loop` in
+`helios/src/execution/parallel.rs`) across three ranks (rank zero plus two
+peers), two epochs, one overlapping asynchronous KV page migration, and one
+two-graph VMM sleep/wake tuning cycle. It models `PREPARE`/`READY` (including
+offload-lease deferral via `ready_pending`), `COMMIT`, `COMPLETE`, overlapping
+`MIGRATE_KV`/`MIGRATED_KV` (`Ok`, recoverable drained error, and fatal undrained
+error or timeout), coordinator migration timeout, idle `SLEEP`/`SLEPT`
+(`CoordSleepPeersOk`, `CoordSleepPeersPartialFail`), `WAKE`/`WOKEN`
+(`CoordWakePeersOk`), post-wake `TUNE`/`TUNED` replay (`CoordTuneGraphOk`,
+`CoordTuneGraphFailDrained`, `CoordTuneGraphFailUndrained`), and
+`DRAIN`/`DRAINED` teardown. Invariants verify every-peer readiness before commit
+(`CommitRequiresEveryPeer`), resolution of already-`READY` frames before exiting
+after an undrained peer migration error or timeout so collectives never strand
+(`NoStrandedCollective`), immediate coordinator poisoning before committing or
+submitting new steps upon observing `MIGRATED_KV(ERR_UNDRAINED)`
+(`UndrainedMigrationStopsServing`), draining submitted frames and in-flight
+migrations before peer exit (`NoAbandonedInFlightWork`), consuming trailing
+`MIGRATED_KV` packets during `drain_peers_on_close` before `DRAINED`
+(`DrainCompletesCleanly`), requiring prior `WAKE` before `TUNE` and completed
+post-wake tuning with auto-closed peer tuning windows before resuming forward
+steps (`WakeTuningRequiresPriorWake`), fail-closed partial sleep and immediate
+peer abandonment on undrained wake tuning failure
+(`UndrainedTuningAbandonsPeer`), and bounded ordered execution windows
+(`WindowAndOrder`).
+`execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges`
+drives production `ParallelCoordinator` and `serve_rank_loop` instances over
+loopback `RankStream` channels across overlapping 2-frame pipelines, drained
+migration success and error, peer undrained failure after `READY` resolved by
+`COMMIT`, coordinator poisoning before committing an already-`READY` frame,
+poisoned close draining surviving peers with trailing `MIGRATED_KV`, full
+sleep/wake/two-graph tuning/step round-trip (Trace 5), drained versus undrained
+peer wake tuning failure (Trace 6), and fail-closed partial peer sleep on an
+`Execution.async_transfers` core (Trace 7), emitting a 31-integer projection
+checked against `ParallelProtocol.AllowedEdge`. Model and Rust source mutations
+in `check.py --mutations` verify each guard fails when bypassed.
+
 The commitment transition represents the marker set after successful peer
 dispatch and local submission. CPU exploration checks its eligibility predicate;
 it does not execute the CUDA calls around that marker. Peer completion insertion
@@ -292,9 +329,15 @@ complete executor.
 `CacheOwnership.tla` explores its complete finite graph with three one-time
 checkpoint identities, fences zero through two, binary direct pins, and a
 three-checkpoint chain or branch. Actions publish, pin, unpin, mark used, cancel
-pending publication, compact or evict, advance completion, and publish a duplicate.
+pending publication, compact or evict, split a compacted ancestor back out of
+its ready surviving heir without copying pages, advance completion, and publish
+a duplicate.
 Invariants require immutable descendant page chains, disjoint owned pages,
 inherited read fences, retirement retention, and completion-gated reclamation.
+The TLA+ `Split` action models `n < child` with non-empty `taken` and `kept`
+page partitions; production's monotonic `CheckpointId` allocation above `child`
+and mid-page zero-page (`split_pages == 0`) splits are covered by the unit
+tests in `helios/src/cache/tests.rs`.
 
 `cache::lifecycle_tests::bounded_cache_ownership_matches_tla` calls the production
 `PrefixCheckpointCache` methods through depth ten. Successor branches copy every
@@ -510,6 +553,10 @@ integration tests.
 
 `GrammarDelivery.tla` / `GrammarDelivery.cfg` models asynchronous mid-graph grammar delivery across two request slots (`Slots = {0, 1}`), two parity staging frames (`Parities = {0, 1}`), `MaxSeq = 4`, and `MaxGen = 2`. Actions cover slot registration/unregistration, constrained and unconstrained frame dispatch (`BeginFrame`), ordered GPU mailbox publication (`GpuPublish`), host worker depth-1 commit carryover and per-lane error isolation (`WorkerEvaluate`), GPU readiness-event completion (`GpuEventComplete`), host commit confirmation (`ConfirmCommit`), ordered frame retirement (`FinishFrame`), cancellation (`Cancel`), and cancel-safe waiter release (`CancelRelease`). Invariants require disjoint parity-frame ownership (`FrameParityDisjoint`), exclusive single-frame mailbox occupancy while the host worker reads (`MailboxNoOverwriteWhileRead`), host-staged bypass of unconstrained frames (`UnconstrainedSkipsWorker`), ordered GPU event waits (`EventWaitRequiresReady`), monotonic commit application bounded by completed GPU work (`CommitSeqMonotonic`), and clean cancellation draining (`CancellationDrainsCleanly`). `grammar_delivery::lifecycle_tests::grammar_delivery_matches_tla_model` drives the production `FrameTable` state machine and emits a 20-integer projection checked against `GrammarDelivery.AllowedEdge`. Model mutations in `check.py --mutations` verify that dropping `EarlierFrameFinished` in `GpuPublish` violates `MailboxNoOverwriteWhileRead` and relaxing `seq <= before.completed` to `seq <= before.submitted` in `ConfirmCommit` violates `CommitSeqMonotonic`.
 
+### MultiRankGrammarDelivery
+
+`MultiRankGrammarDelivery.tla` / `MultiRankGrammarDelivery.cfg` models multi-rank shared staging and remote peer replication across two local ranks (`Ranks = {0, 1}`), two parity frames (`Parities = {0, 1}`), and `MaxSeq = 4`. Actions cover per-rank frame activation (`BeginRank`), partial-rank abort (`AbortRank`), rank-0 readiness publication (`PublishReady`), per-rank completion (`FinishRank`), remote peer frame activation, mask delivery, and completion (`PeerBegin`, `PeerDeliver`, `PeerFinish`), cancellation (`Cancel`), and cancel-safe release (`CancelRelease`, `PeerCancelRelease`). Invariants require disjoint finish/abort masks and guaranteed frame retirement once `(finished | aborted) == AllRanksMask` (`DisjointFinishAbort`), no late unready frame activation after cancellation release (`NoLateActivationAfterCancelRelease`), and immediate readiness for unconstrained frames (`UnconstrainedImmediateReady`). `grammar_delivery::lifecycle_tests::multi_rank_grammar_delivery_matches_tla_model` drives the production `Controller` coordinator and peer entry points (`validate_start`, `begin_frame`, `abort_frame_rank`, `finish_frame`, `cancel`, `deliver_replicated`) and emits a 28-integer projection checked against `MultiRankGrammarDelivery.AllowedEdge`. On CPU-only `check.py` runs (`staging: None`), `PublishReady`, `CancelRelease`, and `PeerCancelRelease` project abstract readiness flags while those production `Controller` entry points drive the state machine (matching single-rank `GrammarDelivery`). Model mutations in `check.py --mutations` verify that dropping `~before.cancelled` in `BeginRank` violates `NoLateActivationAfterCancelRelease` and retiring only on `frameFinished = AllRanksMask` in `AbortRank` violates `DisjointFinishAbort`.
+
 ## Assumptions and limits
 
 - Scheduler methods are serialized by one worker; the executor must supply ordered aggregate completion fences and truthful drain confirmation. These checks verify how host bookkeeping consumes those signals, not CUDA stream/kernel ordering, inactive-row GPU writes, physical memory aliasing, or live multi-GPU collectives.
@@ -526,11 +573,11 @@ cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
 ```
 
-Run all Kani proofs (matches `.github/workflows/formal-verification.yml`; `--features runtime-core` is required to include `core::schema::kani_proofs`) and the accompanying manifest-lookup diagnostic test:
+Run the Kani proofs from `.github/workflows/formal-verification.yml` and the accompanying manifest-lookup diagnostic test. The `runtime-core` feature includes core schema and allocation range checks.
 
 ```sh
 cargo kani --manifest-path helios/Cargo.toml --features runtime-core --lib
-cargo test --locked --manifest-path helios/Cargo.toml --lib \
+cargo test --locked --manifest-path helios/Cargo.toml --features runtime-core --lib \
   model::contract::tests::state_view_validation_resolves_buffers_and_preserves_storage_errors -- --exact
 ```
 
@@ -543,21 +590,22 @@ Harnesses live behind `#[cfg(kani)]` beside the production code they prove (enum
 - `helios/src/model/kani_proofs.rs`: `model::validate_completion` soundness and completeness (lengths 0–16, `u32` vocab/cursor lag) against an `i128` oracle.
 - `helios/src/model/contract/kani_proofs.rs`: `StateView::contains`, `StateView::fits_storage` (all dtypes, empty/nonempty geometry via `u128` oracle; excludes manifest lookup covered by the `cargo test` above), and `core_parameter` validation/canonicalization.
 - `helios/src/output/tagged/kani_proofs.rs`: `partial_marker` ASCII oracle and UTF-8 char boundaries, `TaggedTools::eos_decision` (uses `mem::forget` on empty `Arc` fixture to isolate the borrowed method), and `select_candidate` up to the 1 MiB parser bound.
+- `helios/src/runtime_core/mod.rs` checks `copy_range` against `u128` arithmetic for every `usize` base address, allocation size, byte offset, and length. It verifies range acceptance, starting address, and length. CUDA mapping validity and synchronization require GPU tests.
 
 Automatic safety, overflow, and unwinding checks remain enabled. Vector geometries above 16 (except the 65-token mask harness), cursor lags above `u32::MAX`, manifest lookup, allocation failures, resource destruction, concurrency, and GPU state are outside these proofs.
 
 ## Two-tier KV page migration
 
-`KvMigration.tla` checks bounded two-tier KV checkpoint page migration across five physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4}`, with page `4` snapshot-aliased) and one published checkpoint under concurrent reader pinning, GPU last-use fencing, completion advancement, lenient demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`). Migrations copy asynchronously while frames run, so a reader may pin or use the source checkpoint after the copy begins. A commit remaps the checkpoint only when the migration holds its sole pin and every recorded use has completed; otherwise it keeps the source pages and returns the destination pages to `free_pages`.
+`KvMigration.tla` checks bounded two-tier KV checkpoint page migration across eight physical pages (device VRAM `{0, 1}` and host VMM `{2, 3, 4, 5, 6, 7}`, with page `4` shared-snapshot-aliased across three checkpoints, page `5` uniquely aliased by a role-preserving host-snapshot ancestor, and `{6, 7}` owned by that ancestor-child host chain) and four published checkpoints—a warmer checkpoint initially owning device page `0`, a strictly colder host-tier leaf owning host page `2`, and a warmer host-tier chain (`anc_cp -> anc_child`) owning `{6, 7}`—under concurrent reader pinning, GPU last-use fencing, completion advancement, lossless host-snapshot ancestor compaction ahead of destructive host-full leaf eviction during demotion, lenient demotion/promotion commit (`remap_tail_pages`), drained abort (`abort_kv_migration(..., true)`), and unconfirmed-drain abort (`abort_kv_migration(..., false)`). Migrations copy asynchronously while frames run, so a reader may pin or use any live checkpoint after a copy begins. A commit remaps the checkpoint only when the migration holds its sole pin and every recorded use has completed; otherwise it keeps the source pages and returns the destination pages to `free_pages`. When no unaliased free host page exists, demotion first compacts the role-preserving host-snapshot ancestor only when it is unpinned (`ancPinned = 0`, covering child-propagated pins) and GPU-quiescent (`ancLastUse <= done`), preserving its KV tail pages in its heir while releasing host alias page `5` into the migration destination; only when compaction is unavailable does demotion fall back to evicting the strictly colder host-tier leaf when unpinned and GPU-quiescent (`coldLastUse <= done`).
 
 | Model operation | Rust implementation |
 |---|---|
-| `BeginDemote`, `CommitDemote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion_batch_lenient`, `PrefixCheckpointCache::remap_tail_pages` |
+| `BeginDemote`, `BeginDemoteCompactingHostSnapshot`, `BeginDemoteEvictingColdHost`, `CommitDemote` | `RequestScheduler::begin_device_demotion`, `commit_device_demotion_batch_lenient`, `PrefixCheckpointCache::compactable_host_snapshot_ancestors`, `PrefixCheckpointCache::host_leaf_eviction_candidates`, `PrefixCheckpointCache::remap_tail_pages` |
 | `BeginPromote`, `CommitPromote` | `RequestScheduler::begin_device_promotion`, `commit_device_promotion_lenient`, `PrefixCheckpointCache::remap_tail_pages` |
 | `AbortDrained`, `AbortUnconfirmed` | `RequestScheduler::abort_kv_migration(plan, true/false)` |
-| `PinReader`, `UseReader`, `UnpinReader`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
+| `PinReader`, `UseReader`, `UnpinReader`, `PinColdHost`, `UseColdHost`, `UnpinColdHost`, `PinAnc`, `UseAnc`, `UnpinAnc`, `Complete` | `PrefixCheckpointCache::pin`, `mark_used`, `unpin`, `advance_completed` |
 
-The invariants require exact physical page conservation and disjointness across checkpoint ownership, `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), migration start and remapping commit only on a quiescent checkpoint (`MigrationRequiresQuiescence`), and exclusion of snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages` and snapshot-aliased destinations, and emits 11-integer observed edges checked against `KvMigration.tla`. For both demotion and promotion, `check.py --mutations` drops the quiescence condition from the begin and commit actions and the pin increment from the begin action, and expects `MigrationRequiresQuiescence` or `MigrationHoldsPinAndTier` to fail. The serving worker attempts a background proactive demotion on each loop iteration; after an attempt finds no batch, it skips the prefix-tree scan until the loop makes progress, admits an admin command, or handles sleep. `server::runtime::phase_tests::async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load` checks that an attempt with every device checkpoint pinned suppresses rescans after the pins drop until progress clears the exhaustion, and `check.py --mutations` removes the exhaustion guard or its setter and expects that test to fail.
+The invariants require exact physical page conservation and disjointness across all checkpoints' ownership, active snapshot-aliased pages (`4` and, before compaction, `5`), the compacted chain's preserved KV pages (`{6, 7}`), `free_pages`, reserved migration destinations, and unconfirmed-abort quarantined pages (`PagePartition`), checkpoint pin retention and tier direction during migration (`MigrationHoldsPinAndTier`), migration start, host-snapshot compaction, host-full cold-checkpoint eviction, and remapping commit only on quiescent checkpoints (`MigrationRequiresQuiescence`), and exclusion of active snapshot-aliased pages (`AliasedPageNeverMigrated`). `scheduler::kv_migration_lifecycle_tests::kv_migration_matches_model` explores reachable scheduler transitions, asserts transactional rejection of pinned/non-quiescent `remap_tail_pages`, pinned/non-quiescent host-snapshot compaction (via child-propagated pins), pinned/non-quiescent host eviction, and snapshot-aliased destinations, and emits 17-integer observed edges checked against `KvMigration.tla`. For demotion, compaction, and promotion, `check.py --mutations` drops the quiescence condition from the begin, host-snapshot compaction, host-full eviction, and commit actions, drops the pin guard from host-snapshot compaction and host-full eviction, and drops the pin increment from the begin action, expecting `MigrationRequiresQuiescence` or `MigrationHoldsPinAndTier` to fail; Rust source mutations also bypass quiescence checks in `remap_tail_pages`, `is_evictable_host_leaf`, and `is_compactable_host_snapshot_ancestor`, pin and role-preservation guards in `is_compactable_host_snapshot_ancestor`, descendant cannibalization protection in `is_strictly_colder_host_victim`, and post-compaction `candidate_heat` refresh in `reclaim_colder_host_pages_for_demotion`. The serving worker attempts a background proactive demotion on each loop iteration; after an attempt finds no batch, it skips the prefix-tree scan until the loop makes progress, admits an admin command, or handles sleep. `server::runtime::phase_tests::async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_load` checks that an attempt with every device checkpoint pinned suppresses rescans after the pins drop until progress clears the exhaustion, and `check.py --mutations` removes the exhaustion guard or its setter and expects that test to fail.
 
 ## Reclaimed snapshot-aliased KV page read-side masking
 

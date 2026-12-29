@@ -13,7 +13,7 @@ User=flare
 Group=flare
 RuntimeDirectory=selene
 RuntimeDirectoryMode=0770
-ExecStart=/usr/local/bin/selene \
+ExecStart=/usr/local/bin/flare selene \
     --name pool \
     --socket /run/selene/pool.sock \
     --root /var/lib/selene \

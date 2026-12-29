@@ -17,12 +17,7 @@ use std::net::SocketAddr;
 pub fn join_rank_zero(store: Option<&Shared>, peers: &mut [RankStream]) -> Result<Option<String>> {
     let addresses = peers
         .iter()
-        .map(|peer| match peer {
-            RankStream::Tcp(stream) => Ok((stream.peer_addr()?, stream.local_addr()?)),
-            _ => Err(std::io::Error::other(
-                "a multi-host prefix store requires TCP rank connections",
-            )),
-        })
+        .map(|peer| peer.tcp_peer_and_local_addr())
         .collect::<std::io::Result<Vec<(SocketAddr, SocketAddr)>>>()
         .map_err(|error| {
             flare_selene::record::io_failure("inspect a rendezvous connection", error)

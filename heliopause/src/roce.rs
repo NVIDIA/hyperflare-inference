@@ -29,7 +29,7 @@ pub fn roce_abi_version() -> u32 {
     ROCE_ABI_VERSION
 }
 
-/// Byte size of one serialized queue-pair connection blob (`1176`).
+/// Byte size of one serialized queue-pair connection blob (`2232`).
 #[pyfunction]
 pub fn roce_blob_bytes() -> usize {
     ROCE_BLOB_BYTES

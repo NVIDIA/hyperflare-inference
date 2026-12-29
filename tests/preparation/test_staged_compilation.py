@@ -197,6 +197,55 @@ def test_rebase_view_and_carry_cpu_and_fake():
         assert fr.device == fbig.device
 
 
+@pytest.mark.parametrize("fake", [False, True])
+def test_rebase_preserves_lazy_views_and_shared_storage(fake):
+    with FakeTensorMode() if fake else nullcontext():
+        base = torch.tensor([[0j, 0j], [1 + 2j, 3 - 4j]])[1]
+        views = (base, base.conj(), base.imag, base.conj().imag, torch._neg_view(base.conj()))
+        carry = _rebase_carry(views)
+        storage = carry[0].untyped_storage()._cdata
+        assert carry[1].untyped_storage()._cdata == carry[4].untyped_storage()._cdata == storage
+        assert carry[2].untyped_storage()._cdata == carry[3].untyped_storage()._cdata
+        for view, carried in zip(views, carry, strict=True):
+            for rebased in (rebase_view(view), carried):
+                assert isinstance(rebased, FakeTensor) == fake
+                assert rebased.storage_offset() == 0
+                assert rebased.stride() == view.stride()
+                assert (rebased.is_conj(), rebased.is_neg()) == (view.is_conj(), view.is_neg())
+                if not fake:
+                    assert rebased.data_ptr() == view.data_ptr()
+                    torch.testing.assert_close(rebased, view, rtol=0, atol=0)
+
+
+def test_stage_specs_preserve_lazy_views_in_worker_and_local_examples():
+    from ignition.preparation.forward_metadata import dumps, loads
+
+    specs = (StageTensorSpec((2,), torch.complex64, "cpu", is_conj=True),
+             StageTensorSpec((2,), torch.float32, "cpu", stride=(2,), is_neg=True),
+             StageTensorSpec((2,), torch.complex64, "cpu", is_conj=True, is_neg=True))
+    mode = FakeTensorMode()
+    payload = loads(dumps(aot._StageCompilePayload(None, specs)))
+    for spec, direct, worker in zip(specs, loads(dumps(specs)), payload.example_args, strict=True):
+        for tensor in (spec.to_fake(mode), direct, worker):
+            assert isinstance(tensor, FakeTensor)
+            assert (tensor.is_conj(), tensor.is_neg()) == (spec.is_conj, spec.is_neg)
+            assert tensor.stride() == (spec.stride or (1,))
+
+
+def test_stage_metadata_without_view_flags_loads_plain():
+    import pickle
+    from ignition.preparation.forward_metadata import _restore_stage_payload, loads
+
+    class LegacyPayload:
+        def __reduce__(self):
+            spec = ("__flare_stage_spec__", (2,), None, torch.complex64, torch.device("cpu"), False)
+            return _restore_stage_payload, (None, (spec,))
+
+    (tensor,) = loads(pickle.dumps(LegacyPayload())).example_args
+    assert isinstance(tensor, FakeTensor)
+    assert not tensor.is_conj() and not tensor.is_neg()
+
+
 def test_namespace_exclude_shares_cache_root(tmp_path):
     cache_a = ForwardCache.__new__(ForwardCache)
     cache_a._namespace = {"model": "qwen38", "tiered_moe_offload": "off", "tp": 1}
@@ -941,4 +990,163 @@ def test_composite_single_segment_bytes_and_deferred_propagation(tmp_path, monke
     assert materialized.single_segment_allocation_bytes == 40 * mib
 
 
+def test_composite_single_segment_bytes_tightens_hoisted_isolated_outputs():
+    from ignition.preparation.aot import (
+        BoundForward,
+        StorageBackend,
+        _composite_carry_bytes,
+        _composite_single_segment_bytes,
+    )
+    from ignition.preparation.capture import _staged_pool_prime_sizes
 
+    mib = 1 << 20
+    kib = 1 << 10
+
+    class _MockBound:
+        def __init__(self, allocs, carry_prefix=None):
+            self.capture_allocation_sizes = allocs
+            self.capture_carry_prefix_bytes = carry_prefix
+
+    # Multi-stage pipeline: stem (560 MiB work + 52 MiB carry), body (560 MiB work, writes=()), tail (120 MiB).
+    s_stem = CompiledStage("stem", object(), None, writes=(("rs_carry", 4),))
+    s_body = CompiledStage("body", object(), None, writes=())
+    s_tail = CompiledStage("tail", object(), None, writes=None)
+    stages = (s_stem, s_body, s_body, s_tail)
+
+    legacy_templates = {
+        s_stem.template_key: _MockBound((560 * mib, 52 * mib)),
+        s_body.template_key: _MockBound((560 * mib,)),
+        s_tail.template_key: _MockBound((120 * mib,)),
+    }
+    hoisted_templates = {
+        s_stem.template_key: _MockBound((560 * mib, 52 * mib), carry_prefix=52 * mib),
+        s_body.template_key: _MockBound((560 * mib,)),
+        s_tail.template_key: _MockBound((120 * mib,)),
+    }
+    # Legacy (carry_prefix=None) stays conservative; hoisted advances prefix by 52 MiB only.
+    assert _composite_single_segment_bytes(stages, legacy_templates) == 1172 * mib
+    assert _composite_single_segment_bytes(stages, hoisted_templates) == 612 * mib
+
+    # Verify _staged_pool_prime_sizes elides the separate 54 MiB carry segment when trim_cublas=True.
+    large_carry = _composite_carry_bytes(stages, hoisted_templates, large_only=True)
+    assert large_carry == 54 * mib
+    mono = SimpleNamespace(capture_allocation_sizes=(908 * mib,))
+    staged_legacy = SimpleNamespace(
+        capture_allocation_sizes=(560 * mib, 52 * mib),
+        carry_allocation_bytes=large_carry,
+        large_carry_allocation_bytes=large_carry,
+        single_segment_allocation_bytes=_composite_single_segment_bytes(stages, legacy_templates),
+    )
+    staged_hoisted = SimpleNamespace(
+        capture_allocation_sizes=(560 * mib, 52 * mib),
+        carry_allocation_bytes=large_carry,
+        large_carry_allocation_bytes=large_carry,
+        single_segment_allocation_bytes=_composite_single_segment_bytes(stages, hoisted_templates),
+    )
+    assert _staged_pool_prime_sizes({"mono": mono, "staged": staged_legacy}, trim_cublas=True) == (908 * mib, 54 * mib)
+    assert _staged_pool_prime_sizes({"mono": mono, "staged": staged_hoisted}, trim_cublas=True) == (908 * mib,)
+
+    # Body larger than stem work (350 MiB stem work + 150 MiB carry, 400 MiB body) inside 803 MiB prime_work:
+    # conservative=900 MiB > 803 MiB; hoisted=550 MiB <= 803 MiB.
+    t_tp4_legacy = {
+        s_stem.template_key: _MockBound((350 * mib, 150 * mib)),
+        s_body.template_key: _MockBound((400 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    t_tp4_hoisted = {
+        s_stem.template_key: _MockBound((350 * mib, 150 * mib), carry_prefix=150 * mib),
+        s_body.template_key: _MockBound((400 * mib,)),
+        s_tail.template_key: _MockBound((40 * mib,)),
+    }
+    assert _composite_single_segment_bytes((s_stem, s_body, s_tail), t_tp4_legacy) == 900 * mib
+    assert _composite_single_segment_bytes((s_stem, s_body, s_tail), t_tp4_hoisted) == 550 * mib
+
+    # Multi-producer pipeline with hoisted outputs accumulates carry prefixes only (142 MiB vs 332 MiB).
+    s_p0 = CompiledStage("p0", object(), None, writes="c0")
+    s_p1 = CompiledStage("p1", object(), None, writes="c1")
+    s_p2 = CompiledStage("p2", object(), None, writes=None)
+    assert _composite_single_segment_bytes(
+        (s_p0, s_p1, s_p2),
+        {
+            s_p0.template_key: _MockBound((80 * mib, 2 * mib), carry_prefix=2 * mib),
+            s_p1.template_key: _MockBound((110 * mib, 20 * mib), carry_prefix=20 * mib),
+            s_p2.template_key: _MockBound((120 * mib,)),
+        },
+    ) == 142 * mib
+
+    # Small-pool-only carry (carry_prefix=0) does not pin a large transient work pool into prefix.
+    s_begin = CompiledStage("begin", object(), None, writes=(("meta", 2),))
+    assert _composite_single_segment_bytes(
+        (s_begin, s_body),
+        {
+            s_begin.template_key: _MockBound((300 * mib, 512 * kib), carry_prefix=0),
+            s_body.template_key: _MockBound((400 * mib,)),
+        },
+    ) == 400 * mib
+
+    # Monolithic encoder + small suffix still reflects its own live peak (794 + 4 = 798 MiB > 794 MiB).
+    s_mono = CompiledStage("mono", object(), None, writes=(("suffix", 2),))
+    assert _composite_single_segment_bytes(
+        (s_mono, s_tail),
+        {
+            s_mono.template_key: _MockBound((794 * mib, 2 * mib, 2 * mib), carry_prefix=4 * mib),
+            s_tail.template_key: _MockBound((40 * mib,)),
+        },
+    ) == 798 * mib
+
+    # BoundForward.capture_carry_prefix_bytes reads graph metadata and survives retire_after_capture().
+    backend = StorageBackend.__new__(StorageBackend)
+    backend.artifact = SimpleNamespace(
+        _flare_graph=SimpleNamespace(
+            _flare_pool_sizes=(("cuda", 560 * mib), ("cuda", 52 * mib)),
+            _flare_carry_prefix_bytes=52 * mib,
+            current_callable=None,
+        ),
+    )
+    bound = BoundForward.__new__(BoundForward)
+    bound.artifact = SimpleNamespace(_artifacts=SimpleNamespace(compiled_fn=backend))
+    assert bound.capture_carry_prefix_bytes == 52 * mib
+    backend.retire_after_capture()
+    assert bound.capture_carry_prefix_bytes == 52 * mib
+
+
+
+
+
+_RECORDED_SELECTOR_HANDLES: list[list[int]] = []
+
+
+@torch.library.custom_op("flare_test::record_selector_handles", mutates_args=("out",))
+def _record_selector_handles(out: torch.Tensor, handles: list[int]) -> None:
+    _RECORDED_SELECTOR_HANDLES.append(list(handles))
+    out.fill_(float(sum(handles)))
+
+
+@_record_selector_handles.register_fake
+def _record_selector_handles_fake(out: torch.Tensor, handles: list[int]) -> None:
+    pass
+
+
+class _SelectorHandlesHolder:
+    def __init__(self, handles: list[int]):
+        self.selector_handles = list(handles)
+
+
+class _SelectorHandlesForward:
+    def __init__(self, handles: list[int]):
+        self.holder = _SelectorHandlesHolder(handles)
+        self.out = torch.zeros(4, dtype=torch.float32)
+
+    def __call__(self):
+        _record_selector_handles(self.out, self.holder.selector_handles)
+        return self.out
+
+
+def test_aot_forward_treats_indexed_handles_list_as_unbacked_sources():
+    """Indexed *_handles[i] lists (such as selector_handles[0]) must not bake per-process handle IDs into guards."""
+    _RECORDED_SELECTOR_HANDLES.clear()
+    compiled = aot.aot_forward(_SelectorHandlesForward([101, 202]), options={"compile_threads": 1})
+    second = _SelectorHandlesForward([303, 404])
+    result = compiled(second)
+    assert _RECORDED_SELECTOR_HANDLES == [[303, 404]]
+    assert torch.equal(result, torch.full((4,), 707.0))

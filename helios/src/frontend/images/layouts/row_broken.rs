@@ -259,6 +259,7 @@ mod tests {
                 interior_tokens: vec![brk_id],
                 unscoped_tokens: vec![],
             }),
+            video_feature_token: None,
         };
 
         let prepared = prepare_input(&frontend, Some(&proc), &rendered, &[desc], Some(&layout)).unwrap();

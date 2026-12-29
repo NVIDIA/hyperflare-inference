@@ -67,8 +67,6 @@ struct LocalState {
     clean_records: usize,
     /// Offered slices passed to `retired`, in order.
     retired_offered: Vec<(PrefixKey, Retirement, Vec<PrefixKey>)>,
-    /// Pool spill policies pushed through `set_pool_spill_policy`.
-    policy_updates: Vec<Option<crate::PoolSpillPolicy>>,
     /// GPU evictions forwarded from `PooledStore::evicted`.
     evicted: Vec<(PrefixKey, Option<PrefixKey>)>,
     /// Count of `evictions_lost` notices forwarded to the local store.
@@ -162,9 +160,6 @@ impl crate::store::TierStore for FakeLocal {
     }
     fn set_spill(&mut self, enabled: bool) {
         self.0.lock().unwrap().spill = Some(enabled);
-    }
-    fn set_pool_spill_policy(&mut self, policy: Option<crate::PoolSpillPolicy>) {
-        self.0.lock().unwrap().policy_updates.push(policy);
     }
     fn retirement_predecessor(&self, key: PrefixKey, _candidates: bool) -> Option<Retiring> {
         self.0
@@ -1909,38 +1904,7 @@ fn lookup_for_sets_pooled_flag_from_selected_source() {
 }
 
 #[test]
-fn poll_suppresses_small_rate_recovery_policy_updates_until_threshold() {
-    let mut rig = rig_with(Ranking::default());
-    // Constructor pushes the initial policy once.
-    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 1);
-    // Steady polls with unchanged rate push nothing.
-    rig.poll();
-    rig.poll();
-    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 1);
-
-    // Observe a slow HostNvme restore well below seed -> triggers a material (>5%) policy update.
-    rig.store
-        .active_rates
-        .observe(Level::HostNvme, 100 * 1024 * 1024, Duration::from_secs(1));
-    rig.poll();
-    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 2);
-
-    // Immediate polls while exponential recovery ticks smoothly forward (<5% change) must NOT push.
-    for _ in 0..10 {
-        rig.poll();
-    }
-    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 2);
-
-    // A material recovery (>= 5% rate change) pushes an updated policy once.
-    rig.store
-        .active_rates
-        .observe(Level::HostNvme, 200 * 1024 * 1024, Duration::from_secs(1));
-    rig.poll();
-    assert_eq!(rig.local.0.lock().unwrap().policy_updates.len(), 3);
-}
-
-#[test]
-fn pool_admission_and_spill_use_active_rates_while_stats_keep_wall_rates() {
+fn pool_admission_uses_active_rates_while_stats_keep_wall_rates() {
     let mut rig = rig_with(Ranking::default());
     rig.answer(vec![rig.candidate(Level::HostNvme, 1, 0, 0, &[800], 0)]);
     let hit = rig.lookup().unwrap();
@@ -1969,7 +1933,7 @@ fn pool_admission_and_spill_use_active_rates_while_stats_keep_wall_rates() {
         "wall pool_inbound_rates[HostNvme] ({wall_nvme}) lost wall-clock wait"
     );
 
-    // Online lookup pricing and write-side `pool_spill_policy` both use `active_rates`
+    // Online lookup pricing uses `active_rates`
     // (~1 ms active -> >> wall rate) so copier-gate contention does not trigger false refusals.
     let active_nvme = rig.store.active_rates.rates()[2];
     assert!(
@@ -1984,21 +1948,6 @@ fn pool_admission_and_spill_use_active_rates_while_stats_keep_wall_rates() {
         contended_hit.estimated_seconds,
         active_nvme,
         wall_nvme
-    );
-    let policy = rig
-        .local
-        .0
-        .lock()
-        .unwrap()
-        .policy_updates
-        .last()
-        .cloned()
-        .flatten()
-        .expect("expected active pool spill policy");
-    assert!(
-        policy.level == Level::HostNvme
-            && (policy.rate_bytes_per_sec - active_nvme).abs() <= active_nvme * 0.01,
-        "pool_spill_policy ({policy:?}) should track active_rates ({active_nvme}), not wall ({wall_nvme})"
     );
 
     // Genuinely slow pool transfers (zero excluded_wait) still degrade active_rates and reject.
@@ -2161,4 +2110,286 @@ fn can_fetch_delegates_local_hits_and_allows_planned_pool_hits() {
     assert!(pool_hit.pooled);
     rig.local.0.lock().unwrap().fetch_busy = true;
     assert!(rig.store.can_fetch(&pool_hit));
+}
+
+#[test]
+fn direct_gpu_put_counts_same_page_deeper_link_and_drains_on_shutdown() {
+    let mut rig = rig();
+    rig.store.enable_direct_gpu_put();
+    rig.ready(true);
+    let cv = Arc::new(Condvar::new());
+    let (put_tx, put_rx) = std::sync::mpsc::channel();
+    {
+        let mut pool = rig.pool.lock().unwrap();
+        pool.event_ready = Some(Arc::clone(&cv));
+        pool.put_tx = Some(put_tx);
+    }
+
+    // Nearest offered ancestor `p1` shares the same page boundary (2 pages) as deeper ancestor `p0`.
+    let p0 = rig.key(2 * PT);
+    let p1 = PrefixKey {
+        consumed_tokens: 2 * PT + 1,
+        digest: [0x11; 16],
+    };
+    let leaf = rig.key(4 * PT);
+    let checkpoint = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: CheckpointId::new(1),
+        key: leaf,
+        ancestors: vec![p1, p0],
+        bucket: [0x22; 16],
+        chain_pages: (0..4).map(PageId).collect(),
+        tail_pages: 2,
+        slot: StateSlotId(0),
+        prefill_saved_ns: 0,
+    };
+    assert_eq!(rig.store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+    let first_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    // Pool links to `p0` (a deeper offered ancestor) with the SAME `pages == 2` as `tail_pages`.
+    rig.end(
+        first_id,
+        PutOutcome::Stored {
+            bytes: 8192,
+            pages: 2,
+            linked: Some(p0),
+        },
+    );
+    let mut events = Vec::new();
+    rig.store.poll(&mut events).unwrap();
+    let stats = rig.store.stats();
+    assert_eq!(stats.stored, 1);
+    assert_eq!(stats.deeper_link_records[1], 1);
+    assert_eq!(stats.deeper_link_pages[1], 2);
+
+    // Leave a second direct GPU put in flight and verify shutdown drain waits for it even when
+    // local `begin_pool_drain()` is None (uncompressed pool-only Tiers(None)).
+    let second_key = rig.key(6 * PT);
+    let second = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Endpoint,
+        id: CheckpointId::new(2),
+        key: second_key,
+        ancestors: vec![leaf],
+        bucket: [0x33; 16],
+        chain_pages: (0..6).map(PageId).collect(),
+        tail_pages: 2,
+        slot: StateSlotId(1),
+        prefill_saved_ns: 0,
+    };
+    assert_eq!(rig.store.store(&second).unwrap(), StoreOutcome::Queued);
+    let second_id = put_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    let pool_bg = Arc::clone(&rig.pool);
+    let cv_bg = Arc::clone(&cv);
+    let responder = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(10));
+        pool_bg.lock().unwrap().events.push(PoolEvent::Put {
+            id: second_id,
+            outcome: PutOutcome::Stored {
+                bytes: 8192,
+                pages: 2,
+                linked: Some(leaf),
+            },
+        });
+        cv_bg.notify_all();
+    });
+    rig.store.drain_on_shutdown = Duration::from_secs(5);
+    rig.store.close().unwrap();
+    responder.join().unwrap();
+    assert!(rig.store.direct_puts.is_empty());
+    assert_eq!(rig.store.stats().stored, 2);
+    assert!(
+        rig.pool.lock().unwrap().wait_calls >= 1,
+        "direct GPU shutdown drain must block in wait_events until in-flight direct puts finish"
+    );
+}
+
+#[test]
+fn lookup_row_for_plans_and_fetches_row_only_from_pool_candidate() {
+    let mut rig = rig();
+    rig.answer(vec![rig.candidate(Level::HostDram, 1, 0, 0, &[400, 800], 0)]);
+    let key = rig.key(800);
+    let ticket = PoolPort::begin_lookup(&rig.store.pool, &rig.history, 0);
+    let history = rig.history.clone();
+    let hit = rig
+        .store
+        .lookup_row_for(Some(&ticket), &history, key)
+        .expect("pool row-only hit");
+    assert_eq!(hit.key, key);
+    assert_eq!(hit.consumed_tokens, 800);
+    assert_eq!(hit.resident_tokens, 800);
+    assert_eq!(hit.pages, 0);
+    assert!(hit.pooled);
+    assert_eq!(hit.chain.nodes, [key]);
+    assert_eq!(hit.chain.skip_pages, 25); // (800 - 400) / 16
+    assert!(rig.store.can_fetch(&hit));
+
+    let inbound = rig.ticket(&hit);
+    assert!(inbound.pages.is_empty());
+    rig.store.fetch(hit, inbound).unwrap();
+    {
+        let pool = rig.pool.lock().unwrap();
+        assert_eq!(pool.fetches.len(), 1);
+        let fetched_part = &pool.fetches[0].part;
+        assert!(fetched_part.pages.is_empty());
+        assert_eq!(fetched_part.slot, Some(StateSlotId(3)));
+        assert_eq!(fetched_part.part.pages, 0);
+        assert!(fetched_part.part.row);
+        assert_eq!(fetched_part.part.first_page, 25);
+        assert_eq!(fetched_part.part.chain, [key]);
+    }
+    rig.pool.lock().unwrap().events.push(PoolEvent::Fetched {
+        id: 1,
+        result: Ok(4096),
+        excluded_wait: Duration::ZERO,
+    });
+    assert_eq!(fetched(&rig.poll()), [(key, true)]);
+
+    // Non-matching pool candidates skip cloning and fall back to local.
+    let other_key = rig.key(400);
+    assert!(
+        rig.store
+            .lookup_row_for(Some(&ticket), &history, other_key)
+            .is_none()
+    );
+}
+
+#[test]
+fn store_handoff_and_direct_manager_hit_enforce_invariants() {
+    let mut rig = rig();
+    rig.pool.lock().unwrap().ready = true;
+    let k_short = rig.key(12); // < PT = 16 -> 0-page row-only
+    let k_full = rig.key(64); // 4 pages
+
+    let cp_ephemeral = PublishedCheckpoint {
+        capture_role: crate::CaptureRole::Anchor,
+        id: CheckpointId::new(1),
+        key: k_full,
+        ancestors: Vec::new(),
+        bucket: [9; 16],
+        chain_pages: vec![PageId(1), PageId(2), PageId(3), PageId(4)],
+        tail_pages: 4,
+        slot: StateSlotId(7),
+        prefill_saved_ns: 0,
+    };
+
+    // Ephemeral handoff skips Tier::Gpu announcement and local tiers, sending PutSource::Gpu.
+    let outcome = rig
+        .store
+        .store_handoff(
+            &cp_ephemeral,
+            HandoffPutOptions {
+                lease_ms: 15_000,
+                ephemeral: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome, StoreOutcome::Queued);
+    assert!(rig.local.0.lock().unwrap().stored.is_empty());
+    {
+        let pool = rig.pool.lock().unwrap();
+        assert!(pool.saved.is_empty(), "ephemeral handoff must not announce Tier::Gpu");
+        assert_eq!(pool.puts.len(), 1);
+        assert_eq!(pool.puts[0].1.handoff_lease_ms, 15_000);
+        assert!(pool.puts[0].1.ephemeral);
+        assert!(matches!(pool.puts[0].1.source, PutSource::Gpu { .. }));
+    }
+
+    // Complete direct put and verify StoreEvent::HandoffStored fires.
+    rig.pool.lock().unwrap().events.push(PoolEvent::Put {
+        id: 1,
+        outcome: PutOutcome::Stored {
+            bytes: 20_480,
+            pages: 4,
+            linked: None,
+        },
+    });
+    let events = rig.poll();
+    assert!(matches!(
+        events.as_slice(),
+        [StoreEvent::HandoffStored { key, result: Ok(20_480), .. }] if *key == k_full
+    ));
+
+    // Retriable Budget refusal on a handoff put emits StoreEvent::HandoffDeferred so
+    // Helios Prefill backs off and retries rather than aborting immediately.
+    assert_eq!(
+        rig.store
+            .store_handoff(
+                &cp_ephemeral,
+                HandoffPutOptions {
+                    lease_ms: 15_000,
+                    ephemeral: false,
+                },
+            )
+            .unwrap(),
+        StoreOutcome::Queued
+    );
+    rig.pool.lock().unwrap().events.push(PoolEvent::Put {
+        id: 2,
+        outcome: PutOutcome::Refused(PutRefusal::Budget),
+    });
+    let events = rig.poll();
+    assert!(matches!(
+        events.as_slice(),
+        [StoreEvent::HandoffDeferred {
+            checkpoint,
+            reason: StoreReason::Budget
+        }] if *checkpoint == cp_ephemeral.id
+    ));
+
+    // Direct manager hit works for both 0-page row-only and full/delta ranges without Lookup.
+    let history = Arc::new(rig.history.clone());
+    let short_hit = rig
+        .store
+        .direct_manager_hit(history.clone(), k_short, 0, true)
+        .expect("0-page direct manager hit");
+    assert_eq!(short_hit.pages, 0);
+    assert!(short_hit.pooled);
+    let short_ticket = rig.ticket(&short_hit);
+    assert!(short_ticket.pages.is_empty());
+    rig.store.fetch(short_hit, short_ticket).unwrap();
+    {
+        let pool = rig.pool.lock().unwrap();
+        assert_eq!(pool.fetches.len(), 1);
+        let fp = &pool.fetches[0].part;
+        assert!(fp.consume_ephemeral);
+        assert!(fp.direct_history.is_some());
+        assert!(fp.candidate.source.instance.is_empty());
+        assert_eq!(fp.part.pages, 0);
+        assert!(fp.part.row);
+    }
+
+    // Mismatched history key is rejected.
+    let bogus = PrefixKey {
+        consumed_tokens: 64,
+        digest: [0xee; 16],
+    };
+    assert!(
+        rig.store
+            .direct_manager_hit(history.clone(), bogus, 0, false)
+            .is_none()
+    );
+
+    // Compression-enabled and multi-host stores refuse disaggregated handoff.
+    rig.store.set_compression_enabled(true);
+    assert!(
+        rig.store
+            .store_handoff(&cp_ephemeral, HandoffPutOptions::default())
+            .is_err()
+    );
+    assert!(
+        rig.store
+            .direct_manager_hit(history.clone(), k_full, 0, false)
+            .is_none()
+    );
+    rig.store.set_compression_enabled(false);
+    rig.store.set_multi_host_ranks(true);
+    assert!(
+        rig.store
+            .store_handoff(&cp_ephemeral, HandoffPutOptions::default())
+            .is_err()
+    );
+    assert!(
+        rig.store
+            .direct_manager_hit(history.clone(), k_full, 0, false)
+            .is_none()
+    );
 }

@@ -184,6 +184,18 @@ pub enum StoreEvent {
         checkpoint: CheckpointId,
         reason: StoreReason,
     },
+    /// The direct pool handoff put for a disaggregated prefill checkpoint finished.
+    HandoffStored {
+        checkpoint: CheckpointId,
+        key: PrefixKey,
+        result: Result<u64>,
+    },
+    /// A direct pool handoff put encountered transient manager backpressure and
+    /// may be retried after backoff without failing the handoff RPC.
+    HandoffDeferred {
+        checkpoint: CheckpointId,
+        reason: StoreReason,
+    },
     /// The copy-in for an inbound ticket finished; the worker reports it to the scheduler.
     Fetched { key: PrefixKey, result: Result<u64> },
     /// A manager asked this instance to export a GPU checkpoint. The worker
@@ -281,10 +293,24 @@ pub struct StoreStats {
     /// `None` for non-pooled stores.
     pub pool_inbound_rates: Option<[f64; 4]>,
     /// Spill writes skipped because standalone restore latency exceeds the profitability
-    /// threshold, by destination tier `[local_nvme, pool]`.
+    /// threshold, by destination tier `[local_nvme, pool]` (`pool` remains 0; pool spill
+    /// admission is owned by the manager).
     pub spill_skipped_unprofitable: [u64; 2],
-    /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`.
+    /// Bytes of skipped unprofitable spills, by destination tier `[local_nvme, pool]`
+    /// (`pool` remains 0).
     pub spill_skipped_unprofitable_bytes: [u64; 2],
+}
+
+/// Options for pushing a GPU checkpoint directly to the shared Selene pool
+/// during disaggregated prefill/decode handoff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HandoffPutOptions {
+    /// Bounded DRAM lease duration in milliseconds (clamped by the manager to
+    /// `0..=MAX_HANDOFF_LEASE_MS`).
+    pub lease_ms: u32,
+    /// When true, store as a volatile consume-once DRAM-only record hidden from
+    /// general lookups and deleted after first consumption or TTL expiry.
+    pub ephemeral: bool,
 }
 
 /// Immediate disposition of a publication; only Queued transfers keep a GPU pin.
@@ -295,30 +321,6 @@ pub enum StoreOutcome {
     Retry(StoreReason),
     Oversize,
     Unprofitable,
-}
-
-/// Pool spill destination level and measured restore rate, supplied by [`crate::pool::PooledStore`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PoolSpillPolicy {
-    pub level: crate::levels::Level,
-    pub rate_bytes_per_sec: f64,
-}
-
-impl PoolSpillPolicy {
-    /// Whether `self` differs meaningfully from `other` (level change or >= 5% rate change),
-    /// avoiding clean-slot rescans on small floating-point rate-recovery ticks.
-    pub(crate) fn materially_differs_from(&self, other: &Self) -> bool {
-        self.level != other.level
-            || (self.rate_bytes_per_sec - other.rate_bytes_per_sec).abs()
-                >= 0.05 * other.rate_bytes_per_sec.max(1.0)
-    }
-
-    /// Whether a standalone restore of `bytes` from this pool tier beats half of
-    /// `prefill_saved_ns` (failing open when `prefill_saved_ns == 0`).
-    pub(crate) fn standalone_profitable(&self, bytes: u64, prefill_saved_ns: u64) -> bool {
-        let transfer_seconds = bytes as f64 / self.rate_bytes_per_sec.max(1.0);
-        standalone_spill_profitable(transfer_seconds, prefill_saved_ns)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -465,6 +467,49 @@ pub trait HostStore {
     ) -> Option<HostHit> {
         self.lookup(history, resident, before)
     }
+    /// Exact row-only lookup (`pages == 0`) for a compacted GPU ancestor `key`
+    /// whose complete KV pages remain resident in GPU VRAM.
+    fn lookup_row(&mut self, _history: &dyn History, _key: PrefixKey) -> Option<HostHit> {
+        None
+    }
+    /// The 32-byte Selene pool scope identity when attached and bound.
+    fn pool_scope_id(&self) -> Option<[u8; 32]> {
+        None
+    }
+    /// Whether the attached Selene pool session is open and ready for handoffs.
+    fn pool_ready(&self) -> bool {
+        false
+    }
+    /// Push a GPU checkpoint directly to the shared Selene pool under a handoff
+    /// lease (and optionally as a volatile consume-once ephemeral record).
+    fn store_handoff(
+        &mut self,
+        _checkpoint: &PublishedCheckpoint,
+        _options: HandoffPutOptions,
+    ) -> Result<StoreOutcome> {
+        Err(crate::Error::new("handoff puts require a pooled store"))
+    }
+    /// Build a direct `SourceId::Manager` restore hit for `[resident, key.consumed_tokens]`
+    /// without a prior `LookupTicket`, cryptographically verifying every granted
+    /// record key against `history` before any device copy.
+    fn direct_manager_hit(
+        &mut self,
+        _history: std::sync::Arc<dyn History + Send + Sync>,
+        _key: PrefixKey,
+        _resident: u64,
+        _ephemeral: bool,
+    ) -> Option<HostHit> {
+        None
+    }
+    /// [`HostStore::lookup_row`] for a request that holds a pool lookup `ticket`.
+    fn lookup_row_for(
+        &mut self,
+        _ticket: Option<&LookupTicket>,
+        history: &dyn History,
+        key: PrefixKey,
+    ) -> Option<HostHit> {
+        self.lookup_row(history, key)
+    }
 }
 
 /// Internal cooperation between local tiers and the pool.
@@ -497,12 +542,6 @@ pub trait TierStore: HostStore {
     /// Whether the last tier may hand its records on to the pool's manager
     /// instead of dropping them. Set whenever the manager's availability changes.
     fn set_spill(&mut self, _enabled: bool) {}
-    /// Update the pool spill destination level and measured restore rate.
-    fn set_pool_spill_policy(&mut self, _policy: Option<PoolSpillPolicy>) {}
-    /// Whether a local record is eligible to spill to the pool under the active policy.
-    fn spill_eligible_pool(&self, _key: PrefixKey) -> bool {
-        true
-    }
     /// Whether a local record is already acknowledged as persisted in the pool.
     fn persisted_in_pool(&self, _key: PrefixKey) -> bool {
         false
@@ -660,26 +699,5 @@ mod tests {
         // Exact equality does not promote.
         assert!(!fork_dedup_profitable(1, 4, 16_384, 49_152));
         assert!(fork_dedup_profitable(1, 5, 16_384, 49_152));
-
-        // PoolSpillPolicy hysteresis ignores <5% rate jitter and triggers on >=5% or level change.
-        let base = PoolSpillPolicy {
-            level: crate::levels::Level::RemoteNvme,
-            rate_bytes_per_sec: 1_000_000_000.0,
-        };
-        assert!(!PoolSpillPolicy {
-            rate_bytes_per_sec: 1_049_000_000.0,
-            ..base
-        }
-        .materially_differs_from(&base));
-        assert!(PoolSpillPolicy {
-            rate_bytes_per_sec: 1_050_000_000.0,
-            ..base
-        }
-        .materially_differs_from(&base));
-        assert!(PoolSpillPolicy {
-            level: crate::levels::Level::HostNvme,
-            ..base
-        }
-        .materially_differs_from(&base));
     }
 }

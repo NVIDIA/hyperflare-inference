@@ -4,9 +4,32 @@
  */
 
 //! RDMA handshake and libibverbs device and queue-pair lifecycle (experimental).
-use std::io;
-#[cfg(any(feature = "rdma", test))]
-use std::net::IpAddr;
+use std::{io, net::IpAddr};
+
+/// Converts an IP address to its canonical 16-byte RoCE v2 GID representation
+/// (`::ffff:a.b.c.d` for IPv4, exact 16 octets for IPv6).
+pub fn ip_to_gid(address: IpAddr) -> [u8; 16] {
+    match address.to_canonical() {
+        IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+        IpAddr::V6(v6) => v6.octets(),
+    }
+}
+
+/// Verifies that `gid` matches the TCP peer address `peer_ip` in canonical RoCE v2 form.
+pub fn verify_peer_gid(gid: [u8; 16], peer_ip: IpAddr) -> io::Result<()> {
+    if gid != ip_to_gid(peer_ip) {
+        return Err(invalid(
+            "RDMA peer GID does not match the data connection peer address",
+        ));
+    }
+    Ok(())
+}
+
+/// Generates a cryptographically random 24-bit initial Packet Sequence Number.
+pub fn random_psn() -> io::Result<u32> {
+    let bytes = crate::shared::identity::random_bytes::<4>()?;
+    Ok(u32::from_le_bytes(bytes) & 0x00ff_ffff)
+}
 
 /// Version, qpn, psn, gid, lid, staging rkey and base address.
 pub const HANDSHAKE_BYTES: usize = 4 + 4 + 4 + 16 + 2 + 4 + 8;
@@ -85,10 +108,7 @@ fn no_gid(local_address: IpAddr) -> io::Error {
 
 #[cfg(any(feature = "rdma", test))]
 fn select_gid(local_address: IpAddr, entries: &[GidEntry]) -> io::Result<GidEntry> {
-    let gid = match local_address {
-        IpAddr::V4(address) => address.to_ipv6_mapped().octets(),
-        IpAddr::V6(address) => address.octets(),
-    };
+    let gid = ip_to_gid(local_address);
     entries
         .iter()
         .find(|entry| entry.roce_v2 && entry.gid == gid)
@@ -101,8 +121,6 @@ mod verbs {
     use super::*;
     pub use ibverbs_sys as ffi;
     use std::{ptr, sync::Arc};
-
-    const PSN: u32 = 0x1234_5678;
 
     /// An active device and its protection domain.
     pub struct Device {
@@ -227,6 +245,7 @@ mod verbs {
     pub struct Qp {
         pub cq: *mut ffi::ibv_cq,
         pub qp: *mut ffi::ibv_qp,
+        psn: u32,
         device: Arc<Device>,
     }
 
@@ -242,6 +261,7 @@ mod verbs {
             cq_entries: i32,
             access: u32,
         ) -> io::Result<Self> {
+            let psn = random_psn()?;
             // SAFETY: the context is open; no completion channel is used.
             let cq = unsafe {
                 ffi::ibv_create_cq(
@@ -276,6 +296,7 @@ mod verbs {
                 let mut pair = Self {
                     cq,
                     qp,
+                    psn,
                     device: device.clone(),
                 };
                 let _ = pair.close();
@@ -284,6 +305,7 @@ mod verbs {
             let pair = Self {
                 cq,
                 qp,
+                psn,
                 device: device.clone(),
             };
             let mut attr = ffi::ibv_qp_attr {
@@ -308,7 +330,7 @@ mod verbs {
         pub fn handshake(&self, rkey_staging: u32, staging_base: u64) -> Handshake {
             Handshake {
                 qpn: unsafe { (*self.qp).qp_num },
-                psn: PSN,
+                psn: self.psn,
                 gid: self.device.gid,
                 lid: self.device.lid,
                 rkey_staging,
@@ -355,7 +377,7 @@ mod verbs {
                 timeout: 14,
                 retry_cnt: 7,
                 rnr_retry: 7,
-                sq_psn: PSN,
+                sq_psn: self.psn,
                 max_rd_atomic: 1,
                 ..Default::default()
             };
@@ -494,5 +516,31 @@ mod tests {
         let mut other = bytes;
         other[..4].copy_from_slice(&1u32.to_le_bytes());
         assert!(Handshake::decode(&other).is_err());
+    }
+
+    #[test]
+    fn verify_peer_gid_rejects_mismatched_peer_ip_and_accepts_canonical_matches() {
+        let v4: IpAddr = "10.0.0.42".parse().unwrap();
+        let v4_mapped: IpAddr = "::ffff:10.0.0.42".parse().unwrap();
+        let v4_gid = ip_to_gid(v4);
+        assert!(verify_peer_gid(v4_gid, v4).is_ok());
+        assert!(verify_peer_gid(v4_gid, v4_mapped).is_ok());
+        assert!(verify_peer_gid(v4_gid, "10.0.0.43".parse().unwrap()).is_err());
+
+        let v6: IpAddr = "2001:db8::42".parse().unwrap();
+        let v6_gid = ip_to_gid(v6);
+        assert!(verify_peer_gid(v6_gid, v6).is_ok());
+        assert!(verify_peer_gid(v6_gid, "2001:db8::43".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn random_psn_returns_distinct_24_bit_values() {
+        let first = random_psn().unwrap();
+        let second = random_psn().unwrap();
+        let third = random_psn().unwrap();
+        assert!(first <= 0x00ff_ffff);
+        assert!(second <= 0x00ff_ffff);
+        assert!(third <= 0x00ff_ffff);
+        assert!(first != second || second != third);
     }
 }

@@ -186,6 +186,7 @@ impl Core {
                 row: entry.row,
                 tier,
                 bytes: entry.bytes,
+                ephemeral: entry.ephemeral,
             }
         };
         let Some(state) = self.scopes.get_mut(&scope) else {
@@ -482,6 +483,31 @@ impl Core {
         let descendant_row = m.descendant_row;
         let row = m.row;
         let packed = m.packed;
+        let ephemeral = m.ephemeral;
+        if ephemeral && !row {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "ephemeral put requires a state row",
+            );
+            return Ok(());
+        }
+        if (ephemeral || m.handoff_lease_ms > 0) && packed.is_some() {
+            self.put_refusal(
+                sid,
+                put_id,
+                v2::Reason::Invalid,
+                "handoff puts do not support packed records",
+            );
+            return Ok(());
+        }
+        let handoff_lease_ms = if ephemeral && m.handoff_lease_ms == 0 {
+            flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS
+        } else {
+            m.handoff_lease_ms
+                .min(flare_selene::shared::MAX_HANDOFF_LEASE_MS)
+        };
         if packed.is_some() && self.sessions[&sid].codec.is_none() {
             self.put_refusal(
                 sid,
@@ -514,6 +540,8 @@ impl Core {
             next_child,
             row,
             packed,
+            handoff_lease_ms,
+            ephemeral,
             events,
             reply,
         });
@@ -751,9 +779,14 @@ impl Core {
                 });
                 self.grant_windows(sid, message, legs, &layout, &[spec]);
             }
-            Ok(PutAnswer::Stored { bytes }) => {
+            Ok(PutAnswer::Stored { bytes, entry }) => {
                 rec.phase = PutPhase::Finished;
                 rec.pending_windows = 0;
+                if let Some(entry) = entry
+                    && let Some(scope) = self.sessions.get(&sid).map(|session| session.scope)
+                {
+                    self.catalog_event(scope, proto::CatalogEvent::Added(entry));
+                }
                 self.send(sid, M::Stored(v2::Stored { put_id, bytes }));
                 self.puts_settle(key);
             }
@@ -762,6 +795,11 @@ impl Core {
                 rec.pending_windows = 0;
                 let already = rec.refused;
                 rec.refused = true;
+                if let Some(entry) = refused.present_entry
+                    && let Some(scope) = self.sessions.get(&sid).map(|session| session.scope)
+                {
+                    self.catalog_event(scope, proto::CatalogEvent::Added(entry));
+                }
                 if !already {
                     let reason = v2::Reason::try_from(i32::from(refused.reason))
                         .unwrap_or(v2::Reason::Invalid);
@@ -1270,6 +1308,7 @@ impl Core {
         skip_pages: u32,
         pages: u64,
         row: bool,
+        consume_ephemeral: bool,
     ) -> Result<(), v2::ClaimReason> {
         let process = (key.0, key.1);
         if !self.claims.contains_key(&key) {
@@ -1303,6 +1342,7 @@ impl Core {
             skip_pages,
             expected_pages: expected,
             row,
+            consume_ephemeral,
             events,
             reply,
         });
@@ -1325,6 +1365,24 @@ impl Core {
             }
         });
         Ok(())
+    }
+
+    pub(super) fn store_complete_get(&mut self, key: ClaimKey) {
+        let transfer = self
+            .claims
+            .get(&key)
+            .and_then(|claim| claim.manager.as_ref())
+            .map(|manager| manager.transfer)
+            .filter(|&transfer| transfer != 0);
+        if let (Some(transfer), Some(link)) = (
+            transfer,
+            self.procs.get(&(key.0, key.1)).and_then(|p| p.link),
+        ) {
+            self.store_send(StoreCommand::CompleteGet {
+                connection: link.connection,
+                transfer,
+            });
+        }
     }
 
     pub(super) fn store_cancel_get(&mut self, key: ClaimKey) {
@@ -1915,7 +1973,7 @@ mod tests {
             starts: vec![0],
         });
         core.claims.insert(claim_key, claim);
-        core.manager_get(claim_key, vec![rec_key], 0, 2, true)
+        core.manager_get(claim_key, vec![rec_key], 0, 2, true, false)
             .unwrap();
 
         let put_transfer = core.puts[&(instance, nonce, 1)].transfer;

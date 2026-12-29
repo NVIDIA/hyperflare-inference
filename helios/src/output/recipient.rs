@@ -144,17 +144,14 @@ impl RecipientOutput {
                     let recipient = header.trim().strip_prefix("to=").unwrap_or("user").trim();
                     self.recipient = None;
                     if !matches!(recipient, "self" | "user" | "commentary") {
-                        if self.tools.is_empty()
-                            || (recipient != "tool"
-                                && !self
-                                    .tools
-                                    .iter()
-                                    .any(|tool| tool["function"]["name"] == recipient))
-                        {
+                        if self.tools.is_empty() {
                             return Err("recipient names an unavailable tool".into());
                         }
                         if recipient != "tool" {
-                            self.recipient = Some(recipient.to_owned());
+                            let Some((canonical, _)) = resolve_atem_tool(&self.tools, recipient) else {
+                                return Err("recipient names an unavailable tool".into());
+                            };
+                            self.recipient = Some(canonical.to_owned());
                         }
                     }
                     self.state = match recipient {
@@ -251,10 +248,7 @@ impl RecipientOutput {
             self.recipient
                 .as_ref()
                 .is_some_and(|recipient| recipient != name)
-                || !self
-                    .tools
-                    .iter()
-                    .any(|tool| tool["function"]["name"] == *name)
+                || crate::output::resolve_tool_name(&self.tools, name).is_none()
         }) {
             return Err("ATEM invocation does not match its registered tool recipient".into());
         }
@@ -296,6 +290,31 @@ impl RecipientOutput {
     }
 }
 
+/// Resolves an ATEM recipient or invocation name to its registered tool name
+/// and function definition.
+///
+/// Exact registered matches and unambiguous bare names for declared namespaced
+/// tools always win via `crate::output::resolve_tool_function`. Otherwise, an
+/// unregistered doubled `name.name` spelling collapses to `name` before
+/// applying the same resolution rule (for example `bash.bash` -> `bash`, or
+/// `lookup.lookup` -> `db__lookup` when `db__lookup` is the sole namespaced
+/// tool named `lookup`).
+fn resolve_atem_tool<'a>(tools: &'a [Value], emitted: &str) -> Option<(&'a str, &'a Value)> {
+    match crate::output::lookup_tool_function(tools, emitted) {
+        crate::output::ToolLookup::Found(function) => {
+            return Some((function.get("name")?.as_str()?, function));
+        }
+        crate::output::ToolLookup::Ambiguous => return None,
+        crate::output::ToolLookup::NotFound => {}
+    }
+    let (head, tail) = emitted.split_once('.')?;
+    if tail != head {
+        return None;
+    }
+    let function = crate::output::resolve_tool_function(tools, head)?;
+    Some((function.get("name")?.as_str()?, function))
+}
+
 fn attribute(value: &str) -> String {
     value
         .replace("&quot;", "\"")
@@ -329,16 +348,13 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         if name.is_empty() {
             return Err("ATEM function name is empty".into());
         }
+        let (name, function) = match resolve_atem_tool(tools, &name) {
+            Some((canonical, function)) => (canonical.to_owned(), Some(function)),
+            None => (name, None),
+        };
         rest = tail;
-        let function = tools
-            .iter()
-            .filter_map(|t| t.get("function"))
-            .find(|f| f["name"] == name);
         let parameters = function.and_then(|f| f.get("parameters"));
-        let properties = parameters.and_then(|p| p.get("properties"));
-        let additional_properties = parameters
-            .and_then(|p| p.get("additionalProperties"))
-            .filter(|v| v.is_object() || v.as_bool() == Some(true));
+        let mut work = super::tagged::SchemaWork::new(parameters);
         let mut args = Map::new();
         loop {
             rest = rest.trim_start();
@@ -359,10 +375,13 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             let (raw, tail) = tail
                 .split_once("</atem:parameter>")
                 .ok_or("unterminated ATEM parameter")?;
-            let schema = properties
-                .and_then(|p| p.get(&key))
-                .or(additional_properties);
-            args.insert(key.clone(), super::chatml::parameter_value(raw, schema)?);
+            work.reset_budget();
+            let schema =
+                parameters.and_then(|p| super::tagged::lookup_property(p, &key, &mut work));
+            args.insert(
+                key.clone(),
+                super::chatml::parameter_value(raw, schema, &mut work)?,
+            );
             rest = tail;
         }
         calls.push((
@@ -405,7 +424,7 @@ mod tests {
         )
     }
 
-    fn feed(parser: &mut RecipientOutput, text: &str, split: usize) -> Vec<Event> {
+    fn try_feed(parser: &mut RecipientOutput, text: &str, split: usize) -> Result<Vec<Event>> {
         let mut events = vec![];
         // Token observations precede their decoded bytes, including a decoder
         // delta that completes several previously observed tokens.
@@ -417,27 +436,31 @@ mod tests {
             if let Some((id, marker)) = id {
                 for cut in [split, offset] {
                     if cut > at && cut <= offset {
-                        events.extend(parser.push(Input::Text(&text[at..cut])).unwrap());
+                        events.extend(parser.push(Input::Text(&text[at..cut]))?);
                         at = cut;
                     }
                 }
-                events.extend(parser.push(Input::Token(id)).unwrap());
+                events.extend(parser.push(Input::Token(id))?);
                 let end = offset + marker.len();
                 if split > at && split < end {
-                    events.extend(parser.push(Input::Text(&text[at..split])).unwrap());
+                    events.extend(parser.push(Input::Text(&text[at..split]))?);
                     at = split;
                 }
-                events.extend(parser.push(Input::Text(&text[at..end])).unwrap());
+                events.extend(parser.push(Input::Text(&text[at..end]))?);
                 at = end;
             }
         }
         if split > at {
-            events.extend(parser.push(Input::Text(&text[at..split])).unwrap());
+            events.extend(parser.push(Input::Text(&text[at..split]))?);
             at = split;
         }
-        events.extend(parser.push(Input::Text(&text[at..])).unwrap());
-        events.extend(parser.finish(Termination::Eos).unwrap());
-        events
+        events.extend(parser.push(Input::Text(&text[at..]))?);
+        events.extend(parser.finish(Termination::Eos)?);
+        Ok(events)
+    }
+
+    fn feed(parser: &mut RecipientOutput, text: &str, split: usize) -> Vec<Event> {
+        try_feed(parser, text, split).unwrap()
     }
 
     #[test]
@@ -687,5 +710,272 @@ mod tests {
                 "extra": "plain text"
             })
         );
+    }
+
+    fn parser_with_tools(tools: Vec<Value>) -> RecipientOutput {
+        RecipientOutput::new(
+            OutputConfig {
+                structured: false,
+                start: OutputStart::RecipientHeader,
+                tools,
+            },
+            vec![
+                (1, START.into()),
+                (2, MESSAGE.into()),
+                (3, END.into()),
+                (4, TURN_END.into()),
+            ],
+        )
+    }
+
+    #[test]
+    fn doubled_bare_tool_names_normalize_and_preserve_parameter_schemas() {
+        for (recipient, invoke) in [
+            ("lookup", "lookup.lookup"),
+            ("lookup.lookup", "lookup.lookup"),
+            ("lookup.lookup", "lookup"),
+            ("tool", "lookup.lookup"),
+        ] {
+            let text = format!(
+                concat!(
+                    " to={recipient}<|message|><atem:function_calls>\n",
+                    "<atem:invoke name=\"{invoke}\">\n",
+                    "<atem:parameter name=\"text\">true</atem:parameter>\n",
+                    "<atem:parameter name=\"n\">0003</atem:parameter>\n",
+                    "<atem:parameter name=\"ok\">true</atem:parameter>\n",
+                    "<atem:parameter name=\"list\">[1,2]</atem:parameter>\n",
+                    "</atem:invoke>\n</atem:function_calls>"
+                ),
+                recipient = recipient,
+                invoke = invoke,
+            );
+            let mut parser = parser();
+            let events = feed(&mut parser, &text, text.len());
+            let name = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ToolBegin { name, .. } => Some(name.as_str()),
+                    _ => None,
+                })
+                .expect("expected ToolBegin");
+            assert_eq!(name, "lookup", "recipient={recipient} invoke={invoke}");
+            let args = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ToolArguments { text, .. } => {
+                        Some(serde_json::from_str::<Value>(text).unwrap())
+                    }
+                    _ => None,
+                })
+                .expect("expected ToolArguments");
+            // `"text": "true"` stays a string only when parameter schema lookup
+            // resolves the normalized `"lookup"` tool definition.
+            assert_eq!(
+                args,
+                json!({"text": "true", "n": 3, "ok": true, "list": [1, 2]}),
+                "recipient={recipient} invoke={invoke}"
+            );
+        }
+    }
+
+    #[test]
+    fn doubled_normalization_preserves_exact_names_and_rejects_other_dotted_spellings() {
+        let with_sibling = vec![
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "lookup.temperature", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        // Exact dotted registration wins over bare head.
+        let mut p = parser_with_tools(with_sibling.clone());
+        let events = feed(
+            &mut p,
+            r#" to=lookup.temperature<|message|><atem:function_calls><atem:invoke name="lookup.temperature"></atem:invoke></atem:function_calls>"#,
+            0,
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "lookup.temperature")));
+
+        // Doubled bare tool name collapses even when dotted siblings exist.
+        let mut p = parser_with_tools(with_sibling.clone());
+        let events = feed(
+            &mut p,
+            r#" to=lookup<|message|><atem:function_calls><atem:invoke name="lookup.lookup"></atem:invoke></atem:function_calls>"#,
+            0,
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "lookup")));
+
+        // Single-tool catalogs (as under ToolChoice::Named filtering) must still
+        // reject non-doubled dotted names, trailing dots, multi-dot/whitespace
+        // tails, and mismatched header/invoke pairs.
+        let single_tool = vec![
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        for (recipient, invoke) in [
+            ("lookup", "lookup.temperature"),
+            ("lookup", "lookup.fetch"),
+            ("lookup", "lookup."),
+            ("lookup", "lookup.lookup."),
+            ("lookup", "lookup.lookup.extra"),
+            ("lookup", "lookup. lookup"),
+            ("lookup.alpha", "lookup.beta"),
+            ("tool", "lookup.fetch"),
+            ("tool", "lookup."),
+            ("tool", "weather.lookup"),
+            ("lookup.fetch", "lookup"),
+        ] {
+            let mut p = parser_with_tools(single_tool.clone());
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls>"#
+            );
+            assert!(
+                try_feed(&mut p, &text, 0).is_err(),
+                "expected error for recipient={recipient} invoke={invoke}"
+            );
+        }
+
+        // Distinct registered tools in `tail` must not collapse either.
+        let two_bare = vec![
+            json!({"type": "function", "function": {"name": "bash", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "read", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        for (recipient, invoke) in [
+            ("bash", "bash.read"),
+            ("bash", "bash.read."),
+            ("bash", "bash.read.extra"),
+            ("bash", "bash. read"),
+            ("tool", "bash.read"),
+            ("tool", "weather.read"),
+            ("bash.read", "bash"),
+        ] {
+            let mut p = parser_with_tools(two_bare.clone());
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls>"#
+            );
+            assert!(
+                try_feed(&mut p, &text, 0).is_err(),
+                "expected error for recipient={recipient} invoke={invoke}"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_bare_namespaced_dotted_name_does_not_fall_through_to_doubled_collapse() {
+        let tools = vec![
+            json!({"type": "function", "function": {"name": "a__lookup.lookup", "namespace": "a", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "b__lookup.lookup", "namespace": "b", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        // Emitting `lookup.lookup` matches two namespaced tools as a bare name and must
+        // reject as ambiguous rather than collapsing `lookup.lookup` -> `lookup`.
+        let mut p = parser_with_tools(tools.clone());
+        assert!(
+            try_feed(
+                &mut p,
+                r#" to=lookup.lookup<|message|><atem:function_calls><atem:invoke name="lookup.lookup"></atem:invoke></atem:function_calls>"#,
+                0
+            )
+            .is_err()
+        );
+        let mut p = parser_with_tools(tools);
+        assert!(
+            try_feed(
+                &mut p,
+                r#" to=tool<|message|><atem:function_calls><atem:invoke name="lookup.lookup"></atem:invoke></atem:function_calls>"#,
+                0
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn atem_resolves_local_schema_refs_for_scalars_and_nested_containers() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "$defs": {
+                        "Zip": {"type": "string"},
+                        "Filter": {
+                            "type": "object",
+                            "properties": {
+                                "limit": {"type": "integer"},
+                                "zip": {"$ref": "#/$defs/Zip"}
+                            }
+                        }
+                    },
+                    "type": "object",
+                    "properties": {
+                        "zip": {"$ref": "#/$defs/Zip"},
+                        "filter": {"anyOf": [{"$ref": "#/$defs/Filter"}, {"type": "null"}]}
+                    }
+                }
+            }
+        })];
+        let mut p = parser_with_tools(tools);
+        let text = concat!(
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\">",
+            "<atem:parameter name=\"zip\">12345</atem:parameter>",
+            "<atem:parameter name=\"filter\">{\"limit\":\"10\",\"zip\":\"001\"}</atem:parameter>",
+            "</atem:invoke></atem:function_calls>"
+        );
+        let events = feed(&mut p, text, 0);
+        let raw_args = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let args: Value = serde_json::from_str(raw_args).unwrap();
+        assert_eq!(
+            args,
+            json!({"zip": "12345", "filter": {"limit": 10, "zip": "001"}})
+        );
+
+        // Large $ref-free array (>12,000 elements) and a budget-exhausting parameter placed first
+        // do not corrupt subsequent string, container, or undeclared parameters.
+        let n = 15_000;
+        let ids_payload = format!("[{}]", vec!["\"1\""; n].join(","));
+        let exhaust_branches: Vec<Value> = (0..(crate::output::tagged::MAX_SCHEMA_WORK + 64))
+            .map(|_| json!({"type": "string"}))
+            .collect();
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "batch",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "exhaust": {"anyOf": exhaust_branches},
+                        "ids": {"type": "array", "items": {"type": "integer"}},
+                        "zip": {"type": "string"}
+                    }
+                }
+            }
+        })];
+        let mut p = parser_with_tools(tools);
+        let text = format!(
+            " to=batch<|message|><atem:function_calls><atem:invoke name=\"batch\">\
+<atem:parameter name=\"exhaust\">999</atem:parameter>\
+<atem:parameter name=\"ids\">{ids_payload}</atem:parameter>\
+<atem:parameter name=\"zip\">12345</atem:parameter>\
+<atem:parameter name=\"extra\">88</atem:parameter>\
+</atem:invoke></atem:function_calls>"
+        );
+        let events = feed(&mut p, &text, 0);
+        let raw_args = events
+            .iter()
+            .find_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap();
+        let args: Value = serde_json::from_str(raw_args).unwrap();
+        let ids = args["ids"].as_array().unwrap();
+        assert_eq!(ids.len(), n);
+        assert_eq!(ids[0], json!(1));
+        assert_eq!(ids[n - 1], json!(1));
+        assert_eq!(args["exhaust"], json!(999));
+        assert_eq!(args["zip"], json!("12345"));
+        assert_eq!(args["extra"], json!("88"));
     }
 }

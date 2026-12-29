@@ -44,14 +44,24 @@ fn peer_blobs(records: &[Vec<u8>], world: usize, wire_abi: u32) -> Result<Vec<u8
     // Records carry the active core's normalized wire ABI (14 for legacy 32-bit cores, 15 for
     // 64-bit cores); every rank must agree on flag width and queue-pair lane layout before connect.
     let size = ROCE_BLOB_BYTES;
-    if records.len() != world
-        || records
-            .iter()
-            .any(|record| record.len() != size + 4 || record[..4] != wire_abi.to_le_bytes())
-    {
-        return Err(failure(
-            "RoCE queue-pair records must cover every rank with the same native proxy ABI",
-        ));
+    if records.len() != world {
+        return Err(failure(format!(
+            "RoCE queue-pair records must cover all {world} ranks, got {}",
+            records.len()
+        )));
+    }
+    for (rank, record) in records.iter().enumerate() {
+        if record.len() < 4 || record[..4] != wire_abi.to_le_bytes() {
+            return Err(failure(format!(
+                "RoCE queue-pair record for rank {rank} does not match native proxy ABI {wire_abi}"
+            )));
+        }
+        if record.len() != size + 4 {
+            return Err(failure(format!(
+                "RoCE queue-pair blob for rank {rank} is {} bytes, expected {size} bytes (all ranks must run matching builds)",
+                record.len() - 4
+            )));
+        }
     }
     Ok(records
         .iter()
@@ -156,6 +166,24 @@ impl RoceTransport {
                 spec.world
             )));
         }
+        if !topology.peer_ipv4s.is_empty() {
+            if topology.peer_ipv4s.len() != spec.world {
+                return Err(failure(format!(
+                    "RoCE peer address binding failed: expected peer IPv4 table has {} ranks for world {}",
+                    topology.peer_ipv4s.len(),
+                    spec.world
+                )));
+            }
+            for (peer, devs) in topology.peer_ipv4s.iter().enumerate() {
+                if devs.len() > super::roce_fabric::MAX_DECODED_ENDPOINTS {
+                    return Err(failure(format!(
+                        "RoCE peer address binding failed: rank {peer} lists {} devices in expected IPv4 table; max is {}",
+                        devs.len(),
+                        super::roce_fabric::MAX_DECODED_ENDPOINTS
+                    )));
+                }
+            }
+        }
         if topology.gid_indices.len() != topology.hcas.len() {
             return Err(failure(format!(
                 "RoCE topology has {} GID indices for {} HCAs",
@@ -198,6 +226,11 @@ impl RoceTransport {
         }
         .map_err(|text| failure(format!("RoCE transport setup failed: {text}")))?;
 
+        if !topology.peer_ipv4s.is_empty() {
+            proxy
+                .set_expected_peer_ipv4s(&topology.peer_ipv4s)
+                .map_err(|message| failure(format!("RoCE peer address binding failed: {message}")))?;
+        }
         let setup_res = match topology.shape {
             Shape::Mesh => Ok(()),
             Shape::HairpinRing | Shape::HairpinChain => {
@@ -425,6 +458,7 @@ mod tests {
             routes: vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![(0, 0), (1, 1)]],
             direct: vec![false; 4],
             hairpin_transit: vec![false; 4],
+            peer_ipv4s: vec![vec![]; 4],
             shape: Shape::Ring,
             links: super::super::roce_fabric::Links::All,
         };
@@ -587,7 +621,7 @@ mod tests {
     #[test]
     fn peer_records_require_one_native_ring_protocol() {
         let size = ROCE_BLOB_BYTES;
-        assert_eq!(size, 1176);
+        assert_eq!(size, 2232);
         let record = |abi: u32, value: u8| {
             let mut bytes = abi.to_le_bytes().to_vec();
             bytes.extend(vec![value; size]);
@@ -599,11 +633,13 @@ mod tests {
             assert_eq!(peer_blobs(&records, 2, wire_abi).unwrap(), expected);
             assert!(peer_blobs(&records, 3, wire_abi).is_err());
             let mut legacy = records.clone();
-            legacy[1].truncate(4 + 1168);
-            assert!(peer_blobs(&legacy, 2, wire_abi).is_err());
+            legacy[1].truncate(4 + 1176);
+            let err = peer_blobs(&legacy, 2, wire_abi).unwrap_err().to_string();
+            assert!(err.contains("1176 bytes, expected 2232 bytes"), "{err}");
             let mut foreign = records.clone();
             foreign[1] = record(9, 0x34);
-            assert!(peer_blobs(&foreign, 2, wire_abi).is_err());
+            let err = peer_blobs(&foreign, 2, wire_abi).unwrap_err().to_string();
+            assert!(err.contains("native proxy ABI"), "{err}");
             let mut unversioned = records.clone();
             unversioned[1] = vec![0; size];
             assert!(peer_blobs(&unversioned, 2, wire_abi).is_err());
@@ -624,7 +660,7 @@ mod tests {
     #[test]
     fn rejects_incompatible_core_and_routes_before_modifying_region() {
         let (region, spec, topology) = specification();
-        for case in 0..13 {
+        for case in 0..15 {
             let mut spec = spec.clone();
             let mut topology = topology.clone();
             match case {
@@ -649,6 +685,13 @@ mod tests {
                 12 => {
                     topology.hairpin_transit.pop();
                 }
+                13 => {
+                    topology.peer_ipv4s.pop();
+                }
+                14 => {
+                    topology.peer_ipv4s[1] =
+                        vec![None; super::super::roce_fabric::MAX_DECODED_ENDPOINTS + 1];
+                }
                 _ => unreachable!(),
             }
             let result = unsafe { RoceTransport::open(&spec, &topology) };
@@ -658,6 +701,18 @@ mod tests {
             );
             assert!(region.iter().all(|byte| *byte == 0x5a));
         }
+
+        // Five-endpoint peer records (e.g., four active rail NICs plus one orphan NIC) pass
+        // `peer_ipv4s` preflight without triggering an address-binding error.
+        let mut five_ep_spec = spec;
+        five_ep_spec.region_address = 0;
+        let mut five_ep_topology = topology;
+        five_ep_topology.peer_ipv4s[1] = vec![None; 5];
+        let err = unsafe { RoceTransport::open(&five_ep_spec, &five_ep_topology) }
+            .err()
+            .expect("null address must fail after peer_ipv4s preflight")
+            .to_string();
+        assert!(err.contains("region address is null"), "{err}");
     }
 
     #[test]
@@ -695,6 +750,7 @@ mod tests {
                 routes: full_routes.clone(),
                 direct: vec![false; 6],
                 hairpin_transit: vec![false, false, true, true, true, false],
+                peer_ipv4s: vec![vec![]; 6],
                 shape,
                 links: super::super::roce_fabric::Links::All,
             };
@@ -724,6 +780,7 @@ mod tests {
             ],
             direct: vec![false; 6],
             hairpin_transit: vec![false; 6],
+            peer_ipv4s: vec![vec![]; 6],
             shape: Shape::Ring,
             links: super::super::roce_fabric::Links::All,
         };

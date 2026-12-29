@@ -9,7 +9,7 @@ import os
 import threading
 import traceback
 import weakref
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
 from time import monotonic
 
@@ -954,6 +954,12 @@ def _track_capture_cooperative_policies():
     return track_capture_cooperative_policies()
 
 
+def _track_capture_kernel_sm_bindings():
+    from ignition.runtime_patches.static_triton import track_capture_kernel_sm_bindings
+
+    return track_capture_kernel_sm_bindings()
+
+
 def _track_capture_grammar_delivery():
     from ignition.components.grammar_delivery import track_capture_grammar_delivery
 
@@ -1017,6 +1023,30 @@ def _staged_pool_prime_sizes(compiled, *, trim_cublas):
     return tuple(sizes)
 
 
+def _collective_runtimes(collective):
+    if collective is None:
+        return ()
+    if (isinstance(collective, Sequence)
+            and not isinstance(collective, (str, bytes, bytearray))
+            and not hasattr(collective, "capture")):
+        # Several roles can share one non-reentrant channel. Distinct channels may compare equal.
+        runtimes = tuple({id(runtime): runtime for runtime in collective if runtime is not None}.values())
+    else:
+        runtimes = (collective,)
+    for runtime in runtimes:
+        if not callable(getattr(runtime, "capture", None)):
+            raise TypeError(f"collective requires runtimes with a callable capture method, got {type(runtime).__name__}")
+    return runtimes
+
+
+@contextmanager
+def _enter_all(contexts):
+    with ExitStack() as stack:
+        for context in contexts:
+            stack.enter_context(context)
+        yield
+
+
 def _trim_unused_storage(warmup_storage):
     if (hasattr(warmup_storage, "trim_unused")
             and not getattr(warmup_storage, "_retention_scope", False)
@@ -1033,8 +1063,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                      report_catalog=True, retain_forwards=False, compile_options=None,
                      cycle_compiled_warmup=False,
                      compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "vision")):
-    """Retain compiled resources and capture with an optional b12x IPC runtime.
+    """Retain compiled resources and capture with optional collective runtimes.
 
+    ``collective`` accepts one runtime, a sequence of runtimes, or ``None``.
+    Compiled warmup and each graph enter each distinct runtime once in first-use
+    order, skipping ``None`` and repeated references to the same runtime.
     Persistent state and graph outputs must live in caller-owned storage.
     Only graph-local intermediates may use the shared graph memory pool;
     serving replays variants serially and may choose them in any order.
@@ -1055,6 +1088,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     warmup passes instead of holding one outer retention scope across all compiled
     forwards (no-op when the caller already holds ``retain_transient_backing()``).
     """
+    collectives = _collective_runtimes(collective)
     if (report_catalog and progress is not None and not getattr(session, "_graph_catalog_reported", False)
             and (not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0)):
         graph_catalog(progress, (signatures[name] for name in functions))
@@ -1100,10 +1134,12 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 forward_ns = getattr(session, "forward_namespace", None)
                 if forward_ns is None:
                     forward_ns = session.namespace
+                session_compile_gpus = getattr(session, "compile_gpus", None)
                 cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
                                      headroom_bytes=getattr(session, "headroom_bytes", 0),
                                      options=compile_options,
                                      compile_workers=getattr(session, "requested_compile_workers", None),
+                                     **({"compile_gpus": session_compile_gpus} if session_compile_gpus is not None else {}),
                                      lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
                 forwards = {name: function for name, function in functions.items()
                             if name in names and signatures[name].kind in compile_kinds}
@@ -1139,7 +1175,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 else:
                     compiled_warmup = warmup
                     retention = retain()
-                with retention, warmup_wait(collective, coordinator):
+                with retention, _enter_all(warmup_wait(runtime, coordinator) for runtime in collectives):
                     with torch.cuda.stream(warm):
                         prepare_kwargs = dict(progress=progress, coordinator=coordinator,
                                               materialize=materialize, warmup=compiled_warmup, before_run=before_run)
@@ -1288,7 +1324,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     stream.wait_stream(torch.cuda.current_stream(device))
                     exporting = retain_graphs and warmup_storage is not None
                     graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                    communication = nullcontext() if collective is None else collective.capture(stream=stream)
+                    communication = _enter_all(runtime.capture(stream=stream) for runtime in collectives) if collectives else nullcontext()
                     def memory_detail():
                         free, total = torch.cuda.mem_get_info(device)
                         allocated = torch.cuda.memory_allocated(device)
@@ -1310,6 +1346,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         with (
                             _track_capture_min_compute_sms() as sm_tracker,
                             _track_capture_cooperative_policies() as coop_policies,
+                            _track_capture_kernel_sm_bindings() as kernel_sm_bindings,
                             _track_capture_grammar_delivery() as grammar_trace,
                         ):
                             with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
@@ -1324,6 +1361,22 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                                     pool_primed = True
                                 function()
                         min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
+                        all_sm_bindings = list(kernel_sm_bindings)
+                        extra_launches = sm_tracker.get("kernel_launches")
+                        if extra_launches:
+                            all_sm_bindings.extend(extra_launches)
+                        if all_sm_bindings:
+                            from ignition.runtime_patches.static_triton import (
+                                kernel_required_compute_sms,
+                            )
+
+                            for binding in all_sm_bindings:
+                                req_sms = kernel_required_compute_sms(
+                                    int(binding.get("reserve_sms", 0)),
+                                    int(binding.get("min_compute_sms", 0)),
+                                )
+                                if req_sms > min_compute_sms:
+                                    min_compute_sms = req_sms
                         if exporting:
                             graph = record_export_graph(graph, warmup_storage, owners=(function,))
                             if seal_low:
@@ -1336,6 +1389,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                             graph._flare_min_compute_sms = min_compute_sms
                         if coop_policies:
                             graph._flare_cooperative_grid_policies = dict(coop_policies)
+                        if all_sm_bindings:
+                            graph._flare_kernel_sm_bindings = tuple(dict(b) for b in all_sm_bindings)
                         frozen_trace = grammar_trace.freeze()
                         if (
                             frozen_trace.published_mailboxes

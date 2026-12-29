@@ -10,8 +10,8 @@ use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, Upload,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     watchdog::{
-        CacheAligned, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard,
-        WatchdogState,
+        CacheAligned, GraphDeadline, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL,
+        WatchdogCallGuard, WatchdogState,
     },
 };
 use crate::offload::OffloadPriority;
@@ -81,12 +81,13 @@ fn invalid(message: impl Into<String>) -> Error {
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 const HW_WAIT_SPIN_ROUNDS: u32 = 64;
 
-fn spin_wait_until_with_yield<'a, T>(
+fn spin_wait_until_with_clock<'a, T, E: FnMut() -> Duration>(
     timeout: Duration,
     use_hw_wait: bool,
     mut poll: impl FnMut() -> Option<T>,
     mut wait_or_poll: impl FnMut() -> std::ops::ControlFlow<T, Option<(&'a AtomicU64, u64)>>,
     mut on_yield: impl FnMut(),
+    start_clock: impl FnOnce() -> E,
 ) -> Option<T> {
     // Fast spin before reading the monotonic clock so back-to-back handoffs incur zero vDSO reads.
     for _ in 0..32 {
@@ -95,11 +96,11 @@ fn spin_wait_until_with_yield<'a, T>(
         }
         std::hint::spin_loop();
     }
-    let started = Instant::now();
+    let mut elapsed_fn = start_clock();
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     let mut hw_wait_spins: u32 = 0;
     loop {
-        let elapsed = started.elapsed();
+        let elapsed = elapsed_fn();
         if elapsed >= timeout {
             return poll();
         }
@@ -169,7 +170,17 @@ fn spin_wait_until<'a, T>(
     let use_hw_wait = super::transport::host_wait::has_hw_wait();
     #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
     let use_hw_wait = false;
-    spin_wait_until_with_yield(timeout, use_hw_wait, poll, wait_or_poll, thread::yield_now)
+    spin_wait_until_with_clock(
+        timeout,
+        use_hw_wait,
+        poll,
+        wait_or_poll,
+        thread::yield_now,
+        || {
+            let started = Instant::now();
+            move || started.elapsed()
+        },
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -810,21 +821,60 @@ where
     }
 }
 
+struct RankFrame {
+    fence: Fence,
+    graph: usize,
+    deadline: GraphDeadline,
+}
+
+impl RankFrame {
+    fn new(fence: Fence, graph: usize, deadline: GraphDeadline) -> Self {
+        Self { fence, graph, deadline }
+    }
+}
+
+fn finish_rank_frame(started: &mut VecDeque<RankFrame>, watchdog: &WatchdogState) {
+    started.pop_front();
+    if let Some(next) = started.front_mut() {
+        next.deadline.promote(watchdog.graph_now(), watchdog);
+    }
+}
+
+fn rank_deadline_expired(
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
+    timeout: Duration,
+    base: &str,
+) -> Option<String> {
+    let frame = started.front_mut()?;
+    let now = watchdog.graph_now();
+    frame
+        .deadline
+        .observe_disk_and_expired(now, timeout, watchdog)
+        .then(|| frame.deadline.format_peer_deadline_error(base, frame.fence, frame.graph, now))
+}
+
 /// Drain every already-committed in-flight frame on a rank thread before closing its executor.
 fn drain_outstanding_frames<S, T>(
     state: &mut S,
     mut outstanding: impl FnMut(&S) -> usize,
     mut poll: impl FnMut(&mut S) -> Result<Option<T>>,
-    started: &mut VecDeque<Instant>,
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
     timeout: Duration,
     mut on_complete: impl FnMut(T),
 ) -> Result<()> {
     while outstanding(state) != 0 {
         if let Some(completion) = poll(state)? {
-            started.pop_front();
+            finish_rank_frame(started, watchdog);
             on_complete(completion);
-        } else if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired during drain"));
+        } else if let Some(message) = rank_deadline_expired(
+            started,
+            watchdog,
+            timeout,
+            "rank graph completion deadline expired during drain",
+        ) {
+            return Err(invalid(message));
         } else {
             std::hint::spin_loop();
             thread::yield_now();
@@ -878,7 +928,7 @@ struct InFlightFrame {
     fence: Fence,
     graph: usize,
     blocks_following: bool,
-    dispatched: Instant,
+    deadline: GraphDeadline,
     queued: bool,
     world_size: usize,
     completions: [Option<FrameCompletion>; MAX_RANKS],
@@ -896,6 +946,9 @@ impl protocol::PendingFrame for InFlightFrame {
     }
     fn committed(&self) -> bool {
         true
+    }
+    fn dispatched(&self) -> Instant {
+        self.deadline.dispatched
     }
     fn ready(&self) -> &[bool] {
         &[]
@@ -1126,17 +1179,30 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
-        if manifest.grammar_delivery.is_some()
-            || ranks.iter().any(|rank| rank.grammar_delivery.is_some())
-        {
-            return Err(invalid(
-                "grammar_delivery is only supported on single-rank cores",
-            ));
+        let world = ranks.len() + 1;
+        if let Some(root_gd) = &manifest.grammar_delivery {
+            if root_gd.controller.is_peer() {
+                return Err(invalid(
+                    "rank 0 grammar_delivery controller must not be in peer mode",
+                ));
+            }
+            if root_gd.rank != 0 || root_gd.controller.world() != world {
+                return Err(invalid(
+                    "rank 0 grammar_delivery binding rank or world size disagrees with tensor-parallel group",
+                ));
+            }
         }
-        for rank in &ranks {
+        for (index, rank) in ranks.iter().enumerate() {
             rank.validate()?;
             if !same_layout(&manifest, rank) {
                 return Err(invalid("rank graph I/O schemas differ"));
+            }
+            if let Some(peer_gd) = &rank.grammar_delivery
+                && peer_gd.rank != index + 1
+            {
+                return Err(invalid(
+                    "peer rank grammar_delivery binding rank differs from its position",
+                ));
             }
         }
         let max_uploads = manifest
@@ -1147,8 +1213,10 @@ impl ThreadedExecutor {
             .unwrap_or(0)
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
+        let watchdog_state = Arc::new(WatchdogState::for_ranks(
+            std::iter::once(&manifest).chain(&ranks),
+        ));
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
-        let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = ThreadedCoordinator {
             local,
             peers: Vec::new(),
@@ -1638,6 +1706,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         {
             return Ok(None);
         }
+        let kind = descriptor.kind;
         let Some(fence) = self.local.validate_submission_step(
             graph,
             uploads,
@@ -1648,7 +1717,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
-        let dispatched = Instant::now();
+        let watchdog = &self.watchdog_state;
+        let dispatched = watchdog.graph_now();
+        let mut deadline = None;
         let peers = &self.peers;
         let local = &mut self.local;
         // SAFETY: Rank zero is the sole producer. For `next_epoch <= 2`, parity slot
@@ -1677,7 +1748,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                         blocks_following,
                     )
                 },
-                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+                |exec| {
+                    // Wall time includes readiness, but the graph budget starts at commit.
+                    let deadline = deadline.insert(GraphDeadline::new(dispatched));
+                    deadline.promote(watchdog.graph_now(), watchdog);
+                    deadline.arm(kind, watchdog);
+                    exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                },
             )
         };
         match coordinated {
@@ -1686,7 +1763,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     fence: submitted_fence,
                     graph,
                     blocks_following,
-                    dispatched,
+                    deadline: deadline.expect("local submission arms the graph deadline"),
                     queued,
                     world_size: self.peers.len() + 1,
                     completions: std::array::from_fn(|_| None),
@@ -1763,24 +1840,32 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
 
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
-        }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
         self.drain_peer_replies()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            let pending_count = self.pending.len();
+            if let Some(frame) = self.pending.front_mut() {
+                let now = self.watchdog_state.graph_now();
+                if frame
+                    .deadline
+                    .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)
+                {
+                    return Err(invalid(protocol::format_completion_deadline_error(
+                        frame,
+                        self.local.manifest(),
+                        now.saturating_duration_since(frame.deadline.dispatched),
+                        frame.deadline.stalled(now),
+                        pending_count,
+                    )));
+                }
+            }
             return Ok(None);
         };
+        if let Some(next) = self.pending.front_mut() {
+            next.deadline.promote(self.watchdog_state.graph_now(), &self.watchdog_state);
+        }
         let mut root = frame.completions[0].take().unwrap();
         for index in 0..self.peers.len() {
             let completion = frame.completions[index + 1].take().unwrap();
@@ -1798,7 +1883,8 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
-        root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        root.timing.wall_ns = self.watchdog_state.graph_now()
+            .saturating_duration_since(frame.deadline.dispatched).as_nanos().min(u64::MAX as u128) as u64;
         Ok(Some(root))
     }
     fn close(&mut self) -> Shutdown {
@@ -1836,6 +1922,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             )
         })();
         if result.is_err() {
+            if let Some(gd) = &self.local.manifest().grammar_delivery {
+                gd.controller.cancel();
+            }
             self.watchdog_state.record_progress();
             // Best-effort drain and join of any peers that can still exit cleanly so live
             // peer threads are not detached on poisoned teardown.
@@ -1975,7 +2064,8 @@ fn best_effort_drain_peers(
 
 fn drain_rank<E: ThreadedRankEngine>(
     executor: &mut E,
-    started: &mut VecDeque<Instant>,
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
     timeout: Duration,
     send: &(impl Fn(Reply) -> Result<()> + ?Sized),
 ) -> Result<()> {
@@ -1984,6 +2074,7 @@ fn drain_rank<E: ThreadedRankEngine>(
         |exec| exec.outstanding(),
         |exec| exec.poll(),
         started,
+        watchdog,
         timeout,
         |completion| {
             let _ = send(Reply::Complete(completion));
@@ -2043,7 +2134,7 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     watchdog: Arc<WatchdogState>,
     timeout: Duration,
 ) -> Shutdown {
-    let _exit_guard = PeerExitGuard {
+    let exit_guard = PeerExitGuard {
         ring: ring.clone(),
         watchdog,
     };
@@ -2059,7 +2150,15 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     };
     flare_eos::prefer_high_capacity_cpus();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rank_loop(peer_index, &mut executor, commands, &replies, &ring, timeout)
+        rank_loop(
+            peer_index,
+            &mut executor,
+            commands,
+            &replies,
+            &ring,
+            &exit_guard.watchdog,
+            timeout,
+        )
     }))
     .unwrap_or_else(|_| Err(invalid("rank execution thread panicked")));
     match result {
@@ -2180,6 +2279,7 @@ fn rank_loop<E: ThreadedRankEngine>(
     commands: mpsc::Receiver<Command>,
     replies: &mpsc::Sender<Result<Reply>>,
     ring: &DispatchRing,
+    watchdog: &WatchdogState,
     timeout: Duration,
 ) -> Result<()> {
     let send = |reply| {
@@ -2195,7 +2295,7 @@ fn rank_loop<E: ThreadedRankEngine>(
         replies,
         |exec, index| exec.run_tuning_graph(index),
         |exec| exec.finish_startup(),
-        |exec, send| drain_rank(exec, &mut started, timeout, send),
+        |exec, send| drain_rank(exec, &mut started, watchdog, timeout, send),
     )? {
         return Ok(());
     }
@@ -2243,6 +2343,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                         |exec| exec.outstanding(),
                         |exec| exec.poll(),
                         &mut started,
+                        watchdog,
                         timeout,
                         |completion| {
                             let _ = send(Reply::Complete(completion));
@@ -2253,6 +2354,8 @@ fn rank_loop<E: ThreadedRankEngine>(
                 ring.mark_peer_ready(peer_index, next_epoch);
                 match ring.wait_decision(next_epoch, timeout)? {
                     DecisionEvent::Commit => {
+                        let mut deadline = GraphDeadline::new(watchdog.graph_now());
+                        deadline.arm(executor.manifest().graphs[graph].kind, watchdog);
                         // SAFETY: Rank zero committed `next_epoch` and will not overwrite
                         // `slots[next_epoch & 1]` until `wait_peer_acks((next_epoch + 1) << 1)`,
                         // which happens strictly after this block drops `&StepSlot`.
@@ -2271,14 +2374,14 @@ fn rank_loop<E: ThreadedRankEngine>(
                             return Err(invalid("rank submission fence differs"));
                         }
                         next_epoch += 1;
-                        started.push_back(Instant::now());
+                        started.push_back(RankFrame::new(fence, graph, deadline));
                     }
                     DecisionEvent::Cancel => {
                         ring.mark_peer_cancelled(peer_index, next_epoch);
                         next_epoch += 1;
                     }
                     DecisionEvent::Drain => {
-                        return drain_rank(executor, &mut started, timeout, &send);
+                        return drain_rank(executor, &mut started, watchdog, timeout, &send);
                     }
                 }
             }
@@ -2296,13 +2399,20 @@ fn rank_loop<E: ThreadedRankEngine>(
                 }
             }
             Some(LoopEvent::Drain) => {
-                return drain_rank(executor, &mut started, timeout, &send);
+                return drain_rank(executor, &mut started, watchdog, timeout, &send);
             }
             None => {}
         }
         if let Some(completion) = executor.poll()? {
-            started.pop_front();
+            finish_rank_frame(&mut started, watchdog);
             send(Reply::Complete(completion))?;
+        } else if let Some(message) = rank_deadline_expired(
+            &mut started,
+            watchdog,
+            timeout,
+            "rank graph completion deadline expired",
+        ) {
+            return Err(invalid(message));
         }
         if let Some(outcome) = poll_rank_migration(executor) {
             let undrained = undrained_migration_error(&outcome);
@@ -2316,6 +2426,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                     |exec| exec.outstanding(),
                     |exec| exec.poll(),
                     &mut started,
+                    watchdog,
                     timeout,
                     |completion| {
                         let _ = send(Reply::Complete(completion));
@@ -2324,9 +2435,6 @@ fn rank_loop<E: ThreadedRankEngine>(
                 return Err(error);
             }
             sent?;
-        }
-        if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired"));
         }
         if (executor.outstanding() != 0 || executor.migration_in_flight())
             && !ring.has_step(next_epoch)
@@ -2340,6 +2448,13 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     match (&a.engram, &b.engram) {
         // Partitioned tables have independent delivery groups, each numbered from zero.
         (Some(a), Some(b)) if Arc::ptr_eq(&a.shared, &b.shared) && a.rank == b.rank => {
+            return false;
+        }
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
+    match (&a.grammar_delivery, &b.grammar_delivery) {
+        (Some(a), Some(b)) if !Arc::ptr_eq(&a.controller, &b.controller) || a.rank == b.rank => {
             return false;
         }
         (Some(_), None) | (None, Some(_)) => return false,
@@ -2390,6 +2505,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
             a.name == b.name
                 && a.kind == b.kind
                 && a.sampling_mode == b.sampling_mode
+                && a.grammar_delivery == b.grammar_delivery
                 && a.batch_capacity == b.batch_capacity
                 && a.token_capacity == b.token_capacity
                 && a.draft_tokens == b.draft_tokens
@@ -2426,48 +2542,117 @@ mod tests {
     }
 
     #[test]
-    fn threaded_executor_rejects_grammar_delivery_on_any_rank() {
-        let make_binding = || {
-            let controller = crate::grammar_delivery::Controller::new_for_test(
-                crate::grammar_delivery::Descriptor {
-                    mailbox_buffer: "grammar_proposal_mailbox".into(),
-                    row_mask_index_buffer: "grammar_row_mask_index".into(),
-                    masks_buffer: "grammar_masks".into(),
-                    ready_event: "grammar_ready".into(),
-                    max_packed_rows: 8,
-                    mask_words: 4,
-                    commit_token_capacity: 8,
-                    readiness_interval: Some(0),
-                },
-                4,
-                8,
-            )
-            .unwrap();
-            crate::grammar_delivery::Binding {
-                controller,
-                event: 0x1234,
-            }
+    fn threaded_executor_validates_shared_multi_rank_grammar_delivery() {
+        let make_descriptor = || crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "grammar_proposal_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+        };
+        let add_gd_buffers = |m: &mut ExecutionManifest| {
+            let mb_words = crate::grammar_delivery::mailbox_words(m.request_capacity(), 8).unwrap();
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_proposal_mailbox".into(),
+                address: 0x40_0000,
+                nbytes: mb_words * 8,
+                dtype: crate::execution::Dtype::Int64,
+                shape: vec![mb_words],
+                strides: vec![1],
+            });
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_row_mask_index".into(),
+                address: 0x50_0000,
+                nbytes: 8 * 4,
+                dtype: crate::execution::Dtype::Int32,
+                shape: vec![8],
+                strides: vec![1],
+            });
+            m.buffers.push(crate::execution::BufferDescriptor {
+                name: "grammar_masks".into(),
+                address: 0x60_0000,
+                nbytes: 8 * 4 * 4,
+                dtype: crate::execution::Dtype::Int32,
+                shape: vec![8, 4],
+                strides: vec![4, 1],
+            });
         };
 
-        let base = super::super::tests::manifest();
+        let mut base = super::super::tests::manifest();
+        add_gd_buffers(&mut base);
+        let shared =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 2)
+                .unwrap();
+        let other =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 2)
+                .unwrap();
+        let wrong_world =
+            crate::grammar_delivery::Controller::new_for_test_with_world(make_descriptor(), 4, 8, 1)
+                .unwrap();
+        let peer_mode =
+            crate::grammar_delivery::Controller::new_peer_for_test(make_descriptor(), 4, 8)
+                .unwrap();
 
-        // Rank 0 declaring grammar_delivery is rejected in multi-rank execution.
-        let mut rank0_replicated = base.clone();
-        rank0_replicated.grammar_delivery = Some(make_binding());
-        let err = unsafe { ThreadedExecutor::new(rank0_replicated, vec![base.clone()]) }
-            .err()
-            .expect("rank-0 grammar_delivery must be rejected in multi-rank execution")
-            .to_string();
-        assert!(err.contains("single-rank"), "{err}");
+        let mut r0 = base.clone();
+        r0.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&shared),
+            rank: 0,
+            event: 0x1234,
+        });
+        let mut r1 = base.clone();
+        r1.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&shared),
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(same_layout(&r0, &r1));
 
-        // Peer ranks declaring grammar_delivery are rejected.
-        let mut peer_with_gd = base.clone();
-        peer_with_gd.grammar_delivery = Some(make_binding());
-        let err = unsafe { ThreadedExecutor::new(base, vec![peer_with_gd]) }
-            .err()
-            .expect("peer grammar_delivery must be rejected in multi-rank execution")
-            .to_string();
-        assert!(err.contains("single-rank"), "{err}");
+        // Asymmetric presence is rejected.
+        assert!(!same_layout(&r0, &base));
+        assert!(!same_layout(&base, &r1));
+
+        // Unshared controllers or duplicate ranks are rejected.
+        let mut r1_unshared = r1.clone();
+        r1_unshared.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: other,
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(!same_layout(&r0, &r1_unshared));
+        let mut r1_dup_rank = r1.clone();
+        r1_dup_rank.grammar_delivery.as_mut().unwrap().rank = 0;
+        assert!(!same_layout(&r0, &r1_dup_rank));
+
+        // Mismatched graph grammar_delivery flag is rejected.
+        let mut r1_flag = r1.clone();
+        r1_flag.graphs[0].grammar_delivery = true;
+        assert!(!same_layout(&r0, &r1_flag));
+
+        // ThreadedExecutor::new rejects peer-mode and wrong-world controllers before CUDA init.
+        let mut r0_peer = base.clone();
+        r0_peer.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: peer_mode,
+            rank: 0,
+            event: 0x1234,
+        });
+        assert!(unsafe { ThreadedExecutor::new(r0_peer, vec![base.clone()]) }.is_err());
+
+        let mut r0_wrong_world = base.clone();
+        r0_wrong_world.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: Arc::clone(&wrong_world),
+            rank: 0,
+            event: 0x1234,
+        });
+        let mut r1_wrong_world = base.clone();
+        r1_wrong_world.grammar_delivery = Some(crate::grammar_delivery::Binding {
+            controller: wrong_world,
+            rank: 1,
+            event: 0x5678,
+        });
+        assert!(unsafe { ThreadedExecutor::new(r0_wrong_world, vec![r1_wrong_world]) }.is_err());
     }
 
     #[test]
@@ -3285,7 +3470,10 @@ mod tests {
     #[test]
     fn drain_outstanding_frames_completes_in_flight_work_before_close() {
         let mut remaining = VecDeque::from([Fence(1), Fence(2)]);
-        let mut started = VecDeque::from([Instant::now(), Instant::now()]);
+        let mut started = VecDeque::from([
+            RankFrame::new(Fence(1), 0, GraphDeadline::new(Instant::now())),
+            RankFrame::new(Fence(2), 0, GraphDeadline::new(Instant::now())),
+        ]);
         let mut poll_calls = 0usize;
         let mut delivered = Vec::new();
         drain_outstanding_frames(
@@ -3300,6 +3488,7 @@ mod tests {
                 }
             },
             &mut started,
+            &WatchdogState::new(),
             Duration::from_secs(2),
             |fence| delivered.push(fence),
         )
@@ -3309,21 +3498,29 @@ mod tests {
         assert_eq!(delivered, vec![Fence(1), Fence(2)]);
 
         // An expired in-flight frame during drain must still fail cleanly instead of hanging.
-        let mut stuck_started = VecDeque::from([Instant::now() - Duration::from_secs(5)]);
+        let mut stuck_started = VecDeque::from([RankFrame::new(
+            Fence(1),
+            0,
+            GraphDeadline::new(Instant::now() - Duration::from_secs(5)),
+        )]);
         let mut stuck = 1usize;
         let err = drain_outstanding_frames::<usize, Fence>(
             &mut stuck,
             |count| *count,
             |_| Ok(None),
             &mut stuck_started,
+            &WatchdogState::new(),
             Duration::from_millis(10),
             |_| unreachable!(),
         )
         .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "rank graph completion deadline expired during drain"
+        let message = err.to_string();
+        assert!(
+            message.starts_with("rank graph completion deadline expired during drain fence=1 graph=0 "),
+            "{message}"
         );
+        assert!(message.contains("elapsed_ms="), "{message}");
+        assert!(message.contains("stall_ms="), "{message}");
     }
 
     #[test]
@@ -3437,6 +3634,40 @@ mod tests {
             assert!(observed.contains(&(peer_id, Fence(1), 0x1111_2222_3333_4444)));
             assert!(observed.contains(&(peer_id, Fence(2), 0x9999_AAAA_BBBB_CCCC)));
         }
+    }
+
+    fn assert_full_graph_window(ready_delay: Duration, decision_delay: Duration) {
+        use super::coordinator_tests::{
+            TEST_TIMEOUT, advance_disk, disk_ranks_with_delays, poll_until,
+        };
+
+        let (mut coord, stats, release) =
+            disk_ranks_with_delays(false, TEST_TIMEOUT, ready_delay, decision_delay);
+        // Counting readiness would expire the stall window before the first read
+        // and the five-window ceiling before the last one.
+        let tick = TEST_TIMEOUT / 4;
+        let reads = 19;
+        for _ in 0..reads {
+            advance_disk(&mut coord, &stats[0], tick);
+        }
+        release.store(1, Ordering::Release);
+        let frame = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(frame.fence, Fence(1));
+        let wall = ready_delay + decision_delay + tick * reads;
+        assert_eq!(frame.timing.wall_ns, wall.as_nanos() as u64);
+        assert!(coord.close().drained);
+    }
+
+    #[test]
+    fn delayed_peer_ack_preserves_the_coordinator_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn delayed_commit_preserves_the_peer_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(Duration::ZERO, delay);
     }
 
     #[test]
@@ -3799,7 +4030,7 @@ mod tests {
                         });
                     }
                     in_flight.push_back(1u64);
-                    started.push_back(Instant::now());
+                    started.push_back(RankFrame::new(Fence(1), 0, GraphDeadline::new(Instant::now())));
 
                     // Epoch 2: Step -> Ready -> Cancel -> ack cancel.
                     assert_eq!(peer_ring.wait_next(2), DispatchEvent::Step);
@@ -3864,7 +4095,7 @@ mod tests {
                         });
                     }
                     in_flight.push_back(3u64);
-                    started.push_back(Instant::now());
+                    started.push_back(RankFrame::new(Fence(3), 0, GraphDeadline::new(Instant::now())));
 
                     // Epoch 4: Drain observed after post-commit local_submit error; drain in-flight frames.
                     assert_eq!(peer_ring.wait_next(4), DispatchEvent::Drain);
@@ -3880,6 +4111,7 @@ mod tests {
                         |pending| pending.len(),
                         |pending| Ok(pending.pop_front()),
                         &mut started,
+                        &WatchdogState::new(),
                         Duration::from_secs(5),
                         |completed_epoch| {
                             let mut tr = peer_trace.lock().unwrap();
@@ -4794,6 +5026,7 @@ mod tests {
                                 |count| *count,
                                 |_| Ok(None),
                                 &mut started,
+                                &WatchdogState::new(),
                                 Duration::from_secs(1),
                                 |_| {},
                             )
@@ -5300,11 +5533,24 @@ mod tests {
     fn spin_wait_until_uses_hot_wait_before_handoff_poll_and_yields_after() {
         use std::ops::ControlFlow;
 
-        // 1. Immediate completion incurs zero yields and zero host waits.
+        // Advance a synthetic monotonic clock by 7 us per check so the 64 pre-wait spin rounds
+        // complete before HANDOFF_POLL (500 us) and transitions across hot waits, yields, and
+        // timeout do not depend on host scheduler preemption or hypervisor yield_now latency.
+        let step_clock = || {
+            let mut ticks = 0u64;
+            move || {
+                let elapsed = Duration::from_micros(ticks * 7);
+                ticks += 1;
+                elapsed
+            }
+        };
+
+        // 1. Immediate completion incurs zero yields, zero host waits, and zero clock reads.
         let word = AtomicU64::new(1);
         let mut yields = 0usize;
         let mut host_waits = 0usize;
-        let got = spin_wait_until_with_yield(
+        let mut clock_starts = 0usize;
+        let got = spin_wait_until_with_clock(
             Duration::from_secs(1),
             true,
             || Some(7usize),
@@ -5313,22 +5559,22 @@ mod tests {
                 ControlFlow::Continue(Some((&word, 0)))
             },
             || yields += 1,
+            || {
+                clock_starts += 1;
+                || Duration::ZERO
+            },
         );
         assert_eq!(got, Some(7));
         assert_eq!(yields, 0);
         assert_eq!(host_waits, 0);
+        assert_eq!(clock_starts, 0);
 
         // 2. Waiting past HANDOFF_POLL yields and stops invoking hot wait_or_poll.
-        let signal = Arc::new(AtomicU64::new(0));
-        let writer_signal = Arc::clone(&signal);
-        let writer = thread::spawn(move || {
-            thread::sleep(HANDOFF_POLL * 4);
-            writer_signal.store(1, Ordering::Release);
-        });
+        let signal = AtomicU64::new(0);
         let yields = std::cell::Cell::new(0usize);
         let mut host_waits_before_yield = 0usize;
         let mut host_waits_after_yield = 0usize;
-        let got = spin_wait_until_with_yield(
+        let got = spin_wait_until_with_clock(
             Duration::from_secs(2),
             true,
             || (signal.load(Ordering::Acquire) != 0).then_some(()),
@@ -5341,15 +5587,18 @@ mod tests {
                 if signal.load(Ordering::Acquire) != 0 {
                     ControlFlow::Break(())
                 } else {
-                    ControlFlow::Continue(Some((&*signal, 0)))
+                    ControlFlow::Continue(Some((&signal, 0)))
                 }
             },
             || {
-                yields.set(yields.get() + 1);
-                thread::yield_now();
+                let next = yields.get() + 1;
+                yields.set(next);
+                if next >= 2 {
+                    signal.store(1, Ordering::Release);
+                }
             },
+            step_clock,
         );
-        writer.join().unwrap();
         assert_eq!(got, Some(()));
         assert!(yields.get() > 0, "expected yields after HANDOFF_POLL");
         #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
@@ -5369,7 +5618,7 @@ mod tests {
         let never = AtomicU64::new(0);
         let mut fallback_waits = 0usize;
         let mut fallback_yields = 0usize;
-        let expired: Option<()> = spin_wait_until_with_yield(
+        let expired: Option<()> = spin_wait_until_with_clock(
             HANDOFF_POLL * 3,
             false,
             || None,
@@ -5379,27 +5628,61 @@ mod tests {
             },
             || {
                 fallback_yields += 1;
-                thread::yield_now();
             },
+            step_clock,
         );
         assert!(expired.is_none());
         assert_eq!(fallback_waits, 0);
         assert!(fallback_yields > 0, "expected yields before timeout");
 
         // 4. Unsatisfied wait with hardware wait enabled expires cleanly at timeout after yielding.
-        let mut timeout_yields = 0usize;
-        let expired: Option<()> = spin_wait_until_with_yield(
+        let timeout_yields = std::cell::Cell::new(0usize);
+        let mut timeout_waits_before_yield = 0usize;
+        let mut timeout_waits_after_yield = 0usize;
+        let expired: Option<()> = spin_wait_until_with_clock(
             HANDOFF_POLL * 3,
             true,
             || None,
-            || ControlFlow::Continue(Some((&never, 0))),
             || {
-                timeout_yields += 1;
-                thread::yield_now();
+                if timeout_yields.get() > 0 {
+                    timeout_waits_after_yield += 1;
+                } else {
+                    timeout_waits_before_yield += 1;
+                }
+                ControlFlow::Continue(Some((&never, 0)))
             },
+            || {
+                timeout_yields.set(timeout_yields.get() + 1);
+            },
+            step_clock,
         );
         assert!(expired.is_none());
-        assert!(timeout_yields > 0, "expected yields before timeout");
+        assert!(timeout_yields.get() > 0, "expected yields before timeout");
+        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+        assert!(
+            timeout_waits_before_yield > 0,
+            "expected hot wait_or_poll before HANDOFF_POLL on timeout path"
+        );
+        #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+        let _ = timeout_waits_before_yield;
+        assert_eq!(
+            timeout_waits_after_yield, 0,
+            "must not invoke wait_or_poll after HANDOFF_POLL on timeout path"
+        );
+
+        // 5. Real-clock wrapper returns immediately on readiness and expires at zero timeout.
+        assert_eq!(
+            spin_wait_until(
+                Duration::from_secs(1),
+                || Some(9usize),
+                || ControlFlow::Continue(None),
+            ),
+            Some(9)
+        );
+        assert_eq!(
+            spin_wait_until::<()>(Duration::ZERO, || None, || ControlFlow::Continue(None)),
+            None
+        );
     }
 
     #[test]

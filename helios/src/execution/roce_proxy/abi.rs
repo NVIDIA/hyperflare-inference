@@ -331,7 +331,14 @@ pub struct RingMailbox {
 const _: () = assert!(std::mem::size_of::<RingMailbox>() == 128 + RING_CHUNK_BYTES);
 const _: () = assert!(std::mem::offset_of!(RingMailbox, data) == 128);
 
-/// Queue-pair and memory registration record exchanged between ranks (1,176 bytes).
+/// Queue-pair and memory registration record exchanged between ranks (2,232 bytes).
+///
+/// `rkey` covers only the receive and flag region (`0..send_off`), `credit_rkey` covers only the
+/// control-page credit array (`ctrl_off + credit_off..ctrl_off + ctrl_bytes`), `tail_rkey` covers
+/// only the pipelined and variable-length receive/flag tail (`pipe_recv_off..total_bytes`, zero
+/// when neither region is allocated), and `ring_rkey` covers only the ring inbox and ack prefix
+/// (`0..ring_outgoing_offset(world, 0)`). Send buffers, the control-page header, and outgoing ring
+/// descriptors are never backed by any exported `rkey`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoceBlob {
@@ -346,10 +353,13 @@ pub struct RoceBlob {
     pub lanes: u32,
     pub ring_window: u32,
     pub ring_bytes: u64,
+    pub credit_rkey: [u32; ROCE_MAX_HCAS],
+    pub tail_rkey: [u32; ROCE_MAX_HCAS],
+    pub sq_psn: [[[u32; ROCE_MAX_LANES]; ROCE_MAX_PEERS]; ROCE_MAX_HCAS],
 }
 
 pub const ROCE_BLOB_BYTES: usize = std::mem::size_of::<RoceBlob>();
-const _: () = assert!(ROCE_BLOB_BYTES == 1176);
+const _: () = assert!(ROCE_BLOB_BYTES == 2232);
 
 impl Default for RoceBlob {
     fn default() -> Self {
@@ -365,13 +375,16 @@ impl Default for RoceBlob {
             lanes: 0,
             ring_window: 0,
             ring_bytes: 0,
+            credit_rkey: [0; ROCE_MAX_HCAS],
+            tail_rkey: [0; ROCE_MAX_HCAS],
+            sq_psn: [[[0; ROCE_MAX_LANES]; ROCE_MAX_PEERS]; ROCE_MAX_HCAS],
         }
     }
 }
 
 impl RoceBlob {
     pub fn to_bytes(&self) -> [u8; ROCE_BLOB_BYTES] {
-        // SAFETY: `RoceBlob` is `#[repr(C)]` with no padding bytes (verified by size == 1176).
+        // SAFETY: `RoceBlob` is `#[repr(C)]` with no padding bytes (verified by size == 2232).
         unsafe { std::mem::transmute::<RoceBlob, [u8; ROCE_BLOB_BYTES]>(*self) }
     }
 

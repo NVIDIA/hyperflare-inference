@@ -25,10 +25,12 @@ pub mod grant;
 pub mod identity;
 pub mod phase2;
 pub mod plan;
+pub mod rdma_probe;
 #[cfg(test)]
 mod repository_tests;
 pub mod session;
 pub mod store;
+pub mod update;
 
 use std::path::PathBuf;
 
@@ -73,27 +75,12 @@ pub mod frame {
     pub const FABRIC_CHECK: u8 = 26;
     /// Agent-managed Ignition preparation (source-identity check and rank execution).
     pub const PREPARE: u8 = 27;
+    /// Pull a verified GitHub release binary, replace the agent's installed executable, and restart.
+    pub const UPDATE: u8 = 28;
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-pub fn unhex(text: &str) -> Result<Vec<u8>, Failure> {
-    if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!("invalid hex {text:?}").into());
-    }
-    Ok((0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
-        .collect())
-}
-
-pub fn unhex32(text: &str) -> Result<[u8; 32], Failure> {
-    unhex(text)?
-        .try_into()
-        .map_err(|_| "expected 32 hex-encoded bytes".into())
-}
+pub use crate::release::{hex, sha256, unhex, unhex32};
+pub(crate) use crate::release::constant_time_equal;
 
 pub fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -109,13 +96,6 @@ pub fn random(count: usize) -> Result<Vec<u8>, Failure> {
         .fill(&mut bytes)
         .map_err(|_| "random number generation failed")?;
     Ok(bytes)
-}
-
-pub fn sha256(bytes: &[u8]) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, bytes)
-        .as_ref()
-        .try_into()
-        .unwrap()
 }
 
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
@@ -151,11 +131,6 @@ pub(crate) fn take_interrupted() -> bool {
 
 pub(crate) fn clear_interrupted() {
     INTERRUPTED.store(false, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Constant-time byte-slice comparison for MACs and pairing proofs.
-pub(crate) fn constant_time_equal(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 /// `HOST[:PORT]` with the agent's default port applied, preserving IPv6 brackets cleanly.

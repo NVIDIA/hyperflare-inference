@@ -825,6 +825,7 @@ dependencies = [
  "httpdate",
  "hyper",
  "hyper-util",
+ "if-addrs",
  "libc",
  "libloading",
  "log",
@@ -873,6 +874,7 @@ dependencies = [
  "futures-util",
  "gif",
  "httpdate",
+ "hyper-util",
  "image-webp",
  "io-uring",
  "libc",
@@ -892,6 +894,9 @@ dependencies = [
  "tinymp4",
  "tokenizers",
  "tokio",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
  "turbojpeg",
  "twox-hash",
  "windows-sys 0.61.2",
@@ -2905,7 +2910,7 @@ dependencies = [
 [[package]]
 name = "tinymp4"
 version = "0.1.0"
-source = "git+https://github.com/lukealonso/tinymp4?rev=a77ab295924aefb59361648ec69a16fc243d2941#a77ab295924aefb59361648ec69a16fc243d2941"
+source = "git+https://github.com/lukealonso/tinymp4?rev=6dbff307077e8b5d7dc09078ab6a5c6670c0adbc#6dbff307077e8b5d7dc09078ab6a5c6670c0adbc"
 dependencies = [
  "libloading",
  "thiserror 2.0.21",
@@ -3088,6 +3093,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac2a5518c70fa84342385732db33fb3f44bc4cc748936eb5833d2df34d6445ef"
 dependencies = [
  "async-trait",
+ "axum",
  "base64 0.22.1",
  "bytes",
  "h2",

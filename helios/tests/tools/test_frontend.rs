@@ -14,13 +14,18 @@ fn main() -> Result<(), String> {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments: Vec<_> = std::env::args_os().collect();
-    if arguments.len() != 3 {
-        return Err("usage: test_frontend ABSOLUTE_SNAPSHOT FIXTURES_JSON".into());
+    let (arguments, chat_template_override) =
+        flare_helios::frontend::test_support::parse_chat_template_arg(
+            std::env::args_os().skip(1),
+        )?;
+    if arguments.len() != 2 {
+        return Err(
+            "usage: test_frontend ABSOLUTE_SNAPSHOT FIXTURES_JSON [--chat-template PATH]".into(),
+        );
     }
-    let snapshot = PathBuf::from(&arguments[1]);
+    let snapshot = PathBuf::from(&arguments[0]);
     let fixture: Value =
-        serde_json::from_slice(&fs::read(&arguments[2]).map_err(|error| error.to_string())?)
+        serde_json::from_slice(&fs::read(&arguments[1]).map_err(|error| error.to_string())?)
             .map_err(|error| error.to_string())?;
     let asset = |name: &str| -> Result<Asset, String> {
         Ok(Asset {
@@ -32,12 +37,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         })
     };
+    let chat_template = || -> Result<Asset, String> {
+        flare_helios::frontend::test_support::chat_template_asset(
+            asset("chat_template.jinja")?,
+            chat_template_override.as_deref(),
+        )
+    };
     let frontend = Frontend::load(
         FrontendAssets {
             tokenizer: asset("tokenizer.json")?,
             tokens: flare_helios::frontend::test_support::tokens(&asset("tokenizer_config.json")?)
                 .unwrap(),
-            chat_template: Some(asset("chat_template.jinja")?),
+            chat_template: Some(chat_template()?),
         },
         Map::new(),
     )?
@@ -145,7 +156,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             tokenizer: asset("tokenizer.json")?,
             tokens: flare_helios::frontend::test_support::tokens(&asset("tokenizer_config.json")?)
                 .unwrap(),
-            chat_template: Some(asset("chat_template.jinja")?),
+            chat_template: Some(chat_template()?),
         },
         fixture.get("template_defaults").cloned()
             .unwrap_or_else(|| serde_json::json!({"enable_thinking": false, "add_generation_prompt": true}))

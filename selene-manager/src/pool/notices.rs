@@ -19,30 +19,60 @@ impl Core {
             return Ok(());
         }
         let (scope, source) = (session.scope, SourceId::Instance(session.instance));
+        let mut total_instance = self.total_instance_index_entries();
         for notice in &batch.notices {
-            self.apply_notice(scope, source, notice_from(notice)?);
+            self.apply_notice(scope, source, notice_from(notice)?, &mut total_instance);
         }
         self.bound_hints(sid);
         Ok(())
     }
-    pub(super) fn apply_notice(&mut self, scope: [u8; 32], source: SourceId, notice: Notice) {
+
+    pub(super) fn apply_notice(
+        &mut self,
+        scope: [u8; 32],
+        source: SourceId,
+        notice: Notice,
+        total_instance: &mut usize,
+    ) {
         let Some(state) = self.scopes.get_mut(&scope) else {
             return;
         };
         let index = &mut state.index;
+        let max_total = self.max_total_index_entries;
+        let is_instance = matches!(source, SourceId::Instance(_));
+        let try_upsert = |index: &mut super::index::ScopeIndex,
+                          total_instance: &mut usize,
+                          entry: super::index::Entry| {
+            let exists = index.get(source, entry.key, entry.tier).is_some();
+            if is_instance && !exists && *total_instance >= max_total {
+                return;
+            }
+            index.upsert(source, entry);
+            if is_instance && !exists {
+                *total_instance += 1;
+            }
+        };
+        let do_remove = |index: &mut super::index::ScopeIndex,
+                         total_instance: &mut usize,
+                         key: crate::Key,
+                         tier: flare_selene::shared::Tier| {
+            if index.remove(source, key, tier) && is_instance {
+                *total_instance = total_instance.saturating_sub(1);
+            }
+        };
         match notice {
             Notice::Saved(entry) => {
-                index.upsert(source, entry);
+                try_upsert(index, total_instance, entry);
             }
             Notice::Spilled { to, from_tier } => {
                 let key = to.key;
-                index.upsert(source, to);
-                index.remove(source, key, from_tier);
+                do_remove(index, total_instance, key, from_tier);
+                try_upsert(index, total_instance, to);
             }
             Notice::Evicted { key, tier, heir } => {
-                index.remove(source, key, tier);
+                do_remove(index, total_instance, key, tier);
                 if let Some(heir) = heir {
-                    index.upsert(source, heir);
+                    try_upsert(index, total_instance, heir);
                 }
             }
         }
@@ -52,10 +82,11 @@ impl Core {
         let Some(session) = self.sessions.get(&sid) else {
             return;
         };
-        if self.scopes.get(&session.scope).is_some_and(|s| {
+        let over_source = self.scopes.get(&session.scope).is_some_and(|s| {
             s.index.source_len(SourceId::Instance(session.instance))
                 > self.cfg.limits.max_resync_entries as usize
-        }) {
+        });
+        if over_source {
             self.demand_resync(sid, v2::ResyncReason::ResyncOverflow);
         }
     }
@@ -105,8 +136,14 @@ impl Core {
             return Err(Violation::new("snapshot chunk without Begin"));
         }
         let (scope, source) = (session.scope, SourceId::Instance(session.instance));
+        let mut total_instance = self.total_instance_index_entries();
         for entry in &chunk.entries {
-            self.apply_notice(scope, source, Notice::Saved(entry_from(entry)?));
+            self.apply_notice(
+                scope,
+                source,
+                Notice::Saved(entry_from(entry)?),
+                &mut total_instance,
+            );
         }
         self.bound_hints(sid);
         Ok(())

@@ -180,6 +180,10 @@ pub(crate) struct Encoder {
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
     store: bool,
+    compaction: Option<std::sync::Arc<crate::server::responses::CompactionCodec>>,
+    compaction_text: String,
+    compaction_item: Option<Value>,
+    compaction_summary: Option<String>,
 }
 impl Encoder {
     pub fn new(
@@ -245,6 +249,10 @@ impl Encoder {
             incomplete_item: None,
             previous_response_id: None,
             store: false,
+            compaction: None,
+            compaction_text: String::new(),
+            compaction_item: None,
+            compaction_summary: None,
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
@@ -252,6 +260,18 @@ impl Encoder {
     }
     pub fn set_store(&mut self, store: bool) {
         self.store = store;
+    }
+    pub fn set_compaction(
+        &mut self,
+        codec: std::sync::Arc<crate::server::responses::CompactionCodec>,
+    ) {
+        self.compaction = Some(codec);
+    }
+    pub fn compaction_summary(&self) -> Option<&str> {
+        self.compaction_summary.as_deref()
+    }
+    fn is_compaction(&self) -> bool {
+        self.compaction.is_some()
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
@@ -270,10 +290,14 @@ impl Encoder {
                         .ok()
                         .filter(Value::is_object)
                         .unwrap_or_else(|| json!({}));
-                    let is_custom = self.tool(name).is_some_and(|t| t.custom);
+                    let resolved = self.tool(name);
+                    let is_custom = resolved.is_some_and(|t| t.custom);
+                    let canonical_name = resolved
+                        .map(Tool::native_name)
+                        .unwrap_or_else(|| name.clone());
                     parts.push(Part::ToolCall {
                         id: Some(id.clone()),
-                        name: name.clone(),
+                        name: canonical_name,
                         arguments: parsed,
                         arguments_source: (!is_custom).then(|| arguments.clone()),
                     });
@@ -422,7 +446,15 @@ impl Encoder {
         }
     }
     fn tool(&self, name: &str) -> Option<&Tool> {
-        self.tools.iter().find(|t| t.native_name() == name)
+        if let Some(exact) = self.tools.iter().find(|t| t.matches_native_name(name)) {
+            return Some(exact);
+        }
+        let mut bare_matches = self
+            .tools
+            .iter()
+            .filter(|t| t.namespace.is_some() && t.name == name);
+        let first = bare_matches.next()?;
+        bare_matches.next().is_none().then_some(first)
     }
     fn item_id(&self, index: usize) -> String {
         format!("item_{}_{index}", self.id)
@@ -563,7 +595,8 @@ impl Encoder {
                 let abandoned = self.outputs[0].is_abandoned(i);
                 let mut custom = false;
                 if let Block::Tool { name, arguments, .. } = &self.outputs[0].blocks[i]
-                    && self.tool(name).is_some_and(|tool| tool.custom)
+                    && let Some(tool) = self.tool(name)
+                    && tool.custom
                 {
                     custom = true;
                     if !abandoned {
@@ -572,7 +605,8 @@ impl Encoder {
                         if !value.get("input").is_some_and(Value::is_string) {
                             return Err("custom tool input must be text".into());
                         }
-                        if let Some(grammar) = self.tool_grammars.get(name) {
+                        let native_name = tool.native_name();
+                        if let Some(grammar) = self.tool_grammars.get(&native_name) {
                             grammar.validate(value["input"].as_str().unwrap())?;
                         }
                     }
@@ -624,6 +658,14 @@ impl Encoder {
         Ok(frames)
     }
     pub fn apply(&mut self, index: usize, events: Vec<Event>) -> Result<Vec<Frame>> {
+        if self.is_compaction() {
+            for event in events {
+                if let Event::Content(text) = event {
+                    self.compaction_text.push_str(&text);
+                }
+            }
+            return Ok(vec![]);
+        }
         let mut frames = vec![];
         let mut content_logprobs = Vec::new();
         for event in events {
@@ -665,11 +707,12 @@ impl Encoder {
                 }
                 _ => {}
             }
+            let mut event = event;
             if let Event::ToolBegin {
                 index: call_idx,
                 name,
                 id,
-            } = &event
+            } = &mut event
             {
                 if self.pending_strict_calls[index].is_some() {
                     return Err("tool call began before the pending strict call ended".into());
@@ -679,15 +722,26 @@ impl Encoder {
                     self.usage[index].cancelled = true;
                     break;
                 }
+                let resolved = self.tool(name).map(|t| (t.native_name(), t.strict));
+                if let Some((canonical, _)) = &resolved
+                    && *canonical != *name
+                {
+                    *name = canonical.clone();
+                }
                 if let ToolChoice::Named(selected) = &self.tool_choice {
-                    if name != selected {
+                    if *name != *selected {
                         return Err(format!("model emitted tool {name:?}, but tool_choice selects {selected:?}").into());
                     }
                 }
-                if self.tool_choice != ToolChoice::Auto && self.tool(name).is_none() {
+                if let ToolChoice::Allowed { tools, .. } = &self.tool_choice
+                    && !tools.iter().any(|allowed| allowed == name)
+                {
+                    return Err(format!("model emitted tool {name:?}, which is outside allowed_tools").into());
+                }
+                if self.tool_choice != ToolChoice::Auto && resolved.is_none() {
                     return Err(format!("model emitted undeclared tool {name}").into());
                 }
-                if self.tool(name).is_some_and(|t| t.strict) {
+                if resolved.is_some_and(|(_, strict)| strict) {
                     self.pending_strict_calls[index] =
                         Some((*call_idx, name.clone(), id.clone(), String::new()));
                     continue;
@@ -787,6 +841,59 @@ impl Encoder {
             return Err(format!("incomplete strict tool call {name:?} at end of generation").into());
         }
         let stop = if tool_limit { None } else { stop };
+        if let Some(codec) = self.compaction.clone() {
+            let reason = if cause == Termination::OutputLimit {
+                "length"
+            } else {
+                "stop"
+            };
+            let trimmed = self.compaction_text.trim();
+            if trimmed.is_empty() && reason != "length" {
+                return Err("compaction completed without producing summary text".into());
+            }
+            let mut frames = vec![];
+            if !trimmed.is_empty() {
+                let summary = trimmed.to_owned();
+                let item = json!({
+                    "id": format!("cmp_{}", self.id.strip_prefix("resp-").unwrap_or(&self.id)),
+                    "type": "compaction",
+                    "encrypted_content": codec.seal(&summary),
+                });
+                self.compaction_item = Some(item.clone());
+                self.compaction_summary = Some(summary);
+                frames.push(self.named(
+                    "response.output_item.added",
+                    json!({"output_index": 0, "item": item.clone()}),
+                ));
+                frames.push(self.named(
+                    "response.output_item.done",
+                    json!({"output_index": 0, "item": item}),
+                ));
+            }
+            self.reasons[index] = Some(reason);
+            self.usage[index] = Usage {
+                generated,
+                cached,
+                reasoning: self.usage[index].reasoning,
+                cancelled,
+            };
+            self.stop = stop;
+            let response = self.response();
+            frames.push(self.named(
+                if reason == "length" {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                },
+                json!({"response": response}),
+            ));
+            if let Some(timings) = self.timings_value()
+                && let Some(frame) = frames.last_mut()
+            {
+                frame.data["timings"] = timings;
+            }
+            return Ok(frames);
+        }
         let mut frames = vec![];
         if self.protocol == Protocol::Chat {
             if drops_unfinished_call(cause) {
@@ -815,8 +922,12 @@ impl Encoder {
         if abandoned {
             self.incomplete_item = None;
         }
-        if matches!(self.tool_choice, ToolChoice::Required | ToolChoice::Named(_))
-            && !self.outputs[index].has_tools()
+        if matches!(
+            self.tool_choice,
+            ToolChoice::Required
+                | ToolChoice::Named(_)
+                | ToolChoice::Allowed { required: true, .. }
+        ) && !self.outputs[index].has_tools()
         {
             return Err("required tool choice was not satisfied: the model did not produce a completed tool call".into());
         }
@@ -1020,12 +1131,24 @@ impl Encoder {
                         "type": if self.tool(name).is_some_and(|tool| tool.custom) { "custom" } else { "function" },
                         "name": name,
                     }),
+                    ToolChoice::Allowed { tools, required } => json!({
+                        "type": "allowed_tools",
+                        "mode": if *required { "required" } else { "auto" },
+                        "tools": tools.iter().map(|name| json!({"type": "function", "name": name})).collect::<Vec<_>>(),
+                    }),
                 };
                 let text_format = self
                     .text_format
                     .clone()
                     .unwrap_or_else(|| json!({"type": "text"}));
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":self.store,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
+                let output_items: Vec<Value> = if self.is_compaction() {
+                    self.compaction_item.iter().cloned().collect()
+                } else {
+                    (0..self.outputs[0].blocks.len())
+                        .map(|i| self.item(i, complete))
+                        .collect()
+                };
+                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":output_items,"usage":if complete{self.usage_value()}else{Value::Null},"store":self.store,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
             }
         }
     }

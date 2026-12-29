@@ -320,6 +320,12 @@ const TOKEN_COUNTS: Buckets<21> = Buckets {
     per_unit: 1,
 };
 
+/// Separate misses and one-token prefixes from longer matches.
+const GPU_PREFIX_TOKENS: Buckets<3> = Buckets {
+    bounds: [0, 1, u64::MAX],
+    per_unit: 1,
+};
+
 /// vLLM's preemption-count bounds with a leading zero bound, so never-preempted
 /// requests stay separate from requests preempted once.
 const PREEMPTION_COUNTS: Buckets<9> = Buckets {
@@ -492,6 +498,42 @@ impl AdmissionLimit {
     }
 }
 
+/// Outcome of a Decode-side disaggregated prefix handoff restore attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandoffRestoreOutcome {
+    Hit,
+    GpuResident,
+    Fallback,
+    StrictFailed,
+}
+
+impl HandoffRestoreOutcome {
+    const LABELS: [(Self, &'static str); 4] = [
+        (Self::Hit, "hit"),
+        (Self::GpuResident, "gpu_resident"),
+        (Self::Fallback, "fallback"),
+        (Self::StrictFailed, "strict_failed"),
+    ];
+}
+
+/// Reason a Decode instance fell back from disaggregated prefill handoff to local prefill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HandoffFallbackReason {
+    RpcFailed,
+    ClaimFailed,
+    ScopeMismatch,
+    UnsupportedMedia,
+}
+
+impl HandoffFallbackReason {
+    const LABELS: [(Self, &'static str); 4] = [
+        (Self::RpcFailed, "rpc_failed"),
+        (Self::ClaimFailed, "claim_failed"),
+        (Self::ScopeMismatch, "scope_mismatch"),
+        (Self::UnsupportedMedia, "unsupported_media"),
+    ];
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub scheduler_trace: scheduler::SchedulerMetrics,
@@ -515,7 +557,8 @@ pub(super) struct Metrics {
     speculative_draft_tokens: u64,
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
-    pub http_requests: [AtomicU64; 9],
+    admission_gpu_prefix_tokens: Histogram<3>,
+    pub http_requests: [AtomicU64; 11],
     pub completed: AtomicU64,
     request_e2e: Histogram<21>,
     request_choices: Histogram<6>,
@@ -542,7 +585,7 @@ pub(super) struct Metrics {
     replay_readiness_wait_ns: AtomicU64,
     grammar_readiness_wait_ns: AtomicU64,
     replay_readiness_samples: AtomicU64,
-    launches: [AtomicU64; 13],
+    launches: [AtomicU64; 14],
     sampling_launches: [AtomicU64; 5],
     speculative: Vec<Vec<RoundMetrics>>,
     draft_sources: Vec<[AtomicU64; 2]>,
@@ -643,6 +686,11 @@ pub(super) struct Metrics {
     host_pool_rates_present: AtomicBool,
     host_pool_inbound_rates: [AtomicU64; 4],
     host_inbound_waiting: AtomicU64,
+    handoff_prefill: [AtomicU64; 4],
+    handoff_store_wait_ns: Histogram<21>,
+    handoff_rpc_ns: Histogram<21>,
+    handoff_restore: [AtomicU64; 4],
+    handoff_fallback: [AtomicU64; 4],
     learned_draft_steps: AtomicU64,
     pub sampling_clamps: super::request::clamps::SamplingClampCounts,
 }
@@ -906,6 +954,8 @@ impl Metrics {
     pub const HTTP_REQUEST_IMAGES_EDITS: usize = 6;
     pub const HTTP_REQUEST_TOKENIZE: usize = 7;
     pub const HTTP_REQUEST_VIDEOS: usize = 8;
+    pub const HTTP_REQUEST_EMBEDDINGS: usize = 9;
+    pub const HTTP_REQUEST_RERANK: usize = 10;
 
     /// Records one completed text-model step that computed `tokens` prompt tokens
     /// and committed generated tokens in total. A step in which no lane made
@@ -935,6 +985,7 @@ impl Metrics {
             GraphKind::DiffusionDenoise => 10,
             GraphKind::DiffusionDecode => 11,
             GraphKind::AudioEncode => 12,
+            GraphKind::Encode => 13,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {
@@ -1071,8 +1122,35 @@ impl Metrics {
         }
     }
 
+    pub(super) fn admission_gpu_prefix(&self, tokens: u64) {
+        self.admission_gpu_prefix_tokens.observe(&GPU_PREFIX_TOKENS, tokens);
+    }
+
     pub(super) fn host_lookup_outcome(&self, outcome: crate::offload::LookupOutcome) {
         self.host_lookup_outcomes[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn handoff_prefill(&self, ok: bool, ephemeral: bool) {
+        let idx = usize::from(!ok) * 2 + usize::from(ephemeral);
+        self.handoff_prefill[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn handoff_store_wait(&self, duration: std::time::Duration) {
+        let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+        self.handoff_store_wait_ns.observe(&REQUEST_SECONDS, ns);
+    }
+
+    pub(super) fn handoff_rpc(&self, duration: std::time::Duration) {
+        let ns = duration.as_nanos().min(u64::MAX as u128) as u64;
+        self.handoff_rpc_ns.observe(&REQUEST_SECONDS, ns);
+    }
+
+    pub(super) fn handoff_restore(&self, outcome: HandoffRestoreOutcome) {
+        self.handoff_restore[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn handoff_fallback(&self, reason: HandoffFallbackReason) {
+        self.handoff_fallback[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn host_store_outcome(&self, outcome: flare_selene::StoreOutcome) {
@@ -1499,6 +1577,59 @@ impl Metrics {
             "Tokens each host prefix-store match evaluated at admission covers beyond the resident GPU checkpoint.",
             &HOST_TOKEN_COUNTS,
         );
+        text.push_str(
+            "# HELP flare_handoff_prefill_total Disaggregated prefill handoff completions on this server by outcome and ephemeral mode.\n\
+             # TYPE flare_handoff_prefill_total counter\n",
+        );
+        for (idx, (outcome, ephemeral)) in [
+            ("ok", "false"),
+            ("ok", "true"),
+            ("error", "false"),
+            ("error", "true"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = writeln!(
+                text,
+                "flare_handoff_prefill_total{{outcome=\"{outcome}\",ephemeral=\"{ephemeral}\"}} {}",
+                self.handoff_prefill[idx].load(Ordering::Relaxed)
+            );
+        }
+        self.handoff_store_wait_ns.render(
+            &mut text,
+            "handoff_store_wait_seconds",
+            "Elapsed seconds between prompt-end checkpoint readiness on a prefill server and Selene Stored confirmation.",
+            &REQUEST_SECONDS,
+        );
+        self.handoff_rpc_ns.render(
+            &mut text,
+            "handoff_rpc_seconds",
+            "Elapsed seconds for a Decode-to-Prefill PrefillHandoff gRPC round-trip.",
+            &REQUEST_SECONDS,
+        );
+        text.push_str(
+            "# HELP flare_handoff_restore_total Disaggregated prefix handoff restore outcomes on a Decode server.\n\
+             # TYPE flare_handoff_restore_total counter\n",
+        );
+        for (outcome, label) in HandoffRestoreOutcome::LABELS {
+            let _ = writeln!(
+                text,
+                "flare_handoff_restore_total{{outcome=\"{label}\"}} {}",
+                self.handoff_restore[outcome as usize].load(Ordering::Relaxed)
+            );
+        }
+        text.push_str(
+            "# HELP flare_handoff_fallback_total Disaggregated prefill handoff fallbacks to local prefill on a Decode server by reason.\n\
+             # TYPE flare_handoff_fallback_total counter\n",
+        );
+        for (reason, label) in HandoffFallbackReason::LABELS {
+            let _ = writeln!(
+                text,
+                "flare_handoff_fallback_total{{reason=\"{label}\"}} {}",
+                self.handoff_fallback[reason as usize].load(Ordering::Relaxed)
+            );
+        }
         for (histogram, name, help) in [
             (
                 &self.host_transfer_ns,
@@ -1543,6 +1674,8 @@ impl Metrics {
             "images_edits",
             "tokenize",
             "videos",
+            "embeddings",
+            "rerank",
         ]
         .into_iter()
         .zip(&self.http_requests)
@@ -1711,7 +1844,7 @@ impl Metrics {
             ),
             (
                 "cache_lookups_total",
-                "Prefix lookups during model admission, including admissions rejected for resource pressure.",
+                "GPU prefix lookups at scheduler slot assignment, including readmissions and assignments later rolled back.",
                 &self.cache_lookups,
             ),
             (
@@ -1721,7 +1854,7 @@ impl Metrics {
             ),
             (
                 "cache_lookup_tokens_total",
-                "Prompt tokens of admitted requests offered to GPU prefix lookups; flare_cache_reused_tokens_total counts the tokens found.",
+                "Prompt tokens offered by the GPU prefix lookups counted in flare_cache_lookups_total.",
                 &self.cache_lookup_tokens,
             ),
             (
@@ -1865,6 +1998,7 @@ impl Metrics {
             "diffusion_denoise",
             "diffusion_decode",
             "audio_encode",
+            "encode",
         ]
         .into_iter()
         .zip(&self.launches)
@@ -1957,6 +2091,12 @@ impl Metrics {
         ] {
             histogram.render(&mut text, name, help, &TOKEN_COUNTS);
         }
+        self.admission_gpu_prefix_tokens.render(
+            &mut text,
+            "admission_gpu_prefix_tokens",
+            "GPU-resident prefix tokens at first text admission with a cache lookup, before any host restore. Zero denotes a miss.",
+            &GPU_PREFIX_TOKENS,
+        );
         self.request_choices.render(
             &mut text,
             "request_choices",
@@ -2727,6 +2867,7 @@ mod tests {
             parameters: serde_json::json!({"type":"object"}),
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: false,
             custom: false,
             grammar: None,
@@ -3394,16 +3535,19 @@ mod tests {
             text.lines()
                 .filter(|line| line.starts_with("flare_graph_launches_total{"))
                 .count(),
-            13
+            14
         );
         assert!(text.contains("flare_http_requests_total{api=\"images_generations\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"images_edits\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"tokenize\"} 0\n"));
         assert!(text.contains("flare_http_requests_total{api=\"videos\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"embeddings\"} 0\n"));
+        assert!(text.contains("flare_http_requests_total{api=\"rerank\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_encode\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_denoise\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"diffusion_decode\"} 0\n"));
         assert!(text.contains("flare_graph_launches_total{kind=\"audio_encode\"} 0\n"));
+        assert!(text.contains("flare_graph_launches_total{kind=\"encode\"} 0\n"));
     }
     #[test]
     fn persistent_worker_prometheus_metrics_render_only_when_present() {

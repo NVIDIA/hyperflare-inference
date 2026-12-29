@@ -13,16 +13,27 @@ use llguidance::api::{GrammarWithLexer, ParserLimits, TopLevelGrammar};
 use llguidance::toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 use llguidance::{Matcher, ParserFactory, token_bytes_from_tokenizer_json};
 use serde_json::Value;
-use tokenizers::Tokenizer;
+use tokenizers::{Model, Tokenizer, models::ModelWrapper};
 
 use crate::{AdmissionError, Error, Failure, Result};
 
+mod schema;
 #[cfg(feature = "server")]
 pub(crate) mod strict;
+#[cfg(feature = "server")]
+mod lark_close;
 
-const MAX_GRAMMAR_BYTES: usize = 262_144;
+pub(super) const MAX_GRAMMAR_BYTES: usize = 262_144;
 const MAX_SCHEMA_NODES: usize = 8_192;
 const MAX_SCHEMA_DEPTH: usize = 64;
+
+fn escape_atem_attr(name: &str) -> String {
+    name.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
 
 /// Assistant recipient framing and the registered tool recipient names.
 pub struct RecipientEnvelope {
@@ -58,7 +69,7 @@ pub struct OutputEnvelope {
 }
 
 struct CheckpointTokenizer {
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     trie: TokTrie,
 }
 
@@ -94,6 +105,29 @@ pub struct GrammarCompiler {
     special_tokens: Vec<(u32, String)>,
 }
 
+// `token_bytes_from_tokenizer_json` in `llguidance = "=1.9.1"` reads only
+// `decoder`, `added_tokens`, and `model.vocab`. Serializing a complete BPE
+// would also sort the merge table and allocate two owned strings per pair.
+fn grammar_tokenizer_json(tokenizer: &Tokenizer) -> serde_json::Result<Value> {
+    let ModelWrapper::BPE(bpe) = tokenizer.get_model() else {
+        return serde_json::to_value(tokenizer);
+    };
+    let mut vocab = serde_json::Map::with_capacity(bpe.get_vocab_size());
+    for id in 0..bpe.get_vocab_size() as u32 {
+        let Some(token) = bpe.id_to_token(id) else {
+            // Preserve the tokenizer serializer's behavior for sparse vocabularies.
+            drop(vocab);
+            return serde_json::to_value(tokenizer);
+        };
+        vocab.insert(token, Value::from(id));
+    }
+    let mut json = Value::Null;
+    json["decoder"] = serde_json::to_value(tokenizer.get_decoder())?;
+    json["added_tokens"] = serde_json::to_value(tokenizer.get_added_vocabulary())?;
+    json["model"]["vocab"] = Value::Object(vocab);
+    Ok(json)
+}
+
 impl GrammarCompiler {
     /// `delimiters` are single-token output delimiters that grammars reference by
     /// token ID, so their text spelled in ordinary pieces never matches them. Their
@@ -104,19 +138,37 @@ impl GrammarCompiler {
         eos_ids: &[u32],
         delimiters: &[(u32, String)],
     ) -> Result<Self> {
+        let mut tokenizer = tokenizer.clone();
+        tokenizer.with_truncation(None).map_err(|error| {
+            Error::Admission(AdmissionError::Grammar(Failure::boxed(
+                error.to_string(),
+                error,
+            )))
+        })?;
+        tokenizer.with_padding(None);
+        Self::from_normalized(Arc::new(tokenizer), model_vocab, eos_ids, delimiters)
+    }
+
+    /// Build a grammar compiler from a shared tokenizer whose truncation and padding are already disabled.
+    pub(crate) fn from_normalized(
+        tokenizer: Arc<Tokenizer>,
+        model_vocab: usize,
+        eos_ids: &[u32],
+        delimiters: &[(u32, String)],
+    ) -> Result<Self> {
+        if tokenizer.get_truncation().is_some() || tokenizer.get_padding().is_some() {
+            return Err(Error::admission(
+                AdmissionError::Grammar,
+                "grammar tokenizer must disable truncation and padding",
+            ));
+        }
         if model_vocab == 0 || model_vocab > u32::MAX as usize {
             return Err(Error::admission(
                 AdmissionError::Grammar,
                 "grammar model vocabulary must fit a nonzero u32",
             ));
         }
-        let json = tokenizer.to_string(false).map_err(|error| {
-            Error::Admission(AdmissionError::Grammar(Failure::boxed(
-                error.to_string(),
-                error,
-            )))
-        })?;
-        let json: Value = serde_json::from_str(&json).map_err(|error| {
+        let json = grammar_tokenizer_json(&tokenizer).map_err(|error| {
             Error::Admission(AdmissionError::Grammar(Failure::caused_by(
                 error.to_string(),
                 error,
@@ -139,6 +191,7 @@ impl GrammarCompiler {
                 error.into_boxed_dyn_error(),
             )))
         })?;
+        drop(json);
         if bytes.len() > model_vocab || bytes.is_empty() || bytes.iter().any(Vec::is_empty) {
             return Err(Error::admission(
                 AdmissionError::Grammar,
@@ -171,14 +224,7 @@ impl GrammarCompiler {
         let tokenizer_vocab = bytes.len();
         let trie = TokTrie::from(&TokRxInfo::new(tokenizer_vocab as u32, eos_ids[0]), &bytes)
             .with_eos_tokens(eos_ids);
-        let mut tokenizer = tokenizer.clone();
-        tokenizer.with_truncation(None).map_err(|error| {
-            Error::Admission(AdmissionError::Grammar(Failure::boxed(
-                error.to_string(),
-                error,
-            )))
-        })?;
-        tokenizer.with_padding(None);
+        drop(bytes);
         let environment: TokEnv = Arc::new(CheckpointTokenizer { tokenizer, trie });
         let mut factory = ParserFactory::new_simple(&environment).map_err(|error| {
             Error::Admission(AdmissionError::Grammar(Failure::boxed(
@@ -226,7 +272,7 @@ impl GrammarCompiler {
             ));
         }
         validate_schema_nodes(schema, "$", 0, &mut 0)?;
-        self.compile_envelope(TopLevelGrammar::from_json_schema(schema.clone()), envelope)
+        self.compile_envelope(schema::grammar(schema.clone()), envelope, false)
     }
 
     /// Compile the llguidance Lark dialect. Embedded JSON and compiler directives
@@ -241,19 +287,20 @@ impl GrammarCompiler {
         envelope: Option<&OutputEnvelope>,
     ) -> Result<RequestGrammar> {
         validate_lark(grammar)?;
-        self.compile_envelope(TopLevelGrammar::from_lark(grammar.to_owned()), envelope)
+        self.compile_envelope(TopLevelGrammar::from_lark(grammar.to_owned()), envelope, true)
     }
 
     fn compile_envelope(
         &self,
         mut grammar: TopLevelGrammar,
         envelope: Option<&OutputEnvelope>,
+        is_lark_answer: bool,
     ) -> Result<RequestGrammar> {
         let Some(envelope) = envelope else {
             return self.compile(grammar);
         };
         if let Some(delimited) = &envelope.delimited_args {
-            return self.compile_delimited_args(grammar, delimited);
+            return self.compile_delimited_args(grammar, delimited, is_lark_answer);
         }
         if let Some(recipient) = &envelope.recipient {
             return match recipient.syntax {
@@ -366,7 +413,7 @@ impl GrammarCompiler {
             let mut names = Vec::new();
             let mut invocations = Vec::new();
             for (index, name) in envelope.tools.iter().enumerate() {
-                let attr = name.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;").replace('<', "&lt;").replace('>', "&gt;");
+                let attr = escape_atem_attr(name);
                 let invoke = marker(&format!("<atem:invoke name=\"{attr}\">"));
                 rules.push_str(&format!("invoke_{index}: {invoke} parameters\nnamed_tool_{index}: {} {message} {open} ws invoke_{index} ws {close}\n", marker(&format!(" to={name}"))));
                 names.push(format!("named_tool_{index}"));
@@ -432,6 +479,7 @@ impl GrammarCompiler {
         &self,
         mut grammar: TopLevelGrammar,
         env: &DelimitedArgsEnvelope,
+        is_lark_answer: bool,
     ) -> Result<RequestGrammar> {
         use crate::output::tagged::OutputStart;
         let reasoning = env
@@ -480,7 +528,11 @@ impl GrammarCompiler {
                 "tool: {}\ntools: tool (ws tool)*\n",
                 tools.join(" | ")
             ));
-            "(@answer | tools)".to_owned()
+            if is_lark_answer {
+                "(@answer (ws tools)? | tools)".to_owned()
+            } else {
+                "(@answer | tools)".to_owned()
+            }
         };
         match env.start {
             OutputStart::Reasoning => {
@@ -625,7 +677,7 @@ impl GrammarCompiler {
     /// Compile a complete JSON byte language without sampling masks.
     pub(crate) fn compile_json_schema_text(&self, schema: &Value) -> Result<TextGrammar> {
         self.compile_text_grammar(
-            TopLevelGrammar::from_json_schema(schema.clone()),
+            schema::grammar(schema.clone()),
             "strict tool JSON schema",
         )
     }
@@ -1139,6 +1191,7 @@ fn validate_schema_nodes(
                     ));
                 }
             }
+            // Keep container traversal in sync with `schema::lower_patterns`.
             "$defs" | "definitions" | "properties" | "patternProperties" => {
                 let entries = value.as_object().ok_or_else(|| {
                     Error::admission(
@@ -1266,6 +1319,342 @@ pub(crate) mod tests {
             }
         }
         request.advance(eos).is_ok()
+    }
+
+    #[test]
+    fn grammar_bytes_match_the_complete_checkpoint_serialization() {
+        let mut merged_json: Value =
+            serde_json::from_str(&byte_tokenizer().to_string(false).unwrap()).unwrap();
+        merged_json["model"]["vocab"]["ab"] = json!(256);
+        merged_json["model"]["merges"] = json!([["a", "b"]]);
+        merged_json["added_tokens"][0]["id"] = json!(257);
+        merged_json["added_tokens"][1]["id"] = json!(258);
+        let merged_bpe = Tokenizer::from_bytes(merged_json.to_string()).unwrap();
+
+        let fallback_with_merges = |decoders: Value| {
+            let mut raw: Value =
+                serde_json::from_str(&byte_fallback_tokenizer(decoders).to_string(false).unwrap())
+                    .unwrap();
+            raw["model"]["vocab"]["\u{2581}"] = json!(257);
+            raw["model"]["vocab"]["hi"] = json!(258);
+            raw["model"]["vocab"]["\u{2581}hi"] = json!(259);
+            raw["model"]["merges"] = json!([["\u{2581}", "hi"]]);
+            raw["added_tokens"][0]["id"] = json!(260);
+            raw["added_tokens"][1]["id"] = json!(261);
+            Tokenizer::from_bytes(raw.to_string()).unwrap()
+        };
+        let replace_fallback = fallback_with_merges(json!([
+            {"type":"Replace","pattern":{"String":"\u{2581}"},"content":" "},
+            {"type":"ByteFallback"},
+            {"type":"Fuse"}
+        ]));
+        let metaspace_fallback = fallback_with_merges(json!([
+            {"type":"Metaspace","replacement":"\u{2581}","prepend_scheme":"always","split":true},
+            {"type":"ByteFallback"},
+            {"type":"Fuse"}
+        ]));
+
+        for tokenizer in [
+            byte_tokenizer_with(&["<end_think>"]),
+            byte_tokenizer_with_special(&["<control>"]),
+            byte_fallback_tokenizer(json!([{"type":"ByteFallback"},{"type":"Fuse"}])),
+            replace_fallback.clone(),
+            metaspace_fallback.clone(),
+            merged_bpe.clone(),
+        ] {
+            let full: Value = serde_json::from_str(&tokenizer.to_string(false).unwrap()).unwrap();
+            let compact = grammar_tokenizer_json(&tokenizer).unwrap();
+            assert!(compact["model"].get("merges").is_none());
+            assert_eq!(
+                token_bytes_from_tokenizer_json(&compact).unwrap(),
+                token_bytes_from_tokenizer_json(&full).unwrap()
+            );
+        }
+        assert_eq!(
+            token_bytes_from_tokenizer_json(&grammar_tokenizer_json(&replace_fallback).unwrap())
+                .unwrap()[259],
+            b" hi"
+        );
+        let full_merged: Value =
+            serde_json::from_str(&merged_bpe.to_string(false).unwrap()).unwrap();
+        assert_eq!(full_merged["model"]["merges"].as_array().unwrap().len(), 1);
+        let merged_compiler = GrammarCompiler::new(&merged_bpe, 259, &[257, 258], &[]).unwrap();
+        assert!(accepts(
+            &merged_compiler,
+            &json!({"type": "string", "const": "ab"}),
+            "\"ab\"",
+            257,
+        ));
+
+        // Sparse BPE vocabularies (missing ID in 0..vocab_size) fall back to full serialization.
+        let mut sparse_vocab = serde_json::Map::new();
+        sparse_vocab.insert("a".to_string(), json!(0));
+        sparse_vocab.insert("b".to_string(), json!(2));
+        let sparse_bpe = Tokenizer::from_bytes(
+            json!({
+                "version": "1.0", "truncation": null, "padding": null,
+                "added_tokens": [
+                    {"id":1,"content":"<pad>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+                ],
+                "normalizer": null,
+                "pre_tokenizer": null,
+                "post_processor": null,
+                "decoder": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},
+                "model": {
+                    "type":"BPE","dropout":null,"unk_token":null,"continuing_subword_prefix":"",
+                    "end_of_word_suffix":"","fuse_unk":false,"vocab":sparse_vocab,"merges":[]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let full_sparse: Value =
+            serde_json::from_str(&sparse_bpe.to_string(false).unwrap()).unwrap();
+        let compact_sparse = grammar_tokenizer_json(&sparse_bpe).unwrap();
+        assert!(compact_sparse["model"].get("merges").is_some());
+        assert_eq!(
+            token_bytes_from_tokenizer_json(&compact_sparse).unwrap(),
+            token_bytes_from_tokenizer_json(&full_sparse).unwrap()
+        );
+
+        // Non-BPE models fall back to complete serialization.
+        let mut wl_vocab = serde_json::Map::new();
+        wl_vocab.insert("<unk>".to_string(), json!(0));
+        for byte in 0..=255_u32 {
+            wl_vocab.insert(format!("<0x{byte:02X}>"), json!(byte + 1));
+        }
+        let word_level = Tokenizer::from_bytes(
+            json!({
+                "version": "1.0", "truncation": null, "padding": null,
+                "added_tokens": [
+                    {"id":257,"content":"<eos>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}
+                ],
+                "normalizer": null,
+                "pre_tokenizer": null,
+                "post_processor": null,
+                "decoder": {"type":"Sequence","decoders":[{"type":"ByteFallback"},{"type":"Fuse"}]},
+                "model": {"type":"WordLevel","vocab":wl_vocab,"unk_token":"<unk>"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let full_wl: Value = serde_json::from_str(&word_level.to_string(false).unwrap()).unwrap();
+        let compact_wl = grammar_tokenizer_json(&word_level).unwrap();
+        assert_eq!(
+            token_bytes_from_tokenizer_json(&compact_wl).unwrap(),
+            token_bytes_from_tokenizer_json(&full_wl).unwrap()
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn from_normalized_shares_loaded_frontend_tokenizer_and_rejects_unnormalized() {
+        use crate::frontend::{Asset, Frontend, FrontendAssets, TokenizerSettings};
+        use sha2::{Digest, Sha256};
+
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base_json: Value =
+            serde_json::from_str(&byte_tokenizer().to_string(false).unwrap()).unwrap();
+        let truncation =
+            json!({"max_length": 4, "strategy": "LongestFirst", "stride": 0, "direction": "Right"});
+        let padding = json!({"strategy": {"Fixed": 8}, "direction": "Right", "pad_to_multiple_of": null, "pad_id": 0, "pad_type_id": 0, "pad_token": "a"});
+
+        let mut trunc_only = base_json.clone();
+        trunc_only["truncation"] = truncation.clone();
+        let trunc_tok = Arc::new(Tokenizer::from_bytes(trunc_only.to_string()).unwrap());
+        assert!(trunc_tok.get_truncation().is_some() && trunc_tok.get_padding().is_none());
+        let err = GrammarCompiler::from_normalized(trunc_tok, 320, &[256, 257], &[])
+            .err()
+            .expect("from_normalized must reject truncation-enabled tokenizers");
+        assert!(matches!(err, Error::Admission(AdmissionError::Grammar(_))));
+
+        let mut pad_only = base_json.clone();
+        pad_only["padding"] = padding.clone();
+        let pad_tok = Arc::new(Tokenizer::from_bytes(pad_only.to_string()).unwrap());
+        assert!(pad_tok.get_truncation().is_none() && pad_tok.get_padding().is_some());
+        let err = GrammarCompiler::from_normalized(pad_tok, 320, &[256, 257], &[])
+            .err()
+            .expect("from_normalized must reject padding-enabled tokenizers");
+        assert!(matches!(err, Error::Admission(AdmissionError::Grammar(_))));
+
+        let mut raw = base_json;
+        raw["truncation"] = truncation;
+        raw["padding"] = padding;
+        let raw_bytes = raw.to_string().into_bytes();
+
+        let unnormalized = Arc::new(Tokenizer::from_bytes(&raw_bytes).unwrap());
+        assert!(unnormalized.get_truncation().is_some() && unnormalized.get_padding().is_some());
+        let err = GrammarCompiler::from_normalized(unnormalized.clone(), 320, &[256, 257], &[])
+            .err()
+            .expect("from_normalized must reject unnormalized tokenizers");
+        assert!(matches!(err, Error::Admission(AdmissionError::Grammar(_))));
+
+        // GrammarCompiler::new normalizes a clone and succeeds.
+        let from_new = GrammarCompiler::new(&unnormalized, 320, &[256, 257], &[]).unwrap();
+
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("flare-grammar-norm-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let tok_path = dir.0.join("tokenizer.json");
+        let tpl_path = dir.0.join("chat_template.jinja");
+        let tpl_bytes = b"{%- for m in messages %}{%- mark -%}{{ m.content }}{%- endfor %}";
+        std::fs::write(&tok_path, &raw_bytes).unwrap();
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: tok_path,
+                    sha256: format!("{:x}", Sha256::digest(&raw_bytes)),
+                    range: None,
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: Some(Asset {
+                    path: tpl_path,
+                    sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                    range: None,
+                }),
+            },
+            serde_json::Map::new(),
+        )
+        .unwrap();
+        drop(dir);
+
+        let shared = frontend.shared_tokenizer();
+        assert!(shared.get_truncation().is_none());
+        assert!(shared.get_padding().is_none());
+        assert!(Arc::ptr_eq(&shared, &frontend.shared_tokenizer()));
+
+        let from_shared = GrammarCompiler::from_normalized(shared, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({"type": "object", "required": ["ok"], "properties": {"ok": {"type": "boolean"}}, "additionalProperties": false});
+        assert!(accepts(&from_new, &schema, r#"{"ok":true}"#, 256));
+        assert!(accepts(&from_shared, &schema, r#"{"ok":true}"#, 256));
+        assert!(!accepts(&from_shared, &schema, r#"{"ok":1}"#, 256));
+    }
+
+    pub(super) fn decimal_schema() -> Value {
+        json!({"anyOf": [
+            {"type": "number"},
+            {"type": "string", "pattern": r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$"}
+        ]})
+    }
+
+    #[test]
+    fn decimal_response_preserves_referenced_number_and_string_branches() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "$defs": {"Price": decimal_schema()},
+            "type": "object", "additionalProperties": false, "required": ["prices"],
+            "properties": {"prices": {"type": "array", "items": {"$ref": "#/$defs/Price"}}}
+        });
+        assert!(accepts(&compiler, &schema, r#"{"prices":[1.25,"+.5"]}"#, 256));
+        assert!(!accepts(&compiler, &schema, r#"{"prices":["+."]}"#, 256));
+    }
+
+    #[test]
+    fn decimal_normalization_leaves_literal_objects_unchanged() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let literal = decimal_schema()["anyOf"][1].clone();
+        let schema = json!({"const": literal});
+        assert!(accepts(&compiler, &schema, &literal.to_string(), 256));
+    }
+
+    #[test]
+    fn decimal_patterns_preserve_json_schema_search_semantics() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let check = |field: Value, valid: &[&str], invalid: &[&str]| {
+            let schema = json!({
+                "$defs": {"Price": field},
+                "type": "object", "additionalProperties": false, "required": ["price"],
+                "properties": {"price": {"$ref": "#/$defs/Price"}}
+            });
+            let grammar = compiler.compile_json_schema(&schema).unwrap();
+            #[cfg(feature = "server")]
+            let validator = strict::validate_strict_tool_schema(&compiler, "quote", &schema).unwrap();
+            for (values, expected) in [(valid, true), (invalid, false)] {
+                for value in values {
+                    let text = json!({"price": value}).to_string();
+                    let mut request = grammar.clone();
+                    let accepted = text
+                        .bytes()
+                        .map(u32::from)
+                        .chain([256])
+                        .all(|token| request.advance(token).is_ok());
+                    assert_eq!(accepted, expected, "response {text} for {field}");
+                    #[cfg(feature = "server")]
+                    assert_eq!(
+                        validator.validate(&text).is_ok(),
+                        expected,
+                        "tool {text} for {field}"
+                    );
+                }
+            }
+        };
+        check(
+            decimal_schema(),
+            &["0", "+0", "-0", "00", "0.", "+0.", "-12.", ".0", "+.5", "-.05", "123.45", "000.001"],
+            &["", "+", "-", ".", "+.", "-.", "--", "..", "1..2", "abc", "1e5", " 1", "١"],
+        );
+        check(
+            json!({"type":"string", "pattern":r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$"}),
+            &["000123", "1.", ".02", "-1.23000", "0.000"],
+            &[".", "+.", "1.234", ".001", "1.2.0"],
+        );
+        check(
+            json!({"type":"string", "pattern":r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,0}0*$"}),
+            &["-.0", "1.", "0.000", "-12"],
+            &[".", "+.", ".1", "0.01"],
+        );
+        // Pydantic's max_digits integer branch matches an empty prefix, not the whole string.
+        for pattern in [
+            r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,3}|(?=[\d.]{1,4}0*$)\d*\.\d*0*$)",
+            r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,1}|(?=[\d.]{1,4}0*$)\d{0,1}\.\d{0,2}0*$)",
+        ] {
+            check(
+                json!({"type":"string", "pattern":pattern}),
+                &["1.23", "99999", "abc", "-+.1", "1.0000"],
+                &["", "+", ".", "-.", "-+.."],
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_lookarounds_remain_grammar_errors() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        for pattern in [
+            r"^(?!foo)[a-z]+$",
+            r"^(?=.*[0-9]).+$",
+            r"(?<=a)b",
+            r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$|abc",
+            r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$(?=x)",
+            r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,3}|(?=[\d.]{1,4}0*$)\d*\.\d*0*$)$",
+        ] {
+            let schema = json!({
+                "type": "object", "additionalProperties": false, "required": ["price"],
+                "properties": {"price": {"type": "string", "pattern": pattern}}
+            });
+            assert!(
+                matches!(
+                    compiler.compile_json_schema(&schema),
+                    Err(Error::Admission(AdmissionError::Grammar(_)))
+                ),
+                "{pattern}"
+            );
+            #[cfg(feature = "server")]
+            assert!(
+                matches!(
+                    strict::validate_strict_tool_schema(&compiler, "quote", &schema),
+                    Err(Error::Admission(AdmissionError::Grammar(_)))
+                ),
+                "{pattern}"
+            );
+        }
     }
 
     #[test]
@@ -1478,6 +1867,7 @@ pub(crate) mod tests {
                         structured: true,
                         tools,
                     },
+                    structured_allows_tools: false,
                 };
                 let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
                 let mut parser = OutputPipeline::new(config);
@@ -2588,6 +2978,48 @@ pub(crate) mod tests {
         custom_seq.push(custom_args);
         custom_seq.extend(bytes("{\"q\":\"ok\"}"));
         assert!(accepts(&custom_env, &custom_seq));
+
+        // 7. Lark answer grammar allows text-only, tool-only, and grammar-valid text followed by
+        // tool calls (with optional reasoning), while rejecting text that violates the Lark rule.
+        let accepts_lark = |lark: &str, env: &OutputEnvelope, tokens: &[u32]| {
+            let mut g = compiler.compile_lark_in(lark, Some(env)).unwrap();
+            tokens.iter().all(|&id| g.advance(id).is_ok()) && g.advance(256).is_ok()
+        };
+        let env_with_tool = envelope(OutputStart::Content, vec!["lookup".into()]);
+        let mut single_call = vec![tool_calls];
+        single_call.extend(bytes("lookup"));
+        single_call.push(args);
+        single_call.extend(bytes("{\"q\":\"rust\"}"));
+
+        let mut text_then_call = bytes("Checking the repo now.");
+        text_then_call.extend_from_slice(&single_call);
+
+        let mut think_text_then_call = vec![think_open];
+        think_text_then_call.extend(bytes("plan"));
+        think_text_then_call.push(think_close);
+        think_text_then_call.extend(bytes("Checking now."));
+        think_text_then_call.extend_from_slice(&single_call);
+
+        let mut bad_text_then_call = bytes("Forbidden 123.");
+        bad_text_then_call.extend_from_slice(&single_call);
+
+        // Arbitrary-text Lark grammar accepts message + call, call-only, and message-only.
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &text_then_call));
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &think_text_then_call));
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &single_call));
+        assert!(accepts_lark("start: /(.|\\n)*/", &env_with_tool, &bytes("Done.")));
+
+        // Non-empty restricted Lark grammar accepts valid prose + call and call-only, and
+        // rejects prose containing disallowed digits before a call.
+        let alpha_lark = "start: /[A-Za-z .]+/";
+        assert!(accepts_lark(alpha_lark, &env_with_tool, &text_then_call));
+        assert!(accepts_lark(alpha_lark, &env_with_tool, &single_call));
+        assert!(!accepts_lark(alpha_lark, &env_with_tool, &bad_text_then_call));
+
+        // JSON schema answers remain terminal and still reject trailing tool calls.
+        let mut json_then_call = bytes("{\"ok\":true}");
+        json_then_call.extend_from_slice(&single_call);
+        assert!(!accepts(&env_with_tool, &json_then_call));
     }
 }
 

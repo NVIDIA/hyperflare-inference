@@ -55,6 +55,112 @@ def test_mailbox_geometry_and_spec_validation():
         )
 
 
+def test_grammar_delivery_descriptor_omits_readiness_interval_without_timings_buffer(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from ignition.components import readiness
+    from ignition.components.grammar_delivery import (
+        CapturedGrammarTrace,
+        GrammarDeliveryState,
+    )
+    from ignition.preparation.execution import PreparedExecution
+
+    fake_frame = SimpleNamespace(shape=(1,), dtype=torch.int32, device=SimpleNamespace(type="cuda"))
+    real_empty = torch.empty
+    real_zeros = torch.zeros
+    monkeypatch.setattr(
+        readiness.torch,
+        "empty",
+        lambda shape, dtype, device=None: real_empty(shape, dtype=dtype),
+    )
+    monkeypatch.setattr(
+        readiness.torch,
+        "zeros",
+        lambda shape, dtype, device=None: real_zeros(shape, dtype=dtype),
+    )
+
+    enabled_timings = readiness.ReadinessTimings.allocate(fake_frame, 1)
+    assert enabled_timings.enabled is True
+    assert enabled_timings.timestamps.shape == (2, 3)
+    assert "readiness_timestamps" in enabled_timings.buffers()
+
+    disabled_timings = readiness.ReadinessTimings.allocate(fake_frame, 1, enabled=False)
+    assert disabled_timings.enabled is False
+    assert disabled_timings.timestamps.shape == (0, 0)
+    assert disabled_timings.buffers() == {}
+
+    def make_state(timings, readiness_interval=0):
+        return GrammarDeliveryState(
+            mailbox=SimpleNamespace(device_view=torch.zeros((mailbox_words(4, 8),), dtype=torch.int64)),
+            row_mask_index=torch.full((16,), -1, dtype=torch.int32),
+            masks=torch.full((16, 4), -1, dtype=torch.int32),
+            last_commit_seq=torch.zeros((4,), dtype=torch.int64),
+            last_emitted_count=torch.zeros((4,), dtype=torch.int32),
+            last_emitted_tokens=torch.full((4, 8), -1, dtype=torch.int64),
+            ready=SimpleNamespace(cuda_event=0xCAFE),
+            max_lanes=4,
+            max_packed_rows=16,
+            mask_words=4,
+            commit_token_capacity=8,
+            single_row_offsets=torch.zeros((4,), dtype=torch.int32),
+            single_row_counts=torch.ones((4,), dtype=torch.int32),
+            timings=timings,
+            readiness_interval=readiness_interval,
+        )
+
+    def build_manifest(state):
+        mb_ptr = int(state.mailbox.device_view.data_ptr())
+        ev_handle = int(state.ready.cuda_event)
+        graph = SimpleNamespace(
+            _flare_grammar_trace=CapturedGrammarTrace(
+                frozenset({mb_ptr}), frozenset({ev_handle}), frozenset({(mb_ptr, ev_handle)})
+            )
+        )
+        pe = PreparedExecution(
+            device=0,
+            max_active=4,
+            graphs={"decode1": graph},
+            buffers={
+                "frame_index": torch.zeros((1,), dtype=torch.int32),
+                "submission_sequence": torch.zeros((1,), dtype=torch.int64),
+                "completion_records": torch.zeros((2, 4, 24), dtype=torch.int64),
+            },
+            signatures={"decode1": GraphSignature("decode", 1, 1)},
+            grammar_delivery=state,
+        )
+        spans = [(int(t.data_ptr()), int(t.nbytes)) for t in pe.buffers.values()]
+        monkeypatch.setattr(pe, "_validate_resources", lambda: (9, [11], spans))
+        return pe, pe.manifest()
+
+    enabled_state = make_state(enabled_timings, readiness_interval=0)
+    assert "readiness_timestamps" in enabled_state.buffers()
+    assert enabled_state.descriptor()["readiness_interval"] == 0
+    enabled_pe, enabled_manifest = build_manifest(enabled_state)
+    assert "readiness_timestamps" in enabled_pe.buffers
+    assert enabled_pe.grammar_delivery.readiness_interval == 0
+    assert enabled_manifest["grammar_delivery"]["readiness_interval"] == 0
+    assert any(buf["name"] == "readiness_timestamps" for buf in enabled_manifest["buffers"])
+
+    disabled_state = make_state(disabled_timings, readiness_interval=0)
+    assert "readiness_timestamps" not in disabled_state.buffers()
+    assert "readiness_interval" not in disabled_state.descriptor()
+    disabled_pe, disabled_manifest = build_manifest(disabled_state)
+    assert "readiness_timestamps" not in disabled_pe.buffers
+    assert disabled_pe.grammar_delivery.readiness_interval is None
+    assert "readiness_interval" not in disabled_manifest["grammar_delivery"]
+    assert all(buf["name"] != "readiness_timestamps" for buf in disabled_manifest["buffers"])
+
+    no_timings_state = make_state(None, readiness_interval=0)
+    assert "readiness_timestamps" not in no_timings_state.buffers()
+    assert "readiness_interval" not in no_timings_state.descriptor()
+    no_timings_pe, no_timings_manifest = build_manifest(no_timings_state)
+    assert "readiness_timestamps" not in no_timings_pe.buffers
+    assert no_timings_pe.grammar_delivery.readiness_interval is None
+    assert "readiness_interval" not in no_timings_manifest["grammar_delivery"]
+
+
 def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity():
     import torch
     from types import SimpleNamespace

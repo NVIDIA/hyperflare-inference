@@ -9,12 +9,20 @@
 
 use super::{
     GrammarCompiler, MAX_GRAMMAR_BYTES, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, OutputEnvelope,
-    RequestGrammar, TextGrammar, validate_lark, validate_schema_nodes,
+    RequestGrammar, TextGrammar, schema, validate_lark, validate_schema_nodes,
 };
 use crate::{AdmissionError, Error, Result, model::contract::ToolParserKind};
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
+
+const QWEN_FORBIDDEN_DELIMITERS: &[&str] = &[
+    "</parameter>",
+    "<parameter=",
+    "</function>",
+    "</tool_call>",
+];
+const GLM_FORBIDDEN_DELIMITERS: &[&str] = &["</arg_value>", "</tool_call>"];
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ToolConstraint<'a> {
@@ -39,8 +47,34 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
     }
 }
 
+pub(crate) fn compiles_forced_tool_choice(
+    kind: ToolParserKind,
+    has_lark_answer: bool,
+    start: Option<crate::output::tagged::OutputStart>,
+) -> bool {
+    use crate::output::tagged::OutputStart;
+    match kind {
+        ToolParserKind::DelimitedArgsJson => true,
+        ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => !has_lark_answer,
+        ToolParserKind::TmlJson | ToolParserKind::Atem => matches!(
+            start,
+            Some(
+                OutputStart::RecipientHeader
+                    | OutputStart::RecipientFrame
+                    | OutputStart::Reasoning
+            )
+        ),
+        ToolParserKind::Dsml => {
+            !has_lark_answer
+                && matches!(start, Some(OutputStart::Reasoning | OutputStart::Content))
+        }
+        _ => false,
+    }
+}
+
 pub(crate) struct StrictToolSpec<'a> {
     pub name: String,
+    pub bare_alias: Option<String>,
     pub constraint: ToolConstraint<'a>,
 }
 
@@ -59,11 +93,11 @@ pub(crate) enum AnswerConstraint<'a> {
     Lark(&'a str),
 }
 
-fn grammar_err(message: impl Into<String>) -> Error {
+pub(super) fn grammar_err(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Grammar, message.into())
 }
 
-fn valid_wire_ident(name: &str) -> bool {
+pub(crate) fn valid_wire_ident(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
         && !name.chars().any(|c| {
@@ -71,6 +105,13 @@ fn valid_wire_ident(name: &str) -> bool {
                 || c.is_whitespace()
                 || matches!(c, '"' | '\'' | '<' | '>' | '&' | '\\' | '\u{ff5c}')
         })
+}
+
+fn is_safe_atem_recipient(name: &str) -> bool {
+    !name.is_empty()
+        && !matches!(name, "self" | "user" | "commentary" | "tool")
+        && !name.contains("<|")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 #[cfg(test)]
@@ -1651,6 +1692,8 @@ fn resolve_raw_ref<'a>(raw_root: &'a RawJson<'a>, target: &str) -> Option<&'a Ra
 }
 
 fn unanchored_regex(pat: &str) -> String {
+    let decimal = schema::decimal_pattern(pat);
+    let pat = decimal.as_deref().unwrap_or(pat);
     // The lexer matches complete strings. Extend each top-level alternative
     // separately; a bar inside a group, class or escape is not a branch here.
     let mut out = String::from("(?:");
@@ -2152,9 +2195,29 @@ fn split_top_property(root: &Value, prop_schema: &Value) -> SplitBranches {
 /// Build an isolated subgrammar matching a raw string parameter body AND consuming its
 /// closing wire delimiter via lazy `[suffix=...]` so `llguidance` needs zero token backtracking.
 #[derive(Clone, Copy)]
-enum ParameterClose<'a> {
+pub(super) enum ParameterClose<'a> {
     Text(&'a str),
     Dsml(u32, &'a str),
+}
+
+pub(super) fn forbidden_text_expr(
+    close_delimiter: ParameterClose<'_>,
+    forbidden_substrings: &[&str],
+) -> Option<String> {
+    let mut forbid_parts = forbidden_substrings
+        .iter()
+        .map(|s| serde_json::to_string(s).unwrap())
+        .collect::<Vec<_>>();
+    if matches!(
+        close_delimiter,
+        ParameterClose::Text(close) if close.ends_with("</parameter>")
+    ) {
+        forbid_parts.extend([
+            "/<\\s*\\/\\s*parameter\\s*>/".to_owned(),
+            "/<\\s*parameter\\s*=/".to_owned(),
+        ]);
+    }
+    (!forbid_parts.is_empty()).then(|| forbid_parts.join(" | "))
 }
 
 fn qwen_parameter_boundary(text: &str) -> bool {
@@ -2207,38 +2270,48 @@ fn build_raw_string_with_close_subgrammar(
     Ok(g)
 }
 
-fn build_custom_lark_subgrammar(sub_name: String, source: &str) -> GrammarWithLexer {
-    let mut g = GrammarWithLexer::from_lark(source.to_owned());
-    g.name = Some(sub_name);
-    g
-}
-
 fn build_custom_regex_with_close_subgrammar(
     sub_name: String,
     source: &str,
-    close_delimiter: &str,
+    close_delimiter: ParameterClose<'_>,
     forbidden_substrings: &[&str],
-) -> GrammarWithLexer {
-    let mut forbid_parts = forbidden_substrings
-        .iter()
-        .map(|s| serde_json::to_string(s).unwrap())
-        .collect::<Vec<_>>();
-    if close_delimiter.ends_with("</parameter>") {
-        forbid_parts.extend([
-            "/<\\s*\\/\\s*parameter\\s*>/".to_owned(),
-            "/<\\s*parameter\\s*=/".to_owned(),
-        ]);
-    }
-    let forbid_expr = forbid_parts.join(" | ");
+) -> Result<GrammarWithLexer> {
     let rx = llguidance::regex_to_lark(source, "");
-    let close_lit = serde_json::to_string(close_delimiter).unwrap();
-    let rules = format!(
-        "RAW_BODY: (/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/)) & /{rx}/\n\
-         start[suffix={close_lit}]: RAW_BODY\n"
-    );
+    let forbid_expr = forbidden_text_expr(close_delimiter, forbidden_substrings);
+    let body = match &forbid_expr {
+        Some(forbid_expr) => {
+            format!("(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/)) & /{rx}/")
+        }
+        None => format!("/{rx}/"),
+    };
+    let rules = match close_delimiter {
+        ParameterClose::Text(close) => {
+            let close_lit = serde_json::to_string(close).unwrap();
+            format!("RAW_BODY: {body}\nstart[suffix={close_lit}]: RAW_BODY\n")
+        }
+        ParameterClose::Dsml(id, tail) => {
+            let tail_lit = serde_json::to_string(tail).unwrap();
+            format!(
+                "RAW_BODY: ({body}) \"</\"\nstart: RAW_BODY <[{id}]> {tail_lit}\n"
+            )
+        }
+    };
     let mut g = GrammarWithLexer::from_lark(rules);
     g.name = Some(sub_name);
-    g
+    Ok(g)
+}
+
+fn build_custom_lark_with_close_subgrammar(
+    sub_name: String,
+    source: &str,
+    close_delimiter: ParameterClose<'_>,
+    forbidden_substrings: &[&str],
+) -> Result<GrammarWithLexer> {
+    let rewritten =
+        super::lark_close::rewrite_custom_lark_with_close(source, close_delimiter, forbidden_substrings)?;
+    let mut g = GrammarWithLexer::from_lark(rewritten);
+    g.name = Some(sub_name);
+    Ok(g)
 }
 
 fn lower_raw_string_with_close_expr(
@@ -2307,21 +2380,12 @@ fn lower_raw_string_with_close_expr(
     let pat = obj.get("pattern").and_then(Value::as_str);
 
     let mut clauses = Vec::new();
-    if let ParameterClose::Text(close) = close_delimiter {
-        let mut forbid_parts = forbidden_substrings
-            .iter()
-            .map(|s| serde_json::to_string(s).unwrap())
-            .collect::<Vec<_>>();
-        if close.ends_with("</parameter>") {
-            forbid_parts.extend([
-                "/<\\s*\\/\\s*parameter\\s*>/".to_owned(),
-                "/<\\s*parameter\\s*=/".to_owned(),
-            ]);
+    if matches!(close_delimiter, ParameterClose::Text(_)) {
+        if let Some(forbid_expr) = forbidden_text_expr(close_delimiter, forbidden_substrings) {
+            clauses.push(format!(
+                "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
+            ));
         }
-        let forbid_expr = forbid_parts.join(" | ");
-        clauses.push(format!(
-            "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
-        ));
     }
     if min_len.is_some() || max_len.is_some() {
         let lo = min_len.unwrap_or(0);
@@ -2365,9 +2429,7 @@ fn push_json_param_subgrammar(
     param_schema: &Value,
 ) -> String {
     let embedded = embed_subschema_with_defs(root_schema, param_schema);
-    let mut g = TopLevelGrammar::from_json_schema(embedded)
-        .grammars
-        .remove(0);
+    let mut g = schema::grammar(embedded).grammars.remove(0);
     g.name = Some(sub_name.clone());
     subgrammars.push(g);
     format!("@{sub_name}")
@@ -2487,7 +2549,8 @@ impl GrammarCompiler {
                     }
                 }
                 ToolConstraint::CustomGrammar { syntax, source } => {
-                    if !valid_wire_ident(&tool.name) {
+                    let compiled = compiles_custom_tool_grammar(kind, syntax);
+                    if compiled && !valid_wire_ident(&tool.name) {
                         return Err(grammar_err(format!(
                             "custom tool {:?} name contains characters unsupported by tool wire framing",
                             tool.name
@@ -2502,7 +2565,9 @@ impl GrammarCompiler {
                             ));
                         }
                     }
-                    budget.charge(source.len())?;
+                    if compiled {
+                        budget.charge(source.len())?;
+                    }
                 }
                 ToolConstraint::Free => {}
             }
@@ -2561,6 +2626,7 @@ impl GrammarCompiler {
             ToolParserKind::GlmArgumentTags => {
                 self.compile_strict_glm(answer_constraint, envelope, plan, presentation)
             }
+            ToolParserKind::Atem => self.compile_forced_atem(answer_constraint, envelope, plan),
             other => Err(grammar_err(format!(
                 "strict function tool schemas are not supported for {other:?} tool syntax"
             ))),
@@ -2571,6 +2637,7 @@ impl GrammarCompiler {
         &self,
         answer_constraint: Option<AnswerConstraint<'_>>,
         forbid_lark: bool,
+        emit_subgrammar: bool,
         subgrammars: &mut Vec<GrammarWithLexer>,
     ) -> Result<bool> {
         match answer_constraint {
@@ -2579,34 +2646,42 @@ impl GrammarCompiler {
                 "custom Lark response grammars cannot be combined with strict function tools on tag-delimited models",
             )),
             Some(AnswerConstraint::Lark(source)) => {
-                validate_lark(source)?;
-                let mut g = GrammarWithLexer::from_lark(source.to_owned());
-                g.name = Some("answer".into());
-                subgrammars.push(g);
+                if emit_subgrammar {
+                    validate_lark(source)?;
+                    let mut g = GrammarWithLexer::from_lark(source.to_owned());
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                } else {
+                    self.compile_lark(source)?;
+                }
                 Ok(true)
             }
             Some(AnswerConstraint::JsonObject) => {
-                let mut g =
-                    TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
-                        .grammars
-                        .remove(0);
-                g.name = Some("answer".into());
-                subgrammars.push(g);
+                if emit_subgrammar {
+                    let mut g =
+                        TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
+                            .grammars
+                            .remove(0);
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                }
                 Ok(true)
             }
             Some(AnswerConstraint::Json(schema)) => {
-                if schema.to_string().len() > MAX_GRAMMAR_BYTES {
-                    return Err(grammar_err(format!(
-                        "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
-                    )));
+                if emit_subgrammar {
+                    if schema.to_string().len() > MAX_GRAMMAR_BYTES {
+                        return Err(grammar_err(format!(
+                            "JSON schema exceeds {MAX_GRAMMAR_BYTES} bytes"
+                        )));
+                    }
+                    let mut nodes = 0;
+                    validate_schema_nodes(schema, "$", 0, &mut nodes)?;
+                    let mut g = schema::grammar(schema.clone()).grammars.remove(0);
+                    g.name = Some("answer".into());
+                    subgrammars.push(g);
+                } else {
+                    self.compile_json_schema(schema)?;
                 }
-                let mut nodes = 0;
-                validate_schema_nodes(schema, "$", 0, &mut nodes)?;
-                let mut g = TopLevelGrammar::from_json_schema(schema.clone())
-                    .grammars
-                    .remove(0);
-                g.name = Some("answer".into());
-                subgrammars.push(g);
                 Ok(true)
             }
         }
@@ -2629,7 +2704,7 @@ impl GrammarCompiler {
         let mut rules = self.region("thinking_body", "<|end_message|>");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, false, &mut subgrammars)?;
+            self.prepare_answer_subgrammar(answer_constraint, false, true, &mut subgrammars)?;
         if has_structured_answer {
             rules.push_str(&format!(
                 "thinking: {} thinking_body {restart}\nanswer: {} @answer {end}\n",
@@ -2699,9 +2774,7 @@ impl GrammarCompiler {
                 }),
             };
             budget.value(&wrapper)?;
-            let mut payload = TopLevelGrammar::from_json_schema(wrapper)
-                .grammars
-                .remove(0);
+            let mut payload = schema::grammar(wrapper).grammars.remove(0);
             payload.name = Some(format!("payload_{index}"));
             subgrammars.push(payload);
             rules.push_str(&format!(
@@ -2775,8 +2848,13 @@ impl GrammarCompiler {
             .zip(delimited.reasoning_close.as_deref());
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, false, &mut subgrammars)?;
+        let is_lark_answer = matches!(answer_constraint, Some(AnswerConstraint::Lark(_)));
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            false,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if let Some((open, close)) = reasoning {
             rules.push_str(&self.delimited_region(
                 "thinking_body",
@@ -2833,13 +2911,27 @@ impl GrammarCompiler {
             ""
         };
         let mut tool_rules = Vec::with_capacity(plan.tools.len());
+        let mut has_free_payload = false;
         for (index, tool) in plan.tools.iter().enumerate() {
             let schema = match tool.constraint {
-                ToolConstraint::StrictSchema(schema) => schema.clone(),
+                ToolConstraint::Free => {
+                    if !has_free_payload {
+                        let free_schema = serde_json::json!({"type": "object"});
+                        budget.value(&free_schema)?;
+                        let mut payload = TopLevelGrammar::from_json_schema(free_schema)
+                            .grammars
+                            .remove(0);
+                        payload.name = Some("free_payload".into());
+                        subgrammars.push(payload);
+                        has_free_payload = true;
+                    }
+                    None
+                }
+                ToolConstraint::StrictSchema(schema) => Some(schema.clone()),
                 ToolConstraint::CustomGrammar {
                     syntax: "regex",
                     source,
-                } => serde_json::json!({
+                } => Some(serde_json::json!({
                     "type": "object",
                     "properties": {
                         "input": {
@@ -2849,25 +2941,27 @@ impl GrammarCompiler {
                     },
                     "required": ["input"],
                     "additionalProperties": false,
-                }),
-                ToolConstraint::CustomGrammar { .. } => serde_json::json!({
+                })),
+                ToolConstraint::CustomGrammar { .. } => Some(serde_json::json!({
                     "type": "object",
                     "properties": {
                         "input": { "type": "string" }
                     },
                     "required": ["input"],
                     "additionalProperties": false,
-                }),
-                ToolConstraint::Free => serde_json::json!({"type": "object"}),
+                })),
             };
-            budget.value(&schema)?;
-            let mut payload = TopLevelGrammar::from_json_schema(schema)
-                .grammars
-                .remove(0);
-            payload.name = Some(format!("payload_{index}"));
-            subgrammars.push(payload);
+            let payload_ref = if let Some(schema) = schema {
+                budget.value(&schema)?;
+                let mut payload = schema::grammar(schema).grammars.remove(0);
+                payload.name = Some(format!("payload_{index}"));
+                subgrammars.push(payload);
+                format!("@payload_{index}")
+            } else {
+                "@free_payload".to_owned()
+            };
             rules.push_str(&format!(
-                "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws @payload_{index}\n",
+                "tool_{index}: {call_open} {} {call_id_part}{args_tok} ws {payload_ref}\n",
                 serde_json::to_string(&tool.name).unwrap()
             ));
             tool_rules.push(format!("tool_{index}"));
@@ -2885,8 +2979,15 @@ impl GrammarCompiler {
         }
         let ending = if plan.require_call {
             "tools"
-        } else {
+        } else if is_lark_answer {
+            // Lark answer grammars allow grammar-valid prose before a call as well as tool-only
+            // and answer-only turns.
+            "(answer tools? | tools)"
+        } else if has_structured_answer {
             "(answer | tools)"
+        } else {
+            // Plain text may be empty or introduce a call. A structured JSON answer is terminal.
+            "answer tools?"
         };
         match delimited.start {
             OutputStart::Reasoning => {
@@ -2930,8 +3031,12 @@ impl GrammarCompiler {
         };
         let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer && !plan.require_call {
             push_plain_answer_subgrammar(self, &mut subgrammars, &[dsml_str.as_str()], &[*dsml_id]);
         }
@@ -2961,6 +3066,9 @@ impl GrammarCompiler {
             match tool.constraint {
                 ToolConstraint::StrictSchema(schema) => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let empty = Map::new();
                     let props = schema
                         .get("properties")
@@ -3030,13 +3138,26 @@ impl GrammarCompiler {
                 }
                 ToolConstraint::CustomGrammar { syntax, source } => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let c_sub = format!("dsml_c_{t_idx}");
+                    let close = ParameterClose::Dsml(*dsml_id, &param_tail);
+                    let forbidden = [dsml_str.as_str()];
                     let g = if syntax == "lark" {
-                        build_custom_lark_subgrammar(c_sub.clone(), source)
+                        build_custom_lark_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            &forbidden,
+                        )?
                     } else {
-                        let mut g = GrammarWithLexer::from_regex(source);
-                        g.name = Some(c_sub.clone());
-                        g
+                        build_custom_regex_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            &forbidden,
+                        )?
                     };
                     subgrammars.push(g);
                     let p_head = format!(
@@ -3045,7 +3166,7 @@ impl GrammarCompiler {
                             .unwrap()
                     );
                     let pname = format!("dsml_param_{t_idx}_0");
-                    rules.push_str(&format!("{pname}: {p_head} @{c_sub} {close_param_tok}\n"));
+                    rules.push_str(&format!("{pname}: {p_head} @{c_sub}\n"));
                     let iname = format!("dsml_invoke_{t_idx}");
                     rules.push_str(&format!("{iname}: {inv_open} ws {pname} ws {close_invoke}\n"));
                     invoke_alts.push(iname);
@@ -3116,7 +3237,7 @@ impl GrammarCompiler {
             "\"<\" <[{dsml_id}]> {}",
             serde_json::to_string(&format!("{block_tag}>")).unwrap()
         );
-        if has_structured_answer {
+        if has_structured_answer || plan.require_call {
             rules.push_str(&format!("tools_entry: {open_block_tok} tool_after_open\n"));
         } else {
             let forbid = serde_json::to_string(dsml_str).unwrap();
@@ -3259,8 +3380,12 @@ impl GrammarCompiler {
         let tc_to_tc = transition("QWEN_TC_TO_TC", &q_tc_pre, "<tool_call>");
         let tc_to_close = transition("QWEN_TC_TO_CLOSE", &q_tc_pre, "</tool_call>");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer && !plan.require_call {
             push_tagged_answer(
                 &mut subgrammars,
@@ -3282,6 +3407,9 @@ impl GrammarCompiler {
             match tool.constraint {
                 ToolConstraint::StrictSchema(schema) => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let empty = Map::new();
                     let props = schema
                         .get("properties")
@@ -3318,7 +3446,7 @@ impl GrammarCompiler {
                                     s_sub.clone(),
                                     &sb,
                                     ParameterClose::Text(close_param_str),
-                                    &["</parameter>", "<parameter=", "</function>", "</tool_call>"],
+                                    QWEN_FORBIDDEN_DELIMITERS,
                                 )?;
                                 subgrammars.push(g);
                                 rules.push_str(&format!("{pname}: {open_lit} {wrap} @{s_sub}\n"));
@@ -3360,23 +3488,31 @@ impl GrammarCompiler {
                 }
                 ToolConstraint::CustomGrammar { syntax, source } => {
                     constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
                     let open_lit = serde_json::to_string("<parameter=input>").unwrap();
                     let pname = format!("qwen_param_{t_idx}_0");
                     let c_sub = format!("qwen_c_{t_idx}");
-                    if syntax == "lark" {
-                        subgrammars.push(build_custom_lark_subgrammar(c_sub.clone(), source));
-                        rules.push_str(&format!(
-                            "{pname}: {open_lit} {wrap} @{c_sub} {wrap} \"</parameter>\"\n"
-                        ));
-                    } else {
-                        subgrammars.push(build_custom_regex_with_close_subgrammar(
+                    let close = ParameterClose::Text(close_param_str);
+                    let forbidden = QWEN_FORBIDDEN_DELIMITERS;
+                    let g = if syntax == "lark" {
+                        build_custom_lark_with_close_subgrammar(
                             c_sub.clone(),
                             source,
-                            close_param_str,
-                            &["</parameter>", "<parameter=", "</function>", "</tool_call>"],
-                        ));
-                        rules.push_str(&format!("{pname}: {open_lit} {wrap} @{c_sub}\n"));
-                    }
+                            close,
+                            forbidden,
+                        )?
+                    } else {
+                        build_custom_regex_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            forbidden,
+                        )?
+                    };
+                    subgrammars.push(g);
+                    rules.push_str(&format!("{pname}: {open_lit} {wrap} @{c_sub}\n"));
                     let fname = format!("qwen_fn_{t_idx}");
                     rules.push_str(&format!("{fname}: {fopen} ws {pname} ws \"</function>\"\n"));
                     func_alts.push(fname);
@@ -3555,8 +3691,12 @@ impl GrammarCompiler {
     ) -> Result<RequestGrammar> {
         let mut rules = String::from("GLM_WS1: /\\s+/\nws: GLM_WS1?\n");
         let mut subgrammars = Vec::new();
-        let has_structured_answer =
-            self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
         if !has_structured_answer {
             push_tagged_answer(&mut subgrammars, r"<tool_call>");
         }
@@ -3596,7 +3736,7 @@ impl GrammarCompiler {
                                     s_sub.clone(),
                                     &sb,
                                     ParameterClose::Text("</arg_value>"),
-                                    &["</arg_value>", "</tool_call>"],
+                                    GLM_FORBIDDEN_DELIMITERS,
                                 )?;
                                 subgrammars.push(g);
                                 rules.push_str(&format!("{pname}: {open_lit} @{s_sub}\n"));
@@ -3641,18 +3781,25 @@ impl GrammarCompiler {
                         serde_json::to_string("<arg_key>input</arg_key><arg_value>").unwrap();
                     let pname = format!("glm_param_{t_idx}_0");
                     let c_sub = format!("glm_c_{t_idx}");
-                    if syntax == "lark" {
-                        subgrammars.push(build_custom_lark_subgrammar(c_sub.clone(), source));
-                        rules.push_str(&format!("{pname}: {open_lit} @{c_sub} \"</arg_value>\"\n"));
-                    } else {
-                        subgrammars.push(build_custom_regex_with_close_subgrammar(
+                    let close = ParameterClose::Text("</arg_value>");
+                    let forbidden = GLM_FORBIDDEN_DELIMITERS;
+                    let g = if syntax == "lark" {
+                        build_custom_lark_with_close_subgrammar(
                             c_sub.clone(),
                             source,
-                            "</arg_value>",
-                            &["</arg_value>", "</tool_call>"],
-                        ));
-                        rules.push_str(&format!("{pname}: {open_lit} @{c_sub}\n"));
-                    }
+                            close,
+                            forbidden,
+                        )?
+                    } else {
+                        build_custom_regex_with_close_subgrammar(
+                            c_sub.clone(),
+                            source,
+                            close,
+                            forbidden,
+                        )?
+                    };
+                    subgrammars.push(g);
+                    rules.push_str(&format!("{pname}: {open_lit} @{c_sub}\n"));
                     let cname = format!("glm_call_{t_idx}");
                     rules.push_str(&format!(
                         "{cname}: ws {nlit} ws {pname} ws {tc_close_rule}\n"
@@ -3682,6 +3829,14 @@ impl GrammarCompiler {
             let lit = serde_json::to_string(&tool.name).unwrap();
             if !all_declared.contains(&lit) {
                 all_declared.push(lit);
+            }
+            if !tool.constraint.is_free()
+                && let Some(alias) = &tool.bare_alias
+            {
+                let alias_lit = serde_json::to_string(alias).unwrap();
+                if !all_declared.contains(&alias_lit) {
+                    all_declared.push(alias_lit);
+                }
             }
         }
         if all_declared.is_empty() {
@@ -3814,6 +3969,133 @@ impl GrammarCompiler {
         self.finish_composed(rules, subgrammars)
     }
 
+    fn compile_forced_atem(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+    ) -> Result<RequestGrammar> {
+        use crate::output::tagged::OutputStart;
+        if !plan.require_call
+            || plan
+                .tools
+                .iter()
+                .any(|tool| matches!(tool.constraint, ToolConstraint::StrictSchema(_)))
+        {
+            return Err(grammar_err(
+                "strict function tool schemas are not supported for Atem tool syntax",
+            ));
+        }
+        let recipient = envelope
+            .recipient
+            .as_ref()
+            .ok_or_else(|| grammar_err("missing ATEM recipient envelope"))?;
+        if plan.tools.is_empty() {
+            return Err(grammar_err(
+                "strict tool grammar requires at least one active tool",
+            ));
+        }
+        let mut subgrammars = Vec::new();
+        self.prepare_answer_subgrammar(answer_constraint, false, false, &mut subgrammars)?;
+
+        let mut eom_body = GrammarWithLexer::from_lark(format!(
+            "{}start: atem_eom_body\n",
+            self.delimited_region(
+                "atem_eom_body",
+                "<|eom|>",
+                &["<|eom|>", "<|eot|>", "<|start|>", "<|message|>"]
+            )
+        ));
+        eom_body.name = Some("atem_eom_body".into());
+        subgrammars.push(eom_body);
+
+        let param_open = serde_json::to_string("<atem:parameter name=\"").unwrap();
+        let attr_close = serde_json::to_string("\">").unwrap();
+        let invoke_close = self.marker("</atem:invoke>");
+        let mut free_params = GrammarWithLexer::from_lark(format!(
+            "ws: /[ \\t\\r\\n]*/\n\
+             ATEM_PARAM_KEY: /[^\"\\r\\n<>]+/\n\
+             {}\
+             atem_param: {param_open} ATEM_PARAM_KEY {attr_close} atem_param_val\n\
+             start: ws (atem_param ws)* {invoke_close}\n",
+            self.delimited_region(
+                "atem_param_val",
+                "</atem:parameter>",
+                &["</atem:parameter>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>"]
+            ),
+        ));
+        free_params.name = Some("atem_free_params".into());
+        subgrammars.push(free_params);
+
+        let message = self.marker("<|message|>");
+        let restart = format!("{} {}", self.marker("<|start|>"), self.marker("assistant"));
+        let resume = format!("{} {restart}", self.marker("<|eom|>"));
+        let open = self.marker("<atem:function_calls>");
+        let close = self.marker("</atem:function_calls>");
+        let to_prefix = self.marker(" to=");
+        let invoke_open = serde_json::to_string("<atem:invoke name=\"").unwrap();
+
+        let mut rules = format!(
+            "ws: /[ \\t\\r\\n]*/\n\
+             resume: {resume}\n\
+             reasoning: {to_prefix} \"self\" {message} @atem_eom_body {restart}\n\
+             commentary: {to_prefix} \"commentary\" {message} @atem_eom_body {restart}\n\
+             atem_invoke_open: {invoke_open}\n"
+        );
+
+        let mut recipient_branches = Vec::with_capacity(plan.tools.len() + 1);
+        let mut generic_names = Vec::with_capacity(plan.tools.len());
+        for (index, tool) in plan.tools.iter().enumerate() {
+            if tool.name.is_empty() {
+                return Err(grammar_err("ATEM tool name must not be empty"));
+            }
+            let escaped = super::escape_atem_attr(&tool.name);
+            let escaped_lit = serde_json::to_string(&escaped).unwrap();
+            generic_names.push(escaped_lit.clone());
+            if is_safe_atem_recipient(&tool.name) {
+                let name_lit = serde_json::to_string(&tool.name).unwrap();
+                rules.push_str(&format!(
+                    "named_tool_{index}: {name_lit} {message} {open} ws atem_invoke_open {escaped_lit} {attr_close} @atem_free_params ws {close}\n"
+                ));
+                recipient_branches.push(format!("named_tool_{index}"));
+            }
+        }
+        rules.push_str(&format!(
+            "generic_invoke_name: {}\n\
+             generic_tool: \"tool\" {message} {open} ws atem_invoke_open generic_invoke_name {attr_close} @atem_free_params ws {close}\n",
+            generic_names.join(" | ")
+        ));
+        recipient_branches.push("generic_tool".into());
+        rules.push_str(&format!(
+            "tool: {to_prefix} ({})\n",
+            recipient_branches.join(" | ")
+        ));
+        if plan.single_call {
+            rules.push_str("tools: tool\n");
+        } else {
+            rules.push_str("tools: tool (resume (reasoning | commentary)* tool)*\n");
+        }
+        rules.push_str("tail: (reasoning | commentary)* tools\n");
+        match recipient.start {
+            OutputStart::RecipientHeader => rules.push_str("start: tail\n"),
+            OutputStart::RecipientFrame => rules.push_str(&format!("start: {restart} tail\n")),
+            OutputStart::Reasoning => {
+                rules.push_str(&format!("start: @atem_eom_body {restart} tail\n"))
+            }
+            OutputStart::Content => {
+                return Err(grammar_err(
+                    "required tool choice cannot continue a plain ATEM text frame",
+                ));
+            }
+            OutputStart::ToolBody => {
+                return Err(grammar_err(
+                    "forced ATEM tool grammar cannot continue an already-opened tool body",
+                ));
+            }
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
     fn finish_composed(
         &self,
         rules: String,
@@ -3847,7 +4129,9 @@ impl GrammarCompiler {
 mod tests {
     use super::*;
     use crate::{
-        grammar::tests::{byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special},
+        grammar::tests::{
+            byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special, decimal_schema,
+        },
         model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind},
         output::{
             Event, Input, OutputConfig, OutputPipeline, Termination,
@@ -3975,11 +4259,13 @@ mod tests {
                         json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
@@ -4096,11 +4382,13 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let glm_env = OutputPipeline::grammar_envelope(&glm_cfg).unwrap();
         let glm_plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
@@ -4134,6 +4422,7 @@ mod tests {
         let glm_auto = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             require_call: false,
@@ -4240,11 +4529,13 @@ mod tests {
                     json!({"type":"function","function":{"name":"tree","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "tree".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::TmlJson, 0, String::new())),
@@ -4355,6 +4646,7 @@ mod tests {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "f".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((kind, 0, String::new())),
@@ -4950,6 +5242,78 @@ mod tests {
     }
 
     #[test]
+    fn decimal_answers_and_raw_arguments_enforce_pattern_and_length_together() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let schema = json!({
+            "type":"object", "additionalProperties":false, "required":["price"],
+            "properties":{"price":{"type":"string", "minLength":2, "maxLength":3,
+                "pattern":decimal_schema()["anyOf"][1]["pattern"]}}
+        });
+        let env = OutputPipeline::grammar_envelope(&qwen_special_config(&schema, 0, false)).unwrap();
+        let plan = qwen_special_plan(&schema, 0, false, true);
+        let grammar = compiler
+            .compile_with_strict_tools(Some(AnswerConstraint::Json(&schema)), Some(&env), &plan)
+            .unwrap();
+        for (value, valid) in [
+            (".5", true),
+            ("1.0", true),
+            ("+.", false),
+            ("a1", false),
+            ("1a", false),
+            ("1e5", false),
+            ("1", false),
+            ("1.00", false),
+            ("١٢", false),
+        ] {
+            for text in [
+                json!({"price":value}).to_string(),
+                format!("<tool_call><function=weather><parameter=price>{value}</parameter></function></tool_call>"),
+            ] {
+                let mut request = grammar.clone();
+                let accepted = text
+                    .bytes()
+                    .map(u32::from)
+                    .chain([256])
+                    .all(|token| request.advance(token).is_ok());
+                assert_eq!(accepted, valid, "{text}");
+            }
+        }
+
+        // Without minLength/maxLength, anchored decimal_places raw parameters
+        // still reject prefix/suffix junk and excess fractional digits.
+        let places_schema = json!({
+            "type":"object", "additionalProperties":false, "required":["price"],
+            "properties":{"price":{"type":"string",
+                "pattern":r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$"}}
+        });
+        let places_env =
+            OutputPipeline::grammar_envelope(&qwen_special_config(&places_schema, 0, false)).unwrap();
+        let places_plan = qwen_special_plan(&places_schema, 0, false, true);
+        let places_grammar = compiler
+            .compile_with_strict_tools(None, Some(&places_env), &places_plan)
+            .unwrap();
+        for (value, valid) in [
+            ("1.23", true),
+            ("1.2300", true),
+            ("1e5", false),
+            ("a1.2", false),
+            ("1.2a", false),
+            ("1.234", false),
+        ] {
+            let text = format!(
+                "<tool_call><function=weather><parameter=price>{value}</parameter></function></tool_call>"
+            );
+            let mut request = places_grammar.clone();
+            let accepted = text
+                .bytes()
+                .map(u32::from)
+                .chain([256])
+                .all(|token| request.advance(token).is_ok());
+            assert_eq!(accepted, valid, "{text}");
+        }
+    }
+
+    #[test]
     fn strict_patterns_preserve_anchors_on_each_alternative() {
         let c = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let schema = json!({"type":"object","additionalProperties":false,"required":["v"],"properties":{"v":{"type":"string","pattern":"^a|b$"}}});
@@ -4971,6 +5335,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "lookup".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5005,6 +5370,7 @@ mod tests {
         let shared = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "f".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&dag),
             }],
             ..plan
@@ -5057,6 +5423,7 @@ mod tests {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "f".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: None,
@@ -5105,11 +5472,13 @@ mod tests {
                 start: OutputStart::Content,
                 tools: vec![json!({"type":"function","function":{"name":"free"}})],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "free".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::Free,
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5233,11 +5602,13 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5306,11 +5677,13 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 1, String::new())),
@@ -5365,11 +5738,13 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","strict":true,"parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5441,6 +5816,7 @@ mod tests {
                     "name":"weather","strict":true,"parameters":schema
                 }})],
             },
+            structured_allows_tools: false,
         }
     }
 
@@ -5453,6 +5829,7 @@ mod tests {
         ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(schema),
             }],
             syntax: Some((
@@ -5677,11 +6054,13 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::QwenCoder, 0, String::new())),
@@ -5826,16 +6205,19 @@ mod tests {
                     json!({"type":"function","function":{"name":"lookup","strict":true,"parameters":city_schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![
                 StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&zero_schema),
                 },
                 StrictToolSpec {
                     name: "lookup".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&city_schema),
                 },
             ],
@@ -5992,11 +6374,13 @@ mod tests {
                         "function": {"name": "audit", "strict": true, "parameters": big_schema}
                     })],
                 },
+                structured_allows_tools: false,
             };
             let e = OutputPipeline::grammar_envelope(&cfg).unwrap();
             let p = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "audit".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&big_schema),
                 }],
                 syntax: Some((kind, 0, String::new())),
@@ -6083,11 +6467,13 @@ mod tests {
                     "function": {"name": "audit", "strict": true, "parameters": big_schema}
                 })],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "audit".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&big_schema),
             }],
             syntax: Some((ToolParserKind::TmlJson, 0, String::new())),
@@ -6170,16 +6556,19 @@ mod tests {
                     json!({"type": "function", "function": {"name": "free"}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let req_par_plan = ToolGrammarPlan {
             tools: vec![
                 StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&zero_schema),
                 },
                 StrictToolSpec {
                     name: "free".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::Free,
                 },
             ],
@@ -6328,16 +6717,19 @@ mod tests {
                     json!({"type":"function","function":{"name":"weather","strict":true,"parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![
                 StrictToolSpec {
                     name: "free".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::Free,
                 },
                 StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 },
             ],
@@ -6398,6 +6790,8 @@ mod tests {
             Pattern,
             Enum,
             NumericRange,
+            Decimal,
+            NestedDecimal,
         }
 
         #[derive(Clone, Copy)]
@@ -6453,6 +6847,56 @@ mod tests {
                 valid: "weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"value\":2}}<|end_message|>",
                 invalid: "weather<|content_invoke_tool_json|>{\"name\":\"weather\",\"args\":{\"value\":4}}<|end_message|>",
             },
+            Case {
+                name: "Qwen nested Decimal",
+                kind: ToolParserKind::QwenCoder,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &[],
+                constraint: Constraint::NestedDecimal,
+                valid: r#"<function=weather><parameter=value>{"price":"-.05"}</parameter></function>"#,
+                invalid: r#"<function=weather><parameter=value>{"price":"-."}</parameter></function>"#,
+            },
+            Case {
+                name: "GLM nested Decimal",
+                kind: ToolParserKind::GlmArgumentTags,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &[],
+                constraint: Constraint::NestedDecimal,
+                valid: r#"<tool_call>weather<arg_key>value</arg_key><arg_value>{"price":"0."}</arg_value></tool_call>"#,
+                invalid: r#"<tool_call>weather<arg_key>value</arg_key><arg_value>{"price":"."}</arg_value></tool_call>"#,
+            },
+            Case {
+                name: "DSML Decimal",
+                kind: ToolParserKind::Dsml,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &["｜DSML｜"],
+                constraint: Constraint::Decimal,
+                valid: r#"<｜DSML｜tool_calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="value" string="true">+.5</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+                invalid: r#"<｜DSML｜tool_calls><｜DSML｜invoke name="weather"><｜DSML｜parameter name="value" string="true">+.</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+            },
+            Case {
+                name: "TML Decimal",
+                kind: ToolParserKind::TmlJson,
+                separator: "",
+                start: OutputStart::RecipientHeader,
+                controls: &CONTROL_MARKERS,
+                constraint: Constraint::Decimal,
+                valid: r#"weather<|content_invoke_tool_json|>{"name":"weather","args":{"value":"-12."}}<|end_message|>"#,
+                invalid: r#"weather<|content_invoke_tool_json|>{"name":"weather","args":{"value":"1e5"}}<|end_message|>"#,
+            },
+            Case {
+                name: "Delimited JSON Decimal",
+                kind: ToolParserKind::DelimitedArgsJson,
+                separator: "",
+                start: OutputStart::Content,
+                controls: &["[TOOL_CALLS]", "[ARGS]"],
+                constraint: Constraint::Decimal,
+                valid: r#"[TOOL_CALLS]weather[ARGS]{"value":"0."}"#,
+                invalid: r#"[TOOL_CALLS]weather[ARGS]{"value":"."}"#,
+            },
         ];
 
         for case in cases {
@@ -6463,6 +6907,12 @@ mod tests {
                 Constraint::NumericRange => {
                     json!({"type": "integer", "minimum": 1, "maximum": 3})
                 }
+                Constraint::Decimal => decimal_schema(),
+                // Function and argument tags cannot disambiguate raw strings from numbers.
+                Constraint::NestedDecimal => json!({
+                    "type": "object", "additionalProperties": false, "required": ["price"],
+                    "properties": {"price": decimal_schema()}
+                }),
             };
             let schema = json!({
                 "type": "object",
@@ -6484,9 +6934,17 @@ mod tests {
                 kind: case.kind,
                 wrapping_newlines: 0,
                 tag_separator: case.separator.into(),
-                open: String::new(),
+                open: if case.kind == ToolParserKind::DelimitedArgsJson {
+                    "[TOOL_CALLS]".into()
+                } else {
+                    String::new()
+                },
                 close: String::new(),
-                args_marker: String::new(),
+                args_marker: if case.kind == ToolParserKind::DelimitedArgsJson {
+                    "[ARGS]".into()
+                } else {
+                    String::new()
+                },
                 call_id_marker: String::new(),
             });
             let config = OutputConfig {
@@ -6499,11 +6957,13 @@ mod tests {
                         json!({"type":"function","function":{"name":"weather","parameters":schema}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((case.kind, 0, case.separator.into())),
@@ -6597,11 +7057,13 @@ mod tests {
                     "name":"note","strict":true,"parameters":schema
                 }})],
             },
+            structured_allows_tools: false,
         };
         let envelope = OutputPipeline::grammar_envelope(&config).unwrap();
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "note".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
@@ -6771,6 +7233,7 @@ mod tests {
         let plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "plan_local_code_search".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
@@ -6839,6 +7302,95 @@ mod tests {
         replay(
             "local CPU temperature source search",
             &"r".repeat(385),
+            false,
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FLARE_DEEPSEEK_TEST_SNAPSHOT pointing to DeepSeek-V4.1-Flash"]
+    fn ds41_checkpoint_free_dsml_required_and_named_replay() {
+        let snapshot = std::path::PathBuf::from(
+            std::env::var_os("FLARE_DEEPSEEK_TEST_SNAPSHOT")
+                .expect("FLARE_DEEPSEEK_TEST_SNAPSHOT is required"),
+        );
+        let tokenizer = tokenizers::Tokenizer::from_file(snapshot.join("tokenizer.json")).unwrap();
+        assert_eq!(tokenizer.get_vocab_size(true), 129_280);
+        assert_eq!(tokenizer.token_to_id("｜DSML｜"), Some(128_825));
+
+        let delimiters = [(128_825, "｜DSML｜".to_owned())];
+        let compiler = GrammarCompiler::new(&tokenizer, 129_280, &[1], &delimiters).unwrap();
+        let envelope = OutputEnvelope {
+            recipient: None,
+            delimited_args: None,
+            reasoning_end: Some("</think>".into()),
+            tool: Some(("<｜DSML｜ calls>".into(), "</｜DSML｜ calls>".into())),
+            function: None,
+            tool_ends_reasoning: false,
+            tool_body_start: false,
+            response: None,
+            message_close: None,
+        };
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "calculator".into(),
+                bare_alias: None,
+                constraint: ToolConstraint::Free,
+            }],
+            syntax: Some((ToolParserKind::Dsml, 0, " ".into())),
+            dsml_token: Some((128_825, "｜DSML｜".into())),
+            allow_undeclared: false,
+            require_call: true,
+            single_call: false,
+        };
+
+        let replay = |text: &str, accepted: bool| {
+            let encoded = tokenizer.encode(text, false).unwrap();
+            let mut tokens = encoded.get_ids().to_vec();
+            tokens.push(1);
+            let mut grammar = compiler
+                .compile_presented_strict_tools(None, Some(&envelope), &plan, None)
+                .unwrap();
+            let rejection = tokens.into_iter().enumerate().find_map(|(at, token)| {
+                grammar.advance(token).err().map(|error| (at, token, error))
+            });
+            if accepted {
+                assert!(
+                    rejection.is_none(),
+                    "valid replay rejected at {rejection:?} for {text:?}"
+                );
+                assert!(grammar.is_stopped());
+            } else {
+                assert!(rejection.is_some(), "invalid replay was accepted: {text:?}");
+            }
+        };
+
+        // Valid thinking + declared free DSML tool call (R2/R4/R5).
+        replay(
+            "Need to compute 7 * 8.</think><｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"calculator\">\n\
+             <｜DSML｜ parameter name=\"expression\" string=\"true\">7 * 8</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>",
+            true,
+        );
+        // Plain prose answer after </think> must be rejected.
+        replay("Need to compute 7 * 8.</think>The answer is 56.", false);
+        // Pre-tool prose before <｜DSML｜ calls> must be rejected.
+        replay(
+            "Need to compute 7 * 8.</think>Calling calculator now: <｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"calculator\">\n\
+             <｜DSML｜ parameter name=\"expression\" string=\"true\">7 * 8</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>",
+            false,
+        );
+        // Undeclared tool name under named/required must be rejected.
+        replay(
+            "Need to compute 7 * 8.</think><｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"other_tool\">\n\
+             <｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>",
             false,
         );
     }
@@ -6914,16 +7466,19 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
                 tools: vec![
                     StrictToolSpec {
                         name: "exec_command".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::Free,
                     },
                     StrictToolSpec {
                         name: "apply_patch".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: APPLY_PATCH_LARK,
@@ -6931,6 +7486,7 @@ eof_line: \"*** End of File\" LF
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "regex",
                             source: "^ID-[0-9]+$",
@@ -7007,6 +7563,7 @@ eof_line: \"*** End of File\" LF
             let wild_plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "raw_edit".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::CustomGrammar {
                         syntax: "regex",
                         source: "(?s:.*)",
@@ -7062,16 +7619,19 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
                 tools: vec![
                     StrictToolSpec {
                         name: "exec_command".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::Free,
                     },
                     StrictToolSpec {
                         name: "apply_patch".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: APPLY_PATCH_LARK,
@@ -7079,6 +7639,7 @@ eof_line: \"*** End of File\" LF
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "regex",
                             source: "^ID-[0-9]+$",
@@ -7193,16 +7754,19 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
                 tools: vec![
                     StrictToolSpec {
                         name: "exec_command".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::Free,
                     },
                     StrictToolSpec {
                         name: "apply_patch".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: APPLY_PATCH_LARK,
@@ -7210,6 +7774,7 @@ eof_line: \"*** End of File\" LF
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "regex",
                             source: "ID-[0-9]+",
@@ -7299,11 +7864,13 @@ eof_line: \"*** End of File\" LF
                         json!({"type":"function","function":{"name":"sql_query","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                     ],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "sql_query".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::CustomGrammar {
                         syntax: "regex",
                         source: r#"^SELECT "[a-z]+" FROM [a-z]+\nWHERE id=[0-9]+$"#,
@@ -7368,11 +7935,13 @@ eof_line: \"*** End of File\" LF
                     start: OutputStart::Content,
                     tools: vec![],
                 },
+                structured_allows_tools: false,
             };
             let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
             let bad_name_plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "bad\"name".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::CustomGrammar {
                         syntax: "regex",
                         source: "ok",
@@ -7471,6 +8040,7 @@ eof_line: \"*** End of File\" LF
                     json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let qwen_env = OutputPipeline::grammar_envelope(&qwen_cfg).unwrap();
         for require_call in [false, true] {
@@ -7478,10 +8048,12 @@ eof_line: \"*** End of File\" LF
                 tools: vec![
                     StrictToolSpec {
                         name: "get_weather".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::StrictSchema(&schema),
                     },
                     StrictToolSpec {
                         name: "record_id".into(),
+                        bare_alias: None,
                         constraint: ToolConstraint::CustomGrammar {
                             syntax: "lark",
                             source: "start: \"ID-\" /[0-9]+/",
@@ -7551,11 +8123,13 @@ eof_line: \"*** End of File\" LF
                     json!({"type":"function","function":{"name":"get_weather","parameters":schema}}),
                 ],
             },
+            structured_allows_tools: false,
         };
         let glm_env = OutputPipeline::grammar_envelope(&glm_cfg).unwrap();
         let glm_plan = ToolGrammarPlan {
             tools: vec![StrictToolSpec {
                 name: "get_weather".into(),
+                bare_alias: None,
                 constraint: ToolConstraint::StrictSchema(&schema),
             }],
             syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
@@ -7706,6 +8280,7 @@ eof_line: \"*** End of File\" LF
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
                     name: "weather".into(),
+                    bare_alias: None,
                     constraint: ToolConstraint::StrictSchema(&schema),
                 }],
                 syntax: Some((ToolParserKind::DelimitedArgsJson, 0, String::new())),
@@ -7744,7 +8319,7 @@ eof_line: \"*** End of File\" LF
         // Parallel calls accepted when single_call=false.
         assert!(accepts(compile(true, false), &two_calls));
 
-        // Auto allows either plain text (with optional [THINK]...[/THINK]) or strict tool call.
+        // Auto permits prose before calls without relaxing the argument schema.
         let mut auto_text = vec![think_open];
         auto_text.extend(bytes("thinking"));
         auto_text.push(think_close);
@@ -7752,5 +8327,2246 @@ eof_line: \"*** End of File\" LF
         assert!(accepts(compile(false, false), &auto_text));
         assert!(accepts(compile(false, false), &valid_call));
         assert!(!accepts(compile(false, false), &invalid_call));
+        let mut prefaced = bytes("Checking now. ");
+        prefaced.extend_from_slice(&valid_call);
+        assert!(accepts(compile(false, true), &prefaced));
+        assert!(!accepts(compile(true, true), &prefaced));
+        prefaced.extend_from_slice(&valid_call);
+        assert!(!accepts(compile(false, true), &prefaced));
+
+        // Auto with a Lark answer grammar permits grammar-valid prose before strict tool calls
+        // (and tool-only turns even when the Lark grammar requires nonempty text) while still
+        // enforcing both the Lark prose constraint and the strict tool argument schema.
+        let compile_with_answer =
+            |answer: AnswerConstraint<'_>, require_call: bool, single_call: bool| {
+                let plan = ToolGrammarPlan {
+                    tools: vec![StrictToolSpec {
+                        name: "weather".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::StrictSchema(&schema),
+                    }],
+                    syntax: Some((ToolParserKind::DelimitedArgsJson, 0, String::new())),
+                    dsml_token: None,
+                    allow_undeclared: !require_call,
+                    require_call,
+                    single_call,
+                };
+                compiler
+                    .compile_presented_strict_tools(Some(answer), Some(&envelope), &plan, None)
+                    .unwrap()
+            };
+
+        let mut lark_prefaced = bytes("Checking weather now. ");
+        lark_prefaced.extend_from_slice(&valid_call);
+        let mut lark_prefaced_two = lark_prefaced.clone();
+        lark_prefaced_two.extend_from_slice(&valid_call);
+        let mut lark_prefaced_bad_args = bytes("Checking weather now. ");
+        lark_prefaced_bad_args.extend_from_slice(&invalid_call);
+        let mut lark_bad_prose_then_call = bytes("Checking 123. ");
+        lark_bad_prose_then_call.extend_from_slice(&valid_call);
+
+        let any_lark = "start: /(.|\\n)*/";
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &lark_prefaced));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &lark_prefaced_two));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, true), &lark_prefaced_two));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, true), &lark_prefaced));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &valid_call));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &auto_text));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), false, false), &lark_prefaced_bad_args));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(any_lark), true, false), &lark_prefaced));
+
+        let alpha_lark = "start: /[A-Za-z .]+/";
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(alpha_lark), false, false), &lark_prefaced));
+        assert!(accepts(compile_with_answer(AnswerConstraint::Lark(alpha_lark), false, false), &valid_call));
+        assert!(!accepts(compile_with_answer(AnswerConstraint::Lark(alpha_lark), false, false), &lark_bad_prose_then_call));
+
+        // JSON schema answers remain terminal and still reject trailing tool calls.
+        let answer_schema = json!({
+            "type": "object",
+            "properties": {"ok": {"type": "boolean"}},
+            "required": ["ok"],
+            "additionalProperties": false
+        });
+        let mut json_then_call = bytes("{\"ok\":true}");
+        json_then_call.extend_from_slice(&valid_call);
+        assert!(!accepts(
+            compile_with_answer(AnswerConstraint::Json(&answer_schema), false, false),
+            &json_then_call,
+        ));
+    }
+
+    const EXEC_LARK: &str = r"start: /[\s\S]+/";
+    const CODEX_EXEC_LARK: &str = r#"start: pragma_source | plain_source
+pragma_source: PRAGMA_LINE NEWLINE SOURCE
+plain_source: SOURCE
+PRAGMA_LINE: /[ \t]*\/\/ @exec:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/
+"#;
+
+    fn dsml_custom_setup(
+        dsml_id: u32,
+        sep: &'static str,
+        tool: &'static str,
+        syntax: &'static str,
+        source: &'static str,
+        single_call: bool,
+        allow_undeclared: bool,
+    ) -> (OutputConfig, OutputEnvelope, ToolGrammarPlan<'static>) {
+        let mut syntax_cfg = crate::model::testing::metadata().frontend;
+        syntax_cfg.reasoning = None;
+        syntax_cfg.tools = Some(ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: sep.into(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax: syntax_cfg,
+            control_tokens: vec![(dsml_id, "｜DSML｜".into())],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":tool}})],
+            },
+            structured_allows_tools: false,
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: tool.into(),
+                bare_alias: None,
+                constraint: ToolConstraint::CustomGrammar { syntax, source },
+            }],
+            syntax: Some((ToolParserKind::Dsml, 0, sep.into())),
+            dsml_token: Some((dsml_id, "｜DSML｜".into())),
+            allow_undeclared,
+            require_call: false,
+            single_call,
+        };
+        (out_cfg, env, plan)
+    }
+
+    fn qwen_custom_setup(
+        wrapping: usize,
+        tool: &'static str,
+        syntax: &'static str,
+        source: &'static str,
+        allow_undeclared: bool,
+        require_call: bool,
+        single_call: bool,
+    ) -> (OutputConfig, OutputEnvelope, ToolGrammarPlan<'static>) {
+        let mut syntax_cfg = crate::model::testing::metadata().frontend;
+        syntax_cfg.reasoning = None;
+        syntax_cfg.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines: wrapping as u32,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax: syntax_cfg,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":tool}})],
+            },
+            structured_allows_tools: false,
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: tool.into(),
+                bare_alias: None,
+                constraint: ToolConstraint::CustomGrammar { syntax, source },
+            }],
+            syntax: Some((ToolParserKind::QwenCoder, wrapping, String::new())),
+            dsml_token: None,
+            allow_undeclared,
+            require_call,
+            single_call,
+        };
+        (out_cfg, env, plan)
+    }
+
+    fn glm_custom_setup(
+        tool: &'static str,
+        syntax: &'static str,
+        source: &'static str,
+        allow_undeclared: bool,
+        require_call: bool,
+        single_call: bool,
+    ) -> (OutputConfig, OutputEnvelope, ToolGrammarPlan<'static>) {
+        let mut syntax_cfg = crate::model::testing::metadata().frontend;
+        syntax_cfg.reasoning = None;
+        syntax_cfg.tools = Some(ToolParser {
+            kind: ToolParserKind::GlmArgumentTags,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let out_cfg = OutputConfig {
+            syntax: syntax_cfg,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![json!({"type":"function","function":{"name":tool}})],
+            },
+            structured_allows_tools: false,
+        };
+        let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: tool.into(),
+                bare_alias: None,
+                constraint: ToolConstraint::CustomGrammar { syntax, source },
+            }],
+            syntax: Some((ToolParserKind::GlmArgumentTags, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared,
+            require_call,
+            single_call,
+        };
+        (out_cfg, env, plan)
+    }
+
+    fn dsml_wire(sep: &str, tool: &str, body: &str) -> String {
+        let block = if sep.is_empty() { "tool_calls" } else { " calls" };
+        let invoke = if sep.is_empty() { "invoke" } else { " invoke" };
+        let param = if sep.is_empty() { "parameter" } else { " parameter" };
+        format!(
+            "<｜DSML｜{block}><｜DSML｜{invoke} name=\"{tool}\"><｜DSML｜{param} name=\"input\" string=\"true\">{body}</｜DSML｜{param}></｜DSML｜{invoke}></｜DSML｜{block}>"
+        )
+    }
+
+    fn dsml_close_block(sep: &str) -> String {
+        let block = if sep.is_empty() { "tool_calls" } else { " calls" };
+        format!("</｜DSML｜{block}>")
+    }
+
+    fn encode_dsml_text(text: &str, dsml_id: u32, extra: Option<(u32, &str)>) -> Vec<u32> {
+        let marker = "｜DSML｜";
+        let mut ids = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let dsml_at = rest.find(marker);
+            let extra_at = extra.and_then(|(_, spelling)| rest.find(spelling));
+            let next = match (dsml_at, extra_at) {
+                (Some(a), Some(b)) if b < a => Some((b, false)),
+                (Some(a), _) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            match next {
+                Some((at, is_dsml)) => {
+                    if at > 0 {
+                        ids.extend(rest[..at].bytes().map(u32::from));
+                    }
+                    if is_dsml {
+                        ids.push(dsml_id);
+                        rest = &rest[at + marker.len()..];
+                    } else {
+                        let (id, spelling) = extra.unwrap();
+                        ids.push(id);
+                        rest = &rest[at + spelling.len()..];
+                    }
+                }
+                None => {
+                    ids.extend(rest.bytes().map(u32::from));
+                    break;
+                }
+            }
+        }
+        ids
+    }
+
+    fn push_dsml_wire_into_pipeline(
+        pipeline: &mut OutputPipeline,
+        text: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+    ) -> Vec<Event> {
+        let marker = "｜DSML｜";
+        let mut events = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let dsml_at = rest.find(marker);
+            let extra_at = extra.and_then(|(_, spelling)| rest.find(spelling));
+            let next = match (dsml_at, extra_at) {
+                (Some(a), Some(b)) if b < a => Some((b, false)),
+                (Some(a), _) => Some((a, true)),
+                (None, Some(b)) => Some((b, false)),
+                (None, None) => None,
+            };
+            match next {
+                Some((at, is_dsml)) => {
+                    if at > 0 {
+                        events.extend(pipeline.push(Input::Text(&rest[..at])).unwrap());
+                    }
+                    if is_dsml {
+                        events.extend(pipeline.push(Input::Token(dsml_id)).unwrap());
+                        events.extend(pipeline.push(Input::Text(marker)).unwrap());
+                        rest = &rest[at + marker.len()..];
+                    } else {
+                        let (id, spelling) = extra.unwrap();
+                        events.extend(pipeline.push(Input::Token(id)).unwrap());
+                        events.extend(pipeline.push(Input::Text(spelling)).unwrap());
+                        rest = &rest[at + spelling.len()..];
+                    }
+                }
+                None => {
+                    events.extend(pipeline.push(Input::Text(rest)).unwrap());
+                    break;
+                }
+            }
+        }
+        events
+    }
+
+    fn assert_dsml_close_eos(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        sep: &str,
+        wire: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+        context: &str,
+    ) {
+        let close_block = dsml_close_block(sep);
+        assert!(wire.ends_with(&close_block), "{context}: wire must end with close block");
+        let prefix = &wire[..wire.len() - close_block.len()];
+        let prefix_ids = encode_dsml_text(prefix, dsml_id, extra);
+        let close_ids = encode_dsml_text(&close_block, dsml_id, None);
+        let mut rg = compiler
+            .compile_with_strict_tools(None, Some(env), plan)
+            .unwrap();
+        for id in prefix_ids {
+            rg.advance(id).unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(
+            !rg.allows(256),
+            "{context}: EOS must be forbidden before the tool-calls close block"
+        );
+        for id in close_ids {
+            rg.advance(id).unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(
+            rg.allows(256),
+            "{context}: EOS must be allowed immediately after the tool-calls close block"
+        );
+        rg.advance(256).unwrap_or_else(|error| panic!("{context}: {error}"));
+        assert!(rg.is_stopped(), "{context}: EOS must stop the grammar");
+    }
+
+    fn accepts_dsml_wire(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        wire: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+    ) -> bool {
+        let Ok(mut rg) = compiler.compile_with_strict_tools(None, Some(env), plan) else {
+            return false;
+        };
+        for id in encode_dsml_text(wire, dsml_id, extra) {
+            if rg.advance(id).is_err() {
+                return false;
+            }
+        }
+        rg.advance(256).is_ok()
+    }
+
+    fn assert_dsml_pipeline_tool(
+        out_cfg: OutputConfig,
+        wire: &str,
+        dsml_id: u32,
+        extra: Option<(u32, &str)>,
+        tool: &str,
+        input: &str,
+        context: &str,
+    ) {
+        let mut pipeline = OutputPipeline::new(out_cfg);
+        let mut events = push_dsml_wire_into_pipeline(&mut pipeline, wire, dsml_id, extra);
+        events.extend(pipeline.finish(Termination::Eos).unwrap());
+        let names: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolBegin { name, index, .. } => {
+                    assert_eq!(*index, 0);
+                    Some(name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec![tool], "{context}: tool begin events");
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolArguments { index, text } => {
+                    assert_eq!(*index, 0);
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let parsed: Value = serde_json::from_str(&arguments).unwrap();
+        assert_eq!(parsed["input"].as_str().unwrap(), input, "{context}: tool input");
+        assert!(
+            events.iter().any(|event| matches!(event, Event::ToolEnd { index: 0 })),
+            "{context}: tool end event"
+        );
+    }
+
+    fn qwen_wire(wrapping: usize, tool: &str, body: &str) -> String {
+        let nl = if wrapping > 0 { "\n" } else { "" };
+        format!(
+            "<tool_call><function={tool}><parameter=input>{nl}{body}{nl}</parameter></function></tool_call>"
+        )
+    }
+
+    fn glm_wire(tool: &str, body: &str) -> String {
+        format!(
+            "<tool_call>{tool}<arg_key>input</arg_key><arg_value>{body}</arg_value></tool_call>"
+        )
+    }
+
+    fn accepts_wire_bytes(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        wire: &str,
+    ) -> bool {
+        let Ok(mut rg) = compiler.compile_with_strict_tools(None, Some(env), plan) else {
+            return false;
+        };
+        for b in wire.bytes() {
+            if rg.advance(u32::from(b)).is_err() {
+                return false;
+            }
+        }
+        rg.advance(256).is_ok()
+    }
+
+    fn assert_wire_eos_at_close(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan<'_>,
+        wire: &str,
+        close: &str,
+        context: &str,
+    ) {
+        assert!(wire.ends_with(close), "{context}: wire must end with close delimiter");
+        let prefix = &wire[..wire.len() - close.len()];
+        let mut rg = compiler
+            .compile_with_strict_tools(None, Some(env), plan)
+            .unwrap();
+        for b in prefix.bytes() {
+            rg.advance(u32::from(b))
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(!rg.allows(256), "{context}: EOS before close delimiter");
+        for b in close.bytes() {
+            rg.advance(u32::from(b))
+                .unwrap_or_else(|error| panic!("{context}: {error}"));
+        }
+        assert!(rg.allows(256), "{context}: EOS after close delimiter");
+        rg.advance(256).unwrap_or_else(|error| panic!("{context}: {error}"));
+        assert!(rg.is_stopped(), "{context}: EOS must stop the grammar");
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_consumes_dsml_wire_closing_delimiters() {
+        const PRAGMA_BODY: &str = "// @exec:timeout=10\nconsole.log('</div>');\n";
+        const PLAIN_BODY: &str = "echo HELLO\n<div>ok</div>";
+        for special in [false, true] {
+            let tok = if special {
+                byte_tokenizer_with_special(&["｜DSML｜"])
+            } else {
+                byte_tokenizer_with(&["｜DSML｜"])
+            };
+            let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+            let compiler =
+                GrammarCompiler::new(&tok, 320, &[256, 257], &[(dsml_id, "｜DSML｜".into())])
+                    .unwrap();
+            for sep in ["", " "] {
+                for single_call in [false, true] {
+                    let (out_cfg, env, plan) = dsml_custom_setup(
+                        dsml_id, sep, "exec", "lark", EXEC_LARK, single_call, true,
+                    );
+                    for body in ["echo HELLO", "echo </div> ok"] {
+                        let wire = dsml_wire(sep, "exec", body);
+                        let context = format!(
+                            "DSML special={special} sep={sep:?} single={single_call} lark body={body:?}"
+                        );
+                        assert_dsml_close_eos(
+                            &compiler, &env, &plan, sep, &wire, dsml_id, None, &context,
+                        );
+                        assert_dsml_pipeline_tool(
+                            out_cfg.clone(),
+                            &wire,
+                            dsml_id,
+                            None,
+                            "exec",
+                            body,
+                            &context,
+                        );
+                        let smuggled = dsml_wire(sep, "exec", "echo a｜DSML｜b");
+                        assert!(
+                            !accepts_dsml_wire(&compiler, &env, &plan, &smuggled, dsml_id, None),
+                            "{context}: DSML marker smuggling must be rejected"
+                        );
+                    }
+                    let (out_cfg, env, plan) = dsml_custom_setup(
+                        dsml_id,
+                        sep,
+                        "exec",
+                        "regex",
+                        r"[\s\S]+",
+                        single_call,
+                        true,
+                    );
+                    for body in ["echo HELLO", "echo </div> ok"] {
+                        let wire = dsml_wire(sep, "exec", body);
+                        let context = format!(
+                            "DSML special={special} sep={sep:?} single={single_call} regex body={body:?}"
+                        );
+                        assert_dsml_close_eos(
+                            &compiler, &env, &plan, sep, &wire, dsml_id, None, &context,
+                        );
+                        assert_dsml_pipeline_tool(
+                            out_cfg.clone(),
+                            &wire,
+                            dsml_id,
+                            None,
+                            "exec",
+                            body,
+                            &context,
+                        );
+                    }
+                    let smuggled = dsml_wire(sep, "exec", "echo a｜DSML｜b");
+                    assert!(
+                        !accepts_dsml_wire(&compiler, &env, &plan, &smuggled, dsml_id, None),
+                        "DSML regex marker smuggling must be rejected"
+                    );
+                    let (out_cfg, env, plan) = dsml_custom_setup(
+                        dsml_id,
+                        sep,
+                        "exec",
+                        "lark",
+                        CODEX_EXEC_LARK,
+                        single_call,
+                        true,
+                    );
+                    for body in [PRAGMA_BODY, PLAIN_BODY] {
+                        let wire = dsml_wire(sep, "exec", body);
+                        let context = format!(
+                            "DSML special={special} sep={sep:?} single={single_call} codex body={body:?}"
+                        );
+                        assert_dsml_close_eos(
+                            &compiler, &env, &plan, sep, &wire, dsml_id, None, &context,
+                        );
+                        assert_dsml_pipeline_tool(
+                            out_cfg.clone(),
+                            &wire,
+                            dsml_id,
+                            None,
+                            "exec",
+                            body,
+                            &context,
+                        );
+                    }
+                }
+            }
+        }
+
+        // A merged BPE token spanning the custom body and the close delimiter.
+        let tok = byte_tokenizer_with(&["｜DSML｜", "HELLO</"]);
+        let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+        let merged_id = tok.token_to_id("HELLO</").unwrap();
+        let compiler =
+            GrammarCompiler::new(&tok, 320, &[256, 257], &[(dsml_id, "｜DSML｜".into())]).unwrap();
+        for sep in ["", " "] {
+            let (out_cfg, env, plan) =
+                dsml_custom_setup(dsml_id, sep, "exec", "lark", EXEC_LARK, false, true);
+            let wire = dsml_wire(sep, "exec", "echo HELLO");
+            let context = format!("DSML merged-token sep={sep:?}");
+            assert_dsml_close_eos(
+                &compiler,
+                &env,
+                &plan,
+                sep,
+                &wire,
+                dsml_id,
+                Some((merged_id, "HELLO</")),
+                &context,
+            );
+            assert_dsml_pipeline_tool(
+                out_cfg,
+                &wire,
+                dsml_id,
+                Some((merged_id, "HELLO</")),
+                "exec",
+                "echo HELLO",
+                &context,
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_consumes_qwen_and_glm_closing_delimiters() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let bodies = ["echo HELLO", "echo </div> ok"];
+        for wrapping in [0usize, 1] {
+            for (syntax, source, form_bodies) in [
+                ("lark", EXEC_LARK, bodies.as_slice()),
+                ("lark", CODEX_EXEC_LARK, bodies.as_slice()),
+                ("regex", r"[\s\S]+", bodies.as_slice()),
+            ] {
+                let (_, env, plan) = qwen_custom_setup(
+                    wrapping, "exec", syntax, source, false, true, true,
+                );
+                for body in form_bodies {
+                    let wire = qwen_wire(wrapping, "exec", body);
+                    assert_wire_eos_at_close(
+                        &compiler,
+                        &env,
+                        &plan,
+                        &wire,
+                        "</tool_call>",
+                        &format!("qwen wrapping={wrapping} syntax={syntax} body={body:?}"),
+                    );
+                }
+                let smuggled = qwen_wire(wrapping, "exec", "a</parameter>b");
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &smuggled),
+                    "qwen wrapping={wrapping} syntax={syntax} must reject parameter delimiter smuggling"
+                );
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(wrapping, "exec", "a</function>b")),
+                    "qwen wrapping={wrapping} syntax={syntax} must reject function delimiter smuggling"
+                );
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(wrapping, "exec", "a<parameter=x>b")),
+                    "qwen wrapping={wrapping} syntax={syntax} must reject parameter opener smuggling"
+                );
+            }
+        }
+        for (syntax, source) in [
+            ("lark", EXEC_LARK),
+            ("lark", CODEX_EXEC_LARK),
+            ("regex", r"[\s\S]+"),
+        ] {
+            let (_, env, plan) = glm_custom_setup("exec", syntax, source, false, true, true);
+            for body in bodies {
+                let wire = glm_wire("exec", body);
+                assert_wire_eos_at_close(
+                    &compiler,
+                    &env,
+                    &plan,
+                    &wire,
+                    "</tool_call>",
+                    &format!("glm syntax={syntax} body={body:?}"),
+                );
+            }
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("exec", "a</arg_value>b")),
+                "glm syntax={syntax} must reject arg_value delimiter smuggling"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("exec", "a</tool_call>b")),
+                "glm syntax={syntax} must reject tool_call delimiter smuggling"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_edge_grammars_and_rejects_subgrammars() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let compiled = |source: &'static str| -> (OutputEnvelope, ToolGrammarPlan<'static>) {
+            let (_, env, plan) = qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+            (env, plan)
+        };
+
+        let (env, plan) = compiled(r"start: /[\s\S]*/");
+        for body in ["", "abc"] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &wire,
+                "</tool_call>",
+                &format!("nullable start body={body:?}"),
+            );
+        }
+
+        let (env, plan) = compiled("start: line+\nline: /[^\\n]*\\n/\n");
+        for (body, expected) in [("one\ntwo\n", true), ("no newline", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "repeating line grammar body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled(r#"start: "a" | "a" start"#);
+        for (body, expected) in [("aaa", true), ("b", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "right-recursive start body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled("%ignore /[ \\t]+/\nstart: \"a\" \"b\"\n");
+        for (body, expected) in [("ab", true), ("a b", true), ("a b  ", true), ("a b x", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "ignore grammar body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled(r#"start: "a"*"#);
+        for (body, expected) in [("", true), ("a", true), ("aaa", true), ("b", false)] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_eq!(
+                accepts_wire_bytes(&compiler, &env, &plan, &wire),
+                expected,
+                "star quantifier body={body:?}"
+            );
+        }
+
+        let (env, plan) = compiled("start: SOURCE OPT?\nSOURCE: /[\\s\\S]+/\nOPT: \"foo\"\n");
+        for body in ["hello", "hellofoo", "line1\nline2"] {
+            let wire = qwen_wire(0, "exec", body);
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &wire,
+                "</tool_call>",
+                &format!("unbounded prefix before optional suffix body={body:?}"),
+            );
+        }
+
+        let (env, plan) = compiled("start: @plain_answer\n");
+        assert!(
+            compiler
+                .compile_with_strict_tools(None, Some(&env), &plan)
+                .is_err(),
+            "@subgrammar must be rejected through compile_with_strict_tools"
+        );
+        let Err(error) = compiler.compile_presented_strict_tools(None, Some(&env), &plan, None)
+        else {
+            panic!("@subgrammar must be rejected through compile_presented_strict_tools");
+        };
+        assert!(
+            error.to_string().contains("subgrammar"),
+            "unexpected @subgrammar rejection: {error}"
+        );
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_terminal_dags_and_optional_chains() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let mut dag = String::from("start: T30\nT0: \"a\"\n");
+        for index in 1..=30 {
+            dag.push_str(&format!(
+                "T{index}: T{} | T{}\n",
+                index - 1,
+                index - 1
+            ));
+        }
+        let dag: &'static str = Box::leak(dag.into_boxed_str());
+        let (_, env, plan) = qwen_custom_setup(0, "exec", "lark", dag, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "terminal DAG grammar must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "a"),
+            "</tool_call>",
+            "terminal DAG",
+        );
+
+        let (_, env, plan) = qwen_custom_setup(
+            0,
+            "exec",
+            "lark",
+            "start: \"a\"? \"b\"? \"c\"? \"d\"?",
+            false,
+            true,
+            true,
+        );
+        for body in [
+            "",
+            "a",
+            "b",
+            "c",
+            "d",
+            "ab",
+            "ac",
+            "ad",
+            "bc",
+            "bd",
+            "cd",
+            "abc",
+            "abd",
+            "acd",
+            "bcd",
+            "abcd",
+        ] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("optional chain body={body:?}"),
+            );
+        }
+
+        let (_, env, plan) = qwen_custom_setup(
+            0,
+            "exec",
+            "lark",
+            "start: \"x\" \"y\" \"a\"? \"b\"?",
+            false,
+            true,
+            true,
+        );
+        for body in ["xy", "xya", "xyb", "xyab"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("mandatory prefix body={body:?}"),
+            );
+        }
+        for body in ["x", "y", "ab", "xay"] {
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", body)),
+                "invalid body {body:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_intersects_ignore_spans_with_delimiters() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let source = "%ignore /[ \\t\\r\\n]+/\n%ignore /#[^\\n]*/\nstart: \"echo\" WORD\nWORD: /[a-z]+/\n";
+
+        let tok = byte_tokenizer_with(&["｜DSML｜"]);
+        let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+        let dsml_compiler = GrammarCompiler::new(
+            &tok,
+            320,
+            &[256, 257],
+            &[(dsml_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+        let (dsml_cfg, dsml_env, dsml_plan) =
+            dsml_custom_setup(dsml_id, "", "exec", "lark", source, false, true);
+        let wire = dsml_wire("", "exec", "echo foo # comment");
+        assert_dsml_close_eos(
+            &dsml_compiler,
+            &dsml_env,
+            &dsml_plan,
+            "",
+            &wire,
+            dsml_id,
+            None,
+            "DSML ignore comment",
+        );
+        assert_dsml_pipeline_tool(
+            dsml_cfg,
+            &wire,
+            dsml_id,
+            None,
+            "exec",
+            "echo foo # comment",
+            "DSML ignore comment",
+        );
+        let mid_comment_wire = dsml_wire("", "exec", "echo # comment\nfoo");
+        assert_dsml_close_eos(
+            &dsml_compiler,
+            &dsml_env,
+            &dsml_plan,
+            "",
+            &mid_comment_wire,
+            dsml_id,
+            None,
+            "DSML ignore mid-body comment",
+        );
+        for body in ["echo # ｜DSML｜\nfoo", "echo foo # ｜DSML｜"] {
+            let wire = dsml_wire("", "exec", body);
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &dsml_env,
+                    &dsml_plan,
+                    &wire,
+                    dsml_id,
+                    None
+                ),
+                "DSML ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, qwen_env, qwen_plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert_wire_eos_at_close(
+            &compiler,
+            &qwen_env,
+            &qwen_plan,
+            &qwen_wire(0, "exec", "echo foo # comment"),
+            "</tool_call>",
+            "Qwen ignore comment",
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &qwen_env,
+            &qwen_plan,
+            &qwen_wire(0, "exec", "echo # comment\nfoo"),
+            "</tool_call>",
+            "Qwen ignore mid-body comment",
+        );
+        for body in [
+            "echo # </parameter>\nfoo",
+            "echo # </function>\nfoo",
+            "echo foo # </function>",
+        ] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &qwen_env,
+                    &qwen_plan,
+                    &qwen_wire(0, "exec", body)
+                ),
+                "Qwen ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, glm_env, glm_plan) =
+            glm_custom_setup("exec", "lark", source, false, true, true);
+        assert_wire_eos_at_close(
+            &compiler,
+            &glm_env,
+            &glm_plan,
+            &glm_wire("exec", "echo foo # comment"),
+            "</tool_call>",
+            "GLM ignore comment",
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &glm_env,
+            &glm_plan,
+            &glm_wire("exec", "echo # comment\nfoo"),
+            "</tool_call>",
+            "GLM ignore mid-body comment",
+        );
+        for body in [
+            "echo # </arg_value>\nfoo",
+            "echo # </tool_call>\nfoo",
+            "echo foo # </tool_call>",
+        ] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &glm_env,
+                    &glm_plan,
+                    &glm_wire("exec", body)
+                ),
+                "GLM ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let single_char = "%ignore /[^XY]/\nstart: \"X\" \"Y\"\n";
+        let (_, qwen_env, qwen_plan) =
+            qwen_custom_setup(0, "exec", "lark", single_char, false, true, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &qwen_env,
+                &qwen_plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("Qwen single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X</parameter>Y", "X</function>Y", "XY</tool_call>"] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &qwen_env,
+                    &qwen_plan,
+                    &qwen_wire(0, "exec", body)
+                ),
+                "Qwen single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, dsml_env, dsml_plan) =
+            dsml_custom_setup(dsml_id, "", "exec", "lark", single_char, false, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            let wire = dsml_wire("", "exec", body);
+            assert_dsml_close_eos(
+                &dsml_compiler,
+                &dsml_env,
+                &dsml_plan,
+                "",
+                &wire,
+                dsml_id,
+                None,
+                &format!("DSML single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X｜DSML｜Y", "XY｜DSML｜"] {
+            let wire = dsml_wire("", "exec", body);
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &dsml_env,
+                    &dsml_plan,
+                    &wire,
+                    dsml_id,
+                    None
+                ),
+                "DSML single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+
+        let (_, glm_env, glm_plan) =
+            glm_custom_setup("exec", "lark", single_char, false, true, true);
+        for body in ["X<tag>Y", "X  Y"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &glm_env,
+                &glm_plan,
+                &glm_wire("exec", body),
+                "</tool_call>",
+                &format!("GLM single-char ignore accepted body={body:?}"),
+            );
+        }
+        for body in ["X</arg_value>Y", "XY</tool_call>"] {
+            assert!(
+                !accepts_wire_bytes(
+                    &compiler,
+                    &glm_env,
+                    &glm_plan,
+                    &glm_wire("exec", body)
+                ),
+                "GLM single-char ignore smuggling must be rejected for body {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_blocks_two_half_ignore_smuggling() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let tok_plain = byte_tokenizer_with(&["｜DSML｜"]);
+        let dsml_plain_id = tok_plain.token_to_id("｜DSML｜").unwrap();
+        let dsml_plain_compiler = GrammarCompiler::new(
+            &tok_plain,
+            320,
+            &[256, 257],
+            &[(dsml_plain_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+        let tok_special = byte_tokenizer_with_special(&["｜DSML｜"]);
+        let dsml_special_id = tok_special.token_to_id("｜DSML｜").unwrap();
+        let dsml_special_compiler = GrammarCompiler::new(
+            &tok_special,
+            320,
+            &[256, 257],
+            &[(dsml_special_id, "｜DSML｜".into())],
+        )
+        .unwrap();
+
+        let check_qwen = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            for wrapping in [0usize, 1] {
+                let (_, env, plan) =
+                    qwen_custom_setup(wrapping, "exec", "lark", source, false, true, true);
+                for body in accepts {
+                    assert_wire_eos_at_close(
+                        &compiler,
+                        &env,
+                        &plan,
+                        &qwen_wire(wrapping, "exec", body),
+                        "</tool_call>",
+                        &format!(
+                            "Qwen wrapping={wrapping} source={source:?} accept body={body:?}"
+                        ),
+                    );
+                }
+                for body in rejects {
+                    assert!(
+                        !accepts_wire_bytes(
+                            &compiler,
+                            &env,
+                            &plan,
+                            &qwen_wire(wrapping, "exec", body)
+                        ),
+                        "Qwen wrapping={wrapping} source={source:?} must reject body={body:?}"
+                    );
+                }
+            }
+        };
+
+        let check_dsml = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            for (special, dsml_id, dsml_compiler) in [
+                (false, dsml_plain_id, &dsml_plain_compiler),
+                (true, dsml_special_id, &dsml_special_compiler),
+            ] {
+                let (_, env, plan) =
+                    dsml_custom_setup(dsml_id, "", "exec", "lark", source, false, true);
+                for body in accepts {
+                    let wire = dsml_wire("", "exec", body);
+                    assert_dsml_close_eos(
+                        dsml_compiler,
+                        &env,
+                        &plan,
+                        "",
+                        &wire,
+                        dsml_id,
+                        None,
+                        &format!("DSML special={special} source={source:?} accept body={body:?}"),
+                    );
+                }
+                for body in rejects {
+                    let wire = dsml_wire("", "exec", body);
+                    assert!(
+                        !accepts_dsml_wire(
+                            dsml_compiler,
+                            &env,
+                            &plan,
+                            &wire,
+                            dsml_id,
+                            None
+                        ),
+                        "DSML special={special} source={source:?} must reject body={body:?}"
+                    );
+                }
+            }
+        };
+
+        let check_glm = |source: &'static str, accepts: &[&str], rejects: &[&str]| {
+            let (_, env, plan) =
+                glm_custom_setup("exec", "lark", source, false, true, true);
+            for body in accepts {
+                assert_wire_eos_at_close(
+                    &compiler,
+                    &env,
+                    &plan,
+                    &glm_wire("exec", body),
+                    "</tool_call>",
+                    &format!("GLM source={source:?} accept body={body:?}"),
+                );
+            }
+            for body in rejects {
+                assert!(
+                    !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("exec", body)),
+                    "GLM source={source:?} must reject body={body:?}"
+                );
+            }
+        };
+
+        let nullable_start = "%ignore /[^Z]/\nstart: \"Z\"?\n";
+        let nullable_accepts = ["", "   ", "</tag>", "Z", "  Z  ", "Z  "];
+        check_qwen(
+            nullable_start,
+            &nullable_accepts,
+            &["</parameter>", "</function>", "</tool_call>"],
+        );
+        check_dsml(nullable_start, &nullable_accepts, &["｜DSML｜"]);
+        check_glm(nullable_start, &nullable_accepts, &["</arg_value>", "</tool_call>"]);
+
+        let trailing_optional = "%ignore /[^XY]/\nstart: \"X\" \"Y\"?\n";
+        let trailing_accepts = ["X", "X  ", "  X  ", "X<tag>Y  ", "  X</tag>Y  "];
+        check_qwen(
+            trailing_optional,
+            &trailing_accepts,
+            &["X</parameter>", "X</function>", "X</tool_call>"],
+        );
+        check_dsml(trailing_optional, &trailing_accepts, &["X｜DSML｜"]);
+        check_glm(
+            trailing_optional,
+            &trailing_accepts,
+            &["X</arg_value>", "X</tool_call>"],
+        );
+
+        let nullable_frontier = "%ignore /[^XZ]/\nstart: \"X\" TAIL\nTAIL: /Z*/\n";
+        let frontier_accepts = ["X", "X  ", "X  ZZ  "];
+        check_qwen(
+            nullable_frontier,
+            &frontier_accepts,
+            &["X</parameter>", "X</function>", "X</tool_call>"],
+        );
+        check_dsml(nullable_frontier, &frontier_accepts, &["X｜DSML｜"]);
+        check_glm(
+            nullable_frontier,
+            &frontier_accepts,
+            &["X</arg_value>", "X</tool_call>"],
+        );
+
+        let nullable_helper = "%ignore /[^XY]/\nstart: \"X\" opt\nopt: \"Y\"?\n";
+        let helper_accepts = ["X", "X  Y  "];
+        check_qwen(nullable_helper, &helper_accepts, &["X</parameter>"]);
+        check_dsml(nullable_helper, &helper_accepts, &["X｜DSML｜"]);
+        check_glm(nullable_helper, &helper_accepts, &["X</arg_value>"]);
+
+        let recursive_nullable = "%ignore /[^XY]/\nstart: \"X\" start | \"Y\"?\n";
+        let recursive_accepts = ["", "X", "X  X  Y  "];
+        check_qwen(
+            recursive_nullable,
+            &recursive_accepts,
+            &["</parameter>", "X</parameter>", "X  X</parameter>"],
+        );
+        check_dsml(
+            recursive_nullable,
+            &recursive_accepts,
+            &["｜DSML｜", "X｜DSML｜", "X  X｜DSML｜"],
+        );
+        check_glm(
+            recursive_nullable,
+            &recursive_accepts,
+            &["</arg_value>", "X</arg_value>", "X  X</arg_value>"],
+        );
+
+        let mid_nullable = "%ignore /[^XYZ]/\nstart: \"X\" MID \"Y\"\nMID: /Z*/\n";
+        let mid_accepts = ["X  Y", "X  ZZ  Y"];
+        check_qwen(mid_nullable, &mid_accepts, &["X</parameter>Y"]);
+        check_dsml(mid_nullable, &mid_accepts, &["X｜DSML｜Y"]);
+        check_glm(mid_nullable, &mid_accepts, &["X</arg_value>Y"]);
+
+        let fused_trailing_opt = "%ignore /[ \\t]+/\nstart: BODY \"Y\"?\nBODY: /[^ \\tY]+/\n";
+        let fused_accepts = [
+            "hello",
+            "hello   ",
+            "   hello   ",
+            "helloY",
+            "hello   Y",
+            "   hello<tag>   Y   ",
+        ];
+        check_qwen(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello</parameter>", "hello</function>   Y"],
+        );
+        check_dsml(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello｜DSML｜", "hello｜DSML｜   Y"],
+        );
+        check_glm(
+            fused_trailing_opt,
+            &fused_accepts,
+            &["hello</arg_value>", "hello</tool_call>   Y"],
+        );
+
+        let nullable_fused = "%ignore /[ \\t]+/\nstart: \"X\" BODY\nBODY: /[^ \\t]*/\n";
+        let nullable_fused_accepts = ["X", "X   ", "Xhello", "X   hello   "];
+        check_qwen(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X</parameter>", "X   </function>"],
+        );
+        check_dsml(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X｜DSML｜", "X   ｜DSML｜"],
+        );
+        check_glm(
+            nullable_fused,
+            &nullable_fused_accepts,
+            &["X</arg_value>", "X   </tool_call>"],
+        );
+
+        let empty_only_term = "%ignore /[^X]/\nstart: \"X\" EMPTY\nEMPTY: \"\"\n";
+        let empty_only_accepts = ["X", "X  "];
+        check_qwen(empty_only_term, &empty_only_accepts, &["X</parameter>"]);
+        check_dsml(empty_only_term, &empty_only_accepts, &["X｜DSML｜"]);
+        check_glm(empty_only_term, &empty_only_accepts, &["X</arg_value>"]);
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_handles_imports_aliases_and_multiline_syntax() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        for (source, body) in [
+            ("%import common.WS -> LF\nstart: \"a\" LF?\n", "a "),
+            ("%import common.NEWLINE -> LF\nstart: \"a\" LF?\n", "a\n"),
+        ] {
+            let (_, env, plan) =
+                qwen_custom_setup(1, "exec", "lark", source, false, true, true);
+            assert!(
+                compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+                "{source} must compile"
+            );
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(1, "exec", body),
+                "</tool_call>",
+                &format!("import alias fused close source={source:?} body={body:?}"),
+            );
+        }
+
+        let source = "%import common.LF -> NL\nstart: \"a\" NL\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "%import common.LF alias must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "a\n"),
+            "</tool_call>",
+            "common.LF alias NL",
+        );
+
+        let source = "%import common (LF, CR)\nstart: \"a\" (LF | CR)?\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "multi-name import must compile"
+        );
+        for body in ["a", "a\n", "a\r"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("multi-name import body={body:?}"),
+            );
+        }
+
+        let source = "start: (\"a\" -> x\n| \"b\")\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "multiline alias must compile"
+        );
+        for body in ["a", "b"] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("multiline alias body={body:?}"),
+            );
+        }
+
+        let source = "start: \"x\"\n    ITEM{1,2}\nITEM: /y/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        if let Err(error) = compiler.compile_presented_strict_tools(None, Some(&env), &plan, None) {
+            panic!("indented repetition continuation must compile: {error}");
+        }
+        for body in ["xy", "xyy"] {
+            let mut rg = compiler
+                .compile_presented_strict_tools(None, Some(&env), &plan, None)
+                .unwrap();
+            for b in qwen_wire(0, "exec", body).bytes() {
+                rg.advance(u32::from(b))
+                    .unwrap_or_else(|error| panic!("indented repetition body={body:?}: {error}"));
+            }
+            assert!(
+                rg.allows(256),
+                "indented repetition body={body:?} must allow EOS"
+            );
+        }
+        let mut rg = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, None)
+            .unwrap();
+        let mut accepted = true;
+        for b in qwen_wire(0, "exec", "x").bytes() {
+            if rg.advance(u32::from(b)).is_err() {
+                accepted = false;
+                break;
+            }
+        }
+        assert!(
+            !(accepted && rg.allows(256)),
+            "repetition continuation requires at least one ITEM"
+        );
+
+        let source =
+            "start: \"a\"..\"z\" ~ 2 | X{1,3} | Y{2,} | Z? | W*\nX: /x/\nY: /y/\nZ: /z/\nW: /w/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        if let Err(error) = compiler.compile_with_strict_tools(None, Some(&env), &plan) {
+            panic!("quantifiers and char ranges must compile: {error}");
+        }
+        for body in ["ab", "xx", "yyy", "z", "www", ""] {
+            assert_wire_eos_at_close(
+                &compiler,
+                &env,
+                &plan,
+                &qwen_wire(0, "exec", body),
+                "</tool_call>",
+                &format!("quantifiers body={body:?}"),
+            );
+        }
+    }
+
+    #[test]
+    fn custom_tool_lark_close_rewrite_compiles_hyphenated_identifiers() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let source = "start: my-rule\nmy-rule: MY-TOK\nMY-TOK: /a+/\n";
+        let (_, env, plan) =
+            qwen_custom_setup(0, "exec", "lark", source, false, true, true);
+        assert!(
+            compiler.compile_with_strict_tools(None, Some(&env), &plan).is_ok(),
+            "hyphenated identifiers must compile"
+        );
+        assert_wire_eos_at_close(
+            &compiler,
+            &env,
+            &plan,
+            &qwen_wire(0, "exec", "aaa"),
+            "</tool_call>",
+            "hyphenated identifiers",
+        );
+        assert!(
+            !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "exec", "bbb")),
+            "hyphenated identifier grammar must reject non-matching input"
+        );
+    }
+
+    #[test]
+    fn namespaced_strict_and_custom_tools_exclude_bare_alias_under_auto() {
+        let compiler =
+            GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let strict_schema = json!({
+            "type": "object",
+            "properties": {
+                "input": {"type": "string", "pattern": "^ok[0-9]+$"}
+            },
+            "required": ["input"],
+            "additionalProperties": false
+        });
+        let custom_regex = "^ok[0-9]+$";
+
+        // 1. QwenCoder: both StrictSchema and CustomGrammar under allow_undeclared = true.
+        for constraint in [
+            ToolConstraint::StrictSchema(&strict_schema),
+            ToolConstraint::CustomGrammar {
+                syntax: "regex",
+                source: custom_regex,
+            },
+        ] {
+            let (_, env, mut plan) =
+                qwen_custom_setup(0, "db__lookup", "regex", custom_regex, true, false, false);
+            plan.tools[0].bare_alias = Some("lookup".into());
+            plan.tools[0].constraint = constraint;
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "db__lookup", "ok42")),
+                "canonical namespaced Qwen call with valid arg must be accepted"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "db__lookup", "bad")),
+                "canonical namespaced Qwen call with invalid arg must be rejected"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "lookup", "ok42")),
+                "bare alias of constrained namespaced Qwen tool must be rejected even with valid arg"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "lookup", "bad")),
+                "bare alias of constrained namespaced Qwen tool must not slip through qwen_other_name"
+            );
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &qwen_wire(0, "other", "anything")),
+                "unrelated undeclared Qwen tool must remain accepted under allow_undeclared"
+            );
+        }
+
+        // 2. GlmArgumentTags: both StrictSchema and CustomGrammar under allow_undeclared = true.
+        for constraint in [
+            ToolConstraint::StrictSchema(&strict_schema),
+            ToolConstraint::CustomGrammar {
+                syntax: "regex",
+                source: custom_regex,
+            },
+        ] {
+            let (_, env, mut plan) =
+                glm_custom_setup("db__lookup", "regex", custom_regex, true, false, false);
+            plan.tools[0].bare_alias = Some("lookup".into());
+            plan.tools[0].constraint = constraint;
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("db__lookup", "ok42")),
+                "canonical namespaced GLM call with valid arg must be accepted"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("db__lookup", "bad")),
+                "canonical namespaced GLM call with invalid arg must be rejected"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("lookup", "ok42")),
+                "bare alias of constrained namespaced GLM tool must be rejected even with valid arg"
+            );
+            assert!(
+                !accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("lookup", "bad")),
+                "bare alias of constrained namespaced GLM tool must not slip through GLM_UNDECLARED_NAME"
+            );
+            assert!(
+                accepts_wire_bytes(&compiler, &env, &plan, &glm_wire("other", "anything")),
+                "unrelated undeclared GLM tool must remain accepted under allow_undeclared"
+            );
+        }
+
+        // 3. DSML: both StrictSchema and CustomGrammar under allow_undeclared = true.
+        let dsml_tokenizer = byte_tokenizer_with_special(&["｜DSML｜"]);
+        let dsml_id = dsml_tokenizer.token_to_id("｜DSML｜").unwrap();
+        let dsml_compiler =
+            GrammarCompiler::new(&dsml_tokenizer, 320, &[256, 257], &[]).unwrap();
+        for constraint in [
+            ToolConstraint::StrictSchema(&strict_schema),
+            ToolConstraint::CustomGrammar {
+                syntax: "regex",
+                source: custom_regex,
+            },
+        ] {
+            let (_, env, mut plan) = dsml_custom_setup(
+                dsml_id,
+                "",
+                "db__lookup",
+                "regex",
+                custom_regex,
+                false,
+                true,
+            );
+            plan.tools[0].bare_alias = Some("lookup".into());
+            plan.tools[0].constraint = constraint;
+            assert!(
+                accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "db__lookup", "ok42"),
+                    dsml_id,
+                    None
+                ),
+                "canonical namespaced DSML call with valid arg must be accepted"
+            );
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "db__lookup", "bad"),
+                    dsml_id,
+                    None
+                ),
+                "canonical namespaced DSML call with invalid arg must be rejected"
+            );
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "lookup", "ok42"),
+                    dsml_id,
+                    None
+                ),
+                "bare alias of constrained namespaced DSML tool must be rejected even with valid arg"
+            );
+            assert!(
+                !accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "lookup", "bad"),
+                    dsml_id,
+                    None
+                ),
+                "bare alias of constrained namespaced DSML tool must not slip through dsml_other_name"
+            );
+            assert!(
+                accepts_dsml_wire(
+                    &dsml_compiler,
+                    &env,
+                    &plan,
+                    &dsml_wire("", "other", "anything"),
+                    dsml_id,
+                    None
+                ),
+                "unrelated undeclared DSML tool must remain accepted under allow_undeclared"
+            );
+        }
+    }
+
+    fn atem_compiler_and_controls(eot_is_eos: bool) -> (tokenizers::Tokenizer, GrammarCompiler, Vec<(u32, String)>, u32) {
+        let tokenizer = byte_tokenizer_with_special(&[
+            "<|start|>",
+            "<|message|>",
+            "<|eom|>",
+            "<|eot|>",
+        ]);
+        let controls: Vec<(u32, String)> = ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+            .into_iter()
+            .map(|s| (tokenizer.token_to_id(s).unwrap(), s.to_owned()))
+            .collect();
+        let eos_ids: Vec<u32> = if eot_is_eos {
+            vec![256, tokenizer.token_to_id("<|eot|>").unwrap()]
+        } else {
+            vec![256]
+        };
+        let eos = *eos_ids.last().unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &eos_ids, &controls).unwrap();
+        (tokenizer, compiler, controls, eos)
+    }
+
+    fn atem_envelope(start: OutputStart, tools: &[&str]) -> OutputEnvelope {
+        OutputEnvelope {
+            delimited_args: None,
+            recipient: Some(crate::grammar::RecipientEnvelope {
+                syntax: ToolParserKind::Atem,
+                start,
+                tools: tools.iter().map(|s| (*s).to_owned()).collect(),
+            }),
+            reasoning_end: None,
+            tool: None,
+            function: None,
+            tool_ends_reasoning: false,
+            response: None,
+            message_close: None,
+            tool_body_start: false,
+        }
+    }
+
+    fn atem_encode(tokenizer: &tokenizers::Tokenizer, text: &str) -> Vec<u32> {
+        tokenizer.encode(text, false).unwrap().get_ids().to_vec()
+    }
+
+    fn atem_accepts(
+        tokenizer: &tokenizers::Tokenizer,
+        grammar: &RequestGrammar,
+        text: &str,
+        eos: u32,
+    ) -> bool {
+        let mut g = grammar.clone();
+        atem_encode(tokenizer, text)
+            .into_iter()
+            .chain([eos])
+            .all(|id| g.advance(id).is_ok())
+    }
+
+    fn atem_round_trip(
+        tokenizer: &tokenizers::Tokenizer,
+        controls: &[(u32, String)],
+        start: OutputStart,
+        tools: &[&str],
+        text: &str,
+    ) -> Vec<Event> {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::Atem,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::RecipientHeaders,
+            open: "<|start|>assistant to=self<|message|>".into(),
+            close: "<|eom|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        let mut parser = OutputPipeline::new(OutputConfig {
+            syntax,
+            control_tokens: controls.to_vec(),
+            content: TaggedConfig {
+                structured: false,
+                start,
+                tools: tools
+                    .iter()
+                    .map(|name| {
+                        json!({
+                            "type": "function",
+                            "function": {
+                                "name": name,
+                                "parameters": {"type": "object", "properties": {}}
+                            }
+                        })
+                    })
+                    .collect(),
+            },
+        });
+        let mut events = Vec::new();
+        let mut pending = Vec::new();
+        let flush_pending = |pending: &mut Vec<u32>,
+                             parser: &mut OutputPipeline,
+                             events: &mut Vec<Event>| {
+            if !pending.is_empty() {
+                let piece = tokenizer.decode(pending, false).unwrap();
+                events.extend(parser.push(Input::Text(&piece)).unwrap());
+                pending.clear();
+            }
+        };
+        for id in atem_encode(tokenizer, text) {
+            if let Some((_, marker)) = controls.iter().find(|(ctrl_id, _)| *ctrl_id == id) {
+                flush_pending(&mut pending, &mut parser, &mut events);
+                events.extend(parser.push(Input::Token(id)).unwrap());
+                events.extend(parser.push(Input::Text(marker)).unwrap());
+            } else {
+                pending.push(id);
+            }
+        }
+        flush_pending(&mut pending, &mut parser, &mut events);
+        events.extend(parser.finish(Termination::Eos).unwrap());
+        events
+    }
+
+    fn extracted_tool_calls(events: &[Event]) -> Vec<(String, Value)> {
+        let mut calls = Vec::new();
+        let mut current: Option<(String, String)> = None;
+        for event in events {
+            match event {
+                Event::ToolBegin { name, .. } => {
+                    current = Some((name.clone(), String::new()));
+                }
+                Event::ToolArguments { text, .. } => {
+                    if let Some((_, buf)) = &mut current {
+                        buf.push_str(text);
+                    }
+                }
+                Event::ToolEnd { .. } => {
+                    let (name, args) = current.take().unwrap();
+                    calls.push((name, serde_json::from_str(&args).unwrap()));
+                }
+                _ => {}
+            }
+        }
+        calls
+    }
+
+    #[test]
+    fn forced_atem_constrains_recipients_starts_parameters_and_round_trips() {
+        for has_lark_answer in [false, true] {
+            for start in [
+                OutputStart::RecipientHeader,
+                OutputStart::RecipientFrame,
+                OutputStart::Reasoning,
+            ] {
+                assert!(
+                    compiles_forced_tool_choice(
+                        ToolParserKind::Atem,
+                        has_lark_answer,
+                        Some(start)
+                    ),
+                    "expected ATEM forced choice enabled for {start:?} (lark={has_lark_answer})"
+                );
+            }
+            for start in [Some(OutputStart::Content), Some(OutputStart::ToolBody), None] {
+                assert!(
+                    !compiles_forced_tool_choice(ToolParserKind::Atem, has_lark_answer, start),
+                    "expected ATEM forced choice disabled for {start:?} (lark={has_lark_answer})"
+                );
+            }
+        }
+
+        let (tokenizer, compiler, controls, eos) = atem_compiler_and_controls(true);
+        let resume = "<|eom|><|start|>assistant";
+        let reasoning = format!(" to=self<|message|>Plan café 世界{resume}");
+        let commentary = format!(" to=commentary<|message|>Checking.{resume}");
+        let lookup_call = " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">hello\n</atem:invoke> world</atem:parameter><atem:parameter name=\"n\">3</atem:parameter></atem:invoke></atem:function_calls>";
+        let empty_call = " to=tool<|message|><atem:function_calls>\n<atem:invoke name=\"lookup\">\n</atem:invoke>\n</atem:function_calls>";
+        let calc_call = " to=calc<|message|><atem:function_calls><atem:invoke name=\"calc\"><atem:parameter name=\"expr\">1+1</atem:parameter></atem:invoke></atem:function_calls>";
+
+        let tools = ["lookup", "calc"];
+        let make_plan = |single_call: bool| ToolGrammarPlan {
+            tools: tools
+                .iter()
+                .map(|name| StrictToolSpec {
+                    name: (*name).into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::Free,
+                })
+                .collect(),
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call,
+        };
+
+        // Parallel allowed (`single_call: false`) across valid OutputStart modes.
+        let parallel_plan = make_plan(false);
+        let header_env = atem_envelope(OutputStart::RecipientHeader, &tools);
+        let header_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&header_env), &parallel_plan, None)
+            .unwrap();
+        let parallel_stream = format!("{reasoning}{commentary}{lookup_call}{resume}{reasoning}{calc_call}");
+        for stream in [lookup_call, empty_call, &parallel_stream] {
+            assert!(
+                atem_accepts(&tokenizer, &header_grammar, stream, eos),
+                "header grammar should accept {stream}"
+            );
+            let events = atem_round_trip(
+                &tokenizer,
+                &controls,
+                OutputStart::RecipientHeader,
+                &tools,
+                stream,
+            );
+            let calls = extracted_tool_calls(&events);
+            assert!(!calls.is_empty(), "expected parsed tool call for {stream}");
+        }
+        let parallel_events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::RecipientHeader,
+            &tools,
+            &parallel_stream,
+        );
+        assert_eq!(
+            extracted_tool_calls(&parallel_events),
+            vec![
+                (
+                    "lookup".into(),
+                    json!({"q": "hello\n</atem:invoke> world", "n": "3"})
+                ),
+                ("calc".into(), json!({"expr": "1+1"})),
+            ]
+        );
+        let reasoning_text: String = parallel_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reasoning(r) => Some(r.as_str()),
+                _ => None,
+            })
+            .collect();
+        let content_text: String = parallel_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Content(c) => Some(c.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning_text, "Plan café 世界Plan café 世界");
+        assert_eq!(content_text, "Checking.");
+
+        // Explicit rejections on header grammar.
+        for bad in [
+            "",
+            " to=user<|message|>hello",
+            &format!("{reasoning} to=user<|message|>done"),
+            " to=other<|message|><atem:function_calls><atem:invoke name=\"other\"></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"calc\"></atem:invoke></atem:function_calls>",
+            " to=lookup.lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"\">x</atem:parameter></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">unclosed</atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|eom|></atem:parameter></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|start|></atem:parameter></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|message|></atem:parameter></atem:invoke></atem:function_calls>",
+            " to=self<|message|>foo<|start|>assistant to=user<|message|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=self<|message|>foo<|message|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=commentary<|message|>foo<|start|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=commentary<|message|>foo<|message|>bar<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            &format!("{lookup_call}{resume}"),
+            &format!("{lookup_call}{resume}{reasoning}"),
+        ] {
+            assert!(
+                !atem_accepts(&tokenizer, &header_grammar, bad, eos),
+                "header grammar should reject {bad:?}"
+            );
+        }
+
+        // Ordinary byte-level text spelling `"<|start|>"` or `"<|message|>"` (not special
+        // control token IDs) remains permitted inside frame and parameter bodies.
+        let eom_suffix = format!(" ok{resume}{lookup_call}");
+        for (prefix, literal, suffix) in [
+            (" to=self<|message|>literal ", "<|start|>", eom_suffix.as_str()),
+            (" to=self<|message|>literal ", "<|message|>", eom_suffix.as_str()),
+            (
+                " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">literal ",
+                "<|message|>",
+                "</atem:parameter></atem:invoke></atem:function_calls>",
+            ),
+        ] {
+            let mut g = header_grammar.clone();
+            let accepted = atem_encode(&tokenizer, prefix)
+                .into_iter()
+                .chain(literal.as_bytes().iter().map(|&b| u32::from(b)))
+                .chain(atem_encode(&tokenizer, suffix))
+                .chain([eos])
+                .all(|id| g.advance(id).is_ok());
+            assert!(
+                accepted,
+                "ordinary byte text {literal:?} should remain accepted inside {prefix:?}"
+            );
+        }
+
+        // Non-EOS `<|eot|>` cannot appear inside reasoning or parameter bodies.
+        let (tok_no_eot_eos, comp_no_eot_eos, _, eos_only) = atem_compiler_and_controls(false);
+        let no_eot_grammar = comp_no_eot_eos
+            .compile_presented_strict_tools(None, Some(&header_env), &parallel_plan, None)
+            .unwrap();
+        for bad in [
+            " to=self<|message|>early<|eot|>after<|eom|><|start|>assistant to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"><atem:parameter name=\"q\">cut<|eot|></atem:parameter></atem:invoke></atem:function_calls>",
+        ] {
+            assert!(
+                !atem_accepts(&tok_no_eot_eos, &no_eot_grammar, bad, eos_only),
+                "grammar should reject non-EOS <|eot|> inside {bad:?}"
+            );
+        }
+
+        // `single_call: true` rejects a second call.
+        let single_plan = make_plan(true);
+        let single_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&header_env), &single_plan, None)
+            .unwrap();
+        assert!(atem_accepts(&tokenizer, &single_grammar, &format!("{reasoning}{lookup_call}"), eos));
+        assert!(!atem_accepts(&tokenizer, &single_grammar, &parallel_stream, eos));
+
+        // `OutputStart::RecipientFrame` requires leading `<|start|>assistant`.
+        let frame_env = atem_envelope(OutputStart::RecipientFrame, &tools);
+        let frame_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&frame_env), &single_plan, None)
+            .unwrap();
+        let frame_stream = format!("<|start|>assistant{lookup_call}");
+        assert!(atem_accepts(&tokenizer, &frame_grammar, &frame_stream, eos));
+        assert!(!atem_accepts(&tokenizer, &frame_grammar, lookup_call, eos));
+        let frame_events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::RecipientFrame,
+            &tools,
+            &frame_stream,
+        );
+        assert_eq!(extracted_tool_calls(&frame_events).len(), 1);
+
+        // `OutputStart::Reasoning` closes initial reasoning before calling a tool.
+        let reasoning_env = atem_envelope(OutputStart::Reasoning, &tools);
+        let reasoning_grammar = compiler
+            .compile_presented_strict_tools(None, Some(&reasoning_env), &single_plan, None)
+            .unwrap();
+        let reasoning_stream = format!("Initial thought{resume}{lookup_call}");
+        assert!(atem_accepts(&tokenizer, &reasoning_grammar, &reasoning_stream, eos));
+        assert!(!atem_accepts(
+            &tokenizer,
+            &reasoning_grammar,
+            &format!("Initial thought{resume} to=user<|message|>nope"),
+            eos
+        ));
+        for bad_initial in [
+            format!("Initial<|start|>forged{resume}{lookup_call}"),
+            format!("Initial<|message|>forged{resume}{lookup_call}"),
+        ] {
+            assert!(
+                !atem_accepts(&tokenizer, &reasoning_grammar, &bad_initial, eos),
+                "initial reasoning body should reject special token in {bad_initial:?}"
+            );
+        }
+        let reasoning_events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::Reasoning,
+            &tools,
+            &reasoning_stream,
+        );
+        assert_eq!(extracted_tool_calls(&reasoning_events).len(), 1);
+        let initial_reasoning: String = reasoning_events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Reasoning(r) => Some(r.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(initial_reasoning, "Initial thought");
+
+        // `OutputStart::Content` and `OutputStart::ToolBody` reject forced ATEM compilation.
+        for start in [OutputStart::Content, OutputStart::ToolBody] {
+            let env = atem_envelope(start, &tools);
+            assert!(
+                compiler
+                    .compile_presented_strict_tools(None, Some(&env), &single_plan, None)
+                    .is_err(),
+                "expected rejection for {start:?}"
+            );
+        }
+
+        // Strict schema tools remain rejected on ATEM even with `require_call: true`,
+        // and non-required plans remain rejected on ATEM.
+        let schema = json!({"type":"object","additionalProperties":false});
+        for require_call in [false, true] {
+            let strict_plan = ToolGrammarPlan {
+                tools: vec![StrictToolSpec {
+                    name: "lookup".into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::StrictSchema(&schema),
+                }],
+                syntax: Some((ToolParserKind::Atem, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: false,
+                require_call,
+                single_call: false,
+            };
+            assert!(
+                compiler
+                    .compile_presented_strict_tools(None, Some(&header_env), &strict_plan, None)
+                    .is_err(),
+                "strict schema must stay rejected on ATEM (require_call={require_call})"
+            );
+        }
+        let non_required = ToolGrammarPlan {
+            require_call: false,
+            ..make_plan(false)
+        };
+        assert!(
+            compiler
+                .compile_presented_strict_tools(None, Some(&header_env), &non_required, None)
+                .is_err()
+        );
+
+        // CustomGrammar is treated as free wire syntax without marking `strict: true`,
+        // without rejecting non-wire-ident names, and without charging uncompiled
+        // custom-grammar bytes against the shared wire expansion budget.
+        let mut presentation = TaggedConfig {
+            structured: false,
+            start: OutputStart::RecipientHeader,
+            tools: vec![
+                json!({"type":"function","function":{"name":"my tool"}}),
+                json!({"type":"function","function":{"name":"big_a"}}),
+                json!({"type":"function","function":{"name":"big_b"}}),
+            ],
+        };
+        let large_regex = "a".repeat(150_000);
+        let custom_plan = ToolGrammarPlan {
+            tools: vec![
+                StrictToolSpec {
+                    name: "my tool".into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "lark",
+                        source: "start: \"ok\"",
+                    },
+                },
+                StrictToolSpec {
+                    name: "big_a".into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "regex",
+                        source: &large_regex,
+                    },
+                },
+                StrictToolSpec {
+                    name: "big_b".into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::CustomGrammar {
+                        syntax: "regex",
+                        source: &large_regex,
+                    },
+                },
+            ],
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let custom_env = atem_envelope(OutputStart::RecipientHeader, &["my tool", "big_a", "big_b"]);
+        let custom_grammar = compiler
+            .compile_presented_strict_tools(
+                None,
+                Some(&custom_env),
+                &custom_plan,
+                Some(&mut presentation),
+            )
+            .unwrap();
+        for tool in &presentation.tools {
+            assert_ne!(tool["function"]["strict"], Value::Bool(true));
+        }
+        assert!(atem_accepts(
+            &tokenizer,
+            &custom_grammar,
+            " to=tool<|message|><atem:function_calls><atem:invoke name=\"my tool\"><atem:parameter name=\"input\">free text</atem:parameter></atem:invoke></atem:function_calls>",
+            eos
+        ));
+        assert!(atem_accepts(
+            &tokenizer,
+            &custom_grammar,
+            " to=big_a<|message|><atem:function_calls><atem:invoke name=\"big_a\"><atem:parameter name=\"input\">free text</atem:parameter></atem:invoke></atem:function_calls>",
+            eos
+        ));
+    }
+
+    #[test]
+    fn forced_atem_routes_reserved_and_special_tool_names_via_generic_tool_recipient() {
+        let (tokenizer, compiler, controls, eos) = atem_compiler_and_controls(true);
+        let tools = [
+            "self",
+            "user",
+            "commentary",
+            "tool",
+            "my tool",
+            "bell\x07tool",
+            "a<|b",
+            "q&a\"<x>'",
+        ];
+        let env = atem_envelope(OutputStart::RecipientHeader, &tools);
+        let plan = ToolGrammarPlan {
+            tools: tools
+                .iter()
+                .map(|name| StrictToolSpec {
+                    name: (*name).into(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::Free,
+                })
+                .collect(),
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let grammar = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, None)
+            .unwrap();
+
+        for name in tools {
+            let escaped = super::super::escape_atem_attr(name);
+            let generic_stream = format!(
+                " to=tool<|message|><atem:function_calls><atem:invoke name=\"{escaped}\"><atem:parameter name=\"k\">v</atem:parameter></atem:invoke></atem:function_calls>"
+            );
+            assert!(
+                atem_accepts(&tokenizer, &grammar, &generic_stream, eos),
+                "expected to=tool invocation to accept {name:?}"
+            );
+            let events = atem_round_trip(
+                &tokenizer,
+                &controls,
+                OutputStart::RecipientHeader,
+                &tools,
+                &generic_stream,
+            );
+            assert_eq!(
+                extracted_tool_calls(&events),
+                vec![(name.to_owned(), json!({"k": "v"}))],
+                "round-trip mismatch for {name:?}"
+            );
+        }
+
+        // Reserved, whitespace, control-char, and `<|` names must not emit as direct
+        // `to=<name>` tool calls.
+        for unsafe_name in ["self", "user", "commentary", "my tool", "bell\x07tool", "a<|b"] {
+            let escaped = super::super::escape_atem_attr(unsafe_name);
+            let direct_stream = format!(
+                " to={unsafe_name}<|message|><atem:function_calls><atem:invoke name=\"{escaped}\"></atem:invoke></atem:function_calls>"
+            );
+            assert!(
+                !atem_accepts(&tokenizer, &grammar, &direct_stream, eos),
+                "unsafe name {unsafe_name:?} must not be accepted as direct to=<name> tool call"
+            );
+        }
+    }
+
+    #[test]
+    fn forced_atem_32_tool_catalog_stays_within_parser_limits_and_round_trips() {
+        let (tokenizer, compiler, controls, eos) = atem_compiler_and_controls(true);
+        let owned_names: Vec<String> = (0..32).map(|i| format!("tool_{i:02}")).collect();
+        let names: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+        let env = atem_envelope(OutputStart::RecipientHeader, &names);
+        let plan = ToolGrammarPlan {
+            tools: owned_names
+                .iter()
+                .map(|name| StrictToolSpec {
+                    name: name.clone(),
+                    bare_alias: None,
+                    constraint: ToolConstraint::Free,
+                })
+                .collect(),
+            syntax: Some((ToolParserKind::Atem, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: false,
+        };
+        let mut answer_props = Map::new();
+        let mut answer_req = Vec::new();
+        for i in 0..24 {
+            let k = format!("field_{i:02}");
+            answer_props.insert(k.clone(), json!({"type": "string"}));
+            answer_req.push(json!(k));
+        }
+        let answer_schema = json!({
+            "type": "object",
+            "properties": answer_props,
+            "required": answer_req,
+            "additionalProperties": false
+        });
+        let grammar = compiler
+            .compile_presented_strict_tools(
+                Some(AnswerConstraint::Json(&answer_schema)),
+                Some(&env),
+                &plan,
+                None,
+            )
+            .unwrap();
+        let stream = " to=tool_00<|message|><atem:function_calls><atem:invoke name=\"tool_00\"><atem:parameter name=\"x\">a</atem:parameter></atem:invoke></atem:function_calls><|eom|><|start|>assistant to=tool<|message|><atem:function_calls><atem:invoke name=\"tool_31\"><atem:parameter name=\"y\">b</atem:parameter></atem:invoke></atem:function_calls>";
+        assert!(atem_accepts(&tokenizer, &grammar, stream, eos));
+        assert!(!atem_accepts(&tokenizer, &grammar, " to=user<|message|>{}", eos));
+        assert!(!atem_accepts(
+            &tokenizer,
+            &grammar,
+            " to=tool_99<|message|><atem:function_calls><atem:invoke name=\"tool_99\"></atem:invoke></atem:function_calls>",
+            eos
+        ));
+        let events = atem_round_trip(
+            &tokenizer,
+            &controls,
+            OutputStart::RecipientHeader,
+            &names,
+            stream,
+        );
+        assert_eq!(
+            extracted_tool_calls(&events),
+            vec![
+                ("tool_00".into(), json!({"x": "a"})),
+                ("tool_31".into(), json!({"y": "b"})),
+            ]
+        );
     }
 }

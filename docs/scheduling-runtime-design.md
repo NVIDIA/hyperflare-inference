@@ -29,7 +29,10 @@ confidence/prefix allocation, verification, and commit as one quantum),
 `DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
 alongside autoregressive steps via `RequestScheduler::plan_unified`,
 `DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see
-[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)),
+and stateless single-pass `ENCODE` graphs (executed through `EncodeRuntime` and
+`EncodeCatalog` outside the continuation-state scheduler; see
+[helios/model-contract.md](../helios/model-contract.md#stateless-encoder-graphs-graphoperationencode)).
 Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
 mixed capture.
 
@@ -361,8 +364,18 @@ medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`
 `0.0625 < u <= 0.45`, `0.45 < u <= 0.85`, `u > 0.85` × 4 context strata:
 `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) plus 1 `zero_fill` bucket
 for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
-by relative-error NNLS: narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
+by relative-error NNLS while requiring a positive base cost (`theta_0 + theta_1 > 0`)
+and solving the constrained cone `theta_2 * pos_h_at_min_ctx <= 3 * (theta_0 + theta_1 * pos_u_at_min_ctx)`
+(including its active boundary across `(theta_0, theta_1)` subsets) so base cost
+accounts for at least 25% of fitted duration at the shallowest observed
+positive-fill context position without collapsing deep-context-only fits to a
+constant predictor or collapsing `start_position == 0` predictions and retained
+full-chunk baselines toward `1 ns`:
+narrow positive-fill spans (`pos_u_max - pos_u_min < 0.15`)
 floor base cost for `u > pos_u_max` at `pos_t_at_umax * min(u / pos_u_max, 4)`
+and, without a `zero_fill` observation, floor base cost for `u < pos_u_min` at
+`theta_0 + theta_1*pos_u_min` (preventing zero-intercept noise fits from
+extrapolating tiny fills far below the smallest observed fill or `predict(0, 0)`)
 before adding `theta_2*h`; each model retains its most recent near-full
 (`pos_u_max > 0.85`) zero-context baseline `last_measured_full_nanos` across
 freshness resets (de-biased with any available larger-peer borrowed context
@@ -375,7 +388,7 @@ above it (floored at the fitted base cost at `pos_u_max` for monotonicity);
 decode-only `MIXED` uses `theta_0` only when anchored
 by `zero_fill` with `theta_0 > 0` (else `t_at_umin`, and zero-fill-only entries
 keep `work > 0` at `0`); capacities without observations in at least two distinct
-context strata borrow `theta_2 / peer_capacity` from the largest fresh strictly
+context strata spanning at least 4096 tokens borrow `theta_2 / peer_capacity` from the largest fresh strictly
 larger peer of the same kind (falling back from `TERMINAL_PREFILL` to `PREFILL`,
 and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
 (`estimate_ttl_ns`), remain usable for ranking and normalizers, and clear/replace
@@ -412,15 +425,24 @@ backoff and the failure counter. Once at least one pure-prefill peer (solo or
 packed) is measured, unmeasured solo capacities `<= natural_fit` and unmeasured
 packed prefill shapes compete by `ValueRate` via a positive GPU-derived
 estimate: first a measured equal-capacity peer (preferring same batch class,
-then same graph kind), else linear interpolation between the nearest smaller
-peer (or fastest measured decode) and nearest strictly larger peer, else upward
-secant extrapolation from two smaller measured anchors (two largest smaller
-peers, or decode floor and largest smaller peer) whenever the larger anchor is
-strictly slower. First execution drains the queue (`!is_fresh`), commits as
-`TimingOrigin::Discovery` without earning refresh credit, and records actual GPU
-duration. Indeterminate (`0`) outranks determinate by useful value, then shorter
-time, more requests, less recently used requests, and smaller padding; unknown
-and stale dispatches drain the queue and recheck freshness on commit.
+then same graph kind; when a solo sibling lacks a current near-full observation
+or a retained prior near-full baseline that still bounds its zero-context
+full-chunk base cost, its prediction is capped across all work by the
+full-anchored peer estimate and the nearest strictly larger full-anchored peer),
+else linear interpolation between the nearest smaller peer (or fastest measured
+decode) and nearest strictly larger peer, else upward secant extrapolation from
+two smaller measured anchors (two largest smaller peers, or decode floor and
+largest smaller peer) whenever the larger anchor is strictly slower. Peer
+interpolation prefers full-anchored peers (near-full observations
+`pos_u_max > 0.85`, retained prior near-full baselines that still bound
+zero-context full-chunk base cost, or packed peers) before falling back to
+partial-only peers (capped by the nearest strictly larger full-anchored peer
+when one exists). First execution drains the queue
+(`!is_fresh`), commits as `TimingOrigin::Discovery` without earning refresh
+credit, and records actual GPU duration. Indeterminate (`0`) outranks
+determinate by useful value, then shorter time, more requests, less recently
+used requests, and smaller padding; unknown and stale dispatches drain the queue
+and recheck freshness on commit.
 
 ## Funded timing refresh
 
@@ -494,9 +516,15 @@ dependencies without rerunning selection. Cancellation stops selection
 immediately while pinning pages and slots through the last submitted fence.
 
 The transport has two frame slots. Ordinary decode and complete speculative
-rounds can fill both. While any decoder, resuming request, or terminal cleanup
-has a positive age price, every `PREFILL` chunk requires an empty queue and
-blocks following work until completion. A queued decode projects delivery at
+rounds can fill both. While any decoder, resuming request, or non-`prefill_only`
+terminal cleanup has a positive age price, every `PREFILL` chunk requires an
+empty queue and blocks following work until completion. `prefill_only` requests
+(`max_new_tokens == 0`, `!prompt_logprobs`) suppress sampling, transition
+directly from prompt completion or full-prompt `RESTORE` into `Finishing` (after
+any prompt-end `SNAPSHOT`), carry zero age and delivery-log prices, are excluded
+from `awaiting_first_token` / TTFT forcing and terminal-cleanup age pricing, and
+promote a fully cached prompt checkpoint to `Anchor` on admission. A queued
+decode projects delivery at
 its expected finish, so its projected age can be zero before it publishes
 output. If prefill wins at that projected time, the scheduler drains and
 replans using observed service rather than committing the chunk behind the
@@ -540,7 +568,7 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 12's split step barrier flags). Checkpoint cuts budget
+over rank-control protocol version 16's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (under a nonzero fraction, falling back to minimum padded
@@ -623,20 +651,27 @@ one physical host allocation across local ranks
 (`RequestScheduler::set_shared_host_kv`), peer ranks map the shared host pages
 read-only, so writable request and inbound-restore allocations stay within
 `[0, device_pages)`, and peer ranks skip migration copy bytes that land in
-shared host ranges, which local rank zero writes.
+shared host ranges, which local rank zero writes. Page-pressure eviction and
+snapshot quoting (`evict_for_pressure_cached`, `SnapshotQuotePool`, and
+`RequestScheduler::evict` via `PrefixCheckpointCache::evict_within_page_limit`)
+filter victims and count freed tail pages strictly below `writable_page_limit()`
+on shared host-VMM topologies for both snapshot-aliased and pure paged-KV cores
+(with snapshot-aliased page-pressure paths routing through
+`evict_for_pressure_cached`, which also clamps `snapshot_pages` alias spans to
+`< writable_page_limit()`), so read-only host-VMM checkpoints are not evicted
+under writable VRAM pressure.
 Admission then rejects a request whose own page reservation exceeds
 `device_pages` with `AdmissionError::Context`, and a request plus inbound-restore
 demand above it with `AdmissionError::Capacity`, before evicting any checkpoint.
 
-Inter-tier migration copies run while graph frames execute. On local and
-threaded executors, each rank copies on a dedicated lowest-priority CUDA stream
-(`KvMigrationWorker`) in quanta of at most 8 MiB, each entered through the
-shared `CopyEngineGate`, and the runtime polls the batch without blocking graph
-submission. One batch is in flight at a time. A batch starts only after the
-last GPU fence that wrote or read each source checkpoint has completed; its
-source checkpoints stay pinned and its destination pages stay outside
-`free_pages` until the copy finishes. Socket-coordinated multi-host (`Parallel`)
-executors migrate synchronously and only when `executor.outstanding() == 0`.
+Inter-tier migration copies run while graph frames execute across local,
+threaded, and socket-coordinated multi-host (`Parallel`) executors. Each rank
+copies on a dedicated lowest-priority CUDA stream (`KvMigrationWorker`) in
+quanta of at most 8 MiB, each entered through the shared `CopyEngineGate`, and
+the runtime polls the batch without blocking graph submission. One batch is in
+flight at a time. A batch starts only after the last GPU fence that wrote or
+read each source checkpoint has completed; its source checkpoints stay pinned
+and its destination pages stay outside `free_pages` until the copy finishes.
 Migration starts only for admission candidates that `can_admit_planned`
 accepts, so rejected requests never mutate VRAM:
 
@@ -654,8 +689,30 @@ accepts, so rejected requests never mutate VRAM:
   ancestor while hot session leaves are not demoted ahead of dead sessions'
   interior checkpoints) while excluding the incoming prefix hit's ancestor chain.
   The full admission demotion demand coalesces across cold checkpoints into one
-  copy batch targeting unaliased host VMM pages; with no unaliased free host
-  page, demotion returns before ranking.
+  copy batch targeting unaliased host VMM pages. When unaliased free host pages
+  are short, demotion first compacts ready, unpinned, GPU-quiescent,
+  role-preserving single-child ancestors whose snapshot aliases free host VMM
+  pages (on snapshot-aliased cores, preserving all KV history and skipping the
+  demoting candidate and its direct parent), and then evicts strictly colder,
+  ready, unpinned, GPU-quiescent host-tier leaf checkpoints (outside the
+  excluded prefix chain), up to 64 total compactions and evictions per call,
+  using lazily built min-heaps reused across the batch and ordered by
+  `(is_protected, accessed, role, id)`. Eligibility for destructive leaf
+  eviction compares strictly on `(is_protected, accessed)` against the
+  candidate's subtree heat—excluding `child_count > 0`, role, and ID
+  tie-breakers—and additionally requires any descendant of the candidate to have
+  a strictly older access epoch (without letting a non-protected ancestor borrow
+  descendant protection), so a device ancestor never cannibalizes its own
+  hottest host-tier descendant or displaces an equally-hot host `Anchor`. If a
+  compaction removes a hotter descendant under the active demotion candidate,
+  that candidate's subtree heat is refreshed before destructive leaf eviction
+  begins. If an earlier compaction or leaf eviction in a batch can lower a
+  remaining device candidate's subtree heat or drop its `child_count` to zero,
+  or if a compaction moves device pages into its heir, remaining candidates
+  re-rank with refreshed subtree heat.
+  Demotion stops once no unaliased host page, no lossless host-snapshot
+  compaction, and no strictly colder host leaf remain (or the per-call bound is
+  reached).
 - **Selective promotion on hit:** decode-bound prefix hits
   (`!spec.prompt_logprobs` and `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
   where `MIN_PROMOTE_DECODE_TOKENS = 8`) promote unpinned host VMM prefix pages
@@ -670,10 +727,11 @@ accepts, so rejected requests never mutate VRAM:
 - **Proactive demotion:** while no batch is in flight and free device pages
   fall below 10 percent of `device_pages`, a background-priority batch demotes
   up to 256 cold pages toward 20 percent free (`proactive_demotion_pages`).
-  An attempt that finds no idle unpinned device checkpoint or no unaliased free
-  host page is not repeated until the worker loop makes progress, handles an
-  admin command, or enters sleep, so waiting on in-flight frames does not rescan
-  the prefix tree.
+  An attempt that finds no idle unpinned device checkpoint, or neither an
+  unaliased free host page nor a strictly colder quiescent host-tier leaf to
+  evict, is not repeated until the worker loop makes progress, handles an admin
+  command, or enters sleep, so waiting on in-flight frames does not rescan the
+  prefix tree.
 - **Lenient commit:** when a batch completes, each checkpoint is remapped
   (`remap_tail_pages`) only if the batch holds its sole pin and every use
   recorded on it has completed. A checkpoint that a reader still pins, or
@@ -693,9 +751,8 @@ the page directly to `free_pages` without zeroing. Reclaimed pages therefore
 re-enter allocation carrying whatever prior row bytes (such as `0x7F`/`0xFF`
 FP8 E4M3FN NaN) occupy that backing storage, and are reused without pre-zeroing
 across GPU request allocations, `HostStore::fetch` prefix restores, and
-two-tier device↔host migrations (`KvMigrationWorker` on local and threaded
-executors, `GraphExecutor::migrate_kv_pages` on multi-host `Parallel`
-executors).
+two-tier device↔host migrations (`KvMigrationWorker` across local, threaded,
+and multi-host `Parallel` executors).
 Complete-page transfers (published checkpoint migrations and full-page writes)
 overwrite all destination `plane.unit_bytes`, whereas partial GPU request
 allocations and any stored page carrying unwritten tail bytes retain prior
@@ -743,7 +800,7 @@ Correctness relies on read-side KV masking:
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
-| `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
+| `ttft_decode_interleave` | 1 | Ordinary non-forced rounds permitted between two forced rounds of one overdue prompt (refresh, acceptance, and discovery rounds do not consume the count) |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
 | `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
 | `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |

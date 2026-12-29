@@ -63,6 +63,12 @@ use crate::{ExecutionError, Failure, Result};
 pub const MAX_RAILS: usize = 2;
 /// A rank opens at most this many devices.
 pub const MAX_DEVICES: usize = 4;
+/// Maximum endpoint records accepted per peer during decode (accommodates diagnostic hosts
+/// reporting unlinked or orphan NICs alongside `MAX_DEVICES` active rail devices while keeping
+/// route planning bounded).
+pub const MAX_DECODED_ENDPOINTS: usize = 16;
+/// Maximum LLDP neighbor MAC addresses accepted per endpoint during decode.
+pub const MAX_LLDP_NEIGHBORS: usize = 64;
 /// b12x's default GID index: RoCEv2 over IPv4 on a DGX Spark.
 const PREFERRED_GID_INDEX: u32 = 3;
 const GID_TABLE: u32 = 16;
@@ -451,6 +457,9 @@ pub struct Topology {
     /// direct neighbor cable or an end-to-end switched subnet). Only true for non-neighbor peers
     /// under `Shape::HairpinRing` or `Shape::HairpinChain` that lack a direct end-to-end route.
     pub hairpin_transit: Vec<bool>,
+    /// Per peer and remote device index, the IPv4 address advertised during rendezvous discovery,
+    /// used to verify that each peer's RoCEv2 GID matches its discovered endpoint address.
+    pub peer_ipv4s: Vec<Vec<Option<Ipv4Addr>>>,
     pub shape: Shape,
     pub links: Links,
 }
@@ -713,84 +722,112 @@ pub fn encode(endpoints: &[Endpoint]) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Whether `name` is a safe bare RDMA device identifier: nonempty, not `.` or `..`, not starting
+/// with `-`, no path separators, no control characters, and no whitespace.
+fn is_valid_device_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name
+            .chars()
+            .any(|c| c == '/' || c == '\\' || c.is_control() || c.is_whitespace())
+}
+
 /// Decode one rank's endpoints. A line with only a name and an address comes from a build that
 /// plans rails without PCIe links or LLDP neighbors, which would choose other rails than this one,
-/// so it is rejected.
+/// so it is rejected. At most `MAX_DECODED_ENDPOINTS` endpoint lines and `MAX_LLDP_NEIGHBORS` LLDP
+/// neighbor MAC addresses per endpoint are accepted.
 pub fn decode(bytes: &[u8]) -> Result<Vec<Endpoint>> {
     let text = std::str::from_utf8(bytes).map_err(|_| failure("RoCE endpoints are not text"))?;
-    text.lines()
-        .map(|line| {
-            if line.split(' ').count() == 2 {
-                return Err(failure(
-                    "RoCE endpoint record has no PCIe link field: its rank runs a build that \
-                     plans rails from addresses alone, and every rank needs a build that records \
-                     PCIe links and LLDP neighbors",
-                ));
-            }
-            let mut fields = line.split(' ');
-            let (Some(name), Some(address), Some(link), mac, neighbors, port, None) = (
-                fields.next(),
-                fields.next(),
-                fields.next(),
-                fields.next().filter(|f| *f != "-"),
-                fields.next().filter(|f| *f != "-"),
-                fields.next().filter(|f| *f != "-"),
-                fields.next(),
-            ) else {
-                return Err(failure("malformed RoCE endpoint"));
-            };
-            let link = Some(link).filter(|f| *f != "-");
-            if link.is_some_and(|link| link.matches(':').count() != 2) {
-                return Err(failure("malformed RoCE endpoint PCIe link"));
-            }
-            let mac = mac
-                .map(|mac| mac_address(mac).ok_or_else(|| failure("malformed RoCE endpoint MAC")))
-                .transpose()?;
-            let neighbors = neighbors
-                .map(|list| {
-                    list.split(',')
-                        .map(|mac| {
-                            mac_address(mac)
-                                .ok_or_else(|| failure("malformed RoCE endpoint LLDP neighbor"))
-                        })
-                        .collect::<Result<Vec<_>>>()
-                })
-                .transpose()?
-                .unwrap_or_default();
-            let port = port
-                .map(|port| {
-                    physical_port(port)
-                        .ok_or_else(|| failure("malformed RoCE endpoint physical port"))
-                })
-                .transpose()?;
-            let ipv4 = match address {
-                "-" => None,
-                _ => {
-                    let (ip, prefix) = address
-                        .split_once('/')
-                        .ok_or_else(|| failure("malformed RoCE endpoint"))?;
-                    let ip = ip
-                        .parse()
-                        .map_err(|_| failure("malformed RoCE endpoint address"))?;
-                    let prefix: u8 = prefix
-                        .parse()
-                        .map_err(|_| failure("malformed RoCE endpoint prefix"))?;
-                    if prefix > 32 {
-                        return Err(failure("malformed RoCE endpoint prefix"));
+    let mut endpoints = Vec::new();
+    for line in text.lines() {
+        if endpoints.len() >= MAX_DECODED_ENDPOINTS {
+            return Err(failure(format!(
+                "RoCE endpoint record names more than {MAX_DECODED_ENDPOINTS} devices"
+            )));
+        }
+        if line.split(' ').take(3).count() == 2 {
+            return Err(failure(
+                "RoCE endpoint record has no PCIe link field: its rank runs a build that \
+                 plans rails from addresses alone, and every rank needs a build that records \
+                 PCIe links and LLDP neighbors",
+            ));
+        }
+        let mut fields = line.split(' ');
+        let (Some(name), Some(address), Some(link), mac, neighbors, port, None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next().filter(|f| *f != "-"),
+            fields.next().filter(|f| *f != "-"),
+            fields.next().filter(|f| *f != "-"),
+            fields.next(),
+        ) else {
+            return Err(failure("malformed RoCE endpoint"));
+        };
+        if !is_valid_device_name(name) {
+            return Err(failure(format!("invalid RoCE endpoint device name {name:?}")));
+        }
+        let link = Some(link).filter(|f| *f != "-");
+        if link.is_some_and(|link| link.matches(':').count() != 2) {
+            return Err(failure("malformed RoCE endpoint PCIe link"));
+        }
+        let mac = mac
+            .map(|mac| mac_address(mac).ok_or_else(|| failure("malformed RoCE endpoint MAC")))
+            .transpose()?;
+        let neighbors = match neighbors {
+            None => Vec::new(),
+            Some(list) => {
+                let mut parsed = Vec::new();
+                for mac in list.split(',') {
+                    if parsed.len() >= MAX_LLDP_NEIGHBORS {
+                        return Err(failure(format!(
+                            "RoCE endpoint lists more than {MAX_LLDP_NEIGHBORS} LLDP neighbors"
+                        )));
                     }
-                    Some((ip, prefix))
+                    parsed.push(
+                        mac_address(mac)
+                            .ok_or_else(|| failure("malformed RoCE endpoint LLDP neighbor"))?,
+                    );
                 }
-            };
-            Ok(Endpoint {
-                name: name.to_owned(),
-                ipv4,
-                link: link.map(str::to_owned),
-                mac,
-                neighbors,
-                port,
+                parsed
+            }
+        };
+        let port = port
+            .map(|port| {
+                physical_port(port)
+                    .ok_or_else(|| failure("malformed RoCE endpoint physical port"))
             })
-        })
-        .collect()
+            .transpose()?;
+        let ipv4 = match address {
+            "-" => None,
+            _ => {
+                let (ip, prefix) = address
+                    .split_once('/')
+                    .ok_or_else(|| failure("malformed RoCE endpoint"))?;
+                let ip = ip
+                    .parse()
+                    .map_err(|_| failure("malformed RoCE endpoint address"))?;
+                let prefix: u8 = prefix
+                    .parse()
+                    .map_err(|_| failure("malformed RoCE endpoint prefix"))?;
+                if prefix > 32 {
+                    return Err(failure("malformed RoCE endpoint prefix"));
+                }
+                Some((ip, prefix))
+            }
+        };
+        endpoints.push(Endpoint {
+            name: name.to_owned(),
+            ipv4,
+            link: link.map(str::to_owned),
+            mac,
+            neighbors,
+            port,
+        });
+    }
+    Ok(endpoints)
 }
 
 fn same_link(a: &Endpoint, b: &Endpoint) -> bool {
@@ -1489,6 +1526,15 @@ impl Fabric {
         let rails = serving_rails(endpoints);
         let (routes, hairpin_transit) =
             plan_shape_routes_with_transit(endpoints, rank, rails, shape, links)?;
+        let peer_ipv4s = endpoints
+            .iter()
+            .map(|rank_endpoints| {
+                rank_endpoints
+                    .iter()
+                    .map(|e| e.ipv4.map(|(ip, _)| ip))
+                    .collect()
+            })
+            .collect();
         Ok(Topology {
             hcas: self.endpoints.iter().map(|e| e.name.clone()).collect(),
             gid_indices: self.gid_indices.clone(),
@@ -1496,6 +1542,7 @@ impl Fabric {
             rails,
             direct: direct_peers(endpoints, rank, &routes),
             hairpin_transit,
+            peer_ipv4s,
             routes,
             shape,
             links,
@@ -1783,6 +1830,57 @@ mod tests {
             decode(&encode(&[with_port.clone()])).unwrap(),
             vec![with_port]
         );
+    }
+
+    #[test]
+    fn decode_enforces_device_neighbor_and_name_bounds() {
+        // Empty records remain decodable.
+        assert_eq!(decode(b"").unwrap(), Vec::<Endpoint>::new());
+
+        // Accepts MAX_DECODED_ENDPOINTS and rejects MAX_DECODED_ENDPOINTS + 1.
+        let at_device_cap: Vec<Endpoint> = (0..MAX_DECODED_ENDPOINTS)
+            .map(|i| endpoint(&format!("rocep{i}s0f0"), &format!("10.200.0.{}/24", i + 10)))
+            .collect();
+        assert_eq!(decode(&encode(&at_device_cap)).unwrap().len(), MAX_DECODED_ENDPOINTS);
+        let over_device_cap: Vec<Endpoint> = (0..=MAX_DECODED_ENDPOINTS)
+            .map(|i| endpoint(&format!("rocep{i}s0f0"), &format!("10.200.0.{}/24", i + 10)))
+            .collect();
+        let err = decode(&encode(&over_device_cap)).unwrap_err().to_string();
+        assert!(err.contains("more than"), "{err}");
+
+        // Accepts exactly MAX_LLDP_NEIGHBORS and rejects MAX_LLDP_NEIGHBORS + 1.
+        let make_macs = |count: usize| -> String {
+            (0..count)
+                .map(|i| format!("4c:bb:47:00:{:02x}:{:02x}", i / 256, i % 256))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let at_cap = format!("rocep1s0f0 10.200.0.10/24 - - {}\n", make_macs(MAX_LLDP_NEIGHBORS));
+        assert_eq!(decode(at_cap.as_bytes()).unwrap()[0].neighbors.len(), MAX_LLDP_NEIGHBORS);
+        let over_cap = format!(
+            "rocep1s0f0 10.200.0.10/24 - - {}\n",
+            make_macs(MAX_LLDP_NEIGHBORS + 1)
+        );
+        let err = decode(over_cap.as_bytes()).unwrap_err().to_string();
+        assert!(err.contains("LLDP neighbors"), "{err}");
+
+        // Rejects empty, leading-dash, separator-bearing, and control-character device names.
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "-roce0",
+            "../roce0",
+            "a/b",
+            "a\\b",
+            "roce\x000",
+            "roce\t0",
+            "roce\u{00a0}0",
+            "roce\x7f0",
+        ] {
+            let line = format!("{bad_name} 10.200.0.10/24 -\n");
+            assert!(decode(line.as_bytes()).is_err(), "accepted invalid name {bad_name:?}");
+        }
     }
 
     #[test]

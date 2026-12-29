@@ -682,7 +682,11 @@ class GrammarDeliveryState:
             "mask_words": self.mask_words,
             "commit_token_capacity": self.commit_token_capacity,
         }
-        if self.readiness_interval is not None:
+        if (
+            self.readiness_interval is not None
+            and self.timings is not None
+            and "readiness_timestamps" in self.timings.buffers()
+        ):
             result["readiness_interval"] = self.readiness_interval
         return result
 
