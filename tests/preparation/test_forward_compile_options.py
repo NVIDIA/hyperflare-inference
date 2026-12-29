@@ -22,7 +22,7 @@ class _Selections(inductor_tuning.InductorSelections):
     def register(self, bound):
         self.forwards[id(bound)] = SimpleNamespace(_tuning_frozen=False), None, {}
 
-    def freeze(self, bound):
+    def freeze(self, bound, *, update_serialized=True):
         pass
 
 

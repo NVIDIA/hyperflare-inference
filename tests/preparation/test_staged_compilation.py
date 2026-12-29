@@ -782,8 +782,12 @@ def test_tuner_matches_winner_and_installed_updates_cleared_after_warm(tmp_path,
     )
     sel._installed_updates.add(id(bound_obj))
     monkeypatch.setattr(sel, "_tuning", lambda bindings, *, frozen: nullcontext())
-    monkeypatch.setattr(sel, "_reconcile_identities", lambda bindings: set())
-    monkeypatch.setattr(inductor_tuning, "_selected", lambda t: t.compile_results[0])
+    monkeypatch.setattr(sel, "_reconcile_identities", lambda bindings, inventories=None: set())
+    monkeypatch.setattr(
+        inductor_tuning,
+        "_selected_for_read",
+        lambda t: (t.compile_results[0], t.compile_results[0].kernel.cubin_raw),
+    )
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(synchronize=lambda: None))
 
     modified1 = sel._warm_bounds((bound_obj,), lambda: calls.append("run"), nullcontext, variant_tag="shared")
