@@ -2591,8 +2591,9 @@ fn select_from_matching<'a>(
     // reduced concurrency (`C >= 2`) over falling back to weight offloading, while keeping 1-slot
     // survival retries behind multi-slot deployments.
     let has_offload_alternative = capable.iter().any(|cap| cap.offloads_weights());
-    let mut fit = |cand: &DeploymentCapabilities, shared_ceiling: SharedMemoryCeiling| -> Result<_> {
-        let require_target = shared_ceiling.free_percent.is_some();
+    let mut fit = |cand: &DeploymentCapabilities,
+                   shared_ceiling: SharedMemoryCeiling,
+                   require_target: bool| -> Result<_> {
         let cand_pref = match options.kv_cache_limit {
             KvCacheLimit::Tokens(tokens) => Some(tokens.get()),
             _ if has_offload_alternative && options.pool_vram_limit.is_none() => {
@@ -2665,7 +2666,7 @@ fn select_from_matching<'a>(
     let mut feasible = Vec::new();
     let mut rejected = Vec::new();
     for &cand in &capable {
-        match fit(cand, shared_ceiling)? {
+        match fit(cand, shared_ceiling, false)? {
             (Some(score), _) => feasible.push((score, cand)),
             (None, Some(reason)) => rejected.push((cand, reason)),
             (None, None) => unreachable!("each default trial reports a fit or a rejection"),
@@ -2673,6 +2674,7 @@ fn select_from_matching<'a>(
     }
     // Only raise the local workstation budget to avoid an actual offload choice.
     // Evaluate all resident alternatives at each step before spending more DRAM.
+    let mut last_resident_percent = None;
     if host_class == DeviceMemoryClass::UnifiedShared
         && options.memory_limit.is_none()
         && feasible.iter().min_by_key(|entry| priority(entry))
@@ -2683,7 +2685,8 @@ fn select_from_matching<'a>(
                 if cand.offloads_weights() || cand.cluster_world.is_some() || cand.page_tokens == 0 {
                     continue;
                 }
-                if let (Some(score), _) = fit(cand, ceiling)? {
+                last_resident_percent = ceiling.free_percent;
+                if let (Some(score), _) = fit(cand, ceiling, true)? {
                     shared_ceiling = ceiling;
                     rejected.retain(|(other, _)| other.index != cand.index);
                     feasible.retain(|(_, other)| other.index != cand.index);
@@ -2710,6 +2713,13 @@ fn select_from_matching<'a>(
     }
     feasible.sort_by_key(priority);
     let ((chosen_single, missed, reduced), chosen) = feasible[0];
+    let resident_note = match (shared_ceiling.free_percent, last_resident_percent) {
+        (Some(percent), _) => Some(format!("{percent}% of free unified memory to avoid weight offload")),
+        (None, Some(percent)) => Some(format!(
+            "no resident deployment met the preferred KV target in trials up to {percent}% of free unified memory"
+        )),
+        (None, None) => None,
+    };
     for &((cand_single, below, lower), candidate) in &feasible {
         let decision = if candidate.deployment_id == chosen.deployment_id {
             let reason = match (chosen_single || reduced, missed) {
@@ -2718,8 +2728,8 @@ fn select_from_matching<'a>(
                 (false, true) => "fits at the minimum KV capacity",
                 (false, false) => "best fit for the requested limits",
             };
-            let reason = match shared_ceiling.free_percent {
-                Some(percent) => format!("{reason} with {percent}% of free unified memory to avoid weight offload"),
+            let reason = match &resident_note {
+                Some(note) => format!("{reason} · {note}"),
                 None => reason.to_owned(),
             };
             candidate.decision("selected", reason)
@@ -2748,8 +2758,9 @@ fn select_from_matching<'a>(
         decisions.push(decision);
     }
     let mut summary = format!("{} ({})", chosen.deployment_id, chosen.mode_label());
-    if let Some(percent) = shared_ceiling.free_percent {
-        summary.push_str(&format!("; {percent}% of free unified memory to avoid weight offload"));
+    if let Some(note) = resident_note {
+        summary.push_str("; ");
+        summary.push_str(&note);
     }
     if !mem_rejections.is_empty() {
         summary.push_str(&format!("; skipped {}", mem_rejections.join(", ")));
@@ -3807,6 +3818,42 @@ mod tests {
         resident.ranks[0].min_compute_sms = 0;
         resident.has_mapped_host_weights = true;
         assert_eq!(auto(&resident, 128), (1, None));
+    }
+
+    #[test]
+    fn offload_decision_reports_only_attempted_resident_budgets() {
+        let mut resident = qwen38_resident(0);
+        let mut pooled = qwen38_pooled(1);
+        resident.architecture = [12, 1];
+        pooled.architecture = [12, 1];
+        resident.ranks[0].fixed_device_bytes = 90 * GIB;
+        let memory = ram(100 * GIB, 128 * GIB);
+        let select = |candidate, memory_limit| {
+            let selection = CapabilitySelection {
+                devices: vec![DeviceCapability {
+                    architecture: [12, 1],
+                    memory_class: DeviceMemoryClass::UnifiedShared,
+                    memory,
+                    multi_processor_count: Some(40),
+                }],
+                host_ram: Some(memory),
+                options: LoadOptions { memory_limit, ..Default::default() },
+            };
+            let (chosen, decisions) = select_deployment_with_decisions(
+                &[candidate, pooled.clone()], Some(1), None, &selection,
+            ).unwrap();
+            assert_eq!(chosen.index, pooled.index);
+            assert_eq!(chosen.shared_ceiling, SharedMemoryCeiling::default());
+            let selected = decisions.iter().find(|d| d.outcome == "selected").unwrap();
+            let retried = chosen.summary.contains("trials up to 80% of free unified memory");
+            assert_eq!(selected.reason.contains("trials up to 80% of free unified memory"), retried);
+            assert!(chosen.summary.contains("64.00 GiB unified budget"), "{}", chosen.summary);
+            retried
+        };
+        assert!(select(resident.clone(), None));
+        assert!(!select(resident.clone(), Some(MemoryLimit::Fraction(0.5))));
+        resident.has_mapped_host_weights = true;
+        assert!(!select(resident, None));
     }
 
     #[test]

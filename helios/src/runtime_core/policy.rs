@@ -430,9 +430,16 @@ pub fn select_deployment_and_gpus(
         let required = cand.min_per_gpu_bytes;
         indices.iter().find_map(|&index| {
             let gpu = &topology.gpus[index];
-            let policy = gpu.serving_budget(memory_limit, cand.shared_ceiling, gpu.total_bytes);
+            // Explicit placement checks live availability. Automatic placement
+            // checks structural capacity before reporting a busy GPU separately.
+            let available = if explicit_gpus.is_some() {
+                gpu.free_bytes.min(gpu.total_bytes)
+            } else {
+                gpu.total_bytes
+            };
+            let policy = gpu.serving_budget(memory_limit, cand.shared_ceiling, available);
             let hint = policy.ceiling_hint(required);
-            (required <= gpu.total_bytes && !hint.is_empty()).then_some(hint)
+            (required <= available && !hint.is_empty()).then_some(hint)
         }).unwrap_or("")
     };
 
@@ -2071,6 +2078,30 @@ mod tests {
                 assert!(!error.to_string().contains("greedy"));
             }
         }
+    }
+
+    #[test]
+    fn explicit_gpu_ceiling_hint_uses_free_memory_while_automatic_placement_reports_busy() {
+        let topology = GpuTopology {
+            gpus: vec![VisibleGpu {
+                memory_class: DeviceMemoryClass::UnifiedShared,
+                ..spark(0, 128, 100)
+            }],
+            ..Default::default()
+        };
+        let mut resident = cand("resident", 1, [12, 1], true, 78);
+        resident.shared_ceiling = SharedMemoryCeiling { free_percent: Some(75) };
+        let select = |devices, limit| {
+            select_deployment_and_gpus(&topology, std::slice::from_ref(&resident), devices, None, None, limit)
+        };
+        // 78 GiB fits 75% of total capacity but exceeds 75% of free memory.
+        let error = select(Some(&[0]), None).unwrap_err();
+        assert!(error.to_string().contains("--memory-limit greedy"));
+        assert_eq!(select(Some(&[0]), Some(MemoryLimit::Greedy)).unwrap().gpus, [0]);
+        assert!(matches!(
+            select(None, None),
+            Err(PlacementError::BusyCompatibleGpu { free_bytes, .. }) if free_bytes == 75 * GIB
+        ));
     }
 
     #[test]
