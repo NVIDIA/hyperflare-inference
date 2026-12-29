@@ -529,6 +529,25 @@ pub(crate) struct OrbitFileLock {
     _file: std::fs::File,
 }
 
+impl Drop for OrbitFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        let fd = self._file.as_raw_fd();
+        loop {
+            // SAFETY: `fd` is an open file descriptor owned by `self._file`.
+            // A concurrent `fork()` can briefly inherit this open file description before `execve`
+            // closes it via `O_CLOEXEC`. Unlock explicitly so releasing the guard frees the `flock`
+            // immediately instead of keeping it held until the child reaches `execve`.
+            if unsafe { libc::flock(fd, libc::LOCK_UN) } == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+
 impl OrbitFileLock {
     pub(crate) fn acquire(orbit_path: &Path) -> Result<Self, Failure> {
         Self::acquire_suffix(orbit_path, ".lock")
@@ -902,6 +921,23 @@ mod tests {
         let lock = OrbitFileLock::acquire_suffix_with(&orbit_path, ".lock", &interrupted)
             .expect("an uncontended lock succeeds before the pending interrupt is observed");
         drop(lock);
+    }
+
+    #[test]
+    fn orbit_file_lock_drop_unlocks_while_cloned_fd_stays_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let orbit_path = temp.path().join("orbit.toml");
+        let lock = OrbitFileLock::acquire(&orbit_path).unwrap();
+        // Keep the same open file description alive across drop, simulating a child
+        // process between `fork()` and `execve()`.
+        let inherited = lock._file.try_clone().unwrap();
+        drop(lock);
+
+        let interrupted = std::sync::atomic::AtomicBool::new(true);
+        let reacquired = OrbitFileLock::acquire_suffix_with(&orbit_path, ".lock", &interrupted)
+            .expect("dropping OrbitFileLock must unlock the open file description immediately");
+        drop(reacquired);
+        drop(inherited);
     }
 
     #[test]
