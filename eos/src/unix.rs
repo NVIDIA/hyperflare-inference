@@ -1103,6 +1103,14 @@ pub unsafe fn unmap_host(address: usize, bytes: usize) {
     }
 }
 
+fn statvfs_available_bytes(bavail: u64, frsize: u64, bsize: u64) -> Option<u64> {
+    let unit = if frsize != 0 { frsize } else { bsize };
+    if unit == 0 {
+        return None;
+    }
+    Some(bavail.saturating_mul(unit))
+}
+
 /// Free bytes on the filesystem holding `path`.
 pub fn free_space(path: &Path) -> io::Result<u64> {
     let text = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
@@ -1120,7 +1128,17 @@ pub fn free_space(path: &Path) -> io::Result<u64> {
             io::Error::last_os_error()
         )));
     }
-    Ok(stats.f_bavail * stats.f_frsize)
+    statvfs_available_bytes(
+        stats.f_bavail as u64,
+        stats.f_frsize as u64,
+        stats.f_bsize as u64,
+    )
+    .ok_or_else(|| {
+        io::Error::other(format!(
+            "cannot inspect the filesystem of {}: statvfs reported zero block size",
+            path.display()
+        ))
+    })
 }
 
 /// Raise the process soft open-file limit (`RLIMIT_NOFILE`) toward `desired`,
@@ -3180,5 +3198,26 @@ VmFlags: rd wr mr mw me ac hg sd
                 "bytes after ({offset}, {len}) were modified"
             );
         }
+    }
+
+    #[test]
+    fn statvfs_available_bytes_handles_fallback_zero_units_and_saturation() {
+        assert_eq!(statvfs_available_bytes(10, 4096, 8192), Some(40_960));
+        assert_eq!(statvfs_available_bytes(10, 0, 8192), Some(81_920));
+        assert_eq!(statvfs_available_bytes(10, 0, 0), None);
+        assert_eq!(statvfs_available_bytes(0, 4096, 4096), Some(0));
+        assert_eq!(
+            statvfs_available_bytes(u64::MAX, 4096, 4096),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn free_space_reports_bytes_for_existing_path_and_errors_on_invalid_paths() {
+        let dir = std::env::temp_dir();
+        assert!(free_space(&dir).unwrap() > 0);
+        assert!(free_space(Path::new("")).is_err());
+        let err = free_space(Path::new("/tmp/bad\0path")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

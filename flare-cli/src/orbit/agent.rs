@@ -386,15 +386,7 @@ fn config_file(rank_zero: &[String]) -> Option<PathBuf> {
 
 /// Free bytes on the filesystem holding `path`.
 pub fn free_bytes(path: &Path) -> u64 {
-    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-        return 0;
-    };
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: path is a valid C string and stat is a valid out-pointer.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return 0;
-    }
-    stat.f_bavail as u64 * stat.f_frsize as u64
+    flare_helios::free_space(path).unwrap_or(0)
 }
 
 /// The JSON body of a frame, read within `limit`.
