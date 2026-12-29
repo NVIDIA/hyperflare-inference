@@ -145,10 +145,6 @@
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
-[ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
-    description in ignition/cli/__init__.py and ignition/cli/help.py reads
-    "package requires speculation at runtime".
-
 [ ] Reduce export memory with deferred graph executables and packed sparse
     initializers. Preserve core compatibility. See runtime-core-design.md.
 
@@ -172,16 +168,6 @@
 [ ] Budget the SM120 TMA tile path's device reservation, about 3.6 GiB per
     context when loaded, in the Helios memory plan, or establish that no
     prepared b12x kernel loads that path. See runtime-core-design.md.
-
-[x] Deduplicate received CX7 peer rank companions into the shared model cache
-    blob store and unify Orbit pre-staging reuse so peer serving receivers read
-    Orbit-staged entries and verified `blobs/` companions through
-    `helios/src/core/cache.rs` instead of `flare-cli/src/core_cache.rs`
-    (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
-    core-format-design.md and orbit.md.
-
-[x] Implement the recipe importer that validates a prepared-weight catalog and
-    the core rebuild command designed in runtime-core-design.md.
 
 [x] Implement multi-host core rebuild (`--ranks > 1`) and unified multi-TP
     LCM core rebuild (`--tp N[,N...]`) in `ignition/cli/rebuild.py`,
@@ -329,8 +315,8 @@
     Metaspace, or loading rejects it.
 
 [ ] Qualify --row-shard-prefill on SM103 GPUs and remove the SM103 planning
-    refusal in ignition/planning.py once tensor-parallel export and native
-    serving pass on SM103.
+    refusals in recipe validators in local-inference-lab/hyperflare-recipes
+    once tensor-parallel export and native serving pass on SM103.
 
 [ ] Qualify --row-shard-attention on SM121 and multi-host RoCE topologies, and
     on SM103 GPUs alongside --row-shard-prefill. Close each target when
@@ -401,14 +387,6 @@
     lifecycle coverage, `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`,
     `live_cuda_vmm_pure_diffusion_http_idle_sleep_and_wake_on_request_roundtrip`,
     and `docs/api.md` / `docs/cli-design.md` updates are in place.
-
-[x] Support cross-rank bulk output gathering and agreement for `OutputReadback`
-    bindings with `rank_zero_only = false` on multi-rank deployments
-    (`world_size > 1`, previously rejected at core selection and executor
-    startup). Rank zero gathers every peer copy and verifies it against its own
-    copy (helios/manifest.md). CPU coordinator and socket tests cover agreement,
-    divergence, absent, and malformed payloads; live multi-GPU and multi-host
-    qualification remain open below.
 
 [ ] Qualify all-rank `OutputReadback` agreement (`rank_zero_only = false`) on
     real multi-GPU and multi-host deployments with an exported tensor-parallel
