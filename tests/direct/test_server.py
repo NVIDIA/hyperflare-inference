@@ -104,3 +104,149 @@ def test_graph_replay_saves_graph_times_that_eager_execution_reads(tmp_path):
     server.graph_times.write_text("{}")
     with pytest.raises(AdmissionError, match="cannot read graph times"):
         load_graph_times(server.graph_times, layout)
+
+
+def test_direct_server_init_stops_steps_when_http_bind_fails(monkeypatch):
+    from types import SimpleNamespace
+
+    from ignition.direct import server as direct_server
+
+    stopped = []
+
+    class FakeSteps:
+        def __init__(self, model, peers, *, eager):
+            self.peers = peers
+
+        def stop(self):
+            stopped.append(self.peers)
+
+    layout = SimpleNamespace(core_parameters=())
+    monkeypatch.setattr(direct_server.Layout, "of", staticmethod(lambda model: layout))
+    monkeypatch.setattr(direct_server, "Scheduler", lambda layout: SimpleNamespace())
+    monkeypatch.setattr(direct_server, "_Frontend", lambda cfg: SimpleNamespace())
+    monkeypatch.setattr(direct_server, "RankSteps", FakeSteps)
+
+    model = SimpleNamespace(server_config={})
+    with pytest.raises(ValueError):
+        direct_server.DirectServer(
+            model,
+            ("peer1",),
+            bind="127.0.0.1:not-a-port",
+            eager=False,
+            served_names=("test-model",),
+            verbose=False,
+        )
+
+    assert stopped == [("peer1",)]
+
+
+def test_direct_server_serve_preserves_outer_exception_and_runs_all_teardown():
+    import queue
+    import threading
+    from types import SimpleNamespace
+
+    from ignition.direct.server import DirectServer
+
+    events = []
+
+    class FakeHttp:
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            events.append("shutdown")
+            raise RuntimeError("http shutdown failed")
+
+        def server_close(self):
+            events.append("server_close")
+
+    class FakeSteps:
+        def stop(self):
+            events.append("steps.stop")
+            raise BrokenPipeError("peer gone")
+
+    def failing_plan():
+        events.append("plan")
+        raise KeyboardInterrupt("operator interrupt")
+
+    server = object.__new__(DirectServer)
+    server.http = FakeHttp()
+    server.steps = FakeSteps()
+    server.graph_times = None
+    server.eager = False
+    server.failure = None
+    server.clock_ns = 0
+    server.lock = threading.Lock()
+    server.inbox = queue.Queue()
+    server.scheduler = SimpleNamespace(
+        idle=False,
+        advance_to=lambda clock: None,
+        plan=failing_plan,
+        fail_all=lambda reason: [],
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="operator interrupt") as exc_info:
+        server.serve()
+
+    assert events == ["plan", "shutdown", "server_close", "steps.stop"]
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("HTTP server shutdown failed: RuntimeError: http shutdown failed" in note for note in notes)
+    assert any("direct step teardown failed: BrokenPipeError: peer gone" in note for note in notes)
+
+
+def test_direct_server_serve_isolates_earlier_teardown_error_before_http_and_steps():
+    import queue
+    import threading
+    from types import SimpleNamespace
+
+    from ignition.direct.server import DirectServer
+
+    events = []
+
+    class FakeHttp:
+        def serve_forever(self):
+            pass
+
+        def shutdown(self):
+            events.append("shutdown")
+            raise RuntimeError("http shutdown failed")
+
+        def server_close(self):
+            events.append("server_close")
+
+    class FakeSteps:
+        def stop(self):
+            events.append("steps.stop")
+            raise BrokenPipeError("peer gone")
+
+    def failing_plan():
+        events.append("plan")
+        raise RuntimeError("step runtime failure")
+
+    server = object.__new__(DirectServer)
+    server.http = FakeHttp()
+    server.steps = FakeSteps()
+    server.graph_times = None
+    server.eager = False
+    server.failure = None
+    server.clock_ns = 0
+    server.lock = threading.Lock()
+    server.inbox = queue.Queue()
+    server._deliver = lambda req: (
+        events.append(f"deliver:{req.ident}"),
+        (_ for _ in ()).throw(OSError("stderr closed")),
+    )
+    server.scheduler = SimpleNamespace(
+        idle=False,
+        advance_to=lambda clock: None,
+        plan=failing_plan,
+        fail_all=lambda reason: [SimpleNamespace(ident=7)],
+    )
+
+    with pytest.raises(OSError, match="stderr closed") as exc_info:
+        server.serve()
+
+    assert events == ["plan", "deliver:7", "shutdown", "server_close", "steps.stop"]
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("HTTP server shutdown failed: RuntimeError: http shutdown failed" in note for note in notes)
+    assert any("direct step teardown failed: BrokenPipeError: peer gone" in note for note in notes)

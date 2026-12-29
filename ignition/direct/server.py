@@ -149,12 +149,21 @@ class DirectServer:
         self.failure = None
         self.started = time.time()
         self.steps = RankSteps(model, peers, eager=eager)
-        host, _, port = bind.rpartition(":")
-        listener = type("Listener", (ThreadingHTTPServer,), {
-            "address_family": socket.AF_INET6 if host.startswith("[") else socket.AF_INET})
-        self.http = listener((host.strip("[]"), int(port)), self._handler())
-        self.http.daemon_threads = True
-        self.address = f"http://{bind}"
+        try:
+            host, _, port = bind.rpartition(":")
+            listener = type("Listener", (ThreadingHTTPServer,), {
+                "address_family": socket.AF_INET6 if host.startswith("[") else socket.AF_INET})
+            self.http = listener((host.strip("[]"), int(port)), self._handler())
+            self.http.daemon_threads = True
+            self.address = f"http://{bind}"
+        except BaseException as error:
+            try:
+                self.steps.stop()
+            except BaseException as stop_error:
+                error.add_note(
+                    f"direct step teardown failed: {type(stop_error).__name__}: {stop_error}"
+                )
+            raise
 
     # HTTP side.
 
@@ -315,6 +324,8 @@ class DirectServer:
             stopping.set()
 
         previous = {number: signal.signal(number, stop) for number in (signal.SIGINT, signal.SIGTERM)}
+        outer_exception = None
+        primary = None
         try:
             while not stopping.is_set():
                 self._take(block=self.scheduler.idle)
@@ -348,25 +359,62 @@ class DirectServer:
             self.failure = str(error)
             print(f"direct execution stopped: {error}", file=sys.stderr, flush=True)
             return 1
+        except BaseException as error:
+            outer_exception = primary = error
+            raise
         finally:
+            def _record(label, error):
+                nonlocal primary
+                if primary is None:
+                    primary = error
+                else:
+                    primary.add_note(f"{label} failed: {type(error).__name__}: {error}")
+
             for number, handler in previous.items():
-                signal.signal(number, handler)
+                try:
+                    signal.signal(number, handler)
+                except BaseException as error:
+                    _record(f"signal {number} restore", error)
             if self.graph_times is not None and not self.eager:
-                self._save_graph_times()
-            with self.lock:
-                retired = self.scheduler.fail_all(self.failure or "direct execution stopped")
+                try:
+                    self._save_graph_times()
+                except BaseException as error:
+                    _record("saving graph times", error)
+            try:
+                with self.lock:
+                    retired = self.scheduler.fail_all(self.failure or "direct execution stopped")
+            except BaseException as error:
+                _record("failing active requests", error)
+                retired = ()
             for request in retired:
-                self._deliver(request)
+                try:
+                    self._deliver(request)
+                except BaseException as error:
+                    _record(f"delivering request {request.ident}", error)
             while True:
                 try:
                     submission = self.inbox.get_nowait()
                 except queue.Empty:
                     break
+                except BaseException as error:
+                    _record("draining request inbox", error)
+                    break
                 submission.request.error = "direct execution stopped"
                 submission.done.set()
-            self.http.shutdown()
-            self.http.server_close()
-            self.steps.stop()
+            try:
+                self.http.shutdown()
+            except BaseException as error:
+                _record("HTTP server shutdown", error)
+            try:
+                self.http.server_close()
+            except BaseException as error:
+                _record("HTTP server close", error)
+            try:
+                self.steps.stop()
+            except BaseException as error:
+                _record("direct step teardown", error)
+            if outer_exception is None and primary is not None:
+                raise primary
 
     def _save_graph_times(self):
         """Write graph replay's current estimate of each graph's time, by graph name, replacing the file."""

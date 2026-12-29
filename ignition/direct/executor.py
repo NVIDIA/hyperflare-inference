@@ -201,8 +201,21 @@ class RankSteps:
         if self.stopped:
             return
         self.stopped = True
-        for peer in self.peers:
-            send_structured(peer, None)
+        primary = None
+        for rank, peer in enumerate(self.peers, 1):
+            try:
+                send_structured(peer, None)
+            except BaseException as error:
+                if primary is None:
+                    primary = error
+                else:
+                    primary.add_note(
+                        f"rank {rank} stop failed: {type(error).__name__}: {error}"
+                    )
+        if primary is not None:
+            # Skip unbounded local CUDA sync on peer transport failure so teardown
+            # unwinds promptly to PreparedRankGroup.close()'s watchdog.
+            raise primary
         self.runner.close()
 
 
