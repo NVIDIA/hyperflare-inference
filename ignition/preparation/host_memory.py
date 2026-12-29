@@ -28,6 +28,9 @@ _TUNING_GROWTH_BYTES = 1 << 30
 _TUNING_GROWTH_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
     "flare_tuning_growth_bytes_override", default=None
 )
+_INTEGRATED_HEADROOM_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
+    "flare_integrated_headroom_bytes_override", default=None
+)
 # Linux unified-memory SoCs with <= 16 GiB DRAM (e.g. 8-16 GiB Jetson Orin) use scaled host
 # budgets; > 16 GiB integrated hosts, Windows WDDM iGPUs, and discrete GPUs use the full budgets
 # above. On 8 GiB Orin Nano (7.37 GiB MemTotal), a spawned PyTorch+CUDA worker used 605 MiB RSS
@@ -79,6 +82,21 @@ def tuning_growth_bytes_override(nbytes: int | None):
         _TUNING_GROWTH_BYTES_OVERRIDE.reset(token)
 
 
+@contextmanager
+def integrated_headroom_bytes_override(nbytes: int | None):
+    """Temporarily scope the integrated-GPU OS-headroom reservation for a preparation block."""
+    if nbytes is not None and (type(nbytes) is not int or nbytes < 0):
+        raise ValueError("integrated_headroom_bytes_override must be None or a nonnegative integer")
+    if nbytes is None:
+        yield
+        return
+    token = _INTEGRATED_HEADROOM_BYTES_OVERRIDE.set(nbytes)
+    try:
+        yield
+    finally:
+        _INTEGRATED_HEADROOM_BYTES_OVERRIDE.reset(token)
+
+
 def is_small_integrated_memory(total_bytes: int) -> bool:
     """Whether a Linux integrated GPU's total DRAM falls in the <= 16 GiB small-SoC tier."""
     # Windows WDDM reports ~50% of system RAM as GPU total, so a 32 GiB laptop can report <= 16 GiB.
@@ -93,21 +111,28 @@ def _resolve_tuning_growth_bytes(tuning_growth_bytes: int | None) -> int | None:
     return _TUNING_GROWTH_BYTES_OVERRIDE.get()
 
 
+def _integrated_headroom_bytes(*, small: bool = False, default: int | None = None) -> int:
+    override = _INTEGRATED_HEADROOM_BYTES_OVERRIDE.get()
+    if override is not None:
+        return override
+    if small:
+        return _SMALL_INTEGRATED_HEADROOM_BYTES
+    return _HEADROOM_BYTES if default is None else default
+
+
 def _integrated_tuning_budget(total_bytes: int, *, tuning_growth_bytes: int | None = None) -> tuple[int, int, int]:
     """Return (os_headroom, tuning_growth, worker_bytes) for an integrated GPU of total_bytes."""
-    if is_small_integrated_memory(total_bytes):
+    small = is_small_integrated_memory(total_bytes)
+    os_headroom = _integrated_headroom_bytes(small=small)
+    if small:
         growth = (
             _SMALL_INTEGRATED_TUNING_GROWTH_BYTES
             if tuning_growth_bytes is None
             else tuning_growth_bytes
         )
-        return (
-            _SMALL_INTEGRATED_HEADROOM_BYTES,
-            growth,
-            _SMALL_INTEGRATED_WORKER_BYTES,
-        )
+        return (os_headroom, growth, _SMALL_INTEGRATED_WORKER_BYTES)
     growth = _TUNING_GROWTH_BYTES if tuning_growth_bytes is None else tuning_growth_bytes
-    return (_HEADROOM_BYTES, growth, _WORKER_BYTES)
+    return (os_headroom, growth, _WORKER_BYTES)
 
 
 def cpu_workers(requested=None, *, pools=1):

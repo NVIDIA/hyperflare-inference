@@ -64,6 +64,7 @@ def worker_device_bytes_override(nbytes: int | None):
     """Temporarily scope the default worker device-memory estimate for a forward-compile block.
 
     On integrated GPUs, an active override also lowers the >16 GiB headroom floor to 2 GiB
+    (unless overridden by `host_memory.integrated_headroom_bytes_override`)
     and lets a single-worker CompilePool reuse the parent CUDA context in-process.
     """
     if nbytes is not None and (type(nbytes) is not int or nbytes < 1):
@@ -144,18 +145,21 @@ def _worker_memory_budget(
             _SMALL_INTEGRATED_WORKER_DEVICE_BYTES,
             _SMALL_INTEGRATED_FORWARD_WORKER_BYTES,
             _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES,
-            max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes),
+            max(host_memory._integrated_headroom_bytes(small=True), headroom_bytes),
         )
     device_bytes = _default_worker_device_bytes(shared=shared)
     staged_bytes = host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
     worker_bytes = staged_bytes if staged else host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
     min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
-    base_headroom = (
-        _TIGHT_INTEGRATED_HEADROOM_BYTES
-        if shared and _WORKER_DEVICE_BYTES_OVERRIDE.get() is not None
-        else host_memory._HEADROOM_BYTES
-    )
-    headroom = max(base_headroom, headroom_bytes if shared else 0)
+    if shared:
+        default_headroom = (
+            _TIGHT_INTEGRATED_HEADROOM_BYTES
+            if _WORKER_DEVICE_BYTES_OVERRIDE.get() is not None
+            else host_memory._HEADROOM_BYTES
+        )
+        headroom = max(host_memory._integrated_headroom_bytes(default=default_headroom), headroom_bytes)
+    else:
+        headroom = host_memory._HEADROOM_BYTES
     return device_bytes, worker_bytes, min_worker_bytes, headroom
 
 
