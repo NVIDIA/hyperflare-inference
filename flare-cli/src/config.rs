@@ -60,6 +60,15 @@ impl Configuration {
                 if run_matches.value_source("allow_origin") != Some(ValueSource::CommandLine) {
                     run.allow_origin = self.allowed_origins()?;
                 }
+                if run.no_prefill_server {
+                    run.prefill_server.clear();
+                } else if run_matches.value_source("prefill_server") != Some(ValueSource::CommandLine)
+                {
+                    run.prefill_server = self.prefill_servers()?;
+                }
+                if !run.prefill_server.is_empty() && run.prefill_handoff_policy.is_none() {
+                    run.prefill_handoff_policy = self.prefill_handoff_policy()?;
+                }
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
                 }
@@ -1707,5 +1716,81 @@ embedding_table_storage = "ram"
             &["recipe"],
         );
         assert_eq!(run_cli.prefix_cache_background_batch_bytes, Some(8 << 20));
+    }
+
+    #[test]
+    fn disaggregated_prefill_config_loads_and_cli_overrides() {
+        let toml = "[server]\n\
+             prefill_servers = [\"http://127.0.0.1:8001\"]\n\
+             prefill_handoff_policy = \"strict\"\n\
+             [prefix_cache]\n\
+             pool = \"unix:/run/selene/pool.sock\"\n";
+        let (_, run) = configured(toml, &["flare", "run", "model"], &["recipe"]);
+        assert_eq!(run.prefill_server, vec!["http://127.0.0.1:8001"]);
+        assert_eq!(
+            run.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Strict)
+        );
+        run.validate_disaggregated().unwrap();
+
+        // Explicit CLI --prefill-server and --prefill-handoff-policy override config.
+        let (_, run_override) = configured(
+            toml,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--prefill-server",
+                "http://127.0.0.1:8009",
+                "--prefill-handoff-policy",
+                "fallback",
+            ],
+            &["recipe"],
+        );
+        assert_eq!(run_override.prefill_server, vec!["http://127.0.0.1:8009"]);
+        assert_eq!(
+            run_override.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Fallback)
+        );
+        run_override.validate_disaggregated().unwrap();
+
+        // --no-prefill-server opts out of [server].prefill_servers on the same host
+        // without failing validation from config.toml's prefill_handoff_policy.
+        let (_, run_disabled) = configured(
+            toml,
+            &["flare", "run", "model", "--no-prefill-server"],
+            &["recipe"],
+        );
+        assert!(run_disabled.prefill_server.is_empty());
+        assert_eq!(run_disabled.prefill_handoff_policy, None);
+        run_disabled.validate_disaggregated().unwrap();
+
+        // Setting prefill_handoff_policy alone in config.toml never breaks bare `flare run`.
+        let (_, run_policy_only) = configured(
+            "[server]\nprefill_handoff_policy = \"strict\"\n",
+            &["flare", "run", "model"],
+            &["recipe"],
+        );
+        assert!(run_policy_only.prefill_server.is_empty());
+        assert_eq!(run_policy_only.prefill_handoff_policy, None);
+        run_policy_only.validate_disaggregated().unwrap();
+
+        // [server].prefill_api_key_file expands `~` relative to home.
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("prefill.secret");
+        std::fs::write(&key_path, "disagg-secret\n").unwrap();
+        let cfg = Configuration::parse("[server]\nprefill_api_key_file = \"~/prefill.secret\"\n")
+            .unwrap();
+        assert_eq!(
+            cfg.prefill_api_key_with_home(None, Some(tmp.path()))
+                .unwrap()
+                .as_deref(),
+            Some("disagg-secret")
+        );
+
+        // Invalid policy in config is rejected at parse time.
+        assert!(
+            Configuration::parse("[server]\nprefill_handoff_policy = \"bogus\"\n").is_err()
+        );
     }
 }

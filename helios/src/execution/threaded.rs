@@ -10,8 +10,8 @@ use super::{
     ExecutionManifest, FrameCompletion, GraphExecutor, Upload,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     watchdog::{
-        CacheAligned, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL, WatchdogCallGuard,
-        WatchdogState,
+        CacheAligned, GraphDeadline, RankWedgeWatchdog, WATCHDOG_GRACE, WATCHDOG_POLL,
+        WatchdogCallGuard, WatchdogState,
     },
 };
 use crate::offload::OffloadPriority;
@@ -821,21 +821,60 @@ where
     }
 }
 
+struct RankFrame {
+    fence: Fence,
+    graph: usize,
+    deadline: GraphDeadline,
+}
+
+impl RankFrame {
+    fn new(fence: Fence, graph: usize, deadline: GraphDeadline) -> Self {
+        Self { fence, graph, deadline }
+    }
+}
+
+fn finish_rank_frame(started: &mut VecDeque<RankFrame>, watchdog: &WatchdogState) {
+    started.pop_front();
+    if let Some(next) = started.front_mut() {
+        next.deadline.promote(watchdog.graph_now(), watchdog);
+    }
+}
+
+fn rank_deadline_expired(
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
+    timeout: Duration,
+    base: &str,
+) -> Option<String> {
+    let frame = started.front_mut()?;
+    let now = watchdog.graph_now();
+    frame
+        .deadline
+        .observe_disk_and_expired(now, timeout, watchdog)
+        .then(|| frame.deadline.format_peer_deadline_error(base, frame.fence, frame.graph, now))
+}
+
 /// Drain every already-committed in-flight frame on a rank thread before closing its executor.
 fn drain_outstanding_frames<S, T>(
     state: &mut S,
     mut outstanding: impl FnMut(&S) -> usize,
     mut poll: impl FnMut(&mut S) -> Result<Option<T>>,
-    started: &mut VecDeque<Instant>,
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
     timeout: Duration,
     mut on_complete: impl FnMut(T),
 ) -> Result<()> {
     while outstanding(state) != 0 {
         if let Some(completion) = poll(state)? {
-            started.pop_front();
+            finish_rank_frame(started, watchdog);
             on_complete(completion);
-        } else if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired during drain"));
+        } else if let Some(message) = rank_deadline_expired(
+            started,
+            watchdog,
+            timeout,
+            "rank graph completion deadline expired during drain",
+        ) {
+            return Err(invalid(message));
         } else {
             std::hint::spin_loop();
             thread::yield_now();
@@ -889,7 +928,7 @@ struct InFlightFrame {
     fence: Fence,
     graph: usize,
     blocks_following: bool,
-    dispatched: Instant,
+    deadline: GraphDeadline,
     queued: bool,
     world_size: usize,
     completions: [Option<FrameCompletion>; MAX_RANKS],
@@ -907,6 +946,9 @@ impl protocol::PendingFrame for InFlightFrame {
     }
     fn committed(&self) -> bool {
         true
+    }
+    fn dispatched(&self) -> Instant {
+        self.deadline.dispatched
     }
     fn ready(&self) -> &[bool] {
         &[]
@@ -1171,8 +1213,10 @@ impl ThreadedExecutor {
             .unwrap_or(0)
             .max(16);
         let ring = Arc::new(DispatchRing::new(manifest.input_frame_bytes, max_uploads));
+        let watchdog_state = Arc::new(WatchdogState::for_ranks(
+            std::iter::once(&manifest).chain(&ranks),
+        ));
         let local = unsafe { GraphExecutor::new_unstarted(manifest)? };
-        let watchdog_state = Arc::new(WatchdogState::new());
         let mut result = ThreadedCoordinator {
             local,
             peers: Vec::new(),
@@ -1662,6 +1706,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
         {
             return Ok(None);
         }
+        let kind = descriptor.kind;
         let Some(fence) = self.local.validate_submission_step(
             graph,
             uploads,
@@ -1672,7 +1717,9 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             return Ok(None);
         };
         let queued = !self.pending.is_empty();
-        let dispatched = Instant::now();
+        let watchdog = &self.watchdog_state;
+        let dispatched = watchdog.graph_now();
+        let mut deadline = None;
         let peers = &self.peers;
         let local = &mut self.local;
         // SAFETY: Rank zero is the sole producer. For `next_epoch <= 2`, parity slot
@@ -1701,7 +1748,13 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                         blocks_following,
                     )
                 },
-                |exec| exec.submit_step(graph, uploads, requires_empty_queue, blocks_following),
+                |exec| {
+                    // Wall time includes readiness, but the graph budget starts at commit.
+                    let deadline = deadline.insert(GraphDeadline::new(dispatched));
+                    deadline.promote(watchdog.graph_now(), watchdog);
+                    deadline.arm(kind, watchdog);
+                    exec.submit_step(graph, uploads, requires_empty_queue, blocks_following)
+                },
             )
         };
         match coordinated {
@@ -1710,7 +1763,7 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                     fence: submitted_fence,
                     graph,
                     blocks_following,
-                    dispatched,
+                    deadline: deadline.expect("local submission arms the graph deadline"),
                     queued,
                     world_size: self.peers.len() + 1,
                     completions: std::array::from_fn(|_| None),
@@ -1787,24 +1840,32 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
     }
 
     fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {
-        if let Some((frame, elapsed)) = self.pending.iter().find_map(|frame| {
-            let elapsed = frame.dispatched.elapsed();
-            (elapsed > self.timeout).then_some((frame, elapsed))
-        }) {
-            return Err(invalid(protocol::format_completion_deadline_error(
-                frame,
-                self.local.manifest(),
-                elapsed,
-                self.pending.len(),
-            )));
-        }
         if let Some(completion) = self.local.poll()? {
             protocol::record_local_completion(&mut self.pending, completion)?;
         }
         self.drain_peer_replies()?;
         let Some(mut frame) = protocol::pop_completed_front(&mut self.pending) else {
+            let pending_count = self.pending.len();
+            if let Some(frame) = self.pending.front_mut() {
+                let now = self.watchdog_state.graph_now();
+                if frame
+                    .deadline
+                    .observe_disk_and_expired(now, self.timeout, &self.watchdog_state)
+                {
+                    return Err(invalid(protocol::format_completion_deadline_error(
+                        frame,
+                        self.local.manifest(),
+                        now.saturating_duration_since(frame.deadline.dispatched),
+                        frame.deadline.stalled(now),
+                        pending_count,
+                    )));
+                }
+            }
             return Ok(None);
         };
+        if let Some(next) = self.pending.front_mut() {
+            next.deadline.promote(self.watchdog_state.graph_now(), &self.watchdog_state);
+        }
         let mut root = frame.completions[0].take().unwrap();
         for index in 0..self.peers.len() {
             let completion = frame.completions[index + 1].take().unwrap();
@@ -1822,7 +1883,8 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
             root.timing.merge_rank(index + 1, completion.timing)?;
         }
         root.timing.queued = frame.queued;
-        root.timing.wall_ns = frame.dispatched.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        root.timing.wall_ns = self.watchdog_state.graph_now()
+            .saturating_duration_since(frame.deadline.dispatched).as_nanos().min(u64::MAX as u128) as u64;
         Ok(Some(root))
     }
     fn close(&mut self) -> Shutdown {
@@ -2002,7 +2064,8 @@ fn best_effort_drain_peers(
 
 fn drain_rank<E: ThreadedRankEngine>(
     executor: &mut E,
-    started: &mut VecDeque<Instant>,
+    started: &mut VecDeque<RankFrame>,
+    watchdog: &WatchdogState,
     timeout: Duration,
     send: &(impl Fn(Reply) -> Result<()> + ?Sized),
 ) -> Result<()> {
@@ -2011,6 +2074,7 @@ fn drain_rank<E: ThreadedRankEngine>(
         |exec| exec.outstanding(),
         |exec| exec.poll(),
         started,
+        watchdog,
         timeout,
         |completion| {
             let _ = send(Reply::Complete(completion));
@@ -2070,7 +2134,7 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     watchdog: Arc<WatchdogState>,
     timeout: Duration,
 ) -> Shutdown {
-    let _exit_guard = PeerExitGuard {
+    let exit_guard = PeerExitGuard {
         ring: ring.clone(),
         watchdog,
     };
@@ -2086,7 +2150,15 @@ fn run_peer_thread<E: ThreadedRankEngine>(
     };
     flare_eos::prefer_high_capacity_cpus();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        rank_loop(peer_index, &mut executor, commands, &replies, &ring, timeout)
+        rank_loop(
+            peer_index,
+            &mut executor,
+            commands,
+            &replies,
+            &ring,
+            &exit_guard.watchdog,
+            timeout,
+        )
     }))
     .unwrap_or_else(|_| Err(invalid("rank execution thread panicked")));
     match result {
@@ -2207,6 +2279,7 @@ fn rank_loop<E: ThreadedRankEngine>(
     commands: mpsc::Receiver<Command>,
     replies: &mpsc::Sender<Result<Reply>>,
     ring: &DispatchRing,
+    watchdog: &WatchdogState,
     timeout: Duration,
 ) -> Result<()> {
     let send = |reply| {
@@ -2222,7 +2295,7 @@ fn rank_loop<E: ThreadedRankEngine>(
         replies,
         |exec, index| exec.run_tuning_graph(index),
         |exec| exec.finish_startup(),
-        |exec, send| drain_rank(exec, &mut started, timeout, send),
+        |exec, send| drain_rank(exec, &mut started, watchdog, timeout, send),
     )? {
         return Ok(());
     }
@@ -2270,6 +2343,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                         |exec| exec.outstanding(),
                         |exec| exec.poll(),
                         &mut started,
+                        watchdog,
                         timeout,
                         |completion| {
                             let _ = send(Reply::Complete(completion));
@@ -2280,6 +2354,8 @@ fn rank_loop<E: ThreadedRankEngine>(
                 ring.mark_peer_ready(peer_index, next_epoch);
                 match ring.wait_decision(next_epoch, timeout)? {
                     DecisionEvent::Commit => {
+                        let mut deadline = GraphDeadline::new(watchdog.graph_now());
+                        deadline.arm(executor.manifest().graphs[graph].kind, watchdog);
                         // SAFETY: Rank zero committed `next_epoch` and will not overwrite
                         // `slots[next_epoch & 1]` until `wait_peer_acks((next_epoch + 1) << 1)`,
                         // which happens strictly after this block drops `&StepSlot`.
@@ -2298,14 +2374,14 @@ fn rank_loop<E: ThreadedRankEngine>(
                             return Err(invalid("rank submission fence differs"));
                         }
                         next_epoch += 1;
-                        started.push_back(Instant::now());
+                        started.push_back(RankFrame::new(fence, graph, deadline));
                     }
                     DecisionEvent::Cancel => {
                         ring.mark_peer_cancelled(peer_index, next_epoch);
                         next_epoch += 1;
                     }
                     DecisionEvent::Drain => {
-                        return drain_rank(executor, &mut started, timeout, &send);
+                        return drain_rank(executor, &mut started, watchdog, timeout, &send);
                     }
                 }
             }
@@ -2323,13 +2399,20 @@ fn rank_loop<E: ThreadedRankEngine>(
                 }
             }
             Some(LoopEvent::Drain) => {
-                return drain_rank(executor, &mut started, timeout, &send);
+                return drain_rank(executor, &mut started, watchdog, timeout, &send);
             }
             None => {}
         }
         if let Some(completion) = executor.poll()? {
-            started.pop_front();
+            finish_rank_frame(&mut started, watchdog);
             send(Reply::Complete(completion))?;
+        } else if let Some(message) = rank_deadline_expired(
+            &mut started,
+            watchdog,
+            timeout,
+            "rank graph completion deadline expired",
+        ) {
+            return Err(invalid(message));
         }
         if let Some(outcome) = poll_rank_migration(executor) {
             let undrained = undrained_migration_error(&outcome);
@@ -2343,6 +2426,7 @@ fn rank_loop<E: ThreadedRankEngine>(
                     |exec| exec.outstanding(),
                     |exec| exec.poll(),
                     &mut started,
+                    watchdog,
                     timeout,
                     |completion| {
                         let _ = send(Reply::Complete(completion));
@@ -2351,9 +2435,6 @@ fn rank_loop<E: ThreadedRankEngine>(
                 return Err(error);
             }
             sent?;
-        }
-        if started.front().is_some_and(|time| time.elapsed() > timeout) {
-            return Err(invalid("rank graph completion deadline expired"));
         }
         if (executor.outstanding() != 0 || executor.migration_in_flight())
             && !ring.has_step(next_epoch)
@@ -3389,7 +3470,10 @@ mod tests {
     #[test]
     fn drain_outstanding_frames_completes_in_flight_work_before_close() {
         let mut remaining = VecDeque::from([Fence(1), Fence(2)]);
-        let mut started = VecDeque::from([Instant::now(), Instant::now()]);
+        let mut started = VecDeque::from([
+            RankFrame::new(Fence(1), 0, GraphDeadline::new(Instant::now())),
+            RankFrame::new(Fence(2), 0, GraphDeadline::new(Instant::now())),
+        ]);
         let mut poll_calls = 0usize;
         let mut delivered = Vec::new();
         drain_outstanding_frames(
@@ -3404,6 +3488,7 @@ mod tests {
                 }
             },
             &mut started,
+            &WatchdogState::new(),
             Duration::from_secs(2),
             |fence| delivered.push(fence),
         )
@@ -3413,21 +3498,29 @@ mod tests {
         assert_eq!(delivered, vec![Fence(1), Fence(2)]);
 
         // An expired in-flight frame during drain must still fail cleanly instead of hanging.
-        let mut stuck_started = VecDeque::from([Instant::now() - Duration::from_secs(5)]);
+        let mut stuck_started = VecDeque::from([RankFrame::new(
+            Fence(1),
+            0,
+            GraphDeadline::new(Instant::now() - Duration::from_secs(5)),
+        )]);
         let mut stuck = 1usize;
         let err = drain_outstanding_frames::<usize, Fence>(
             &mut stuck,
             |count| *count,
             |_| Ok(None),
             &mut stuck_started,
+            &WatchdogState::new(),
             Duration::from_millis(10),
             |_| unreachable!(),
         )
         .unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "rank graph completion deadline expired during drain"
+        let message = err.to_string();
+        assert!(
+            message.starts_with("rank graph completion deadline expired during drain fence=1 graph=0 "),
+            "{message}"
         );
+        assert!(message.contains("elapsed_ms="), "{message}");
+        assert!(message.contains("stall_ms="), "{message}");
     }
 
     #[test]
@@ -3541,6 +3634,40 @@ mod tests {
             assert!(observed.contains(&(peer_id, Fence(1), 0x1111_2222_3333_4444)));
             assert!(observed.contains(&(peer_id, Fence(2), 0x9999_AAAA_BBBB_CCCC)));
         }
+    }
+
+    fn assert_full_graph_window(ready_delay: Duration, decision_delay: Duration) {
+        use super::coordinator_tests::{
+            TEST_TIMEOUT, advance_disk, disk_ranks_with_delays, poll_until,
+        };
+
+        let (mut coord, stats, release) =
+            disk_ranks_with_delays(false, TEST_TIMEOUT, ready_delay, decision_delay);
+        // Counting readiness would expire the stall window before the first read
+        // and the five-window ceiling before the last one.
+        let tick = TEST_TIMEOUT / 4;
+        let reads = 19;
+        for _ in 0..reads {
+            advance_disk(&mut coord, &stats[0], tick);
+        }
+        release.store(1, Ordering::Release);
+        let frame = poll_until(&mut coord, TEST_TIMEOUT).unwrap();
+        assert_eq!(frame.fence, Fence(1));
+        let wall = ready_delay + decision_delay + tick * reads;
+        assert_eq!(frame.timing.wall_ns, wall.as_nanos() as u64);
+        assert!(coord.close().drained);
+    }
+
+    #[test]
+    fn delayed_peer_ack_preserves_the_coordinator_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn delayed_commit_preserves_the_peer_graph_window() {
+        let delay = coordinator_tests::TEST_TIMEOUT - Duration::from_millis(1);
+        assert_full_graph_window(Duration::ZERO, delay);
     }
 
     #[test]
@@ -3903,7 +4030,7 @@ mod tests {
                         });
                     }
                     in_flight.push_back(1u64);
-                    started.push_back(Instant::now());
+                    started.push_back(RankFrame::new(Fence(1), 0, GraphDeadline::new(Instant::now())));
 
                     // Epoch 2: Step -> Ready -> Cancel -> ack cancel.
                     assert_eq!(peer_ring.wait_next(2), DispatchEvent::Step);
@@ -3968,7 +4095,7 @@ mod tests {
                         });
                     }
                     in_flight.push_back(3u64);
-                    started.push_back(Instant::now());
+                    started.push_back(RankFrame::new(Fence(3), 0, GraphDeadline::new(Instant::now())));
 
                     // Epoch 4: Drain observed after post-commit local_submit error; drain in-flight frames.
                     assert_eq!(peer_ring.wait_next(4), DispatchEvent::Drain);
@@ -3984,6 +4111,7 @@ mod tests {
                         |pending| pending.len(),
                         |pending| Ok(pending.pop_front()),
                         &mut started,
+                        &WatchdogState::new(),
                         Duration::from_secs(5),
                         |completed_epoch| {
                             let mut tr = peer_trace.lock().unwrap();
@@ -4898,6 +5026,7 @@ mod tests {
                                 |count| *count,
                                 |_| Ok(None),
                                 &mut started,
+                                &WatchdogState::new(),
                                 Duration::from_secs(1),
                                 |_| {},
                             )

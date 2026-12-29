@@ -27,7 +27,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::{
     proto::AppendChunk,
-    safety::{SafetyAction, has_git_component, is_within_repo, resolve_target_path},
+    safety::{
+        SafetyAction, contains_git_component, has_git_component, is_git_segment, is_within_repo,
+        resolve_target_path,
+    },
     workspace::MergeConflict,
 };
 
@@ -101,6 +104,19 @@ impl ActionAuthorizer for DenyAllAuthorizer {
     }
 }
 
+/// Execution disposition for a `shell` tool call, distinguishing a process that actually ran from
+/// pre-launch rejections (denied authorization or invalid/missing working directory or arguments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellExecutionDisposition {
+    /// The shell process launched and produced an exit status or termination outcome.
+    Executed,
+    /// Authorization denied the shell request before process launch.
+    Denied,
+    /// The shell request was rejected before process launch (for example invalid arguments, a
+    /// missing working directory, or a spawn failure).
+    Skipped,
+}
+
 /// Structured output returned by executing one worker tool call.
 #[derive(Clone, Debug)]
 pub struct ToolOutcome {
@@ -112,6 +128,7 @@ pub struct ToolOutcome {
     pub spill_log_path: Option<String>,
     pub elapsed_ms: u64,
     pub inspected_paths: Vec<String>,
+    pub shell_disposition: Option<ShellExecutionDisposition>,
 }
 
 /// Reference to a repository line range returned by a worker for disk-backed hydration.
@@ -676,7 +693,11 @@ impl ToolExecutor {
                     )
                     .await
                 }
-                Err(err) => err_outcome("shell", format!("invalid shell arguments: {err}")),
+                Err(err) => shell_err_outcome(
+                    "shell",
+                    format!("invalid shell arguments: {err}"),
+                    ShellExecutionDisposition::Skipped,
+                ),
             },
             other => err_outcome(other, format!("unknown worker tool {other:?}")),
         };
@@ -811,6 +832,7 @@ impl ToolExecutor {
                 spill_log_path: None,
                 elapsed_ms: 0,
                 inspected_paths: vec![display],
+                shell_disposition: None,
             };
         }
 
@@ -866,6 +888,7 @@ impl ToolExecutor {
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+            shell_disposition: None,
         }
     }
 
@@ -932,6 +955,7 @@ impl ToolExecutor {
                 spill_log_path: None,
                 elapsed_ms: 0,
                 inspected_paths: Vec::new(),
+                shell_disposition: None,
             },
             Ok(Err(err)) => err_outcome(&label, err),
             Err(join) => err_outcome(&label, format!("grep search task failed: {join}")),
@@ -950,11 +974,15 @@ impl ToolExecutor {
             return err_outcome("View", "path must not be empty");
         }
         let target = Path::new(trimmed);
-        if has_git_component(&self.repo_root, target).unwrap_or(true) {
-            return err_outcome(
-                &format!("View {trimmed} (rejected)"),
-                "refusing to read image files inside .git/ internals",
-            );
+        match has_git_component(&self.repo_root, target) {
+            Ok(true) => {
+                return err_outcome(
+                    &format!("View {trimmed} (rejected)"),
+                    "refusing to read image files inside .git/ internals",
+                );
+            }
+            Ok(false) => {}
+            Err(err) => return err_outcome(&format!("View {trimmed} (rejected)"), err.to_string()),
         }
         let (_, resolved) = match resolve_target_path(&self.repo_root, target) {
             Ok(pair) => pair,
@@ -996,6 +1024,7 @@ impl ToolExecutor {
                     spill_log_path: None,
                     elapsed_ms: 0,
                     inspected_paths: vec![display],
+                    shell_disposition: None,
                 }
             }
             Err(err) => err_outcome(&format!("View {trimmed}"), err),
@@ -1019,11 +1048,15 @@ impl ToolExecutor {
             return err_outcome(&format!("Edit {trimmed}"), "target text must not be empty");
         }
         let target_path = Path::new(trimmed);
-        if has_git_component(&self.repo_root, target_path).unwrap_or(true) {
-            return err_outcome(
-                &format!("Edit {trimmed} (rejected)"),
-                "refusing to edit files inside .git/ internals",
-            );
+        match has_git_component(&self.repo_root, target_path) {
+            Ok(true) => {
+                return err_outcome(
+                    &format!("Edit {trimmed} (rejected)"),
+                    "refusing to edit files inside .git/ internals",
+                );
+            }
+            Ok(false) => {}
+            Err(err) => return err_outcome(&format!("Edit {trimmed} (rejected)"), err.to_string()),
         }
         let (_, resolved) = match resolve_target_path(&self.repo_root, target_path) {
             Ok(pair) => pair,
@@ -1134,6 +1167,7 @@ impl ToolExecutor {
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+            shell_disposition: None,
         }
     }
 
@@ -1149,11 +1183,17 @@ impl ToolExecutor {
             return err_outcome("Write", "path must not be empty");
         }
         let target_path = Path::new(trimmed);
-        if has_git_component(&self.repo_root, target_path).unwrap_or(true) {
-            return err_outcome(
-                &format!("Write {trimmed} (rejected)"),
-                "refusing to write files inside .git/ internals",
-            );
+        match has_git_component(&self.repo_root, target_path) {
+            Ok(true) => {
+                return err_outcome(
+                    &format!("Write {trimmed} (rejected)"),
+                    "refusing to write files inside .git/ internals",
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return err_outcome(&format!("Write {trimmed} (rejected)"), err.to_string());
+            }
         }
         let (_, resolved) = match resolve_target_path(&self.repo_root, target_path) {
             Ok(pair) => pair,
@@ -1207,6 +1247,7 @@ impl ToolExecutor {
             spill_log_path: None,
             elapsed_ms: 0,
             inspected_paths: vec![display],
+            shell_disposition: None,
         }
     }
 
@@ -1224,20 +1265,31 @@ impl ToolExecutor {
     ) -> ToolOutcome {
         let cmd_trimmed = command.trim();
         if cmd_trimmed.is_empty() {
-            return err_outcome("Run", "command must not be empty");
+            return shell_err_outcome(
+                "Run",
+                "command must not be empty",
+                ShellExecutionDisposition::Skipped,
+            );
         }
         let cwd_display = cwd.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
         let (_, resolved_cwd) = match resolve_target_path(&self.repo_root, Path::new(cwd_display)) {
             Ok(pair) => pair,
-            Err(err) => return err_outcome(&format!("Run {cmd_trimmed}"), err.to_string()),
+            Err(err) => {
+                return shell_err_outcome(
+                    &format!("Run {cmd_trimmed}"),
+                    err.to_string(),
+                    ShellExecutionDisposition::Skipped,
+                );
+            }
         };
         let cwd_exists = self
             .map_read_path(&resolved_cwd)
             .is_ok_and(|mapped| mapped.is_dir());
         if !cwd_exists {
-            return err_outcome(
+            return shell_err_outcome(
                 &format!("Run {cmd_trimmed}"),
                 format!("working directory does not exist: {cwd_display}"),
+                ShellExecutionDisposition::Skipped,
             );
         }
 
@@ -1247,7 +1299,11 @@ impl ToolExecutor {
             repo_root: self.repo_root.to_string_lossy().into_owned(),
         };
         if let Err(reason) = authorizer.authorize(action).await {
-            return err_outcome(&format!("Run {cmd_trimmed} (denied)"), reason);
+            return shell_err_outcome(
+                &format!("Run {cmd_trimmed} (denied)"),
+                reason,
+                ShellExecutionDisposition::Denied,
+            );
         }
 
         let timeout_secs = match timeout_seconds {
@@ -1305,12 +1361,18 @@ impl ToolExecutor {
                     spill_log_path: result.spill_log_path,
                     elapsed_ms: 0,
                     inspected_paths: Vec::new(),
+                    shell_disposition: Some(ShellExecutionDisposition::Executed),
                 }
             }
-            Ok(Err(err)) => err_outcome(&format!("Run {}", clamp_chars(cmd_trimmed, 60)), err),
-            Err(join_err) => err_outcome(
+            Ok(Err(err)) => shell_err_outcome(
+                &format!("Run {}", clamp_chars(cmd_trimmed, 60)),
+                err,
+                ShellExecutionDisposition::Skipped,
+            ),
+            Err(join_err) => shell_err_outcome(
                 &format!("Run {}", clamp_chars(cmd_trimmed, 60)),
                 format!("shell task failed: {join_err}"),
+                ShellExecutionDisposition::Skipped,
             ),
         }
     }
@@ -1377,8 +1439,7 @@ fn mark_overlay_opaque_directory(path: &Path) -> std::io::Result<()> {
 const MAX_OVERLAY_SYMLINK_HOPS: usize = 40;
 
 fn path_has_git_segment(rel: &Path) -> bool {
-    rel.components()
-        .any(|c| matches!(c, Component::Normal(seg) if seg == ".git"))
+    contains_git_component(rel)
 }
 
 /// Resolves a symlink target found at `current_rel/link_name` strictly inside `canonical_upper`.
@@ -1669,7 +1730,7 @@ fn resolve_overlay_write_path(upper_dir: &Path, rel: &Path) -> std::io::Result<P
     let mut symlink_hops = 0usize;
 
     while let Some(comp) = queue.pop_front() {
-        if comp == ".git" {
+        if is_git_segment(&comp) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "refusing to write inside .git/ internals",
@@ -3473,7 +3534,18 @@ fn err_outcome(summary: &str, message: impl Into<String>) -> ToolOutcome {
         spill_log_path: None,
         elapsed_ms: 0,
         inspected_paths: Vec::new(),
+        shell_disposition: None,
     }
+}
+
+fn shell_err_outcome(
+    summary: &str,
+    message: impl Into<String>,
+    disposition: ShellExecutionDisposition,
+) -> ToolOutcome {
+    let mut outcome = err_outcome(summary, message);
+    outcome.shell_disposition = Some(disposition);
+    outcome
 }
 
 fn load_hydrated_image(
@@ -3964,9 +4036,13 @@ mod tests {
         let logs = TempDir::new().unwrap();
         fs::create_dir_all(lower.path().join(".git")).unwrap();
         fs::write(lower.path().join(".git/config"), "needle-git-lower\n").unwrap();
+        fs::create_dir_all(lower.path().join("git~1")).unwrap();
+        fs::write(lower.path().join("git~1/config"), "needle-git-alias-lower\n").unwrap();
         fs::write(lower.path().join("kept.rs"), "needle-lower\n").unwrap();
         fs::create_dir_all(upper.path().join(".git")).unwrap();
         fs::write(upper.path().join(".git/config"), "needle-git-upper\n").unwrap();
+        fs::create_dir_all(upper.path().join("git~1")).unwrap();
+        fs::write(upper.path().join("git~1/config"), "needle-git-alias-upper\n").unwrap();
         fs::write(upper.path().join("upper.rs"), "needle-upper\n").unwrap();
 
         let mut exec = ToolExecutor::new_overlay(
@@ -3982,15 +4058,51 @@ mod tests {
         );
 
         let result = exec
-            .grep("needle", None, Some(&[".git/**".to_owned(), "*.rs".to_owned()]), None, None)
+            .grep(
+                "needle",
+                None,
+                Some(&[".git/**".to_owned(), "git~1/**".to_owned(), "*.rs".to_owned()]),
+                None,
+                None,
+            )
             .await;
         assert!(!result.is_error, "{}", result.content);
         assert!(result.content.contains("kept.rs:1:needle-lower"));
         assert!(result.content.contains("upper.rs:1:needle-upper"));
         assert!(
             !result.content.contains("needle-git"),
-            ".git metadata must remain excluded even when globs whitelist it: {}",
+            ".git and git~1 metadata must remain excluded even when globs whitelist them: {}",
             result.content
+        );
+        let direct_overlay_alias = exec
+            .grep("needle", Some("git~1/config"), None, None, None)
+            .await;
+        assert!(
+            direct_overlay_alias.is_error,
+            "direct overlay grep on git~1 must be rejected: {}",
+            direct_overlay_alias.content
+        );
+
+        // Non-overlay direct and recursive grep must enforce the same git~1 exclusion.
+        let mut plain_exec =
+            ToolExecutor::new(lower.path().to_path_buf(), logs.path().to_path_buf());
+        let plain_recursive = plain_exec
+            .grep("needle", None, None, None, None)
+            .await;
+        assert!(!plain_recursive.is_error, "{}", plain_recursive.content);
+        assert!(plain_recursive.content.contains("kept.rs:1:needle-lower"));
+        assert!(
+            !plain_recursive.content.contains("needle-git"),
+            "non-overlay recursive grep must exclude git~1 alias: {}",
+            plain_recursive.content
+        );
+        let plain_direct = plain_exec
+            .grep("needle", Some("git~1/config"), None, None, None)
+            .await;
+        assert!(
+            plain_direct.is_error,
+            "non-overlay direct grep on git~1 must be rejected: {}",
+            plain_direct.content
         );
     }
 
@@ -5313,10 +5425,13 @@ mod tests {
         fs::create_dir_all(&work_dir).unwrap();
         fs::create_dir_all(&merged_dir).unwrap();
 
-        // Symlinks in upper_dir pointing outside workspace or into `.git/`.
+        // Symlinks in upper_dir pointing outside workspace or into `.git/` / `git~1/`.
+        fs::create_dir_all(repo.path().join("git~1")).unwrap();
+        fs::write(repo.path().join("git~1/config"), "[core]\n").unwrap();
         symlink(&secret_file, upper_dir.join("escape_file.txt")).unwrap();
         symlink(outside.path(), upper_dir.join("escape_dir")).unwrap();
         symlink(".git/config", upper_dir.join("git_link.txt")).unwrap();
+        symlink("git~1/config", upper_dir.join("git_alias_link.txt")).unwrap();
 
         let mut exec = ToolExecutor::new_overlay(
             repo.path().to_path_buf(),
@@ -5347,6 +5462,37 @@ mod tests {
             .read("git_link.txt", None, None, &DenyAllAuthorizer)
             .await;
         assert!(r_git.is_error, "read through upper symlink into .git must fail");
+
+        let r_git_alias = exec
+            .read("git_alias_link.txt", None, None, &DenyAllAuthorizer)
+            .await;
+        assert!(
+            r_git_alias.is_error,
+            "read through upper symlink into git~1 must fail"
+        );
+
+        let w_git_alias = exec
+            .write("git~1/hook", "blocked\n", &AllowAllAuthorizer)
+            .await;
+        assert!(
+            w_git_alias.is_error,
+            "overlay write into git~1 alias must fail"
+        );
+        let direct_overlay_write_err =
+            resolve_overlay_write_path(&upper_dir, Path::new("git~1/hook")).unwrap_err();
+        assert_eq!(
+            direct_overlay_write_err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "resolve_overlay_write_path must directly reject git~1 segments: {direct_overlay_write_err}"
+        );
+        let symlink_overlay_write_err =
+            resolve_overlay_write_path(&upper_dir, Path::new("git_alias_link.txt")).unwrap_err();
+        assert_eq!(
+            symlink_overlay_write_err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "resolve_overlay_write_path must reject symlinks targeting git~1: {symlink_overlay_write_err}"
+        );
+        assert!(!upper_dir.join("git~1/hook").exists());
 
         let v_escape = exec
             .view_image("escape_file.txt", &DenyAllAuthorizer)
@@ -5615,5 +5761,64 @@ mod tests {
                 .content
                 .contains("interrupted by user steering")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_tools_preserve_filesystem_error_instead_of_git_message() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let repo = TempDir::new().unwrap();
+        let logs = TempDir::new().unwrap();
+        let locked = repo.path().join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("note.txt"), "hello\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = RestoreMode(locked);
+
+        let expected_err = has_git_component(repo.path(), Path::new("locked/note.txt"))
+            .unwrap_err()
+            .to_string();
+        let mut exec = ToolExecutor::new(repo.path().to_path_buf(), logs.path().to_path_buf());
+        let outcomes = [
+            (
+                "view_image",
+                exec.view_image("locked/note.txt", &AllowAllAuthorizer)
+                    .await,
+            ),
+            (
+                "edit",
+                exec.edit("locked/note.txt", "hello", "world", &AllowAllAuthorizer)
+                    .await,
+            ),
+            (
+                "write",
+                exec.write("locked/note.txt", "world\n", &AllowAllAuthorizer)
+                    .await,
+            ),
+        ];
+        for (tool_name, out) in outcomes {
+            assert!(out.is_error, "{tool_name} must reject unverifiable path");
+            assert!(
+                !out.content.contains(".git/"),
+                "{tool_name} must not misreport permission failure as .git/ access: {}",
+                out.content
+            );
+            assert!(
+                out.content.contains(&expected_err),
+                "{tool_name} should preserve the exact resolver I/O error ({expected_err}), got: {}",
+                out.content
+            );
+        }
     }
 }

@@ -1,13 +1,9 @@
 name: Python CPU tests
 
 on:
-  pull_request:
-    branches:
-      - main
   push:
     branches:
       - main
-      - 'pull-request/[0-9]+'
   workflow_dispatch:
 
 concurrency:
@@ -38,29 +34,17 @@ jobs:
         id: filter
         shell: bash
         run: |
-          pr_number=""
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            pr_number="${{ github.event.pull_request.number }}"
-          elif [[ "${{ github.ref }}" == refs/heads/pull-request/* ]]; then
-            pr_number="${{ github.ref }}"
-            pr_number="${pr_number#refs/heads/pull-request/}"
-          fi
-          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "pr_number=" >> "$GITHUB_OUTPUT"
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ -n "$pr_number" ]]; then
-            git fetch --no-tags origin main
-            changed="$(git diff --name-only origin/main...HEAD)"
-          else
-            before="${{ github.event.before }}"
-            if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-              echo "run=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            changed="$(git diff --name-only "$before" "${{ github.sha }}")"
+          before="${{ github.event.before }}"
+          if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          changed="$(git diff --name-only "$before" "${{ github.sha }}")"
           if printf '%s\n' "$changed" | grep -Eq '^(ignition|heliopause|helios|selene|eos|tests|packaging/install\.sh|scripts/(depends_on|setup_preparation)\.py|pyproject\.toml|\.github/workflows/python-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
@@ -96,19 +80,18 @@ jobs:
   pytest:
     needs: [changes, resolve-depends-on]
     if: needs.changes.outputs.run == 'true'
-    timeout-minutes: 60
-    runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-24.04' || 'linux-amd64-cpu16' }}
+    timeout-minutes: 45
+    runs-on: linux-amd64-cpu16
     env:
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: 0
       SCCACHE_GHA_ENABLED: 'true'
-      SCCACHE_GHA_RW_MODE: ${{ (!startsWith(github.ref, 'refs/heads/pull-request/') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'READ_WRITE' || 'READ_ONLY' }}
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Set up NVIDIA proxy cache
-        if: github.event_name != 'pull_request'
         uses: nv-gha-runners/setup-proxy-cache@14229018fe157c83e03c008f27d183d8e99bc67c
         continue-on-error: true
       - uses: actions/setup-python@v5

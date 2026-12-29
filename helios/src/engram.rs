@@ -10,6 +10,8 @@ mod cache;
 #[cfg(unix)]
 mod prepared;
 mod reader;
+#[cfg(all(target_os = "linux", feature = "runtime-core"))]
+pub(crate) use reader::populate_resident_range;
 #[cfg(target_os = "linux")]
 mod shared_resident;
 #[cfg(target_os = "linux")]
@@ -65,6 +67,8 @@ pub(crate) struct Stats {
     resident_scale_bytes: AtomicU64,
     disk_reads: AtomicU64,
     disk_bytes: AtomicU64,
+    // Completion deadlines need successful reads before the lane flushes its submission metrics.
+    disk_progress: AtomicU64,
     disk_plan_ns: AtomicU64,
     disk_submit_ns: AtomicU64,
     disk_wait_ns: AtomicU64,
@@ -74,6 +78,16 @@ pub(crate) struct Stats {
 }
 
 impl Stats {
+    pub(crate) fn disk_progress(&self) -> u64 {
+        self.disk_progress.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_disk_progress(&self, completed: u64) {
+        if completed != 0 {
+            self.disk_progress.fetch_add(completed, Ordering::Relaxed);
+        }
+    }
+
     fn record_gather(
         &self,
         count: u64,
@@ -884,6 +898,23 @@ struct AdvisoryMailbox {
 }
 
 impl AdvisoryMailbox {
+    fn new(address: usize, nbytes: usize, max_rows: usize) -> Result<Self> {
+        let required = max_rows
+            .checked_add(2)
+            .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
+            .ok_or("n-gram prefetch mailbox exceeds host range")?;
+        if nbytes < required {
+            return Err("n-gram prefetch mailbox is smaller than declared capacity".into());
+        }
+        // Graph selection can shrink the snapshot, but the publisher uses the physical tail.
+        Ok(Self {
+            address,
+            count: address + nbytes - 16,
+            flag: address + nbytes - 8,
+            max_rows,
+        })
+    }
+
     /// Snapshot advisory row IDs published for `sequence` into `out`.
     fn append_snapshot(self, sequence: u64, out: &mut Vec<i64>) {
         let ready = unsafe { &*(self.flag as *const AtomicU64) };
@@ -2199,7 +2230,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
             warm.clear();
         }
 
-        let ready_idx = held
+        let mut ready_idx = held
             .iter()
             .enumerate()
             .filter(|(_, job)| job.requests.is_ready(stop))
@@ -2209,13 +2240,10 @@ fn run_multi_lane_worker<S: StagingSlot>(
         // Coalesce sibling TP ranks of the same sequence into one
         // `DiskReader::gather` (`io_uring` submission), scatter to all ranks,
         // signal all ranks simultaneously, and commit misses post-signal.
-        if ready_idx.is_some() && disk_batch && !stop.load(Ordering::Acquire) {
-            let target_seq = held
-                .iter()
-                .filter(|job| job.requests.is_ready(stop))
-                .map(|job| job.sequence)
-                .min()
-                .unwrap();
+        if let Some(first_ready_idx) =
+            ready_idx.filter(|_| disk_batch && !stop.load(Ordering::Acquire))
+        {
+            let target_seq = held[first_ready_idx].sequence;
             if ENGRAM_DISK_COALESCE_US > 0 {
                 let ready_count = held
                     .iter()
@@ -2410,16 +2438,18 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 continue;
             }
             // Fall back to single-job path (e.g. 1 ready lane or giant prefill
-            // exceeding reader.max_batch_rows()): restore jobs into `held`.
+            // exceeding reader.max_batch_rows()): restore jobs into `held` and
+            // refresh `ready_idx` for the reordered slice. Do not re-scan when
+            // the coalescing block was skipped so newly published flags enter
+            // coalescing on the next iteration instead of bypassing it.
             held.extend(batch_jobs.drain(..));
+            ready_idx = held
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.requests.is_ready(stop))
+                .min_by_key(|(_, job)| (job.sequence, job.lane))
+                .map(|(idx, _)| idx);
         }
-
-        let ready_idx = held
-            .iter()
-            .enumerate()
-            .filter(|(_, job)| job.requests.is_ready(stop))
-            .min_by_key(|(_, job)| (job.sequence, job.lane))
-            .map(|(idx, _)| idx);
 
         let action = if let Some(idx) = ready_idx {
             Some(Ok(held.swap_remove(idx)))
@@ -2569,6 +2599,15 @@ pub(crate) struct Shared {
     max_tokens: usize,
     stats: Arc<Stats>,
     storage_scope: String,
+    /// Virtual address ranges `(start, nbytes)` of RAM-resident Engram mappings
+    /// owned by this `Shared`'s live worker threads. Every mapping remains valid
+    /// and read-only until `Shared::drop` joins those workers.
+    #[cfg(target_os = "linux")]
+    resident_ranges: Vec<(usize, usize)>,
+    #[cfg(target_os = "linux")]
+    has_shared_resident: bool,
+    #[cfg(target_os = "linux")]
+    has_disk_tables: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2713,6 +2752,12 @@ impl Shared {
             max_tokens: 4096,
             stats: Arc::new(Stats::default()),
             storage_scope: String::new(),
+            #[cfg(target_os = "linux")]
+            resident_ranges: Vec::new(),
+            #[cfg(target_os = "linux")]
+            has_shared_resident: false,
+            #[cfg(target_os = "linux")]
+            has_disk_tables: false,
         })
     }
 
@@ -3008,6 +3053,23 @@ impl Shared {
             return Err("invalid embedding delivery geometry".into());
         }
         let storage_scope = storage_scope_for_readers(&index.tables, &readers, prefetch);
+        #[cfg(target_os = "linux")]
+        let (resident_ranges, has_shared_resident, has_disk_tables) = {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut ranges = Vec::new();
+            let mut shared_memfd = false;
+            let mut disk_tables = false;
+            for reader in &readers {
+                disk_tables |= reader.is_disk_backed();
+                for (range, is_shared) in reader.resident_mappings() {
+                    shared_memfd |= is_shared;
+                    if seen.insert(range) {
+                        ranges.push(range);
+                    }
+                }
+            }
+            (ranges, shared_memfd, disk_tables)
+        };
         let stream = Stream::open(context, device)?;
         let mut layers = Vec::new();
         let mut next_pin_cpu = pin_cpu_base;
@@ -3147,16 +3209,39 @@ impl Shared {
             max_tokens,
             stats,
             storage_scope,
+            #[cfg(target_os = "linux")]
+            resident_ranges,
+            #[cfg(target_os = "linux")]
+            has_shared_resident,
+            #[cfg(target_os = "linux")]
+            has_disk_tables,
         }))
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn stats(&self) -> Arc<Stats> {
         self.stats.clone()
     }
 
     pub(crate) fn cache_bytes(&self) -> u64 {
         self.stats.cache_bytes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn resident_ranges(&self) -> &[(usize, usize)] {
+        &self.resident_ranges
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn has_shared_resident(&self) -> bool {
+        self.has_shared_resident
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
+    pub(crate) fn has_disk_tables(&self) -> bool {
+        self.has_disk_tables
     }
 
     pub(crate) fn worker_count(&self) -> usize {
@@ -3431,21 +3516,7 @@ impl Transfers {
                 .as_ref()
                 .map(|(name, max_rows)| {
                     let (address, nbytes) = resolve_mailbox(name)?;
-                    let required = max_rows
-                        .checked_add(2)
-                        .and_then(|slots| slots.checked_mul(std::mem::size_of::<i64>()))
-                        .ok_or("n-gram prefetch mailbox exceeds host range")?;
-                    if nbytes < required {
-                        return Err(
-                            "n-gram prefetch mailbox is smaller than declared capacity".into(),
-                        );
-                    }
-                    Ok::<_, Error>(AdvisoryMailbox {
-                        address,
-                        count: address + nbytes - 16,
-                        flag: address + nbytes - 8,
-                        max_rows: *max_rows,
-                    })
+                    AdvisoryMailbox::new(address, nbytes, *max_rows)
                 })
                 .transpose()?;
             let weights_buf = manifest.buffer(&table.weights)?;
@@ -3645,6 +3716,19 @@ impl Transfers {
         }
         error.map_or(Ok(()), Err)
     }
+}
+
+/// Replicated ranks share a reader. Partitioned ranks contribute independent counters.
+pub(crate) fn local_stats<'a>(
+    ranks: impl IntoIterator<Item = &'a ExecutionManifest>,
+) -> Vec<Arc<Stats>> {
+    let mut stores = Vec::new();
+    for binding in ranks.into_iter().filter_map(|rank| rank.engram.as_ref()) {
+        if !stores.iter().any(|s| Arc::ptr_eq(s, &binding.shared.stats)) {
+            stores.push(binding.shared.stats());
+        }
+    }
+    stores
 }
 
 pub(crate) fn consumes(kind: GraphKind) -> bool {
@@ -3882,6 +3966,21 @@ mod tests {
         );
         assert!(freed.is_err());
         check_parks(&probe);
+    }
+
+    #[test]
+    fn advisory_mailbox_reads_the_physical_tail_before_clamping() {
+        // Slots 2 and 3 would publish one row for sequence 8 if the host cap set the tail.
+        let storage = [11i64, 22, 1, 8, 55, 66, 6, 9];
+        let address = storage.as_ptr() as usize;
+        let nbytes = std::mem::size_of_val(&storage);
+        let mailbox = AdvisoryMailbox::new(address, nbytes, 2).unwrap();
+        let mut out = Vec::new();
+        mailbox.snapshot(8, &mut out);
+        assert!(out.is_empty());
+        mailbox.snapshot(9, &mut out);
+        assert_eq!(out, [11, 22]);
+        assert!(AdvisoryMailbox::new(address, nbytes, 7).is_err());
     }
 
     #[test]

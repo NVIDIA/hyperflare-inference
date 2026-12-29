@@ -575,7 +575,36 @@ pub(super) enum SealPolicy {
     ResidentSealed,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn populate_resident_range(address: usize, nbytes: usize) -> std::io::Result<()> {
+    if nbytes == 0 {
+        return Ok(());
+    }
+    let rc = unsafe {
+        libc::madvise(
+            address as *mut libc::c_void,
+            nbytes,
+            libc::MADV_POPULATE_READ,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 impl Resident {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn mapping_range(&self) -> (usize, usize) {
+        (self.storage.address, self.storage.nbytes)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_shared_memfd(&self) -> bool {
+        self.file.is_some()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_plane_cancel(
         files: &[Arc<File>],
@@ -1336,9 +1365,10 @@ impl UnixLane {
         fragments: &[Fragment],
         output: UnixOutput,
         stats: &Stats,
+        record_progress: bool,
     ) -> Result<()> {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.read(reads, fragments, output, stats)
+            self.read(reads, fragments, output, stats, record_progress)
         }))
         .unwrap_or_else(|_| {
             let reason = "embedding read worker panicked".to_string();
@@ -1395,6 +1425,7 @@ impl UnixLane {
         fragments: &[Fragment],
         output: UnixOutput,
         stats: &Stats,
+        record_progress: bool,
     ) -> Result<()> {
         if let Some(reason) = &self.broken {
             return Err(format!("Engram io_uring lane failed earlier: {reason}").into());
@@ -1473,6 +1504,7 @@ impl UnixLane {
                     return Err(reason.into());
                 }
             }
+            let mut completed = 0;
             for entry in self.ring.completion() {
                 self.in_flight -= 1;
                 let slot = entry.user_data() as usize;
@@ -1486,6 +1518,7 @@ impl UnixLane {
                         )
                     });
                 } else if failure.is_none() {
+                    completed += 1;
                     for fragment in &fragments[read.fragments.clone()] {
                         // SAFETY: This lane exclusively owns each fragment; the
                         // staging slot stays untouched until returned to `free_slots`.
@@ -1500,6 +1533,9 @@ impl UnixLane {
                     }
                 }
                 self.free_slots.push(slot as u16);
+            }
+            if record_progress {
+                stats.record_disk_progress(completed);
             }
             timing.complete += after_wait.elapsed().as_nanos() as u64;
         }
@@ -1677,6 +1713,7 @@ impl DiskReader {
         output: &mut [u8],
         priority: GatherPriority,
         preemptible: bool,
+        record_progress: bool,
     ) -> Result<()> {
         let mut timing = DiskTimings {
             stats: &self.stats,
@@ -1773,12 +1810,12 @@ impl DiskReader {
                                 .name(format!("flare-table-io-{}", index + 1))
                                 .spawn_scoped(scope, move || {
                                     crate::os::unpin_current_thread();
-                                    lane.gather(reads, fragments, output, stats)
+                                    lane.gather(reads, fragments, output, stats, record_progress)
                                 })
                                 .map_err(|e| format!("start embedding read worker: {e}"))?,
                         );
                     }
-                    let mut result = local.gather(first, fragments, output, stats);
+                    let mut result = local.gather(first, fragments, output, stats, record_progress);
                     for worker in joins {
                         let next = worker
                             .join()
@@ -1790,12 +1827,12 @@ impl DiskReader {
                     result
                 })?;
             } else {
-                self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats)?;
+                self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats, record_progress)?;
             }
         }
         #[cfg(windows)]
         self.windows
-            .gather(&self.reads, &self.fragments, output, &self.stats)?;
+            .gather(&self.reads, &self.fragments, output, &self.stats, record_progress)?;
 
         Ok(())
     }
@@ -2233,6 +2270,7 @@ impl CachedReader {
             &mut self.miss_output[..count * (weights + scales)],
             priority,
             preemptible,
+            true,
         ) {
             self.clear_pending_commit();
             return Err(error);
@@ -2363,6 +2401,7 @@ impl CachedReader {
             &mut self.miss_output[..count * (weights + scales)],
             priority,
             preemptible,
+            true,
         ) {
             self.clear_pending_commit();
             return Err(error);
@@ -2474,6 +2513,7 @@ impl CachedReader {
                     layer: u32::MAX,
                 },
                 true,
+                false,
             ) {
                 self.miss_ids.clear();
                 return Err(error);
@@ -3584,6 +3624,38 @@ impl Reader {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn resident_mappings(&self) -> Vec<((usize, usize), bool)> {
+        match &self.data {
+            Data::Ram(weights, scales) => {
+                let mut ranges = Vec::with_capacity(1 + usize::from(scales.is_some()));
+                ranges.push((weights.mapping_range(), weights.is_shared_memfd()));
+                if let Some(scales) = scales {
+                    ranges.push((scales.mapping_range(), scales.is_shared_memfd()));
+                }
+                ranges
+            }
+            Data::Disk(disk) => disk
+                .resident_scales
+                .as_ref()
+                .map(|r| (r.mapping_range(), r.is_shared_memfd()))
+                .into_iter()
+                .collect(),
+            Data::Cached(cached) => cached
+                .disk
+                .resident_scales
+                .as_ref()
+                .map(|r| (r.mapping_range(), r.is_shared_memfd()))
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_disk_backed(&self) -> bool {
+        matches!(self.data, Data::Disk(_) | Data::Cached(_))
+    }
+
     pub(super) fn has_row_cache(&self) -> bool {
         matches!(self.data, Data::Cached(_))
     }
@@ -3692,7 +3764,7 @@ impl Reader {
         match &mut self.data {
             Data::Disk(reader) => {
                 let result = reader
-                    .gather(planes, ids, output, priority, self.preemptible)
+                    .gather(planes, ids, output, priority, self.preemptible, true)
                     .map(|()| false);
                 let has_disk_rows = !reader.fragments.is_empty();
                 let elapsed = duration_ns_u64(begin.elapsed());
@@ -3933,6 +4005,7 @@ impl Reader {
                         &mut scratch[..needed],
                         priority,
                         self.preemptible,
+                        true,
                     );
                     disk.batch_unique_ids = unique_ids;
                     let res = gather_res.map(|()| {
@@ -4914,7 +4987,9 @@ mod tests {
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 3);
         let reads = stats.disk_reads.load(Ordering::Relaxed);
         assert!(reads > 0);
+        assert_eq!(stats.disk_progress(), reads);
         check(&mut reader, &planes, &bytes, &[17, 9, -1, 2, 17]);
+        assert_eq!(stats.disk_progress(), reads);
         assert_eq!(stats.hits.load(Ordering::Relaxed), 3);
         assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads);
         assert!(reader.gather(&planes, &[128], &mut [0; 90]).is_err());
@@ -4928,6 +5003,7 @@ mod tests {
             .unwrap();
         check(&mut reader, &planes, &bytes, &[9, 2]);
         assert!(reader.gather(&planes, &[20], &mut [0; 90]).is_err());
+        assert_eq!(stats.disk_progress(), reads, "EOF is not read progress");
         assert_eq!(stats.resident_rows.load(Ordering::Relaxed), 3);
         std::fs::write(&path, &bytes).unwrap();
         check(&mut reader, &planes, &bytes, &[20]);
@@ -4970,19 +5046,23 @@ mod tests {
             }
         }
         for (resident, cache_bytes) in [(false, 0), (true, 0), (false, 3 << 20)] {
+            let stats = Arc::new(Stats::default());
             let mut reader = Reader::open(
                 &path,
                 &planes,
                 resident,
                 cache_bytes,
                 ids.len(),
-                Arc::default(),
+                stats.clone(),
             )
             .unwrap();
+            assert_eq!(stats.disk_progress(), 0);
             for _ in 0..3 {
                 let mut actual = vec![0xA5; expected.len()];
                 reader.gather(&planes, &ids, &mut actual).unwrap();
                 assert_eq!(actual, expected);
+                assert_eq!(stats.disk_progress(), stats.disk_reads.load(Ordering::Relaxed));
+                assert_eq!(stats.disk_progress() == 0, resident);
             }
             assert!(
                 reader
@@ -5203,6 +5283,7 @@ mod tests {
             reader.gather(&planes, &ids, &mut actual).unwrap();
             assert_eq!(actual, expected, "worker count {workers} corrupted rows");
             assert!(stats.disk_reads.load(Ordering::Relaxed) > DEPTH as u64);
+            assert_eq!(stats.disk_progress(), stats.disk_reads.load(Ordering::Relaxed));
         }
         assert!(Reader::from_files(&files, &planes, false, 0, ids.len(), Arc::default(), 3, false).is_err());
         let mut reader =
@@ -5274,7 +5355,9 @@ mod tests {
             address: ok_out.as_mut_ptr() as usize,
             len: ok_out.len(),
         };
-        lane.gather(&reads, &fragments, output, &stats).unwrap();
+        lane.gather(&reads, &fragments, output, &stats, false).unwrap();
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), reads.len() as u64);
+        assert_eq!(stats.disk_progress(), 0);
         for i in 0..64 {
             assert_eq!(
                 &ok_out[i * BLOCK..(i + 1) * BLOCK],
@@ -5285,17 +5368,27 @@ mod tests {
         assert_eq!(lane.free_slots.len(), 8);
         assert!(lane.broken.is_none());
 
+        // With one slot, the first batch must publish before a copy fault in the
+        // second batch prevents the lane from flushing its submission totals.
+        let partial = Stats::default();
+        let short = UnixOutput { len: BLOCK, ..output };
+        assert!(UnixLane::new(1, &files).unwrap()
+            .gather(&reads[..2], &fragments, short, &partial, true).is_err());
+        assert_eq!(partial.disk_progress(), 1);
+        assert_eq!(partial.disk_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(partial.disk_bytes.load(Ordering::Relaxed), 0);
+
         // Trigger a panic inside `output.copy` on the first completion while the
         // remaining 7 slots of the depth-8 window are still in flight in the kernel.
         let bad_output = UnixOutput {
             address: ok_out.as_mut_ptr() as usize,
             len: 0,
         };
-        assert!(lane.gather(&reads, &fragments, bad_output, &stats).is_err());
+        assert!(lane.gather(&reads, &fragments, bad_output, &stats, true).is_err());
         assert!(lane.broken.is_some());
         assert_eq!(lane.in_flight, 0);
         // A poisoned lane must refuse subsequent gathers instead of reusing slots.
-        assert!(lane.gather(&reads, &fragments, output, &stats).is_err());
+        assert!(lane.gather(&reads, &fragments, output, &stats, true).is_err());
 
         // An unconsumed SQE left behind after a hard submit failure must not block
         // `drain_held` waiting for a completion the kernel never received.
@@ -5304,8 +5397,36 @@ mod tests {
         lane.in_flight += 1;
         lane.drain_held();
         assert_eq!(lane.in_flight, 1);
-        assert!(lane.gather(&reads, &fragments, output, &stats).is_err());
+        assert!(lane.gather(&reads, &fragments, output, &stats, true).is_err());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_demand_gathers_publish_disk_progress() {
+        let path = std::env::temp_dir().join(format!(
+            "helios-engram-progress-{}.bin",
+            std::process::id()
+        ));
+        let mut bytes = [0u8; 2 * BLOCK];
+        bytes[BLOCK..].fill(42);
+        std::fs::write(&path, &bytes[..]).unwrap();
+        let planes = Planes::single(Plane::single(0, 0, bytes.len(), BLOCK));
+        let stats = Arc::new(Stats::default());
+        let mut reader = Reader::open(&path, &planes, false, 65536, 1, stats.clone()).unwrap();
+
+        assert_eq!(reader.warm(&planes, &[0]).unwrap(), 1);
+        assert_eq!(stats.prefetch_rows_loaded.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(stats.disk_bytes.load(Ordering::Relaxed), BLOCK as u64);
+        assert_eq!(stats.disk_progress(), 0);
+
+        let mut output = [0u8; BLOCK];
+        reader.gather(&planes, &[1], &mut output).unwrap();
+        assert_eq!(output, bytes[BLOCK..]);
+        assert_eq!(stats.disk_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(stats.disk_bytes.load(Ordering::Relaxed), (2 * BLOCK) as u64);
+        assert_eq!(stats.disk_progress(), 1);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -6385,5 +6506,24 @@ mod tests {
             lane_median as f64 / 1e6,
             lane_median as f64 / ROWS as f64,
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_private_mapping_exposes_range_and_populates_read() {
+        let page = crate::os::page_size();
+        let mapping = ResidentMapping::anonymous(page * 2, ThpAdvice::Default).unwrap();
+        let resident = Resident {
+            storage: mapping,
+            file: None,
+            skip: 0,
+            nbytes: page * 2,
+            publication: None,
+        };
+        let (addr, len) = resident.mapping_range();
+        assert_ne!(addr, 0);
+        assert_eq!(len, page * 2);
+        assert!(!resident.is_shared_memfd());
+        unsafe { populate_resident_range(addr, len) }.unwrap();
     }
 }

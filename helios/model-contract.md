@@ -164,8 +164,10 @@ single-buffered bulk readback outputs:
   `IMAGE_RGBA_U8 = 2` with `uint8 [B, H, W, 4]`, `IMAGE_PREVIEW_RGB_U8 = 3`
   with `uint8 [B, Hp, Wp, 3]`, `VIDEO_RGB_U8 = 4` with `uint8 [B, T, H, W, 3]`
   and positive `rate_hz`, `AUDIO_PCM_F32 = 5` with `float32 [B, C, S]` and
-  positive `rate_hz`, and `VIDEO_NV12_U8 = 9` with `uint8 [B, T, H * 3 / 2, W]`,
-  even `W` and `H`, BT.709 limited-range NV12, and positive `rate_hz` FPS)
+  positive `rate_hz`, `VIDEO_NV12_U8 = 9` with `uint8 [B, T, H * 3 / 2, W]`,
+  even `W` and `H`, BT.709 limited-range NV12, and positive `rate_hz` FPS,
+  `EMBEDDING_F32 = 10` with `float32 [B, D]` and `rate_hz == 0`, and
+  `SCORE_F32 = 11` with `float32 [B, S]` and `rate_hz == 0`)
   require a 1:1 match with `ExecutionGraph.output_bindings` on the same graph,
   match their registered `Execution.buffers` geometry (`shape[0] ==
   batch_capacity`, contiguous `nbytes`), and allow at most one
@@ -174,7 +176,7 @@ single-buffered bulk readback outputs:
 `CoreCapabilities::from_contract` (`helios/src/model/capabilities.rs`) derives
 input modalities (`text` from `PROMPT_TOKEN` / `PROMPT_AND_PENDING_TOKEN`,
 `image` from `vision` capacity or `IMAGE_TENSOR`), output modalities (`text`,
-`image`, `video`, `audio`), image-editing / image-to-video support
+`image`, `video`, `audio`, `embedding`, `score`), image-editing / image-to-video support
 (`vision.enabled()` paired with a `DIFFUSION_ENCODE` graph binding
 `IMAGE_FEATURE_SLOT` or `IMAGE_TENSOR`), logprob support, image output variants
 (reading `(width, height)` from each output buffer's `[B, H, W, C]` shape and
@@ -189,8 +191,8 @@ cores that declare any `GraphContract.outputs` entry derive every output
 capability solely from those bindings. Discovery endpoints (`/v1/models`,
 `/v1/model/info`, `/api/show`), mDNS `protocols` advertisement, and HTTP route
 admission consume `CoreCapabilities` directly. Serving routes for
-`IMAGE_PREVIEW_RGB_U8`, `VIDEO_RGB_U8`, and standalone diffusion `AUDIO_PCM_F32`
-(without a co-emitted `VIDEO_NV12_U8` track) are designed, not implemented.
+`VIDEO_RGB_U8` and standalone diffusion `AUDIO_PCM_F32` (without a co-emitted
+`VIDEO_NV12_U8` track) are designed, not implemented.
 
 ### Autoregressive speech and voice cloning
 
@@ -220,6 +222,36 @@ Voice conditioning uses reference audio via
 `AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
 or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 
+### Stateless encoder graphs (`GraphOperation::ENCODE`)
+
+Stateless single-pass encoder cores declare `ENCODE` (`GraphOperation` 19)
+graphs exclusively, with zero paged KV storage (`pages == 0`, `page_tokens == 0`,
+`snapshots == 0`), zero continuation state rows (`state_rows == 0`, empty
+`GraphContract.state`, absent `draft_cursor` and `pending_token`), zero output
+vocabulary (`vocabulary == 0`, positive `input_vocabulary`), omitted
+`sampling_defaults`, and `PromptEncoder::PROMPT_RAW_TEXT` (`4`) with only the
+`tokenizer` payload asset. Each `ENCODE` graph declares at least one bulk
+float32 output—`EMBEDDING_F32` (`10`, `float32 [B, D]`, `D > 0`, `rate_hz == 0`)
+and/or `SCORE_F32` (`11`, `float32 [B, S]`, `S > 0`, `rate_hz == 0`)—matched 1:1
+by `ExecutionGraph.output_bindings`, and all `ENCODE` graphs in one core declare
+identical output kinds and dimensions. `ENCODE` graphs may bind `LIVE_ROWS`,
+`REQUEST_SLOT`, `REQUEST_GENERATION`, `QUERY_LENGTH`, `PROMPT_TOKEN`,
+`PROMPT_POSITION`, `CORE_PARAMETER`, and optional scalar `SHARED_PREFIX_LENGTH`
+(`ValueSource` 53, `int32`/`int64 [1]`, carrying the verified leading token
+count shared identically across every active item in a packed cross-encoder
+batch, or `0` when items do not share a prefix).
+
+`FrontendContract.encode` (`EncodeFrontendContract`, field 13) declares
+recipe-owned framing token slices (`single_prefix_tokens`,
+`single_suffix_tokens`, `pair_prefix_tokens`, `pair_query_prefix_tokens`,
+`pair_doc_prefix_tokens`, `pair_suffix_tokens`, each validated against
+`input_vocabulary`), optional `default_instruction`, and `allow_pretokenized`.
+All pooling, full-vector normalization, and classification or sigmoid heads
+execute inside captured CUDA graphs; Helios derives the bucket catalog directly
+from the loaded manifest, greedily packs and micro-coalesces requests into the
+smallest matching `(packed_token_capacity, token_capacity, batch_capacity)`
+bucket, and scatters validated finite float32 readbacks in request order.
+
 ### Iterative diffusion and omni graphs
 
 Iterative diffusion cores declare three graph operations—`DIFFUSION_ENCODE`
@@ -244,7 +276,13 @@ negative-image `ValueSource` bindings: guidance-distilled diffusion models
 require a single conditioning pass, and undistilled classifier-free guidance
 (CFG) cores synthesize their unconditional baseline (`""` or `[image, ""]`)
 inside the prepared `DIFFUSION_ENCODE` graph rather than extending the runtime
-ABI with CFG-only negative inputs. Each `DIFFUSION_DECODE` graph sets
+ABI with CFG-only negative inputs. `DIFFUSION_DENOISE` graphs may optionally
+declare one `IMAGE_PREVIEW_RGB_U8` (`uint8 [B, Hp, Wp, 3]`) output matched 1:1
+by `ExecutionGraph.output_bindings` (uniformly across all batch capacities for
+a given latent `patch_tokens` profile, and across all image profiles when
+enabled so `flare.preview_images` holds for every advertised image resolution)
+to stream intermediate preview frames when callers request `partial_images`
+(`1..=3`) with `stream: true`. Each `DIFFUSION_DECODE` graph sets
 `token_capacity` to its latent `patch_tokens` matching the corresponding
 `DIFFUSION_DENOISE` graph and declares either an image output (`IMAGE_RGB_U8`
 or `IMAGE_RGBA_U8`) or a video output (`VIDEO_NV12_U8`, optionally paired with
@@ -411,7 +449,13 @@ separators, assistant boundaries, and reasoning terminal markers (matching the
 declared tool opener) are explicit data. Single-token reasoning delimiters act
 only when emitted as that token (the first close token ends reasoning, later
 close tokens drop as protocol markup, plain-text spellings stay text, and
-structured answers stay opaque).
+structured answers stay opaque). In an `XTML` response channel, genuine
+control-token sequences other than `<|close|>response<|sep|>` (and a dropped
+stray `<|close|>think<|sep|>`) fail output parsing without emitting control
+bytes, natural EOS rejects trailing incomplete control sequences, output limits
+and user stops discard partial trailing control prefixes, and string stops
+matching inside a declared protocol control token omit the clipped control
+prefix and its logprob entry while preserving ordinary text.
 
 `FrontendContract.reasoning_effort` (`EnumValues`) declares the strings the core
 accepts for the request `reasoning_effort` option and, through `default_value`,
@@ -523,15 +567,21 @@ Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
 frames (`self` = reasoning; `commentary`/`user` = visible content; tool
 recipients hold one ATEM `<atem:function_calls>` invocation per frame with
 parallel calls in consecutive frames; `tool` accepts any registered name, named
-tools require matching canonical registered names—both `to=` headers and
+tools require matching canonical registered names; both `to=` headers and
 `<atem:invoke name="...">` normalize independently by accepting exact matches
-or collapsing an unregistered doubled `name.name` spelling to registered bare
-tool `name` before parameter-schema lookup and recipient binding; `<|eom|>`
-closes an internal message while generation stops only on core EOS IDs). Header
+first, then resolving an unambiguous bare name to a sole declared namespaced
+tool `namespace__name` when no exact bare tool exists (ambiguous bare names do
+not resolve to any namespaced tool), or collapsing an unregistered doubled
+`name.name` spelling to `name` under the same rule before parameter-schema
+lookup and recipient binding; `<|eom|>` closes an internal message while
+generation stops only on core EOS IDs). Header
 controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
 the recipient suffix, continuation begins inside the prepared body, and
 structured-output grammars preserve frames while constraining user answers and
-allowing registered tool recipients.
+allowing registered tool recipients. Forced `tool_choice` overlays a stricter
+decode-time grammar (forbidding `to=user`, enforcing closed `<atem:parameter>`
+tags, and forbidding trailing frame-resume headers before EOS); see
+[the native inference APIs](../docs/api.md).
 
 `OutputPipeline` drives JSON/SSE emission (preserving streamed tool IDs and
 argument fragments) and llguidance constraints with distinct termination

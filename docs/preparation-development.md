@@ -77,7 +77,13 @@ capture- and side-stream cuBLAS workspaces are routed into
 granule trimming). During `export_model()`, Ignition marks both
 `CoreStorage.warmup_pool()` and `CoreStorage.cublas_workspace_pool()` segments
 disposable (`zero_ranges`) so export never archives cuBLAS workspace scratch as
-`"snapshot"` data. Inductor's
+`"snapshot"` data. At `capture_forwards` entry and after warmup (including the
+integrated-GPU low-window probe capture), `CoreStorage.trim_unused()` rotates
+`storage.pool` when wholly-inactive cached segments exist so `empty_cache()`
+unmaps those VMM granules while retired pools containing live tensors remain
+tracked in `_preparation_pools`; it raises `RuntimeError` if invoked inside
+capture, transient, retained, nested-pool, or external `use_mem_pool` scopes.
+Inductor's
 `"combined"` memory pool uses deterministic flat 1D offset packing with
 multi-stage strip-packing compaction (`ignition/runtime_patches/memory_planning.py`)
 for large pools (`>= 64 MiB`), eliminating guillotine fragmentation while
@@ -302,7 +308,12 @@ graph upload.
 Retire loading, conversion, tuning, and warmup pools once their owners drop
 (a surviving tensor pins its allocator segment). Derive worker and race budgets
 from hardware in `ignition/preparation/host_memory.py` and admit tuning
-candidates under one shared rank scratch limit. Warmup reuses one transient
+candidates under one shared rank scratch limit. On Linux integrated hosts above
+the 16 GiB small-SoC tier, `CompilePool` also sizes per-worker inner Inductor
+`compile_threads` from remaining host CPU and unified-memory headroom at 1 GiB
+per inner worker (`INNER_COMPILE_WORKER_BYTES`) when Inductor uses subprocess
+pools, while discrete GPUs, Windows hosts, and `<= 16 GiB` integrated SoCs keep
+`compile_threads=1`. Warmup reuses one transient
 Torch pool: normal exit from `CoreStorage.transient()` and teardown of
 `retain_transient_backing()` run garbage collection and, when only ephemeral
 cuBLAS/cuBLASLt workspace blocks remain outside `capture_forwards` warmup
@@ -328,6 +339,15 @@ For tight-VRAM exports where resident weights approach GPU capacity:
   remapping. Export rejects `has_unmapped_persistent` even after discard.
 - `Recipe.host_offload_bytes(world_size)` subtracts per-rank weights parked in
   device-visible host memory from `Recipe.base_weights_bytes()` (clamped at `0`).
+- `Recipe.worker_sm_count` (`int | Callable[[Plan], int]`, default `0`) declares
+  the persistent-worker SM count reserved in a dedicated CUDA Green Context at
+  serve time (validated as a nonnegative `uint32` integer). `Plan.worker_sm_count`
+  evaluates it and passes it into `CoreStorage`, capping tuning, `ForwardCache`
+  keys, `CompilePool` workers, and capture to Helios's serve-time compute
+  partition (`(worker, compute)` or `(worker, codec, compute)`). It must match
+  `max(worker.worker_sm_count)` on the exported `PersistentWorker` list:
+  `export_model()` raises `ValueError` when a positive declaration disagrees and
+  warns when persistent workers are exported with `worker_sm_count == 0`.
 - `ScratchPool.retire(discard_unbacked=True)` runs GC, frees all-inactive
   unbacked segments at zero VRAM cost via `empty_cache()`, and only remaps
   remaining live segments; calling `ScratchPool.retire()` without
@@ -366,7 +386,12 @@ fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared
 local groups first as a sharded batch before remainder batches (non-local ranks
 still join completion and failure relays). `ReplicaPreparation` scopes
 exchanges within each serving TP replica while sharding independent candidates
-across corresponding ranks of replicas.
+across corresponding ranks of replicas. When `CollectivePreparation` spans
+distinct hosts, it also exchanges missing CuTe `.o` objects referenced by
+winning sharded `TuningRequirement.cute_programs` and reconciled
+`SelectionCache` records over the subgroup Gloo control group between compatible
+peers so hosts do not recompile remote-won CuTe kernels locally; single-host
+groups share `B12X_COMPILE_CACHE_DIR` and skip the exchange.
 
 Pass the preparation coordinator to `capture_forwards` so each variant compiles
 once across ranks (borrowing idle host workers before closing compiler pools and

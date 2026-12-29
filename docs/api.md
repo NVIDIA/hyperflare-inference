@@ -17,8 +17,10 @@ Clients execute tools and return results in subsequent turns.
 | `GET /v1/responses/{id}` / `DELETE /v1/responses/{id}` | Stored response ID (`store: true`) | Stored `response` object or `response.deleted` confirmation |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
-| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
-| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format; rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/completion SSE |
+| `POST /v1/embeddings` | String, string array, or (when `allow_pretokenized` is enabled) token-ID array(s), optional `encoding_format` (`float` or `base64`), Matryoshka `dimensions`, `core_parameters` | OpenAI-compatible embedding list with float32 or base64 vectors and token usage |
+| `POST /v1/rerank` / `POST /rerank` | Query string, document strings or `{"text": ...}` objects, optional `top_n`, `return_documents` (default `true`), `instruct`, `core_parameters` | Relevance-sorted document scores with optional document echo and token usage |
+| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
+| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format, optional `stream` + `partial_images` (`0..=3`); rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
 | `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
 | `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
@@ -26,6 +28,7 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
 | `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
+| `flare.prefill.v1.PrefillService` (HTTP/2 gRPC on the same port) | Disaggregated prefill scope verification (`GetPrefillScope`) and token-level zero-decode handoff (`PrefillHandoff`) | Internal Decode-to-Prefill handoff over centralized Selene (see [disaggregated-serving.md](disaggregated-serving.md)) |
 
 ## Tokenization
 
@@ -74,21 +77,24 @@ admission rules, counts every request that reaches it toward
   and `output_modalities`, `allow_logprobs` reflects prepared logprob outputs;
   slashes supported on `{model}`; unknown names return HTTP 404
   `model_not_found`). `GET /v1/model/info` (also at `/model/info`) serves
-  LiteLLM-compatible `mode` (`chat`, `image_generation`, or `video_generation`),
+  LiteLLM-compatible `mode` (`chat`, `image_generation`, `video_generation`,
+  `audio_speech`, `embedding`, or `rerank`),
   `supported_endpoints`, `supports_vision`, `max_input_tokens`, and prepared
   image size metadata derived from `CoreCapabilities`. The `flare` sub-object
   exposes `vocab_size`, `max_concurrency`, `core_parameters`,
-  `input_modalities`, `output_modalities`, plus text-model limits/sampling
+  `input_modalities`, `output_modalities`, `embedding_dim` / `score_dim` on
+  stateless encoder cores, plus text-model limits/sampling
   fields or image `resolutions`, `default_resolution`, `image_editing`, and
   `steps` (`helios/src/server/models.rs`). Generation requests always run on the
   loaded model and echo its advertised `id`.
-- **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with bearer key
-  (auth errors use OpenAI JSON; discovery errors use `{"error": "message"}`).
+- **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with the serving
+  key (`Authorization: Bearer KEY` and/or `x-api-key: KEY`; auth errors use
+  OpenAI JSON; discovery errors use `{"error": "message"}`).
   `/api/show` accepts uncompressed `application/json` `{"model": "NAME",
   "verbose": bool?}` bounded to `64 KiB` and a `15 s` body-read timeout
   (`400` malformed, `404` unknown, `408` timeout, `413` oversized, `415`
   unsupported media type), reporting contract-derived capabilities
-  (`completion`, `vision`, `tools`, `thinking`, `image_generation`, `video_generation`),
+  (`completion`, `vision`, `tools`, `thinking`, `image_generation`, `video_generation`, `audio_speech`, `embedding`, `rerank`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
@@ -165,9 +171,10 @@ Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
 `invalid_request_error`; background execution, `conversation`, and hosted tools
 are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
-api_key`), OpenAI routes require `Authorization: Bearer KEY`; Anthropic accepts
-Bearer and/or `x-api-key: KEY` (if both are present, both must match).
-`/health`, `/metrics`, and `/v1/worker` are unauthenticated.
+api_key`), every authenticated route accepts `Authorization: Bearer KEY` and/or
+`x-api-key: KEY` (every presented credential header must be valid and match the
+serving key; non-Bearer `Authorization` values are rejected even if `x-api-key`
+matches). `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
 
 Browser origin validation (`helios/src/server.rs`,
 `helios/src/server/websocket.rs`) rejects cross-origin browser requests with
@@ -186,7 +193,12 @@ The single-port listener multiplexes HTTP/1.1 (with WebSocket upgrades) and
 HTTP/2 prior knowledge (including gRPC `ContinuationService`) with a `15 s`
 initial protocol-detection and HTTP/1.1 header-read / idle keep-alive timeout,
 and HTTP/2 server keep-alive PINGs every `30 s` with a `15 s` acknowledgment
-timeout (`helios/src/server/listener.rs`).
+timeout (`helios/src/server/listener.rs`). On shutdown, `serve_http` closes the
+listening socket before notifying active connections, closes connections still
+in protocol detection without a response, and grants each active HTTP connection
+a `4 s` grace period (within the server's `5 s` HTTP drain timeout) before
+dropping the connection and releasing its permit; upgraded WebSocket tasks run
+independently and observe the server shutdown signal.
 
 Generation bodies accept `identity`, `gzip`, `deflate`, `br`, and `zstd`
 bounded to `max_body_bytes` (default `32 MiB`) encoded and decoded, with a 60 s
@@ -301,9 +313,19 @@ offload, and async-transfer series. Key invariants:
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
   counts exclude the descriptor used to read procfs. Each series is omitted when
   its source is unavailable; the JSON metrics snapshot has no process fields.
-- **Queue, lookup and admission counters/gauges.**
-  `flare_cache_lookup_tokens_total` (prompt tokens offered to GPU prefix
-  lookups, paired with `flare_cache_reused_tokens_total`),
+- **Queue, lookup, and admission metrics.**
+  `flare_cache_lookups_total` counts GPU prefix lookups at scheduler slot
+  assignment, including readmissions and assignments rolled back during
+  input setup. `flare_cache_hits_total` includes one-token matches.
+  `flare_cache_lookup_tokens_total` and `flare_cache_reused_tokens_total`
+  count the tokens offered and matched across those assignments.
+  The Prometheus histogram `flare_admission_gpu_prefix_tokens` records the
+  GPU-resident match once at the first successful text admission with a
+  lookup, excluding any pending host extension. Prompt scoring bypasses
+  lookup. Bucket `le="0"` counts misses and `le="1"` includes one-token
+  matches. Subtract the latter from `_count` to count longer matches.
+
+  Other admission metrics include
   `flare_host_cache_lookup_tokens_total` (uncached prompt tokens above each
   admission's resident GPU prefix offered to host prefix store lookups, paired
   with `flare_host_cache_reused_tokens_total`),
@@ -467,9 +489,10 @@ offload, and async-transfer series. Key invariants:
 
 ## Administration: VMM sleep, wake, and cache reset
 
-Administration routes require `Authorization: Bearer KEY` when a serving key is
-configured, enforce browser origin validation on unauthenticated `POST`
-requests, bound request bodies to `64 KiB` and a `15 s` read timeout (`408` on
+Administration routes require `Authorization: Bearer KEY` and/or
+`x-api-key: KEY` when a serving key is configured, enforce browser origin
+validation on unauthenticated `POST` requests, bound request bodies to `64 KiB`
+and a `15 s` read timeout (`408` on
 timeout, `413` on oversize), and bypass generation admission limits so operators
 can manage a paused or sleeping server (`helios/src/server.rs`,
 `helios/src/runtime_core/sleep.rs`):
@@ -530,9 +553,11 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   finishes VMM remap and channel startup) before restarting persistent workers,
   and resumes HTTP admission if sleep paused it (preserving any explicit
   `Server::pause_admission()`). If CUDA memory allocation fails with OOM during
-  wake, newly mapped ranges roll back cleanly and backups stay intact so
-  `POST /v1/wake_up` can be retried once VRAM is free. Idempotent when already
-  awake.
+  wake and rollback drains and unmaps newly staged ranges cleanly, backups stay
+  intact so `POST /v1/wake_up` can be retried once VRAM is free; if rollback
+  drain or unmap fails, the rank is poisoned (with staged mappings retained on
+  an unconfirmed drain) and the server must be restarted. Idempotent when
+  already awake.
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
   notifies any attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
@@ -562,7 +587,7 @@ changes (`--no-advertise` or `[server] advertise = false` disables on
 | --- | --- |
 | `txtvers` / `path` / `tls` | `1` / `/` / `0` (plain HTTP) |
 | `auth` | `1` when API key is configured, else `0` |
-| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, or combinations for multimodal output cores |
+| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens,continuations-grpc` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, `audio-speech` for streaming speech cores, `embeddings` for `EMBEDDING_F32` encoder cores, `rerank` for scalar `SCORE_F32` encoder cores, or combinations for multimodal output cores |
 | `product` / `id` | `flare` / 16 lowercase hex digits (random 64-bit server-start ID, shared with request IDs like `chatcmpl-<id>-<n>`) |
 
 Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
@@ -656,6 +681,12 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   is not valid JSON as a string, while rejecting unknown `type` attributes,
   valid JSON values mismatching their declared `type`, duplicate keys, and
   invalid JSON in a whole argument document (including XTML `<|open|>json`).
+  In an XTML response channel, any genuine control-token sequence other than
+  `<|close|>response<|sep|>` (and a dropped stray `<|close|>think<|sep|>`)
+  fails output parsing without emitting control bytes, natural EOS rejects
+  trailing incomplete control sequences, and output limits or user stops
+  discard partial trailing control prefixes; literal marker text without
+  control tokens stays ordinary content.
 - **Delimiters & termination.** Single-token reasoning delimiters (`<think>`,
   `</think>`, `</mm:think>`, `<channel|>`, contract tokens) toggle only on that
   token ID (never ordinary text pieces, including under grammars); multi-token
@@ -669,7 +700,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   report `tool_calls`/`tool_use`, string stops report Messages `stop_sequence`,
   and other stops/EOS report `stop`/`end_turn`/`completed`. Stops/EOS on the
   final allowed token win over output limit; `ignore_eos` or page exhaustion
-  reports the limit reason.
+  reports the limit reason. When a string stop matches inside a protocol
+  control token, the clipped control prefix and its logprob entry are omitted
+  instead of emitted as ordinary text.
 - **`tool_choice`, parallelism, and result ordering.** Supports `"auto"`
   (returns parseable undeclared tool calls), `"none"`, `"required"` (Anthropic
   `{"type":"any"}`), and named function/custom/namespace tools. Named selection
@@ -679,20 +712,36 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   require a completed declared call (missing -> HTTP 500 or terminal SSE
   error). DeepSeek V4/V4.1 renders named choices like `"auto"`; `"required"`
   opens the DSML block only in non-thinking mode.
-  Qwen/ChatML, GLM, TMLv0 and `DELIMITED_ARGS_JSON` constrain required and
-  named calls during generation even for non-strict tools. Non-strict arguments
-  still stream without schema validation. With `DELIMITED_ARGS_JSON`, optional
-  reasoning and whitespace may precede a forced call, but prose and EOS cannot.
-  In `"auto"` mode, prose may introduce a call unless an answer format is set.
-  A forced choice alone does not add a grammar for assistant continuations,
-  custom token stops, `ignore_eos`, non-frame TMLv0 starts (`OutputStart::Content`
-  or `OutputStart::ToolBody`), or Lark answers on Qwen/ChatML and GLM.
+  DeepSeek V4/V4.1 DSML (when the prompt does not pre-open the DSML block),
+  Qwen/ChatML, GLM, TMLv0, ATEM, and `DELIMITED_ARGS_JSON` constrain required
+  and named calls during generation even for non-strict tools. Non-strict
+  arguments still stream without schema validation (ATEM enforces closed
+  `<atem:parameter>` tags while leaving parameter values unconstrained). With
+  DSML and `DELIMITED_ARGS_JSON`, optional reasoning and whitespace may precede
+  a forced call, but prose and EOS cannot. In `"auto"` mode, prose may
+  introduce a call without an answer constraint; with `DELIMITED_ARGS_JSON`,
+  Lark-constrained prose may also precede a call (as well as tool-only and
+  answer-only turns), while JSON answers (`json_object` or `json_schema`)
+  remain terminal. A forced choice alone does not add a grammar for assistant
+  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
+  starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
+  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, and GLM,
+  or DSML selected tool names outside the wire identifier set (quotes, angle
+  brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
+  which fall back to unconstrained generation with post-completion validation.
   Responses maps text custom tools via `{"input": string}` (with Lark/regex
   grammars enforced during generation on DSML, Qwen/ChatML, and GLM, regex
   enforced during generation on TMLv0 and `DELIMITED_ARGS_JSON`, and
-  post-completion validation across all syntaxes) and flattens
-  namespaces to unique `namespace__name` (400 on collision/duplicate; empty
-  wrappers omitted). `parallel_tool_calls: false` / `disable_parallel_tool_use:
+  post-completion validation across all syntaxes), hoists `input` items with
+  `type: "additional_tools"` into the request tool catalog before validation,
+  flattens namespaces to unique `namespace__name` (400 on collision/duplicate;
+  empty wrappers omitted), and resolves a bare emitted tool name to a declared
+  namespaced tool when no exact `native_name()` matches and the bare match is
+  unique (leaving exact matches preferred and ambiguous or unknown names
+  unresolved). Empty `logit_bias: {}` and `logit_bias: null` are accepted as
+  absent across protocols; nonempty `logit_bias` returns HTTP 400
+  `unsupported_feature` and non-object values return HTTP 400
+  `invalid_request_error`. `parallel_tool_calls: false` / `disable_parallel_tool_use:
   true` discards any second call (before name check) and cancels at submission
   boundaries, completing normally with the first call (reader-paced cancel;
   may increment `flare_requests_cancelled_total` and include opening tokens in
@@ -853,8 +902,12 @@ bypass generation admission slots.
 validation unconditionally and API key authentication when configured, bounded
 by `max_body_bytes` per frame/message). Concurrent WebSocket connections are
 capped at `(max_connections / 2).clamp(16, 256)` (`429` `rate_limit_error` when
-full), and idle sockets receive a WebSocket `Ping` after `60 s` and close if no
-`Pong` or client frame arrives within `30 s` (`helios/src/server/websocket.rs`).
+full), idle sockets send a WebSocket `Ping` after `60 s` (bounded by `30 s` to
+send and `30 s` to receive a `Pong` or client frame before closing), ordinary
+outbound writes rely on the listener's lazy `60 s` write timeout
+(`TrackedStream`), post-terminal delivery drain waits up to `30 s` before
+closing a stalled socket, and `Close` frame writes and flushes use a `1 s`
+bound (`helios/src/server/websocket.rs`).
 Clients send `{"type": "response.create",
 ...}` JSON text frames sequentially and receive the standard `Protocol::Responses`
 JSON event stream (`response.created` through `response.completed`,
@@ -892,9 +945,52 @@ Output items keep stable IDs across SSE and WebSocket events
 echo `store`, `previous_response_id`, `tools`, and `text.format` (default
 `{"type":"text"}`); `function_call_output` / `custom_tool_call_output` honor
 optional boolean `is_error`. Readable reasoning emits as `reasoning_text` with
-empty summary; opaque encrypted-only histories are rejected. Plaintext
+empty summary; opaque encrypted-only reasoning histories are rejected. Plaintext
 `agent_message` input items decode as user turns; `agent_message` items carrying
 `encrypted_content` are rejected.
+
+### Remote compaction (`compaction_trigger` and `compaction`)
+
+`POST /v1/responses` (buffered JSON and SSE) and WebSocket `response.create`
+support Codex Remote Compaction V2 through a single terminal
+`{"type": "compaction_trigger"}` input item. Duplicate or non-terminal
+triggers, `generate: false`, `continue_final_message`, and non-`true`
+`add_generation_prompt` values (including template defaults that disable a new
+assistant generation turn) are rejected with HTTP 400 (`status: 400`
+WebSocket error event).
+
+On a compaction pass, Helios preserves `instructions`, `tools`,
+`parallel_tool_calls`, `reasoning`, `text.format`, `cache_salt`,
+`core_parameters`, and verified `RenderedPrefix` handles while appending a
+server-owned summarization user turn so GPU and Selene prefix caches hit the
+preceding history (`usage.input_tokens_details.cached_tokens`). Declared tool
+schemas and `text.format` schemas still validate at admission, while summary
+generation runs unconstrained by task output schemas or forced tool choices. A
+completed compaction response emits exactly one
+`{"id": "cmp_<hex>", "type": "compaction", "encrypted_content": "flare-compaction-v1:..."}`
+output item (and no normal assistant message, reasoning, or tool-call output
+items) over the standard `response.output_item.added`,
+`response.output_item.done`, and `response.completed` (or `response.incomplete`
+on `max_output_tokens`) lifecycle. Completing without summary text fails the
+response.
+
+`encrypted_content` carries a versioned (`flare-compaction-v1:`) JSON envelope
+authenticated with a process-local HMAC-SHA256 key. Replayed
+`{"type": "compaction", "encrypted_content": "..."}` input items verify and
+decode into model-visible context across stateless (`store: false`) requests;
+foreign opaque payloads and unknown envelope versions fail closed with HTTP 400
+(`unsupported_feature`), and malformed, tampered, or cross-process local
+envelopes fail closed with HTTP 400 (`invalid_request_error`). For `store: true`
+entries and WebSocket connection-local state, a compaction turn that produces a
+summary replaces the retained conversation with the compacted summary context
+and clears the pre-compaction `RenderedPrefix` so subsequent
+`previous_response_id` continuations tokenize identically to stateless
+`compaction` replay; an incomplete compaction turn that hits `max_output_tokens`
+before emitting summary text retains the pre-compaction conversation (without
+the ephemeral summarization turn) and clears `RenderedPrefix` so the returned
+response ID remains addressable. Standalone `POST /v1/responses/compact` and
+threshold-driven `context_management` compaction on `/v1/responses` are not
+supported.
 
 ## Reasoning, sampling, and usage
 
@@ -959,8 +1055,9 @@ empty summary; opaque encrypted-only histories are rejected. Plaintext
 - **Grammars & stops.** JSON Schema (`response_format`, `text.format`,
   `output_config.format`) and Lark `grammar` constrain final answers while
   permitting reasoning and tool calls (conversational JSON forwards
-  `json_schema` or `response_format = "json_object"` natively when a Jinja
-  template renders it—or `response_format = "json_object"` on native DeepSeek
+  `json_schema`, an OpenAI `response_format` JSON-schema mapping for object
+  schemas, or `response_format = "json_object"` natively when a Jinja template
+  renders it—or `response_format = "json_object"` on native DeepSeek
   encoders—and otherwise injects schema + JSON-only instruction into the system
   prompt). Schema nodes may be booleans or objects whose keys belong to the
   closed allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), with
@@ -1097,11 +1194,20 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   `unsupported_feature`), `output_format` (`png`, `jpeg`, `webp`; PNG and WebP
   preserve RGBA alpha when the core emits `IMAGE_RGBA_U8`, while JPEG drops
   alpha), `output_compression` (`1..=100`), `stream` (progress/completion SSE),
-  `seed`, `num_inference_steps`, and core-declared `core_parameters` (plus
-  top-level numeric aliases for any declared parameter name, such as
-  `guidance_scale` and `true_cfg_scale`). Unsupported OpenAI Images fields
-  (`quality`, `style`, `background`, `moderation`, `partial_images`,
-  `input_fidelity`) return HTTP 400 `unsupported_feature`.
+  `partial_images` (`0..=3`, requires `stream: true` and a core advertising
+  `flare.preview_images`, emitting `image_generation.partial_image` SSE frames
+  carrying `type`, `index`, `partial_image_index`
+  (`0..min(partial_images, num_inference_steps)`), `step`, `total_steps`,
+  `b64_json`, `created_at`, `size` (the preview `WxH` dimensions), and
+  `output_format`), `seed`,
+  `num_inference_steps`, and core-declared `core_parameters` (plus top-level
+  numeric aliases for any declared parameter name, such as `guidance_scale` and
+  `true_cfg_scale`). Unsupported OpenAI Images fields (`quality`, `style`,
+  `background`, `moderation`, `input_fidelity`) return HTTP 400
+  `unsupported_feature`; `partial_images > 0` returns HTTP 400
+  `unsupported_feature` on cores without `flare.preview_images` and HTTP 400
+  `invalid_request` when `stream` is not `true` or the value is outside
+  `0..=3`.
 - **`POST /v1/images/edits`.** Enabled when `flare.image_editing` is `true`
   (structural vision support paired with a `DIFFUSION_ENCODE` graph binding
   `IMAGE_FEATURE_SLOT` populated by `VISION` graphs; cores binding direct
@@ -1114,9 +1220,11 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   prepared resolution nearest the first input image's dimensions. Input images
   exceeding prepared vision patch capacity or the remaining diffusion prompt
   token budget are bicubically downscaled while preserving aspect ratio.
-  Nonempty `mask` inputs and unsupported OpenAI Images fields (`quality`,
-  `style`, `background`, `moderation`, `partial_images`, `input_fidelity`)
-  return HTTP 400 `unsupported_feature`.
+  Supports `partial_images` (`0..=3`) under the same streaming and
+  `flare.preview_images` rules as `/v1/images/generations`, emitting
+  `image_edit.partial_image` SSE frames. Nonempty `mask` inputs and unsupported
+  OpenAI Images fields (`quality`, `style`, `background`, `moderation`,
+  `input_fidelity`) return HTTP 400 `unsupported_feature`.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a
@@ -1260,11 +1368,17 @@ questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Questions run sequentially after a shared state message
-(reusing prefix) with thinking disabled where supported, an `Answer:` cue, and
-verified single-token labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via
-one-token `logprob_token_ids` (requires explicit-ID logprob inputs). PNG/JPEG
-image assets require `TypeSafe-Danger-Zone-Images: true`, a vision core, and
+unsupported cores). Decision scoring requires explicit-ID generation logprobs:
+a core whose manifest declares `logprob_token_ids` (non-zero
+`logprob_token_id_capacity`). Standard exported text cores include
+`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
+adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
+HTTP 400.
+Questions run sequentially after a shared state message (reusing prefix) with
+thinking disabled where supported, an `Answer:` cue, and verified single-token
+labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
+`logprob_token_ids`. PNG/JPEG image assets require
+`TypeSafe-Danger-Zone-Images: true`, a vision core, and
 base64 or uncompressed `multipart/form-data` (`request` JSON part first,
 uniquely named image parts each referenced once; `part` takes precedence over
 `data_base64`; unused assets are rejected; compressed multipart returns
@@ -1283,15 +1397,52 @@ generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional
-non-special token.
+non-special token. Decision scoring requires the same explicit-ID generation
+logprob capability as `POST /v1/systemone`: a core whose manifest declares
+`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
+exported text cores include by default. `--prompt-logprobs` is not required,
+and cores without `logprob_token_ids` return HTTP 400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 
 Helios multiplexes `flare.continuations.v1.ContinuationService`
 ([helios/proto/continuations.proto](../helios/proto/continuations.proto)) onto
-the serving listener port alongside HTTP/1.1 routes, using the same Bearer
-authentication middleware (returning gRPC `UNAUTHENTICATED` on invalid or
-missing credentials) and advertising `"continuations-grpc"` in mDNS discovery.
+the serving listener port alongside HTTP/1.1 routes, using the same API key
+authentication middleware (`Authorization: Bearer KEY` and/or `x-api-key: KEY`,
+returning gRPC `UNAUTHENTICATED` on invalid or missing credentials) and
+advertising `"continuations-grpc"` in mDNS discovery.
 See [transactional-continuations.md](transactional-continuations.md) for the
 service contract, zero-decode `Append` anchoring, and `flare-code` client
 behavior.
+
+## Disaggregated prefill handoff (HTTP/2 gRPC)
+
+Helios mounts `flare.prefill.v1.PrefillService`
+([helios/proto/prefill.proto](../helios/proto/prefill.proto)) on the same
+HTTP/2 `tonic` router and Bearer authentication middleware as
+`ContinuationService`:
+
+- `GetPrefillScope` returns `model_id`, 32-byte `model_identity`, 32-byte
+  `offload_identity`, 16-byte `layout_fingerprint`, Selene attachment and
+  readiness flags, 32-byte `selene_scope_id`, `compression` (`off`, `cpu`, or
+  `gpu`), and `is_sleeping`. Read-only Selene scope metadata (`attached`,
+  `ready`, hex `scope_id` or `null`, hex `offload_identity` or `null`, and
+  `compression`) is also reported under `data[0].flare.selene` in
+  `GET /v1/model/info`.
+- `PrefillHandoff` accepts prepared token IDs, `PromptData`, conditioning
+  events, optional encoded vision images, core parameters, derived `cache_salt`,
+  `handoff_lease_ms`, and `ephemeral`; runs zero-decode `prefill_only`; pushes
+  the prompt-end checkpoint to the shared Selene pool; and returns once Selene
+  confirms `Stored` or `Present`.
+
+Helios text-serving instances emit the following Prometheus series on
+`GET /metrics`:
+
+- `flare_handoff_prefill_total{outcome="ok|error",ephemeral="true|false"}`
+- `flare_handoff_store_wait_seconds` (histogram)
+- `flare_handoff_rpc_seconds` (histogram)
+- `flare_handoff_restore_total{outcome="hit|gpu_resident|fallback|strict_failed"}`
+- `flare_handoff_fallback_total{reason="rpc_failed|claim_failed|scope_mismatch|unsupported_media"}`
+
+See [disaggregated-serving.md](disaggregated-serving.md) for topology,
+configuration, and privacy invariants.

@@ -259,12 +259,27 @@ fn cleanup_stale_pool_name_temps(dir: &File) {
 }
 
 pub(crate) fn bind_pool_name_at(dir: &File, root: &Path, pool_name: &str) -> Result<()> {
-    bind_pool_name_at_with_hooks(
+    let mut notices = Vec::new();
+    let result = bind_pool_name_at_collecting_notice(dir, root, pool_name, &mut notices);
+    for notice in notices {
+        eprintln!("{notice}");
+    }
+    result
+}
+
+pub(crate) fn bind_pool_name_at_collecting_notice(
+    dir: &File,
+    root: &Path,
+    pool_name: &str,
+    notices: &mut Vec<String>,
+) -> Result<()> {
+    bind_pool_name_at_with_hooks_and_notices(
         dir,
         root,
         pool_name,
         || POOL_NAME_SEQ.fetch_add(1, Ordering::Relaxed),
         |d| d.sync_all(),
+        notices,
     )
 }
 
@@ -286,12 +301,30 @@ fn pool_name_mismatch_error(root: &Path, existing: &str, pool_name: &str) -> io:
     ))
 }
 
+#[cfg(test)]
 fn bind_pool_name_at_with_hooks(
+    dir: &File,
+    root: &Path,
+    pool_name: &str,
+    next_seq: impl FnMut() -> u64,
+    sync_dir: impl FnMut(&File) -> io::Result<()>,
+) -> Result<()> {
+    let mut notices = Vec::new();
+    let result =
+        bind_pool_name_at_with_hooks_and_notices(dir, root, pool_name, next_seq, sync_dir, &mut notices);
+    for notice in notices {
+        eprintln!("{notice}");
+    }
+    result
+}
+
+fn bind_pool_name_at_with_hooks_and_notices(
     dir: &File,
     root: &Path,
     pool_name: &str,
     mut next_seq: impl FnMut() -> u64,
     mut sync_dir: impl FnMut(&File) -> io::Result<()>,
+    notices: &mut Vec<String>,
 ) -> Result<()> {
     validate_pool_name(pool_name)?;
     cleanup_stale_pool_name_temps(dir);
@@ -335,10 +368,10 @@ fn bind_pool_name_at_with_hooks(
                         drop(_guard);
                         sync_dir(dir)?;
                         if has_namespaces {
-                            eprintln!(
+                            notices.push(format!(
                                 "selene: bound existing --root {} to pool '{pool_name}'",
                                 root.display()
-                            );
+                            ));
                         }
                         return Ok(());
                     }
@@ -387,9 +420,18 @@ pub(crate) fn recover_pinned(
     root: &Path,
     pool_name: &str,
 ) -> Result<Vec<Recovered>> {
+    recover_pinned_with_progress(pinned, root, pool_name, &mut |_, _, _, _| {})
+}
+
+pub(crate) fn recover_pinned_with_progress(
+    pinned: &File,
+    root: &Path,
+    pool_name: &str,
+    on_progress: &mut dyn FnMut(usize, usize, usize, u64),
+) -> Result<Vec<Recovered>> {
     verify_pinned_root(root, pinned)?;
     check_pool_name_at(pinned, root, pool_name)?;
-    let namespaces = recover_with_guard(root, pool_name, pinned)?;
+    let namespaces = recover_with_guard(root, pool_name, pinned, on_progress)?;
     verify_pinned_root(root, pinned)?;
     Ok(namespaces)
 }
@@ -403,11 +445,26 @@ fn recover_with_guard(
     root: &Path,
     pool_name: &str,
     pinned: &File,
+    on_progress: &mut dyn FnMut(usize, usize, usize, u64),
 ) -> Result<Vec<Recovered>> {
     use flare_selene::shared::record::{DirectoryLock, directory_name, scan};
     use std::os::unix::fs::MetadataExt;
     let mut namespaces = Vec::new();
-    for dir_name in read_dir_names_at(pinned)? {
+    let entries = read_dir_names_at(pinned)?;
+    let total_dirs = entries
+        .iter()
+        .filter(|name| {
+            flare_eos::dirfd_fstatat_nofollow(pinned, name)
+                .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFDIR)
+        })
+        .count();
+    let mut scanned_dirs = 0usize;
+    let mut recovered_records = 0usize;
+    let mut recovered_bytes = 0u64;
+    if total_dirs > 0 {
+        on_progress(0, total_dirs, 0, 0);
+    }
+    for dir_name in entries {
         verify_pinned_root(root, pinned)?;
         let st = match flare_eos::dirfd_fstatat_nofollow(pinned, &dir_name) {
             Ok(st) => st,
@@ -489,6 +546,23 @@ fn recover_with_guard(
         .map_err(|e| invalid(e.to_string()))?;
         if let Some(header) = header {
             let directory_fd = Arc::new(flare_eos::dirfd_reopen_dir(lock.directory_file())?);
+            let records: Vec<RecoveredRecord> = records
+                .into_iter()
+                .map(|r| RecoveredRecord {
+                    header: r.header,
+                    row: r.row,
+                    modified: r.modified,
+                    extent: Arc::new(DiskExtent::new_pinned(
+                        r.path,
+                        directory_fd.clone(),
+                    )),
+                })
+                .collect();
+            recovered_records += records.len();
+            recovered_bytes += records
+                .iter()
+                .map(|r| r.header.length(r.row))
+                .sum::<u64>();
             namespaces.push(Recovered {
                 descriptor: Descriptor {
                     identity,
@@ -497,20 +571,16 @@ fn recover_with_guard(
                     ranks: header.ranks,
                     pool_name: pool_name.to_owned(),
                 },
-                records: records
-                    .into_iter()
-                    .map(|r| RecoveredRecord {
-                        header: r.header,
-                        row: r.row,
-                        modified: r.modified,
-                        extent: Arc::new(DiskExtent::new_pinned(
-                            r.path,
-                            directory_fd.clone(),
-                        )),
-                    })
-                    .collect(),
+                records,
             });
         }
+        scanned_dirs += 1;
+        on_progress(
+            scanned_dirs,
+            total_dirs.max(scanned_dirs),
+            recovered_records,
+            recovered_bytes,
+        );
     }
     Ok(namespaces)
 }

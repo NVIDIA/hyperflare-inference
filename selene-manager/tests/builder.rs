@@ -291,7 +291,7 @@ fn two_rank_pool_peers(
         world: 2,
         gpu_uuid: [22; 16],
     };
-    let records = vec![offer0.encode(), offer1.encode()];
+    let records = vec![offer0.encode().unwrap(), offer1.encode().unwrap()];
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
     let peer_records = records.clone();
     let peer_handle = thread::spawn(move || {
@@ -416,7 +416,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
             max_active: 1,
             input_staging: 0,
             shard: None,
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,
@@ -492,7 +492,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
                 max_active: 1,
                 input_staging: 0,
                 shard: Some((1, 2)),
-                integrated: false,
+                integrated: None,
                 max_sequence_pages: None,
             },
             &IdentityRegistrar,
@@ -528,7 +528,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
             max_active: 1,
             input_staging: 0,
             shard: Some((0, 2)),
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,
@@ -691,7 +691,7 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
             max_active: 1,
             input_staging: 0,
             shard: None,
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,
@@ -752,7 +752,7 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
             max_active: 1,
             input_staging: 0,
             shard: Some((0, 2)),
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,
@@ -801,7 +801,7 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
             max_active: 1,
             input_staging: 0,
             shard: Some((0, 2)),
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &IdentityRegistrar,

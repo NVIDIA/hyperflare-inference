@@ -43,9 +43,9 @@ pub struct Cli {
 pub enum Command {
     /// Serve a local core or download a prepared core from Hugging Face.
     Run(Box<Run>),
-    /// Preview single-host placement and memory for a local or cached core without serving.
+    /// Preview single-host placement and memory for a local, cached, or remote core without serving.
     #[command(
-        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan MODEL --memory-limit 30G --json\n\nUses local and cached cores only. Publisher checks may contact the Hub unless --offline is set.\nGraph upload and host memory limits can change the final concurrency and cache sizes.\nFor multi-host placement use flare orbit run CORE --dry-run.",
+        after_help = "Examples:\n  flare plan model.safetensors\n  flare plan ORG/REPO --memory-limit 30G --json\n\nUses local and cached cores first, and reads signed metadata over HTTP Range for uncached Hugging Face repositories without downloading weights. Pass --offline to disable network access.\nGraph upload and host memory limits can change the final concurrency and cache sizes.\nFor multi-host placement use flare orbit run CORE --dry-run.",
         mut_arg("tensor_parallel", |a| a.value_name("N").help("Select a prepared tensor-parallel size.")),
         mut_arg("publisher_keys", |a| a.help("Additional publisher verification profiles (JSON). Planning never grants execution trust.")),
     )]
@@ -100,6 +100,99 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
         args: Vec<std::ffi::OsString>,
     },
+    /// Run the Selene prefix-cache pool server for cross-instance KV sharing (Linux).
+    #[command(
+        visible_alias = "cache-server",
+        after_help = "Sizes accept binary K, M, G, and T suffixes (with optional B or iB).\nGlobal --config is not used; configure the cache server with CLI flags."
+    )]
+    Selene(SeleneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SeleneArgs {
+    /// Pool name (1-64 ASCII letters, digits, '.', '_', or '-').
+    #[arg(long, value_name = "NAME", default_value = "default")]
+    pub name: String,
+
+    /// Local Unix socket path [default: /run/selene/NAME.sock].
+    #[arg(long, value_name = "PATH")]
+    pub socket: Option<PathBuf>,
+
+    /// Exclusive local NVMe directory for durable checkpoint storage.
+    #[arg(long, value_name = "PATH")]
+    pub root: Option<PathBuf>,
+
+    /// Shared DRAM arena size in bytes (multiple of 4096).
+    #[arg(long, value_name = "BYTES", default_value = "1G", value_parser = parse_selene_size)]
+    pub memory: u64,
+
+    /// Durable NVMe budget in bytes; required when --root is set.
+    #[arg(long, value_name = "BYTES", default_value = "0", value_parser = parse_selene_size)]
+    pub nvme: u64,
+
+    /// Shared staging region size in bytes (>= 8 MiB, multiple of 4096).
+    #[arg(long, value_name = "BYTES", default_value = "4G", value_parser = parse_selene_size)]
+    pub staging: u64,
+
+    /// Serve pool sessions to Flare instances on other hosts at ADDR:PORT.
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub listen: Option<SocketAddr>,
+
+    /// Bulk data channel listener address [default: --listen IP on port + 1].
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub listen_data: Option<SocketAddr>,
+
+    /// Server TLS certificate chain PEM for --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_cert: Option<PathBuf>,
+
+    /// Server TLS private key PEM for --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_key: Option<PathBuf>,
+
+    /// Client CA certificate PEM requiring mutual TLS on --listen and --listen-data.
+    #[arg(long, value_name = "PATH")]
+    pub tls_client_ca: Option<PathBuf>,
+
+    /// Shared bearer token file required from network (--listen) clients.
+    #[arg(long, value_name = "PATH")]
+    pub auth_token_file: Option<PathBuf>,
+
+    /// Offer RDMA data transfers (experimental; requires the `rdma` feature and cannot combine with TLS).
+    #[arg(long)]
+    pub rdma: bool,
+
+    /// Last-use checkpoint expiry duration or `off` (accepts ms, s, m, h, or bare seconds).
+    #[arg(long, value_name = "DURATION|off", default_value = "off", value_parser = parse_max_age)]
+    pub max_age: std::time::Duration,
+
+    /// Prometheus metrics HTTP listener address (serves GET /metrics).
+    #[arg(long, value_name = "ADDR:PORT")]
+    pub metrics: Option<SocketAddr>,
+}
+
+fn parse_selene_size(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let digits_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (number, suffix) = trimmed.split_at(digits_end);
+    if number.is_empty() {
+        return Err(format!("invalid byte size {text:?}"));
+    }
+    let multiplier = match suffix.trim().to_ascii_uppercase().as_str() {
+        "" | "B" => 1u64,
+        "K" | "KB" | "KIB" => 1u64 << 10,
+        "M" | "MB" | "MIB" => 1u64 << 20,
+        "G" | "GB" | "GIB" => 1u64 << 30,
+        "T" | "TB" | "TIB" => 1u64 << 40,
+        _ => return Err(format!("invalid byte size {text:?}")),
+    };
+    number
+        .parse::<u64>()
+        .ok()
+        .and_then(|value| value.checked_mul(multiplier))
+        .ok_or_else(|| format!("invalid byte size {text:?}"))
 }
 
 #[derive(Debug, Args)]
@@ -168,10 +261,11 @@ pub struct CacheArgs {
 pub enum CacheCommand {
     /// Search Hugging Face for published Flare cores.
     ///
-    /// Search up to 50 matching repositories ranked by downloads. With no
-    /// options, show single-GPU builds for the detected platform or all
-    /// matches if detection is ambiguous. Hub metadata cannot establish
-    /// publisher trust or memory fit.
+    /// Select up to 50 matches, balancing cores with positive download counts
+    /// against recently updated cores without tracking. Measured zeros fill
+    /// remaining places. With no options, show single-GPU builds for the detected
+    /// platform or all matches if detection is ambiguous. Hub metadata cannot
+    /// establish publisher trust or memory fit.
     #[command(visible_alias = "discover")]
     Search(ModelSearch),
     /// List local models, versions, and storage usage.
@@ -192,7 +286,7 @@ pub enum CacheCommand {
 
 #[derive(Debug, Args)]
 pub struct ModelSearch {
-    /// Match part of the repository ID, ignoring case. Omit to browse popular cores.
+    /// Match part of the repository ID, ignoring case. Omit to browse the catalog.
     pub query: Option<String>,
 
     /// Check builds for this GPU platform without probing local GPUs.
@@ -1125,7 +1219,7 @@ pub enum TrustCommand {
 #[derive(Debug, Args)]
 #[command(args_override_self = true)]
 pub struct PlanArgs {
-    /// Local core, MODEL[@VERSION], or cached Hugging Face repository.
+    /// Local core, MODEL[@VERSION], or Hugging Face repository.
     #[arg(value_name = "CORE")]
     core: PathBuf,
 
@@ -1349,6 +1443,39 @@ pub struct Run {
     /// File containing the serving API key; overrides [server].api_key, including with an empty file.
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
+
+    /// Disaggregated Prefill server URL (e.g. http://127.0.0.1:8001) sharing the same
+    /// centralized Selene pool (repeatable; requires --prefix-cache-pool with
+    /// --lossless-kv-compression off).
+    #[arg(
+        long = "prefill-server",
+        value_name = "URL",
+        value_parser = prefill_server_url,
+        conflicts_with = "no_prefill_server",
+        help_heading = "Serving options"
+    )]
+    pub prefill_server: Vec<String>,
+
+    /// Disable disaggregated prefill delegation even when [server].prefill_servers is
+    /// configured in config.toml (for example, when launching a Prefill or standalone
+    /// instance on the same host).
+    #[arg(long, help_heading = "Serving options")]
+    pub no_prefill_server: bool,
+
+    /// Decode-side policy when a disaggregated Prefill handoff RPC or Selene claim fails:
+    /// fallback (run local prefill) or strict (return HTTP 503) [default: fallback].
+    #[arg(
+        long,
+        value_name = "fallback|strict",
+        value_parser = parse_prefill_handoff_policy,
+        help_heading = "Serving options"
+    )]
+    pub prefill_handoff_policy: Option<flare_helios::server::HandoffPolicy>,
+
+    /// File containing the bearer API key sent to --prefill-server endpoints when Prefill
+    /// requires authentication.
+    #[arg(long, value_name = "PATH", help_heading = "Serving options")]
+    pub prefill_api_key_file: Option<PathBuf>,
 
     /// Exact browser origin (http://host[:port] or https://host[:port]) permitted for
     /// cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
@@ -1748,6 +1875,17 @@ fn served_model_name(value: &str) -> Result<String, String> {
     }
 }
 
+fn prefill_server_url(value: &str) -> Result<String, String> {
+    flare::configuration::validate_prefill_server_url(value)
+        .map_err(|error| format!("invalid --prefill-server URL: {error}"))
+}
+
+fn parse_prefill_handoff_policy(
+    value: &str,
+) -> Result<flare_helios::server::HandoffPolicy, String> {
+    value.parse()
+}
+
 fn core_parameter(value: &str) -> Result<(String, f32), String> {
     let Some((name, raw)) = value.split_once('=') else {
         return Err(format!(
@@ -1826,6 +1964,10 @@ impl Run {
             stage_only: false,
             prestaged: false,
             api_key_file: None,
+            prefill_server: Vec::new(),
+            no_prefill_server: false,
+            prefill_handoff_policy: None,
+            prefill_api_key_file: None,
             allow_origin: Vec::new(),
             video_dir: None,
             audio_voices_dir: None,
@@ -1837,6 +1979,44 @@ impl Run {
 
     pub fn bind_address(&self) -> SocketAddr {
         SocketAddr::new(self.server.host, self.server.port)
+    }
+
+    /// Validates disaggregated prefill-delegation flag combinations after config merging.
+    pub fn validate_disaggregated(&self) -> Result<(), String> {
+        if self.prefill_server.is_empty() {
+            if self.prefill_handoff_policy.is_some() {
+                return Err(
+                    "--prefill-handoff-policy requires --prefill-server (or [server].prefill_servers)"
+                        .into(),
+                );
+            }
+            if self.prefill_api_key_file.is_some() {
+                return Err(
+                    "--prefill-api-key-file requires --prefill-server (or [server].prefill_servers)"
+                        .into(),
+                );
+            }
+            return Ok(());
+        }
+        if self.serving.load.prefix_cache_pool.is_none() {
+            return Err(
+                "--prefill-server requires --prefix-cache-pool pointing to a shared centralized Selene pool"
+                    .into(),
+            );
+        }
+        if self.serving.load.lossless_kv_compression.unwrap_or_default() != KvCompression::Off {
+            return Err(
+                "--prefill-server requires --lossless-kv-compression off (uncompressed raw handoff)"
+                    .into(),
+            );
+        }
+        if self.rank.is_some() || !self.hosts.is_empty() || self.rendezvous.is_some() {
+            return Err(
+                "--prefill-server supports single-host serving only (not multi-host --rank / --hosts)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Serving options every rank of a multi-host core must load with: they select the same
@@ -4678,5 +4858,190 @@ mod cache_cli_tests {
         );
         assert!(Cli::try_parse_from(["flare", "update", "--background", "--check"]).is_err());
         assert!(Cli::try_parse_from(["flare", "update", "--background", "--force"]).is_err());
+    }
+
+    #[test]
+    fn selene_size_parser_uses_binary_suffixes() {
+        assert_eq!(parse_selene_size("4096").unwrap(), 4096);
+        assert_eq!(parse_selene_size("4096B").unwrap(), 4096);
+        assert_eq!(parse_selene_size(" 1K ").unwrap(), 1024);
+        assert_eq!(parse_selene_size("1KB").unwrap(), 1024);
+        assert_eq!(parse_selene_size("1KiB").unwrap(), 1024);
+        assert_eq!(parse_selene_size("2m").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("2MB").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("2MiB").unwrap(), 2 << 20);
+        assert_eq!(parse_selene_size("3G").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("3GB").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("3GiB").unwrap(), 3 << 30);
+        assert_eq!(parse_selene_size("1T").unwrap(), 1 << 40);
+        assert_eq!(parse_selene_size("1TB").unwrap(), 1 << 40);
+        assert_eq!(parse_selene_size("1TiB").unwrap(), 1 << 40);
+        assert!(parse_selene_size("").is_err());
+        assert!(parse_selene_size("1X").is_err());
+        assert!(parse_selene_size("K").is_err());
+        assert!(parse_selene_size("99999999999999999999T").is_err());
+    }
+
+    #[test]
+    fn disaggregated_prefill_flags_parse_and_validate() {
+        // Zero-argument `flare run <CORE>` stays valid and unchanged.
+        let Command::Run(bare) = Cli::try_parse_from(["flare", "run", "model"]).unwrap().command
+        else {
+            panic!("expected run command");
+        };
+        assert!(bare.prefill_server.is_empty());
+        assert_eq!(bare.prefill_handoff_policy, None);
+        assert_eq!(bare.prefill_api_key_file, None);
+        bare.validate_disaggregated().unwrap();
+
+        // Repeatable --prefill-server with shared pool and uncompressed mode succeeds.
+        let Command::Run(valid) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefix-cache-pool",
+            "unix:/run/selene/pool.sock",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+            "--prefill-server",
+            "http://127.0.0.1:8002",
+            "--prefill-handoff-policy",
+            "strict",
+            "--prefill-api-key-file",
+            "/tmp/prefill.key",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert_eq!(
+            valid.prefill_server,
+            vec!["http://127.0.0.1:8001", "http://127.0.0.1:8002"]
+        );
+        assert_eq!(
+            valid.prefill_handoff_policy,
+            Some(flare_helios::server::HandoffPolicy::Strict)
+        );
+        assert_eq!(
+            valid.prefill_api_key_file,
+            Some(PathBuf::from("/tmp/prefill.key"))
+        );
+        valid.validate_disaggregated().unwrap();
+
+        // Missing --prefix-cache-pool is rejected.
+        let Command::Run(no_pool) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(no_pool.validate_disaggregated().is_err());
+
+        // Non-off compression is rejected.
+        let Command::Run(compressed) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefix-cache-pool",
+            "unix:/run/selene/pool.sock",
+            "--lossless-kv-compression",
+            "cpu",
+            "--prefill-server",
+            "http://127.0.0.1:8001",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(compressed.validate_disaggregated().is_err());
+
+        // --prefill-handoff-policy without --prefill-server is rejected.
+        let Command::Run(orphan_policy) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-handoff-policy",
+            "strict",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(orphan_policy.validate_disaggregated().is_err());
+
+        // Invalid URLs (bad scheme, missing host, whitespace) are rejected at parse time.
+        for bad in [
+            "ftp://127.0.0.1:8001",
+            "http://:8001",
+            "http://bad host:99999",
+            "http://[::1",
+        ] {
+            assert!(
+                Cli::try_parse_from(["flare", "run", "model", "--prefill-server", bad]).is_err(),
+                "expected invalid URL {bad:?} to fail parsing"
+            );
+        }
+
+        // Orphan --prefill-api-key-file without --prefill-server is rejected.
+        let Command::Run(orphan_key) = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model",
+            "--prefill-api-key-file",
+            "/tmp/prefill.key",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("expected run command");
+        };
+        assert!(orphan_key.validate_disaggregated().is_err());
+
+        // Multi-host flags (--rank, --hosts, --rendezvous) are rejected with --prefill-server.
+        for extra in [
+            vec!["--rank", "0"],
+            vec!["--hosts", "10.0.0.2"],
+            vec!["--rendezvous", "10.0.0.1:29630"],
+        ] {
+            let mut argv = vec![
+                "flare",
+                "run",
+                "model",
+                "--prefix-cache-pool",
+                "unix:/run/selene/pool.sock",
+                "--prefill-server",
+                "http://127.0.0.1:8001",
+            ];
+            argv.extend(extra.iter().copied());
+            let Command::Run(multi) = Cli::try_parse_from(argv).unwrap().command else {
+                panic!("expected run command");
+            };
+            assert!(
+                multi.validate_disaggregated().is_err(),
+                "expected multi-host args {extra:?} to be rejected"
+            );
+        }
+
+        // --no-prefill-server conflicts with --prefill-server.
+        assert!(
+            Cli::try_parse_from([
+                "flare",
+                "run",
+                "model",
+                "--prefill-server",
+                "http://127.0.0.1:8001",
+                "--no-prefill-server",
+            ])
+            .is_err()
+        );
     }
 }

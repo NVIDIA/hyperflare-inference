@@ -800,6 +800,9 @@ impl Core {
         // Resolve the source.
         let source_ref = m.source.clone().unwrap_or_default();
         let (source, source_sid, source_proc) = if source_ref.instance_id.is_empty() {
+            if source_ref.session_incarnation != 0 {
+                return refuse(self, v2::ClaimReason::InvalidClaim);
+            }
             (SourceId::Manager, 0, None)
         } else {
             let Ok(id) = InstanceId::try_from(source_ref.instance_id.as_slice()) else {
@@ -838,6 +841,9 @@ impl Core {
                 Some((id, source_session.nonce)),
             )
         };
+        if m.consume_ephemeral && source != SourceId::Manager {
+            return refuse(self, v2::ClaimReason::InvalidClaim);
+        }
         let Some(state) = self.scopes.get(&scope_id) else {
             return refuse(self, v2::ClaimReason::UnknownSource);
         };
@@ -863,6 +869,9 @@ impl Core {
         let Some(entry) = entry else {
             return refuse(self, v2::ClaimReason::UnknownSource);
         };
+        if entry.ephemeral && !m.consume_ephemeral {
+            return refuse(self, v2::ClaimReason::UnknownSource);
+        }
         if m.want_row && !entry.row {
             return refuse(self, v2::ClaimReason::InvalidClaim);
         }
@@ -1150,7 +1159,14 @@ impl Core {
         self.bind_claim_legs(&mut claim);
         self.claims.insert(key, claim);
         let chain: Vec<Key> = walk.nodes.iter().map(|node| node.key).collect();
-        if let Err(reason) = self.manager_get(key, chain, walk.skip_pages, walk.pages, m.want_row) {
+        if let Err(reason) = self.manager_get(
+            key,
+            chain,
+            walk.skip_pages,
+            walk.pages,
+            m.want_row,
+            m.consume_ephemeral,
+        ) {
             self.finish(key, v2::ClaimState::Failed, reason);
         }
         Ok(())
@@ -2040,7 +2056,11 @@ impl Core {
         self.send(requester_sid, M::ClaimTerminal(message));
         self.cancel_export(key, reason);
         if self.claims[&key].manager.is_some() {
-            self.store_cancel_get(key);
+            if state == v2::ClaimState::Copied {
+                self.store_complete_get(key);
+            } else {
+                self.store_cancel_get(key);
+            }
         }
         self.stop_channel(key);
         self.reclaim(key);
@@ -3075,6 +3095,7 @@ mod tests {
             Ok(GetAnswer::Refused(crate::store::Refused {
                 reason: 8,
                 detail: "disk read failed".into(),
+                present_entry: None,
             })),
         );
         assert_eq!(core.claims[&key].state, v2::ClaimState::Failed);

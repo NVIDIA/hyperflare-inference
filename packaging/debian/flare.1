@@ -15,9 +15,11 @@ and tensor-parallel size are required for serving.
 Serve a local core, or download and serve a prepared core from Hugging Face.
 .TP
 .B plan
-Preview the deployment and GPU placement for a local or cached core on this
-host. Estimate concurrency and cache sizes without starting the server.
-Use \fB\-\-json\fR for machine-readable output.
+Preview the deployment and GPU placement for a local, cached, or uncached
+Hugging Face core on this host using signed metadata without downloading bulk
+weights or starting the server. Estimate concurrency and cache sizes. Use
+\fB\-\-offline\fR to require a local or cached core, \fB\-\-verify\-weights\fR
+to hash local stored payloads, and \fB\-\-json\fR for machine-readable output.
 .TP
 .B download
 Download a prepared core from the hardware's Hugging Face revision.
@@ -69,6 +71,11 @@ non-interactive turn via
 against a local or mDNS-discovered Flare server supporting
 \fIflare.continuations.v1\fR. Requires Linux with unprivileged user namespaces
 and overlayfs.
+.TP
+.B selene
+Run the Linux Selene prefix-cache pool server for cross-instance KV cache
+sharing over local shared memory and optional TCP/TLS/RDMA channels. Alias:
+.BR cache-server .
 .SH OPTIONS
 .TP
 .B \-\-help

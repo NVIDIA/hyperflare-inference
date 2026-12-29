@@ -312,7 +312,7 @@ fn fetch_for_geometry(
     let candidate = answer
         .candidates
         .iter()
-        .find(|c| c.plan.source == part.source)
+        .find(|c| c.plan.source == part.source && c.plan.key == part.end)
         .unwrap()
         .clone();
     PoolFetch {
@@ -323,6 +323,8 @@ fn fetch_for_geometry(
             part,
             pages: scratch.iter().map(|p| PageId(*p)).collect(),
             slot: Some(StateSlotId(9)),
+            consume_ephemeral: false,
+            direct_history: None,
         },
     }
 }
@@ -515,6 +517,8 @@ fn put_request(history: &TestHistory, pages: usize) -> (PutRequest, PrefixKey) {
             row: true,
             packed: None,
             source: PutSource::Host(Box::new(Bytes { data, sums, row, page_bytes: PAGE, row_bytes: ROW })),
+            handoff_lease_ms: 0,
+            ephemeral: false,
         },
         key,
     )
@@ -2359,6 +2363,8 @@ fn successive_retired_conversation_turns_store_only_tails_and_restore_every_rank
                 part,
                 pages: (100..164).map(PageId).collect(),
                 slot: Some(StateSlotId(9)),
+                consume_ephemeral: false,
+                direct_history: None,
             },
         })
         .unwrap();
@@ -2491,6 +2497,40 @@ fn a_record_cascades_from_memory_to_the_disk_tier_to_the_manager_store() {
     flare_selene::HostStore::close(&mut store).unwrap();
     drop(store);
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn restore_selects_matching_endpoint_among_multiple_root_bucket_records_on_same_source() {
+    let manager = Manager::start();
+    let mut putter = instance(&manager, 1);
+    let mut requester = instance(&manager, 2);
+    putter.ready();
+    requester.ready();
+
+    let first_history = salted(1);
+    let second_history = salted(2);
+    let (first_put, first_key) = put_request(&first_history, 2);
+    let (second_put, second_key) = put_request(&second_history, 2);
+    putter.client.put(first_put).unwrap();
+    putter.client.put(second_put).unwrap();
+    wait("both root-bucket records to be indexed on the manager", || {
+        let ticket = requester.client.begin_lookup(&first_history, 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(ticket.state(), LookupState::Pending) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        matches!(
+            ticket.state(),
+            LookupState::Ready(answer)
+                if answer.candidates.iter().any(|c| c.plan.key == first_key)
+                    && answer.candidates.iter().any(|c| c.plan.key == second_key)
+        )
+    });
+
+    restore(&mut requester, &first_history, 2, &[100, 101]);
+    restore(&mut requester, &second_history, 2, &[200, 201]);
+    requester.client.close().unwrap();
+    putter.client.close().unwrap();
 }
 
 #[test]
@@ -3320,7 +3360,7 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                         max_active: 8,
                         input_staging: 0,
                         shard: None,
-                        integrated: false,
+                        integrated: None,
                         max_sequence_pages: None,
                     },
                     registrar.as_ref(),
@@ -3568,7 +3608,7 @@ fn prepared_pool_store_with_geometry(
             max_active: 1,
             input_staging: 0,
             shard: None,
-            integrated: false,
+            integrated: None,
             max_sequence_pages: None,
         },
         &OkRegistrar,

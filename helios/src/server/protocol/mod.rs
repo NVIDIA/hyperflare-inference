@@ -10,7 +10,7 @@ mod decode;
 pub(in crate::server) mod decisions;
 mod encode;
 use super::{inference, observation::ObservationOptions};
-pub(super) use decode::{attach_raw_strict_tool_parameters, decode};
+pub(super) use decode::{attach_raw_strict_tool_parameters, decode, decode_with_compaction};
 pub(super) use encode::{Encoder, Frame, PromptUsage};
 use serde_json::Value;
 
@@ -81,6 +81,7 @@ pub(super) struct Decoded {
     pub previous_response_id: Option<String>,
     pub store: bool,
     pub generate: bool,
+    pub compaction: bool,
     pub instructions: Option<String>,
 }
 

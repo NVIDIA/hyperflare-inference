@@ -63,6 +63,7 @@ contract_enum!(ValueSource {
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
     LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
+    SharedPrefixLength = 53,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -74,6 +75,7 @@ contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
     DiffusionEncode = 15, DiffusionDenoise = 16, DiffusionDecode = 17, AudioEncode = 18,
+    Encode = 19,
 });
 contract_enum!(OutputKind {
     ImageRgbU8 = 1,
@@ -85,6 +87,8 @@ contract_enum!(OutputKind {
     Logprobs = 7,
     PromptLogprobs = 8,
     VideoNv12U8 = 9,
+    EmbeddingF32 = 10,
+    ScoreF32 = 11,
 });
 
 impl GraphOperation {
@@ -93,6 +97,10 @@ impl GraphOperation {
             self,
             Self::DiffusionEncode | Self::DiffusionDenoise | Self::DiffusionDecode
         )
+    }
+
+    pub const fn is_encode(self) -> bool {
+        matches!(self, Self::Encode)
     }
 
     pub const fn is_text_forward(self) -> bool {
@@ -118,6 +126,10 @@ impl OutputKind {
         matches!(self, Self::VideoNv12U8)
     }
 
+    pub const fn is_encode_output(self) -> bool {
+        matches!(self, Self::EmbeddingF32 | Self::ScoreF32)
+    }
+
     /// True for double-buffered per-frame telemetry outputs carried outside bulk `output_bindings`.
     pub const fn uses_frame_telemetry(self) -> bool {
         matches!(self, Self::TextTokens | Self::Logprobs | Self::PromptLogprobs)
@@ -139,8 +151,18 @@ impl OutputKind {
             | Self::AudioPcmF32
             | Self::TextTokens
             | Self::Logprobs
-            | Self::PromptLogprobs => None,
+            | Self::PromptLogprobs
+            | Self::EmbeddingF32
+            | Self::ScoreF32 => None,
         }
+    }
+
+    /// Return `D` for `[B, D]` float32 embedding or `[B, S]` float32 score buffer shapes.
+    pub fn encode_vector_dim(self, shape: &[usize]) -> Option<usize> {
+        if !self.is_encode_output() || shape.len() != 2 || shape[1] == 0 {
+            return None;
+        }
+        Some(shape[1])
     }
 
     /// Return `(width, height, frames)` for `[B, T, H * 3 / 2, W]` NV12 video buffer shapes.
@@ -276,6 +298,18 @@ impl OutputKind {
                 }
                 shape[1].checked_mul(shape[2])
             }
+            Self::EmbeddingF32 | Self::ScoreF32 => {
+                if dtype != Dtype::Float32
+                    || rate_hz != 0
+                    || shape.len() != 2
+                    || shape[1] == 0
+                {
+                    return Err(
+                        "output buffer dtype, shape, or rate_hz violates canonical OutputKind layout",
+                    );
+                }
+                Some(shape[1])
+            }
             Self::TextTokens | Self::Logprobs | Self::PromptLogprobs => unreachable!(),
         }
         .ok_or("output buffer shape element count overflow")?;
@@ -325,6 +359,7 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::DiffusionDenoise => Self::DiffusionDenoise,
             GraphKind::DiffusionDecode => Self::DiffusionDecode,
             GraphKind::AudioEncode => Self::AudioEncode,
+            GraphKind::Encode => Self::Encode,
         })
     }
 }
@@ -771,6 +806,57 @@ pub struct FrontendContract {
     pub speech: Option<SpeechFrontendContract>,
     #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
     pub reasoning_effort: Option<EnumValues>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub encode: Option<EncodeFrontendContract>,
+}
+
+/// Recipe-owned token framing and input options for stateless `ENCODE` cores.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct EncodeFrontendContract {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub single_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub single_suffix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_query_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_doc_prefix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub pair_suffix_tokens: Vec<u32>,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub default_instruction: String,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub allow_pretokenized: bool,
+}
+
+impl EncodeFrontendContract {
+    pub fn validate(&self, input_vocabulary: usize) -> Result<()> {
+        for slice in [
+            &self.single_prefix_tokens,
+            &self.single_suffix_tokens,
+            &self.pair_prefix_tokens,
+            &self.pair_query_prefix_tokens,
+            &self.pair_doc_prefix_tokens,
+            &self.pair_suffix_tokens,
+        ] {
+            if slice.iter().any(|&token| token as usize >= input_vocabulary) {
+                return Err(
+                    "encode frontend framing token exceeds input_vocabulary".into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Accepted string values and the served default for an enumerated request option.
@@ -1039,12 +1125,24 @@ impl PreparedContract {
         self.graphs.iter().any(|graph| graph.kind.is_diffusion())
     }
 
+    pub fn has_encode(&self) -> bool {
+        self.graphs.iter().any(|graph| graph.kind.is_encode())
+    }
+
     pub fn is_diffusion(&self) -> bool {
         self.has_diffusion()
     }
 
     pub fn is_diffusion_only(&self) -> bool {
-        self.has_diffusion() && !self.has_text()
+        self.has_diffusion() && !self.has_text() && !self.has_encode()
+    }
+
+    pub fn is_encode_only(&self) -> bool {
+        self.has_encode() && !self.has_text() && !self.has_diffusion()
+    }
+
+    pub fn is_zero_kv(&self) -> bool {
+        self.is_diffusion_only() || self.is_encode_only()
     }
 
     pub fn is_omni(&self) -> bool {
@@ -1108,7 +1206,15 @@ impl PreparedContract {
         }
         let has_text = self.has_text();
         let has_diffusion = self.has_diffusion();
+        let has_encode = self.has_encode();
+        if has_encode && (has_text || has_diffusion) {
+            return Err(
+                "stateless encode graphs cannot be mixed with text or diffusion graphs".into(),
+            );
+        }
         let diffusion_only = has_diffusion && !has_text;
+        let encode_only = has_encode;
+        let zero_kv = diffusion_only || encode_only;
         if has_diffusion {
             let Some(bounds) = &self.iteration_bounds else {
                 return Err("diffusion model contract requires iteration_bounds".into());
@@ -1117,13 +1223,32 @@ impl PreparedContract {
         } else if self.iteration_bounds.is_some() {
             return Err("iteration_bounds requires at least one diffusion graph".into());
         }
-        if ((!diffusion_only) && (self.vocabulary == 0 || self.cache.page_tokens == 0))
+        if encode_only
+            && (self.vocabulary != 0
+                || self.cache.page_tokens != 0
+                || !self.cache.regions.is_empty()
+                || !self.cache.page_tables.is_empty()
+                || self.vision.enabled()
+                || self.audio_input.enabled())
+        {
+            return Err(
+                "stateless encode model contract requires zero vocabulary, cache, vision, and audio input"
+                    .into(),
+            );
+        }
+        if ((!zero_kv) && (self.vocabulary == 0 || self.cache.page_tokens == 0))
             || self.input_vocabulary == 0
             || self.input_vocabulary < self.vocabulary
             || self.input_vocabulary > u32::MAX as usize
             || !matches!(self.frontend.position_dimensions, 0 | 3)
         {
             return Err("invalid prepared model contract vocabulary or geometry".into());
+        }
+        if let Some(encode_frontend) = &self.frontend.encode {
+            if !has_encode {
+                return Err("encode frontend contract requires at least one encode graph".into());
+            }
+            encode_frontend.validate(self.input_vocabulary)?;
         }
         if self.cache.page_tokens == 0 && !self.cache.page_tables.is_empty() {
             return Err("page-table views require a positive cache page size".into());
@@ -1132,11 +1257,15 @@ impl PreparedContract {
         self.audio_input.validate()?;
         validate_core_parameter_declarations(&self.core_parameters)?;
         let mut text_forward_count = 0usize;
+        let mut encode_graph_count = 0usize;
         let mut text_parameter_counts: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut encode_parameter_counts: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         let mut saw_diffusion = false;
         let mut saw_audio_encode = false;
         let mut bound_diffusion_parameters = std::collections::HashSet::new();
+        let mut expected_encode_dims: Option<(Option<usize>, Option<usize>)> = None;
         self.frontend.validate_for(!self.has_text_output())?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
@@ -1204,7 +1333,23 @@ impl PreparedContract {
         }
         let mut names = std::collections::HashSet::new();
         for graph in &self.graphs {
-            if !names.insert(&graph.graph) || graph.state_rows_per_request == 0 {
+            if !names.insert(&graph.graph) {
+                return Err(
+                    "duplicate graph contract or invalid continuation-row requirement".into(),
+                );
+            }
+            if graph.kind == GraphOperation::Encode {
+                if !graph.state.is_empty()
+                    || graph.draft_cursor.is_some()
+                    || graph.pending_token.is_some()
+                    || graph.state_rows_per_request != 0
+                {
+                    return Err(
+                        "stateless encode graphs cannot declare continuation state or pending tokens"
+                            .into(),
+                    );
+                }
+            } else if graph.state_rows_per_request == 0 {
                 return Err(
                     "duplicate graph contract or invalid continuation-row requirement".into(),
                 );
@@ -1226,9 +1371,17 @@ impl PreparedContract {
             }
             let mut seen_outputs = std::collections::HashSet::new();
             let mut bulk_outputs = std::collections::HashSet::new();
+            let mut encode_embedding_dim: Option<usize> = None;
+            let mut encode_score_dim: Option<usize> = None;
             for output in &graph.outputs {
                 if output.buffer.is_empty() || !seen_outputs.insert(output.buffer.as_str()) {
                     return Err("graph outputs must have unique non-empty buffer names".into());
+                }
+                if output.kind.is_encode_output() != (descriptor.kind == GraphKind::Encode) {
+                    return Err(
+                        "EMBEDDING_F32 and SCORE_F32 outputs belong exclusively to encode graphs"
+                            .into(),
+                    );
                 }
                 let has_readback = descriptor
                     .output_bindings
@@ -1307,11 +1460,51 @@ impl PreparedContract {
                         buffer.nbytes,
                         output.rate_hz,
                     )?;
+                    match output.kind {
+                        OutputKind::EmbeddingF32 => {
+                            if encode_embedding_dim.is_some() {
+                                return Err(
+                                    "an encode graph may declare at most one EMBEDDING_F32 output"
+                                        .into(),
+                                );
+                            }
+                            encode_embedding_dim = output.kind.encode_vector_dim(&buffer.shape);
+                        }
+                        OutputKind::ScoreF32 => {
+                            if encode_score_dim.is_some() {
+                                return Err(
+                                    "an encode graph may declare at most one SCORE_F32 output"
+                                        .into(),
+                                );
+                            }
+                            encode_score_dim = output.kind.encode_vector_dim(&buffer.shape);
+                        }
+                        _ => {}
+                    }
                     if output.default_variant && !default_variant_kinds.insert(output.kind) {
                         return Err(
                             "at most one default_variant output is allowed per OutputKind".into(),
                         );
                     }
+                }
+            }
+            if descriptor.kind == GraphKind::Encode {
+                if encode_embedding_dim.is_none() && encode_score_dim.is_none() {
+                    return Err(
+                        "encode graph must declare at least one EMBEDDING_F32 or SCORE_F32 output"
+                            .into(),
+                    );
+                }
+                let dims = (encode_embedding_dim, encode_score_dim);
+                if let Some(expected) = expected_encode_dims {
+                    if expected != dims {
+                        return Err(
+                            "all encode graphs in a core must declare identical output kinds and dimensions"
+                                .into(),
+                        );
+                    }
+                } else {
+                    expected_encode_dims = Some(dims);
                 }
             }
             if bulk_outputs.len() != descriptor.output_bindings.len() {
@@ -1350,9 +1543,13 @@ impl PreparedContract {
             }
             let text_forward = descriptor.kind.is_text_forward();
             let is_diffusion_graph = descriptor.kind.is_diffusion();
+            let is_encode_graph = descriptor.kind == GraphKind::Encode;
             let is_audio_encode = descriptor.kind == GraphKind::AudioEncode;
             if text_forward {
                 text_forward_count += 1;
+            }
+            if is_encode_graph {
+                encode_graph_count += 1;
             }
             saw_diffusion |= is_diffusion_graph;
             saw_audio_encode |= is_audio_encode;
@@ -1422,6 +1619,26 @@ impl PreparedContract {
                     }
                 }
                 let buffer = manifest.buffer(&input.buffer)?;
+                if input.source == ValueSource::SharedPrefixLength {
+                    if !is_encode_graph {
+                        return Err(
+                            "shared_prefix_length belongs only to encode graphs".into(),
+                        );
+                    }
+                    if input.indexing != InputIndexing::Scalar
+                        || !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64)
+                        || buffer.shape != [1]
+                        || input.value_offset != 0
+                        || input.padding != 0
+                        || !input.tensor.is_empty()
+                        || !input.parameter.is_empty()
+                    {
+                        return Err(
+                            "shared_prefix_length requires a scalar int32 or int64 [1] binding with zero offset and padding"
+                                .into(),
+                        );
+                    }
+                }
                 let mut stride = 1;
                 if buffer
                     .shape
@@ -1441,9 +1658,9 @@ impl PreparedContract {
                     return Err("invalid core-parameter graph binding".into());
                 }
                 if core_parameter {
-                    if !text_forward && !is_diffusion_graph {
+                    if !text_forward && !is_diffusion_graph && !is_encode_graph {
                         return Err(
-                            "core-parameter bindings belong only to text forward graphs or diffusion graphs"
+                            "core-parameter bindings belong only to text forward graphs, diffusion graphs, or encode graphs"
                                 .into(),
                         );
                     }
@@ -1473,6 +1690,11 @@ impl PreparedContract {
             if text_forward {
                 for name in &graph_parameters {
                     *text_parameter_counts.entry(*name).or_insert(0) += 1;
+                }
+            }
+            if is_encode_graph {
+                for name in &graph_parameters {
+                    *encode_parameter_counts.entry(*name).or_insert(0) += 1;
                 }
             }
             let prefix: Vec<_> = graph.inputs.iter().filter(|input| input.source == ValueSource::SpeculativePrefixLimit).collect();
@@ -1578,7 +1800,22 @@ impl PreparedContract {
             return Err("enabled audio_input capacity requires an audio_encode graph".into());
         }
         if !self.core_parameters.is_empty() {
-            if diffusion_only {
+            if encode_only {
+                if encode_graph_count == 0
+                    || self.core_parameters.iter().any(|parameter| {
+                        encode_parameter_counts
+                            .get(parameter.name.as_str())
+                            .copied()
+                            .unwrap_or(0)
+                            != encode_graph_count
+                    })
+                {
+                    return Err(
+                        "every selected encode graph must bind every declared core parameter"
+                            .into(),
+                    );
+                }
+            } else if diffusion_only {
                 if !saw_diffusion || bound_diffusion_parameters.len() != self.core_parameters.len() {
                     return Err(
                         "every declared core parameter must be bound by at least one selected diffusion graph"
@@ -2489,6 +2726,7 @@ mod tests {
                 message_end_markers: vec![], prefix_boundary: None, image_tokens: None,
                 speech: None,
                 reasoning_effort: None,
+                encode: None,
             },
             core_parameters: vec![CoreParameter {
                 name: "guidance_scale".into(),

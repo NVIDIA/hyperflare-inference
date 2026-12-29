@@ -11,6 +11,9 @@ These examples use Linux. Single-machine serving is also available through the
 [binary releases](docs/packaging-and-release.md#binary-releases). Orbit commands
 require a Linux build at the moment.
 
+For a single DGX Spark, follow the shorter
+[DGX Spark quickstart](docs/dgx-spark.md).
+
 For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
 
 ## Before you start
@@ -85,16 +88,21 @@ provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwe
 
 See [published cores](docs/cli-design.md#downloading-published-cores).
 
-To preview placement and memory on this host before serving, use a local or
-cached core. The second command shows how a memory cap affects the plan.
+To preview placement and memory on this host before serving, pass a local path,
+a cached core, or an uncached Hugging Face repository. For an uncached
+repository, `flare plan` reads only the primary container's signed metadata
+using HTTP `Range` requests without downloading bulk weights or modifying the
+cache. The second command shows how a memory cap affects the plan.
 
 ```sh
 flare plan /data/models/model.safetensors
-flare plan /data/models/model.safetensors --memory-limit 30G --json
+flare plan local-inference-lab/Qwen3.8-Flash-Next-FLARE --memory-limit 30G --json
 ```
 
 Flare probes visible GPUs and verifies signed metadata without loading the
-model or starting a server. The report explains why Flare chose a deployment,
+model or starting a server. Pass `--offline` to require a local or cached core;
+`--verify-weights` hashes local stored payloads and is rejected for uncached
+remote repositories. The report explains why Flare chose a deployment,
 which settings came from flags or configuration, and how memory is divided
 among weights, caches and transfer pools. Graph upload can change automatic
 concurrency and cache sizes. See [serving plans](docs/cli-design.md#serving-plans).
@@ -138,7 +146,8 @@ native GPU work drains before resources are released.
 
 To accept requests from other machines, use `--host 0.0.0.0` and connect clients
 to the serving host's address. Use `--api-key-file /path/to/api-key` to enable
-authentication; clients then send `Authorization: Bearer KEY`. The file contains
+authentication; clients then send `Authorization: Bearer KEY` or
+`x-api-key: KEY`. The file contains
 the key itself. Serving has no authentication by default unless configured.
 
 ## Cluster through Orbit
@@ -261,9 +270,10 @@ curl --fail http://spark1:8000/v1/chat/completions \
   -d '{"model":"model","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
 ```
 
-Point clients at `http://spark1:8000/v1`. To require a bearer key, add
+Point clients at `http://spark1:8000/v1`. To require an API key, add
 `--api-key-file /path/on/spark1/api-key` to the Orbit launch. The key file must
-exist on rank zero's host; supply the key in client requests.
+exist on rank zero's host; supply the key via `Authorization: Bearer KEY` or
+`x-api-key: KEY` in client requests.
 
 ### Monitor and stop
 

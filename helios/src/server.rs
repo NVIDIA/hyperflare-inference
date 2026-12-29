@@ -10,6 +10,8 @@ mod config;
 pub(crate) mod continuations;
 mod dashboard;
 pub(crate) mod diffusion_runtime;
+mod embeddings;
+pub(crate) mod encode_runtime;
 pub mod grpc;
 mod http;
 mod images;
@@ -20,12 +22,15 @@ pub use latency::FirstResponseSnapshot;
 mod metrics;
 mod models;
 mod observation;
+pub(crate) mod prefill_client;
+pub(crate) mod prefill_grpc;
 mod process;
 pub(crate) mod output;
 mod logprobs;
 mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
+mod rerank;
 mod responses;
 mod runtime;
 mod stops;
@@ -33,6 +38,7 @@ mod audio;
 mod tokenize;
 mod videos;
 mod websocket;
+mod zero_kv_sleep;
 #[cfg(feature = "runtime-core")]
 mod session;
 #[cfg(feature = "runtime-core")]
@@ -46,9 +52,17 @@ pub use diffusion_runtime::{
     DecodedAudio, DecodedImage, DecodedVideo, DiffusionEvent, DiffusionGeneration,
     DiffusionRequest, DiffusionRuntime,
 };
+pub use encode_runtime::{
+    EncodeBucket, EncodeCatalog, EncodeItem, EncodeOutputPort, EncodeOutputSelection,
+    EncodeRequest, EncodeResponse, EncodeRuntime, EncodeTicket,
+};
 pub use videos::{VideoJobError, VideoJobRecord, VideoJobStatus};
 pub use metrics::Snapshot;
-pub use runtime::{Generation, GenerationEvent, ModelRuntime, Prompt, SleepReport, WakeReport};
+pub use prefill_client::HandoffPolicy;
+pub use runtime::{
+    Generation, GenerationEvent, HandoffPut, HandoffStored, ModelRuntime, OffloadScopeMeta,
+    PoolScopeInfo, PrefixHandoff, Prompt, SleepReport, WakeReport,
+};
 pub use crate::execution::{
     CacheEvictionReport, CacheResetReport, IdleSleepLevel, PersistentWorkerSnapshot,
     SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome, WorkerState,
@@ -141,8 +155,8 @@ pub struct ServerConfig {
     pub event_capacity: usize,
     pub frontend_workers: usize,
     pub max_body_bytes: usize,
-    /// Serving key; Messages also accepts `x-api-key`. `/health` and `/metrics`
-    /// are unauthenticated.
+    /// Serving key accepted via `Authorization: Bearer` or `x-api-key` on every
+    /// authenticated route. `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
     pub api_key: Option<String>,
     /// Exact browser origins (`http://host[:port]` or `https://host[:port]`) allowed
     /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests.
@@ -171,6 +185,14 @@ pub struct ServerConfig {
     pub sleep_on_idle_level: IdleSleepLevel,
     /// Automatically wake a sleeping server when an inference HTTP request arrives.
     pub wake_on_request: bool,
+    /// Optional disaggregated Prefill server URLs sharing the same centralized Selene pool.
+    pub prefill_servers: Vec<String>,
+    /// Decode-side fallback behavior when a disaggregated Prefill RPC or Selene claim fails.
+    pub prefill_handoff_policy: HandoffPolicy,
+    /// Bounded Selene DRAM handoff lease requested by Decode (milliseconds; 0 uses default 30_000).
+    pub prefill_handoff_lease_ms: u32,
+    /// Optional bearer token sent to `--prefill-server` endpoints when Prefill requires an API key.
+    pub prefill_api_key: Option<String>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -194,6 +216,10 @@ impl Default for ServerConfig {
             sleep_on_idle: None,
             sleep_on_idle_level: IdleSleepLevel::Auto,
             wake_on_request: false,
+            prefill_servers: Vec::new(),
+            prefill_handoff_policy: HandoffPolicy::Fallback,
+            prefill_handoff_lease_ms: flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
+            prefill_api_key: None,
         }
     }
 }
@@ -204,6 +230,7 @@ pub(crate) enum ServingRuntime {
         grammar: Option<Arc<crate::grammar::GrammarCompiler>>,
     },
     Diffusion(Arc<DiffusionRuntime>),
+    Encode(Arc<EncodeRuntime>),
 }
 
 impl ServingRuntime {
@@ -211,7 +238,14 @@ impl ServingRuntime {
     pub(crate) fn as_text(&self) -> Option<&Arc<ModelRuntime>> {
         match self {
             Self::Text { model, .. } => Some(model),
-            Self::Diffusion(_) => None,
+            Self::Diffusion(_) | Self::Encode(_) => None,
+        }
+    }
+
+    pub(crate) fn encode_runtime(&self) -> Option<&Arc<EncodeRuntime>> {
+        match self {
+            Self::Encode(runtime) => Some(runtime),
+            Self::Text { .. } | Self::Diffusion(_) => None,
         }
     }
 
@@ -219,6 +253,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.config(),
             Self::Diffusion(diffusion) => diffusion.config(),
+            Self::Encode(encode) => encode.config(),
         }
     }
 
@@ -226,6 +261,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.healthy(),
             Self::Diffusion(diffusion) => diffusion.healthy(),
+            Self::Encode(encode) => encode.healthy(),
         }
     }
 
@@ -233,6 +269,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.metrics(),
             Self::Diffusion(diffusion) => diffusion.metrics(),
+            Self::Encode(encode) => encode.metrics(),
         }
     }
 
@@ -240,6 +277,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.metrics_handle(),
             Self::Diffusion(diffusion) => diffusion.metrics_handle(),
+            Self::Encode(encode) => encode.metrics().clone(),
         }
     }
 
@@ -247,6 +285,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.persistent_worker_snapshot(),
             Self::Diffusion(diffusion) => diffusion.persistent_worker_snapshot(),
+            Self::Encode(encode) => encode.persistent_worker_snapshot(),
         }
     }
 
@@ -258,13 +297,14 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.attach_async_transfers(channels),
             Self::Diffusion(diffusion) => diffusion.attach_async_transfers(channels),
+            Self::Encode(encode) => encode.attach_async_transfers(channels),
         }
     }
 
     fn input_store(&self) -> Option<&flare_selene::input::InputStore> {
         match self {
             Self::Text { model, .. } => model.input_store(),
-            Self::Diffusion(_) => None,
+            Self::Diffusion(_) | Self::Encode(_) => None,
         }
     }
 
@@ -272,6 +312,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.diffusion_catalog(),
             Self::Diffusion(diffusion) => Some(diffusion.catalog()),
+            Self::Encode(_) => None,
         }
     }
 
@@ -279,6 +320,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.request_stop(),
             Self::Diffusion(diffusion) => diffusion.request_stop(),
+            Self::Encode(encode) => encode.request_stop(),
         }
     }
 
@@ -286,6 +328,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.wait(timeout),
             Self::Diffusion(diffusion) => diffusion.wait(timeout),
+            Self::Encode(encode) => encode.wait(timeout),
         }
     }
 
@@ -293,6 +336,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.close(),
             Self::Diffusion(diffusion) => diffusion.close(),
+            Self::Encode(encode) => encode.close(),
         }
     }
 
@@ -300,6 +344,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.attach_sleep_controller(controller),
             Self::Diffusion(diffusion) => diffusion.attach_sleep_controller(controller),
+            Self::Encode(encode) => encode.attach_sleep_controller(controller),
         }
     }
 
@@ -307,6 +352,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep_status(),
             Self::Diffusion(diffusion) => diffusion.sleep_status(),
+            Self::Encode(encode) => encode.sleep_status(),
         }
     }
 
@@ -314,6 +360,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep_or_transitioning(),
             Self::Diffusion(diffusion) => diffusion.sleep_or_transitioning(),
+            Self::Encode(encode) => encode.sleep_or_transitioning(),
         }
     }
 
@@ -321,6 +368,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.has_sleep_controller(),
             Self::Diffusion(diffusion) => diffusion.has_sleep_controller(),
+            Self::Encode(encode) => encode.has_sleep_controller(),
         }
     }
 
@@ -328,6 +376,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.default_sleep_level(),
             Self::Diffusion(diffusion) => diffusion.default_sleep_level(),
+            Self::Encode(encode) => encode.default_sleep_level(),
         }
     }
 
@@ -335,6 +384,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.validate_sleep(level),
             Self::Diffusion(diffusion) => diffusion.validate_sleep(level),
+            Self::Encode(encode) => encode.validate_sleep(level),
         }
     }
 
@@ -342,6 +392,7 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.sleep(level, timeout),
             Self::Diffusion(diffusion) => diffusion.sleep(level, timeout),
+            Self::Encode(encode) => encode.sleep(level, timeout),
         }
     }
 
@@ -357,6 +408,7 @@ impl ServingRuntime {
                 Ok(())
             }
             Self::Diffusion(diffusion) => diffusion.validate_wake(),
+            Self::Encode(encode) => encode.validate_wake(),
         }
     }
 
@@ -364,15 +416,16 @@ impl ServingRuntime {
         match self {
             Self::Text { model, .. } => model.wake_up(),
             Self::Diffusion(diffusion) => diffusion.wake_up(),
+            Self::Encode(encode) => encode.wake_up(),
         }
     }
 
     fn reset_cache(&self) -> Result<CacheResetReport> {
         match self {
             Self::Text { model, .. } => model.reset_cache(),
-            Self::Diffusion(_) => Err(Error::admission(
+            Self::Diffusion(_) | Self::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
-                "prefix cache reset is not supported for diffusion-only runtimes",
+                "prefix cache reset is not supported for zero-KV runtimes",
             )),
         }
     }
@@ -424,6 +477,7 @@ pub(crate) struct HttpState {
     /// detached wake task and cancelling any caller never drops admission restoration.
     in_flight_wake: Mutex<Option<AutoWakeReceiver>>,
     chat_prefixes: Mutex<http::ChatPrefixCache>,
+    pub(crate) prefill_pool: std::sync::OnceLock<Arc<prefill_client::PrefillPool>>,
 }
 
 type AutoWakeResult = std::result::Result<(), (StatusCode, String)>;
@@ -656,7 +710,15 @@ pub(super) fn check_browser_origin_headers(
     Ok(())
 }
 
+fn publish_shutdown(shutdown_tx: &watch::Sender<bool>) {
+    shutdown_tx.send_replace(true);
+}
+
 impl HttpState {
+    pub(super) fn signal_shutdown(&self) {
+        publish_shutdown(&self.shutdown_tx);
+    }
+
     fn touch_activity(&self) {
         let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         self.last_activity_ms.fetch_max(now_ms, Ordering::AcqRel);
@@ -682,12 +744,12 @@ impl HttpState {
                 model,
                 grammar: Some(grammar),
             } => Ok((model, grammar)),
-            ServingRuntime::Text { grammar: None, .. } | ServingRuntime::Diffusion(_) => {
-                Err(Error::admission(
-                    AdmissionError::Feature,
-                    "text generation is not supported by this model core",
-                ))
-            }
+            ServingRuntime::Text { grammar: None, .. }
+            | ServingRuntime::Diffusion(_)
+            | ServingRuntime::Encode(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "text generation is not supported by this model core",
+            )),
         }
     }
 
@@ -701,7 +763,7 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(_) => Ok(()),
             ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
-            ServingRuntime::Text { .. } => Err(Error::admission(
+            ServingRuntime::Text { .. } | ServingRuntime::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "image generation is not supported by this model core",
             )),
@@ -732,6 +794,10 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(requests),
             ServingRuntime::Text { model, .. } => model.generate_diffusion(requests),
+            ServingRuntime::Encode(_) => Err(Error::admission(
+                AdmissionError::Feature,
+                "image generation is not supported by this model core",
+            )),
         }
     }
 
@@ -745,7 +811,7 @@ impl HttpState {
         match &self.runtime {
             ServingRuntime::Diffusion(_) => Ok(()),
             ServingRuntime::Text { model, .. } if model.supports_diffusion() => Ok(()),
-            ServingRuntime::Text { .. } => Err(Error::admission(
+            ServingRuntime::Text { .. } | ServingRuntime::Encode(_) => Err(Error::admission(
                 AdmissionError::Feature,
                 "video generation is not supported by this model core",
             )),
@@ -760,6 +826,12 @@ impl HttpState {
         let mut gens = match &self.runtime {
             ServingRuntime::Diffusion(diffusion) => diffusion.generate(vec![request])?,
             ServingRuntime::Text { model, .. } => model.generate_diffusion(vec![request])?,
+            ServingRuntime::Encode(_) => {
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "video generation is not supported by this model core",
+                ));
+            }
         };
         gens.pop().ok_or_else(|| {
             Error::execution(
@@ -911,6 +983,19 @@ impl From<&str> for StartFailure {
         Error::from(message).into()
     }
 }
+
+pub(super) fn validate_encode_http_capabilities(
+    encode_only: bool,
+    capabilities: &crate::model::CoreCapabilities,
+) -> Result<()> {
+    if encode_only && !capabilities.serves_embeddings() && !capabilities.serves_rerank() {
+        return Err(Error::execution(
+            ExecutionError::Manifest,
+            "encode-only HTTP server requires an EMBEDDING_F32 output or scalar (S=1) SCORE_F32 output",
+        ));
+    }
+    Ok(())
+}
 impl Server {
     /// # Safety
     /// The caller owns stable, exclusive prepared resources until close confirms
@@ -956,17 +1041,24 @@ impl Server {
             return Err("invalid HTTP admission limits".into());
         }
         let manifest_has_diffusion = manifest.graphs.iter().any(|g| g.kind.is_diffusion());
+        let manifest_has_encode = manifest.graphs.iter().any(|g| g.kind.is_encode());
         let manifest_has_text = manifest.graphs.iter().any(|g| g.kind.is_text_forward());
         let has_diffusion = model.contract.has_diffusion();
+        let has_encode = model.contract.has_encode();
         let has_text = model.contract.has_text();
-        if manifest_has_diffusion != has_diffusion || manifest_has_text != has_text {
+        if manifest_has_diffusion != has_diffusion
+            || manifest_has_encode != has_encode
+            || manifest_has_text != has_text
+        {
             return Err(
                 "execution manifest graph families must match prepared contract modalities".into(),
             );
         }
-        let diffusion_only = has_diffusion && !has_text;
+        let diffusion_only = has_diffusion && !has_text && !has_encode;
+        let encode_only = has_encode && !has_text && !has_diffusion;
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
+        validate_encode_http_capabilities(encode_only, &capabilities)?;
         let images = probe_video_input_capabilities(
             &mut capabilities,
             images,
@@ -1028,10 +1120,17 @@ impl Server {
             None
         };
         config.validate_thinking_budget(&frontend, &model)?;
-        let ingress_capacity = config
+        let base_ingress_capacity = config
             .queue_capacity
             .checked_add(model.limits.max_active)
             .ok_or("HTTP request capacity overflows")?;
+        let ingress_capacity = if config.prefill_servers.is_empty() {
+            base_ingress_capacity
+        } else {
+            base_ingress_capacity
+                .checked_add(prefill_client::handoff_slot_budget(model.limits.max_active))
+                .ok_or("HTTP request capacity overflows")?
+        };
         let max_encode_threads = config
             .frontend_workers
             .min(frontend.max_encode_threads());
@@ -1039,7 +1138,17 @@ impl Server {
         // SAFETY: The caller grants exclusive graph/storage access and retains
         // their owners until drain. This server propagates that obligation to the
         // native worker and reports uncertain drain through StartFailure or close.
-        let runtime = if diffusion_only {
+        let runtime = if encode_only {
+            let _ = graph_cost_cache;
+            ServingRuntime::Encode(Arc::new(unsafe {
+                EncodeRuntime::start_retaining_drain(
+                    manifest,
+                    model,
+                    config.queue_capacity,
+                    peers,
+                )?
+            }))
+        } else if diffusion_only {
             let _ = graph_cost_cache;
             ServingRuntime::Diffusion(Arc::new(unsafe {
                 DiffusionRuntime::start_retaining_drain(
@@ -1055,8 +1164,8 @@ impl Server {
             let grammar = if capabilities.produces(crate::model::Modality::Text) {
                 let delimiters =
                     crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
-                Some(Arc::new(crate::grammar::GrammarCompiler::new(
-                    frontend.tokenizer(),
+                Some(Arc::new(crate::grammar::GrammarCompiler::from_normalized(
+                    frontend.shared_tokenizer(),
                     model.contract.vocabulary,
                     &model.eos_token_ids,
                     &delimiters,
@@ -1064,6 +1173,11 @@ impl Server {
             } else {
                 None
             };
+            // Return the temporary vocabulary and trie-building pages before
+            // the executor pins its input and completion frames.
+            if grammar.is_some() {
+                flare_eos::trim_host_heap();
+            }
             let runtime = Arc::new(unsafe {
                 ModelRuntime::start_with_graph_cost_cache(
                     manifest,
@@ -1113,7 +1227,10 @@ impl Server {
             allowed_origins,
             videos: video_store,
             voice_store,
-            responses: Arc::new(responses::ResponseStore::default()),
+            responses: Arc::new(
+                responses::ResponseStore::try_default()
+                    .map_err(|message| StartFailure::from(Error::from(message)))?,
+            ),
             continuations,
             served_names: config.served_names.clone(),
             thinking_token_budget: config.thinking_token_budget,
@@ -1132,6 +1249,7 @@ impl Server {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let server_state = state.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -1164,6 +1282,33 @@ impl Server {
                             idle_sleep_loop(idle_state, idle_timeout).await;
                         });
                     }
+                    if !config.prefill_servers.is_empty() {
+                        let model = match state.text_runtime() {
+                            Ok((model, _)) => Arc::clone(model),
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        };
+                        match prefill_client::PrefillPool::connect(
+                            model,
+                            &config.prefill_servers,
+                            config.prefill_handoff_policy,
+                            config.prefill_handoff_lease_ms,
+                            config.prefill_api_key.clone(),
+                            config.max_body_bytes,
+                        )
+                        .await
+                        {
+                            Ok(pool) => {
+                                let _ = state.prefill_pool.set(Arc::new(pool));
+                            }
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error.clone()));
+                                return Err(error);
+                            }
+                        }
+                    }
                     let router = router(state, &config.served_names, config.max_body_bytes);
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
@@ -1194,9 +1339,14 @@ impl Server {
                     }
                     shutdown_state.frontend_slots.close();
                     shutdown_state.ingress_slots.close();
-                    let _ = shutdown_state.shutdown_tx.send(true);
+                    shutdown_state.signal_shutdown();
                     let _ = drain_tx.send(());
-                    match tokio::time::timeout(Duration::from_secs(5), &mut serving).await {
+                    match tokio::time::timeout(
+                        listener::DEFAULT_SHUTDOWN_GRACE + Duration::from_secs(1),
+                        &mut serving,
+                    )
+                    .await
+                    {
                         Ok(result) => result
                             .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?
                             .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error)))),
@@ -1387,7 +1537,7 @@ impl Server {
             // Closing retains admitted permits but permanently prevents resume,
             // before the HTTP worker can observe its shutdown signal.
             self.state.ingress_slots.close();
-            let _ = self.state.shutdown_tx.send(true);
+            self.state.signal_shutdown();
         }
         if let Some(stop) = control.stop.take() {
             let _ = stop.send(());
@@ -1424,14 +1574,28 @@ impl Drop for Server {
 /// and metrics expose no request content and stay unauthenticated.
 pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
     let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
-    let model_catalog = Arc::new(models::ModelCatalog::new(
-        state.runtime.config(),
-        &state.capabilities,
-        served_names,
-        state.thinking_token_budget,
-    ));
+    let scope_state = state.clone();
+    let model_catalog = Arc::new(
+        models::ModelCatalog::new(
+            state.runtime.config(),
+            &state.capabilities,
+            served_names,
+            state.thinking_token_budget,
+        )
+        .with_scope_provider(move || {
+            let (model, _) = scope_state.text_runtime().ok()?;
+            model.pool_scope_info().ok()
+        }),
+    );
+    let mut grpc_routes = tonic::service::Routes::builder();
+    grpc_routes
+        .add_service(grpc::service(state.clone()))
+        .add_service(prefill_grpc::service(state.clone()));
     let authed = Router::new()
         .merge(models::router_with_catalog(model_catalog.clone()))
+        .route("/v1/embeddings", post(embeddings::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/v1/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route("/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/generations", post(images::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/images/edits", post(images::edit).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/tokenize", post(tokenize::handle).layer(Extension(tokenizer_names)).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
@@ -1480,7 +1644,7 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route("/v1/wake_up", post(wake_up_handler))
         .route("/v1/cache/reset", post(cache_reset_handler))
         .with_state(state.clone())
-        .merge(tonic::service::Routes::new(grpc::service(state.clone())).into_axum_router())
+        .merge(grpc_routes.routes().into_axum_router())
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize));
     let public = Router::new()
         .route("/health", get(health))
@@ -2313,20 +2477,22 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: Next) -> Response {
     let protocol = protocol::Protocol::from_path(request.uri().path());
     if let Some(key) = &state.api_key {
-        let authorization = request.headers().get(axum::http::header::AUTHORIZATION);
-        let bearer = authorization.and_then(|value| value.as_bytes().strip_prefix(b"Bearer "));
-        let anthropic = (protocol == protocol::Protocol::Messages)
-            .then(|| request.headers().get("x-api-key"))
-            .flatten()
-            .map(|v| v.as_bytes());
-        let valid = (authorization.is_none() || bearer.is_some())
-            && bearer
-                .or(anthropic)
-                .is_some_and(|v| constant_time_eq(v, key.as_bytes()))
-            && bearer
-                .into_iter()
-                .chain(anthropic)
-                .all(|v| constant_time_eq(v, key.as_bytes()));
+        let mut auth_header_valid = true;
+        let mut presented = 0usize;
+        let mut all_match = true;
+        for value in request.headers().get_all(axum::http::header::AUTHORIZATION) {
+            if let Some(token) = value.as_bytes().strip_prefix(b"Bearer ") {
+                presented += 1;
+                all_match &= constant_time_eq(token, key.as_bytes());
+            } else {
+                auth_header_valid = false;
+            }
+        }
+        for value in request.headers().get_all("x-api-key") {
+            presented += 1;
+            all_match &= constant_time_eq(value.as_bytes(), key.as_bytes());
+        }
+        let valid = auth_header_valid && presented > 0 && all_match;
         if !valid {
             if request
                 .headers()
@@ -2542,6 +2708,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         admin_lock: Arc::new(tokio::sync::Mutex::new(())),
         in_flight_wake: Mutex::new(None),
         chat_prefixes: Mutex::new(http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
     }
 }
 
@@ -3322,5 +3489,20 @@ mod observation_tests {
             );
             assert!(seen.insert(id), "duplicate random id generated");
         }
+    }
+
+    #[test]
+    fn publish_shutdown_retains_signal_for_late_subscribers() {
+        let (shutdown_tx, _) = watch::channel(false);
+        publish_shutdown(&shutdown_tx);
+        assert!(
+            *shutdown_tx.borrow(),
+            "shutdown signal must remain true when no receivers exist at publication time"
+        );
+        let late_rx = shutdown_tx.subscribe();
+        assert!(
+            *late_rx.borrow(),
+            "a first subscriber created after shutdown publication must observe true immediately"
+        );
     }
 }

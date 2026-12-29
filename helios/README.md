@@ -46,7 +46,8 @@ without NASM on `PATH`, libjpeg-turbo builds without SIMD).
 
 During export, Ctrl-C and SIGTERM terminate Ignition directly, bypassing Python
 finalizers and CUDA graph destruction. During `flare run`, shutdown stops
-admission, grants active responses a five-second HTTP grace period, drains
+admission, closes the listening socket, grants active HTTP connections a
+four-second grace period within a five-second HTTP drain timeout, drains
 native execution, and exits `0`; unexpected runtime failure exits `1`. Failed
 CUDA drains retain prepared resources until process exit; worker recovery is
 unsupported.
@@ -217,9 +218,13 @@ uncached disk tables skip advisory lookahead prefetch. On integrated
 load in the background before `Plan cache`, while leftover disk row-cache
 allocation and pre-faulting wait until after GPU KV cache, prefix-cache
 offload, and async-transfer allocations complete so unswappable CUDA allocations
-do not trigger Linux swap-out of the row cache; Linux startup also warns on
-stderr if `/proc/self/status` reports `VmSwap` while holding a nonzero row
-cache. Cached
+do not trigger Linux swap-out of the row cache; after all startup allocations
+(including host prefix-cache slabs) complete, Linux startup also inspects
+`/proc/self/smaps` for swapped RAM-resident embedding tables (both private
+anonymous and shared `memfd` mappings), re-faults swapped mappings via
+`MADV_POPULATE_READ` when cgroup-clamped host RAM retains at least `512 MiB` of
+headroom, and warns on stderr if resident embedding tables or process `VmSwap`
+(with a nonzero row cache) remain swapped at or above `1 MiB`. Cached
 entries hold immutable shared rows copied into pinned staging without altering
 consumer fences, protected by approximate usage counts with recency tie-breaks
 and periodic decay. Each server start creates an empty cache: demand gathers

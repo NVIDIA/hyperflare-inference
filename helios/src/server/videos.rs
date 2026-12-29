@@ -1366,6 +1366,7 @@ pub(super) async fn create(
         total_steps: decoded.total_steps,
         seed: decoded.seed,
         core_parameters: decoded.core_parameters,
+        partial_images: 0,
     };
 
     let generation = match state.generate_video_diffusion(request_payload) {
@@ -1534,7 +1535,7 @@ async fn drive_video_job(
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
-            Some(DiffusionEvent::Completed(_)) => {
+            Some(DiffusionEvent::Completed(_) | DiffusionEvent::Preview { .. }) => {
                 fail_job_blocking(
                     store,
                     id,
@@ -1936,6 +1937,8 @@ mod tests {
             preview_images: false,
             image_outputs: Vec::new(),
             audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: None,
             speech: None,
             video_outputs: vec![
                 VideoOutputVariant {
@@ -2403,6 +2406,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
         let app = super::super::router(state, &served_names, 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2968,6 +2972,7 @@ mod tests {
                 total_steps: 2,
                 seed: 7,
                 core_parameters: CoreParameters::default(),
+                partial_images: 0,
             }])
             .unwrap();
         let generation = gens.pop().unwrap();
@@ -3155,6 +3160,7 @@ mod tests {
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
             chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
         });
 
         let idle_state = state.clone();

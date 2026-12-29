@@ -170,13 +170,61 @@ const H2_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub use serve as run;
 
+/// Progress events emitted by [`serve_with_observer`] across startup and graceful shutdown.
+pub trait StartupObserver: Send {
+    /// Start a named startup or shutdown phase, with an optional determinate item total.
+    fn begin_phase(&mut self, label: &str, total: Option<u64>);
+    /// Update the active phase's detail text and optional `(completed, total)` progress.
+    fn update_phase(&mut self, detail: &str, progress: Option<(u64, u64)>);
+    /// Mark the active phase completed with summary `detail`.
+    fn finish_phase(&mut self, detail: &str);
+    /// Mark the active phase failed with `detail`.
+    fn fail_phase(&mut self, detail: &str);
+    /// Emit a startup warning outside active phase redraws.
+    fn warn(&mut self, message: &str) {
+        eprintln!("{message}");
+    }
+    /// Called once all listeners are adopted and the cache server is ready to accept sessions.
+    fn ready(&mut self);
+}
+
+pub(crate) struct NoopObserver;
+
+impl StartupObserver for NoopObserver {
+    fn begin_phase(&mut self, _: &str, _: Option<u64>) {}
+    fn update_phase(&mut self, _: &str, _: Option<(u64, u64)>) {}
+    fn finish_phase(&mut self, _: &str) {}
+    fn fail_phase(&mut self, _: &str) {}
+    fn ready(&mut self) {}
+}
+
+/// Format a byte count using binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
+pub fn format_binary_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    let value = bytes as f64;
+    if value >= TIB {
+        format!("{:.1} TiB", value / TIB)
+    } else if value >= GIB {
+        format!("{:.1} GiB", value / GIB)
+    } else if value >= MIB {
+        format!("{:.1} MiB", value / MIB)
+    } else if value >= KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Stops the manager's threads and removes its socket, whether startup failed or serving
 /// ended. Dropping it releases the store's instance and root locks with the owner thread.
 struct Cleanup {
     deadline: Option<Instant>,
     stop: Arc<AtomicBool>,
     commands: mpsc::Sender<StoreCommand>,
-    owner: Option<thread::JoinHandle<()>>,
+    owner: Option<thread::JoinHandle<Vec<String>>>,
     tick: Option<thread::JoinHandle<()>>,
     metrics: Option<thread::JoinHandle<()>>,
     socket: PathBuf,
@@ -187,7 +235,8 @@ pub(crate) fn run_store_owner(
     mut receiver: mpsc::Receiver<StoreCommand>,
     owner_stop: Arc<AtomicBool>,
     owner_error: Arc<Mutex<Option<io::Error>>>,
-) {
+) -> Vec<String> {
+    let mut warnings = Vec::new();
     let mut checked_regions = Instant::now();
     'outer: while let Some(mut command) = receiver.blocking_recv() {
         if !owner_stop.load(Ordering::Acquire)
@@ -204,13 +253,14 @@ pub(crate) fn run_store_owner(
         let mut batch = 64;
         loop {
             if let StoreCommand::Shutdown { deadline } = command {
-                if !store.drain_until(deadline) {
-                    eprintln!(
+                if !store.drain_until_collecting_warnings(deadline, &mut warnings) {
+                    warnings.push(
                         "selene: shutdown deadline reached with unfinished checkpoint writes"
+                            .to_owned(),
                     );
                     // A blocked kernel I/O still owns its registered buffers and the root lock.
                     thread::spawn(move || drop(store));
-                    return;
+                    return warnings;
                 }
                 break 'outer;
             }
@@ -227,6 +277,7 @@ pub(crate) fn run_store_owner(
         }
         store.pump();
     }
+    warnings
 }
 
 impl Cleanup {
@@ -238,7 +289,7 @@ impl Cleanup {
         deadline
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Vec<String> {
         let deadline = self.begin_shutdown();
         // Unlink the socket while this process still holds the store's locks: no replacement
         // manager can have bound a new socket under the same path yet.
@@ -253,88 +304,200 @@ impl Cleanup {
         if let Some(thread) = self.tick.take() {
             let _ = thread.join();
         }
-        if let Some(thread) = self.owner.take() {
-            let _ = thread.join();
-        }
+        let warnings = self
+            .owner
+            .take()
+            .and_then(|thread| thread.join().ok())
+            .unwrap_or_default();
         if let Some(thread) = self.metrics.take() {
             let _ = thread.join();
         }
+        warnings
     }
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        self.finish();
+        for warning in self.finish() {
+            eprintln!("{warning}");
+        }
     }
 }
 
 /// Opens the store and serves the pool protocol until `stop` is set, then drains the claims in
 /// flight, closes the sessions and releases everything.
 pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
-    config.validate()?;
+    serve_with_observer(config, stop, NoopObserver)
+}
+
+/// Opens the store and serves the pool protocol, reporting startup and shutdown phases to
+/// `observer`.
+pub fn serve_with_observer(
+    config: Config,
+    stop: Arc<AtomicBool>,
+    mut observer: impl StartupObserver + 'static,
+) -> Result<()> {
+    observer.begin_phase("Validate configuration", None);
+    if let Err(error) = config.validate() {
+        observer.fail_phase("invalid configuration");
+        return Err(error);
+    }
     let (h2_keepalive, h2_timeout) = (H2_KEEPALIVE, H2_TIMEOUT);
     #[cfg(any(test, feature = "test-support"))]
     let (h2_keepalive, h2_timeout) = config.h2_keepalive.unwrap_or((h2_keepalive, h2_timeout));
-    for warning in config.startup_warnings() {
-        eprintln!("{warning}");
-    }
     // Validate TLS and network authentication token before anything is started or accepted:
     // a configuration error must not leave an accepting listener behind.
-    let tls = server_tls(&config)?;
-    let auth_token = server_auth_token(&config)?;
+    let tls = match server_tls(&config) {
+        Ok(tls) => tls,
+        Err(error) => {
+            observer.fail_phase("TLS configuration failed");
+            return Err(error);
+        }
+    };
+    let auth_token = match server_auth_token(&config) {
+        Ok(token) => token,
+        Err(error) => {
+            observer.fail_phase("auth token failed");
+            return Err(error);
+        }
+    };
+    let mut mode_summary = format!("pool {}", config.name);
+    if config.listen.is_some() {
+        let transport = if config.tls_cert.is_some() {
+            "TLS"
+        } else if config.rdma_enabled() {
+            "TCP+RDMA"
+        } else {
+            "TCP"
+        };
+        let auth = match (config.tls_client_ca.is_some(), config.auth_token_file.is_some()) {
+            (true, true) => "mTLS+token",
+            (true, false) => "mTLS",
+            (false, true) => "token",
+            (false, false) => "unauthenticated",
+        };
+        mode_summary.push_str(&format!(" · UDS + {transport} ({auth})"));
+    } else {
+        mode_summary.push_str(" · local UDS");
+    }
+    observer.finish_phase(&mode_summary);
+    for warning in config.startup_warnings() {
+        observer.warn(&warning);
+    }
     #[cfg(any(test, feature = "test-support"))]
     let limits = config.limits.clone();
     #[cfg(not(any(test, feature = "test-support")))]
     let limits = flare_selene::shared::Limits::default();
     let drain_wait = Duration::from_millis(u64::from(limits.max_claim_deadline_ms) + 2000)
         .min(Duration::from_secs(240));
-    let store = Store::open(config.clone())?;
+    let store = Store::open_with_observer(config.clone(), &mut observer)?;
+    observer.begin_phase("Start cache server", None);
     let regions = Arc::new(store.regions());
-    let directory = config
-        .socket
-        .parent()
-        .ok_or_else(|| invalid("socket directory"))?;
-    prepare_socket_directory(directory)?;
+    let directory = match config.socket.parent() {
+        Some(directory) => directory,
+        None => {
+            observer.fail_phase("invalid socket directory");
+            return Err(invalid("socket directory"));
+        }
+    };
+    if let Err(error) = prepare_socket_directory(directory) {
+        observer.fail_phase("socket directory failed");
+        return Err(error);
+    }
     if config.socket.exists() {
-        if !fs::symlink_metadata(&config.socket)?
-            .file_type()
-            .is_socket()
-        {
+        let meta = match fs::symlink_metadata(&config.socket) {
+            Ok(meta) => meta,
+            Err(error) => {
+                observer.fail_phase("socket check failed");
+                return Err(error);
+            }
+        };
+        if !meta.file_type().is_socket() {
+            observer.fail_phase("socket path is not a socket");
             return Err(invalid("socket path is not a socket"));
         }
         if std::os::unix::net::UnixStream::connect(&config.socket).is_ok() {
+            observer.fail_phase("socket already in use");
             return Err(invalid("socket is already in use"));
         }
-        fs::remove_file(&config.socket)?;
+        if let Err(error) = fs::remove_file(&config.socket) {
+            observer.fail_phase("stale socket removal failed");
+            return Err(error);
+        }
     }
     // The runtime exists, and its signal handling is registered, before the socket does: a
     // termination signal during startup then waits for the server instead of killing the
     // process by default disposition.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?;
-    let (mut terminate, mut interrupt) = runtime.block_on(async {
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            observer.fail_phase("runtime creation failed");
+            return Err(error);
+        }
+    };
+    let (mut terminate, mut interrupt) = match runtime.block_on(async {
         Ok::<_, io::Error>((
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?,
         ))
-    })?;
+    }) {
+        Ok(signals) => signals,
+        Err(error) => {
+            observer.fail_phase("signal registration failed");
+            return Err(error);
+        }
+    };
     let (commands, receiver) = mpsc::channel::<StoreCommand>(64);
     store.set_wakeup(commands.clone());
     // Instances on other hosts copy through the data channel, which binds before the
     // pool exists so a taken port fails startup.
-    let (channel, channel_events) = match config.data_address()? {
+    let data_address = match config.data_address() {
+        Ok(address) => address,
+        Err(error) => {
+            observer.fail_phase("invalid data listener address");
+            return Err(error);
+        }
+    };
+    let (channel, channel_events) = match data_address {
         Some(address) => {
-            let listener = std::net::TcpListener::bind(address)?;
-            let rdma = rdma_device(&config, &regions, listener.local_addr()?.ip())?;
-            let (hub, events) = crate::data::channel::Hub::start(
+            let listener = match std::net::TcpListener::bind(address) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    observer.fail_phase("data listener bind failed");
+                    return Err(error);
+                }
+            };
+            let local_addr = match listener.local_addr() {
+                Ok(local_addr) => local_addr,
+                Err(error) => {
+                    observer.fail_phase("data listener address failed");
+                    return Err(error);
+                }
+            };
+            let rdma = match rdma_device(&config, &regions, local_addr.ip()) {
+                Ok(rdma) => rdma,
+                Err(error) => {
+                    observer.fail_phase("RDMA device open failed");
+                    return Err(error);
+                }
+            };
+            let (hub, events) = match crate::data::channel::Hub::start(
                 runtime.handle(),
                 listener,
                 regions.clone(),
                 tls.clone(),
                 flare_selene::shared::MAX_WINDOW_PAGES,
                 rdma,
-            )?;
+            ) {
+                Ok(started) => started,
+                Err(error) => {
+                    observer.fail_phase("data hub start failed");
+                    return Err(error);
+                }
+            };
             (Some(hub), Some(events))
         }
         None => (None, None),
@@ -375,22 +538,47 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
     // Bind every listener before any thread starts, so a startup failure leaves no threads
     // and no locks behind; the guard below also removes the socket it creates.
     let metrics_address = config.metrics.map(|address| address.to_string());
-    let metrics_listener = bind_metrics(metrics_address.as_deref())?;
+    let metrics_listener = match bind_metrics(metrics_address.as_deref()) {
+        Ok(listener) => listener,
+        Err(error) => {
+            observer.fail_phase("metrics listener bind failed");
+            return Err(error);
+        }
+    };
+    let bound_metrics_addr = metrics_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok());
     let network_listener = match config.listen {
         Some(address) => {
-            let listener = std::net::TcpListener::bind(address)?;
-            listener.set_nonblocking(true)?;
+            let listener = match std::net::TcpListener::bind(address) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    observer.fail_phase("network listener bind failed");
+                    return Err(error);
+                }
+            };
+            if let Err(error) = listener.set_nonblocking(true) {
+                observer.fail_phase("network listener setup failed");
+                return Err(error);
+            }
             Some(listener)
         }
         None => None,
     };
-    let listener = std::os::unix::net::UnixListener::bind(&config.socket).map_err(|error| {
-        invalid(format!(
-            "cannot bind socket {} in {}: {error}",
-            config.socket.display(),
-            directory.display()
-        ))
-    })?;
+    let bound_listen_addr = network_listener
+        .as_ref()
+        .and_then(|l| l.local_addr().ok());
+    let listener = match std::os::unix::net::UnixListener::bind(&config.socket) {
+        Ok(listener) => listener,
+        Err(error) => {
+            observer.fail_phase("Unix socket bind failed");
+            return Err(invalid(format!(
+                "cannot bind socket {} in {}: {error}",
+                config.socket.display(),
+                directory.display()
+            )));
+        }
+    };
     let mut cleanup = Cleanup {
         deadline: None,
         stop: stop.clone(),
@@ -400,8 +588,14 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
         metrics: None,
         socket: config.socket.clone(),
     };
-    fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660))?;
-    listener.set_nonblocking(true)?;
+    if let Err(error) = fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o660)) {
+        observer.fail_phase("socket permissions failed");
+        return Err(error);
+    }
+    if let Err(error) = listener.set_nonblocking(true) {
+        observer.fail_phase("Unix listener setup failed");
+        return Err(error);
+    }
     if let Some(listener) = metrics_listener {
         cleanup.metrics = Some(serve_metrics(
             listener,
@@ -414,7 +608,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
     let owner_error = region_error.clone();
     let owner_stop = stop.clone();
     cleanup.owner = Some(thread::spawn(move || {
-        run_store_owner(store, receiver, owner_stop, owner_error);
+        run_store_owner(store, receiver, owner_stop, owner_error)
     }));
     let stop_notice = Arc::new(Notify::new());
     let tick_notice = stop_notice.clone();
@@ -436,12 +630,34 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
             }
         }
     }));
+    let mut server_detail = format!("unix:{}", config.socket.display());
+    if let Some(addr) = bound_listen_addr {
+        let scheme = if config.tls_cert.is_some() { "tls" } else { "tcp" };
+        server_detail.push_str(&format!(" · {scheme}://{addr}"));
+    }
+    if let Some(addr) = bound_metrics_addr {
+        server_detail.push_str(&format!(" · metrics http://{addr}/metrics"));
+    }
+    let observer = Arc::new(Mutex::new(observer));
+    let ready_observer = observer.clone();
+    let drain_observer = observer.clone();
+    let startup_completed = Arc::new(AtomicBool::new(false));
+    let ready_flag = startup_completed.clone();
+    let shutdown_phase_started = Arc::new(AtomicBool::new(false));
+    let drain_started_flag = shutdown_phase_started.clone();
     let shutdown = &mut cleanup;
     // The network listener outlives the stop request until the pool has drained its claims.
     let serve_stop = Arc::new(Notify::new());
     let network_stop = serve_stop.clone();
     let result = runtime.block_on(async move {
-        let listener = tokio::net::UnixListener::from_std(listener)?;
+        let listener = match tokio::net::UnixListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                let mut obs = ready_observer.lock().unwrap_or_else(|e| e.into_inner());
+                obs.fail_phase("Unix listener setup failed");
+                return Err(error);
+            }
+        };
         let mut pidfd_warning_logged = false;
         let incoming = UnixListenerStream::new(listener).map(move |stream| {
             stream.map(|stream| UnixConnection::new(stream, &mut pidfd_warning_logged))
@@ -455,7 +671,14 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
         let server = builder.clone().add_service(service.clone());
         let network_task = match network_listener {
             Some(listener) => {
-                let listener = tokio::net::TcpListener::from_std(listener)?;
+                let listener = match tokio::net::TcpListener::from_std(listener) {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        let mut obs = ready_observer.lock().unwrap_or_else(|e| e.into_inner());
+                        obs.fail_phase("network listener setup failed");
+                        return Err(error);
+                    }
+                };
                 Some(tokio::spawn(async move {
                     let mut streams = TcpListenerStream::new(listener);
                     let (accepted, incoming) = mpsc::channel(64);
@@ -564,16 +787,30 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
             }
             None => None,
         };
+        {
+            let mut obs = ready_observer.lock().unwrap_or_else(|e| e.into_inner());
+            obs.finish_phase(&server_detail);
+            obs.ready();
+            ready_flag.store(true, Ordering::Release);
+        }
         let server = server.serve_with_incoming(incoming);
         // A stop request first lets the pool finish the claims in flight, then closes
         // its sessions; only then do the listeners stop.
         let drain = {
             let events = pool_handle.events.clone();
+            let drain_observer = drain_observer.clone();
+            let drain_started_flag = drain_started_flag.clone();
             async move {
                 tokio::select! {
                     _ = terminate.recv() => {}
                     _ = interrupt.recv() => {}
                     _ = stop_notice.notified() => {}
+                }
+                {
+                    let mut obs = drain_observer.lock().unwrap_or_else(|e| e.into_inner());
+                    obs.begin_phase("Shut down cache server", None);
+                    obs.update_phase("draining active claims", None);
+                    drain_started_flag.store(true, Ordering::Release);
                 }
                 let deadline = shutdown.begin_shutdown();
                 let claim_deadline = deadline.min(Instant::now() + drain_wait);
@@ -588,6 +825,10 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
                     }
                 })
                 .await;
+                {
+                    let mut obs = drain_observer.lock().unwrap_or_else(|e| e.into_inner());
+                    obs.update_phase("flushing store and releasing regions", None);
+                }
             }
         };
         let local = tokio::select! {
@@ -607,8 +848,25 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
         }
         local
     });
-    cleanup.finish();
-    if let Some(error) = region_error.lock().unwrap().take() {
+    let shutdown_warnings = cleanup.finish();
+    let region_err = region_error.lock().unwrap().take();
+    {
+        let mut obs = observer.lock().unwrap_or_else(|e| e.into_inner());
+        if startup_completed.load(Ordering::Acquire) {
+            if region_err.is_some() || result.is_err() {
+                if !shutdown_phase_started.load(Ordering::Acquire) {
+                    obs.begin_phase("Shut down cache server", None);
+                }
+                obs.fail_phase("stopped with error");
+            } else if shutdown_phase_started.load(Ordering::Acquire) {
+                obs.finish_phase("drained");
+            }
+        }
+        for warning in shutdown_warnings {
+            obs.warn(&warning);
+        }
+    }
+    if let Some(error) = region_err {
         return Err(error);
     }
     result
@@ -860,6 +1118,7 @@ mod tests {
                 }
             }
             drop(store.take());
+            Vec::new()
         }));
         // The owner holds the first command, so the second one fills the queue and keeps it
         // full for longer than a bounded retry would wait.
@@ -899,5 +1158,182 @@ mod tests {
         drop(listener);
         let _ = std::fs::remove_dir_all(base);
         let _ = std::fs::remove_dir_all(shm);
+    }
+
+    #[test]
+    fn observer_emits_warnings_outside_phases_and_fails_on_pool_lock_contention() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum Event {
+            Begin(String),
+            Finish(String),
+            Fail(String),
+            Warn { active: Option<String>, message: String },
+            Ready,
+        }
+
+        struct RecordingObserver {
+            active: Option<String>,
+            events: Arc<Mutex<Vec<Event>>>,
+            ready_tx: Option<std::sync::mpsc::Sender<()>>,
+        }
+
+        impl StartupObserver for RecordingObserver {
+            fn begin_phase(&mut self, label: &str, _: Option<u64>) {
+                assert!(
+                    self.active.is_none(),
+                    "phase {label:?} began while {:?} was still active",
+                    self.active
+                );
+                self.active = Some(label.to_owned());
+                self.events.lock().unwrap().push(Event::Begin(label.to_owned()));
+            }
+
+            fn update_phase(&mut self, _: &str, _: Option<(u64, u64)>) {
+                assert!(self.active.is_some(), "update_phase called without active phase");
+            }
+
+            fn finish_phase(&mut self, _: &str) {
+                let label = self
+                    .active
+                    .take()
+                    .expect("finish_phase called without active phase");
+                self.events.lock().unwrap().push(Event::Finish(label));
+            }
+
+            fn fail_phase(&mut self, _: &str) {
+                let label = self
+                    .active
+                    .take()
+                    .expect("fail_phase called without active phase");
+                self.events.lock().unwrap().push(Event::Fail(label));
+            }
+
+            fn warn(&mut self, message: &str) {
+                self.events.lock().unwrap().push(Event::Warn {
+                    active: self.active.clone(),
+                    message: message.to_owned(),
+                });
+            }
+
+            fn ready(&mut self) {
+                assert!(self.active.is_none(), "ready called while phase active");
+                self.events.lock().unwrap().push(Event::Ready);
+                if let Some(tx) = self.ready_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let id = std::process::id();
+        let name = format!("selene-obs-{id}");
+        let base = std::env::temp_dir().join(&name);
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("run")).unwrap();
+        let socket1 = base.join("run/one.sock");
+        let socket2 = base.join("run/two.sock");
+        let mut config1 = Config::dram_only(socket1.clone(), 64 * 1024);
+        config1.name = name.clone();
+        config1.staging = 8 << 20;
+        let shm = config1.shm_directory().unwrap();
+        let name_lock = Path::new(crate::local::SHM_ROOT).join(format!("{name}.lock"));
+
+        // First instance starts cleanly and reaches `ready`.
+        let events1 = Arc::new(Mutex::new(Vec::new()));
+        let (ready1_tx, ready1_rx) = std::sync::mpsc::channel();
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let stop1_worker = stop1.clone();
+        let obs1 = RecordingObserver {
+            active: None,
+            events: events1.clone(),
+            ready_tx: Some(ready1_tx),
+        };
+        let cfg1 = config1.clone();
+        let server1 = thread::spawn(move || serve_with_observer(cfg1, stop1_worker, obs1));
+        ready1_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first manager reached ready");
+
+        // Second instance with the same pool name fails inside `Acquire pool lock`.
+        let mut config2 = Config::dram_only(socket2, 64 * 1024);
+        config2.name = name.clone();
+        config2.staging = 8 << 20;
+        let events2 = Arc::new(Mutex::new(Vec::new()));
+        let obs2 = RecordingObserver {
+            active: None,
+            events: events2.clone(),
+            ready_tx: None,
+        };
+        let err = serve_with_observer(config2, Arc::new(AtomicBool::new(false)), obs2)
+            .expect_err("duplicate pool name must fail");
+        assert!(err.to_string().contains("already in use"), "{err}");
+        let ev2 = events2.lock().unwrap().clone();
+        assert!(
+            ev2.contains(&Event::Fail("Acquire pool lock".to_owned())),
+            "expected Acquire pool lock failure in {ev2:?}"
+        );
+        assert!(!ev2.contains(&Event::Ready), "must not report ready on failure");
+
+        // Stop first instance cleanly.
+        stop1.store(true, Ordering::Release);
+        server1.join().unwrap().unwrap();
+        let ev1 = events1.lock().unwrap().clone();
+        let start_finish = ev1
+            .iter()
+            .position(|e| e == &Event::Finish("Start cache server".to_owned()))
+            .expect("Start cache server finished");
+        let ready_pos = ev1
+            .iter()
+            .position(|e| e == &Event::Ready)
+            .expect("Ready emitted");
+        assert!(start_finish < ready_pos, "ready must follow Start cache server finish: {ev1:?}");
+
+        // Restart on the same instance with stale debris to verify region reuse and reclaim
+        // notices are emitted strictly outside active phases.
+        fs::write(shm.join("generation.tmp"), b"debris").unwrap();
+        let events3 = Arc::new(Mutex::new(Vec::new()));
+        let (ready3_tx, ready3_rx) = std::sync::mpsc::channel();
+        let stop3 = Arc::new(AtomicBool::new(false));
+        let stop3_worker = stop3.clone();
+        let obs3 = RecordingObserver {
+            active: None,
+            events: events3.clone(),
+            ready_tx: Some(ready3_tx),
+        };
+        let server3 = thread::spawn(move || serve_with_observer(config1, stop3_worker, obs3));
+        ready3_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("restarted manager reached ready");
+        stop3.store(true, Ordering::Release);
+        server3.join().unwrap().unwrap();
+
+        let ev3 = events3.lock().unwrap().clone();
+        let shm_finish = ev3
+            .iter()
+            .position(|e| e == &Event::Finish("Open shared memory".to_owned()))
+            .expect("Open shared memory finished");
+        let mut saw_reclaim = false;
+        let mut saw_reuse = false;
+        for (idx, event) in ev3.iter().enumerate() {
+            if let Event::Warn { active, message } = event {
+                assert!(
+                    active.is_none(),
+                    "warning emitted inside active phase {active:?}: {message}"
+                );
+                if message.contains("reclaimed stale instance") {
+                    assert!(idx > shm_finish, "reclaim warning before Open shared memory finish");
+                    saw_reclaim = true;
+                }
+                if message.contains("reused its shared regions") {
+                    assert!(idx > shm_finish, "reuse warning before Open shared memory finish");
+                    saw_reuse = true;
+                }
+            }
+        }
+        assert!(saw_reclaim, "expected stale reclaim notice in {ev3:?}");
+        assert!(saw_reuse, "expected region reuse notice in {ev3:?}");
+
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(shm);
+        let _ = fs::remove_file(name_lock);
     }
 }

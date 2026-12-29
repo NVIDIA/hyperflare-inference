@@ -29,7 +29,10 @@ confidence/prefix allocation, verification, and commit as one quantum),
 `DIFFUSION_ENCODE`, `DIFFUSION_DENOISE`, and `DIFFUSION_DECODE` (scheduled
 alongside autoregressive steps via `RequestScheduler::plan_unified`,
 `DiffusionPolicyConfig`, and `FixedCostTable` cost modeling; see
-[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)).
+[helios/model-contract.md](../helios/model-contract.md#iterative-diffusion-and-omni-graphs)),
+and stateless single-pass `ENCODE` graphs (executed through `EncodeRuntime` and
+`EncodeCatalog` outside the continuation-state scheduler; see
+[helios/model-contract.md](../helios/model-contract.md#stateless-encoder-graphs-graphoperationencode)).
 Ignition captures mixed graphs only with `--mixed-prefill` for recipes declaring
 mixed capture.
 
@@ -422,15 +425,24 @@ backoff and the failure counter. Once at least one pure-prefill peer (solo or
 packed) is measured, unmeasured solo capacities `<= natural_fit` and unmeasured
 packed prefill shapes compete by `ValueRate` via a positive GPU-derived
 estimate: first a measured equal-capacity peer (preferring same batch class,
-then same graph kind), else linear interpolation between the nearest smaller
-peer (or fastest measured decode) and nearest strictly larger peer, else upward
-secant extrapolation from two smaller measured anchors (two largest smaller
-peers, or decode floor and largest smaller peer) whenever the larger anchor is
-strictly slower. First execution drains the queue (`!is_fresh`), commits as
-`TimingOrigin::Discovery` without earning refresh credit, and records actual GPU
-duration. Indeterminate (`0`) outranks determinate by useful value, then shorter
-time, more requests, less recently used requests, and smaller padding; unknown
-and stale dispatches drain the queue and recheck freshness on commit.
+then same graph kind; when a solo sibling lacks a current near-full observation
+or a retained prior near-full baseline that still bounds its zero-context
+full-chunk base cost, its prediction is capped across all work by the
+full-anchored peer estimate and the nearest strictly larger full-anchored peer),
+else linear interpolation between the nearest smaller peer (or fastest measured
+decode) and nearest strictly larger peer, else upward secant extrapolation from
+two smaller measured anchors (two largest smaller peers, or decode floor and
+largest smaller peer) whenever the larger anchor is strictly slower. Peer
+interpolation prefers full-anchored peers (near-full observations
+`pos_u_max > 0.85`, retained prior near-full baselines that still bound
+zero-context full-chunk base cost, or packed peers) before falling back to
+partial-only peers (capped by the nearest strictly larger full-anchored peer
+when one exists). First execution drains the queue
+(`!is_fresh`), commits as `TimingOrigin::Discovery` without earning refresh
+credit, and records actual GPU duration. Indeterminate (`0`) outranks
+determinate by useful value, then shorter time, more requests, less recently
+used requests, and smaller padding; unknown and stale dispatches drain the queue
+and recheck freshness on commit.
 
 ## Funded timing refresh
 
@@ -556,7 +568,7 @@ without `output_bindings` pipelines and may chain a trailing barrier behind
 non-barrier `DIFFUSION_DENOISE` in the transport layer). Tail chaining applies
 across single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and
 multi-process / cross-node `RankPeers::Processes` (`TensorParallelExecutor`,
-over rank-control protocol version 15's split step barrier flags). Checkpoint cuts budget
+over rank-control protocol version 16's split step barrier flags). Checkpoint cuts budget
 exact frontend endpoints against `checkpoint_extra_work_fraction`
 (`checkpoints.rs`, `cache_memory.rs`) using retained prefill/snapshot-copy
 durations (under a nonzero fraction, falling back to minimum padded
@@ -639,7 +651,15 @@ one physical host allocation across local ranks
 (`RequestScheduler::set_shared_host_kv`), peer ranks map the shared host pages
 read-only, so writable request and inbound-restore allocations stay within
 `[0, device_pages)`, and peer ranks skip migration copy bytes that land in
-shared host ranges, which local rank zero writes.
+shared host ranges, which local rank zero writes. Page-pressure eviction and
+snapshot quoting (`evict_for_pressure_cached`, `SnapshotQuotePool`, and
+`RequestScheduler::evict` via `PrefixCheckpointCache::evict_within_page_limit`)
+filter victims and count freed tail pages strictly below `writable_page_limit()`
+on shared host-VMM topologies for both snapshot-aliased and pure paged-KV cores
+(with snapshot-aliased page-pressure paths routing through
+`evict_for_pressure_cached`, which also clamps `snapshot_pages` alias spans to
+`< writable_page_limit()`), so read-only host-VMM checkpoints are not evicted
+under writable VRAM pressure.
 Admission then rejects a request whose own page reservation exceeds
 `device_pages` with `AdmissionError::Context`, and a request plus inbound-restore
 demand above it with `AdmissionError::Capacity`, before evicting any checkpoint.
@@ -669,8 +689,30 @@ accepts, so rejected requests never mutate VRAM:
   ancestor while hot session leaves are not demoted ahead of dead sessions'
   interior checkpoints) while excluding the incoming prefix hit's ancestor chain.
   The full admission demotion demand coalesces across cold checkpoints into one
-  copy batch targeting unaliased host VMM pages; with no unaliased free host
-  page, demotion returns before ranking.
+  copy batch targeting unaliased host VMM pages. When unaliased free host pages
+  are short, demotion first compacts ready, unpinned, GPU-quiescent,
+  role-preserving single-child ancestors whose snapshot aliases free host VMM
+  pages (on snapshot-aliased cores, preserving all KV history and skipping the
+  demoting candidate and its direct parent), and then evicts strictly colder,
+  ready, unpinned, GPU-quiescent host-tier leaf checkpoints (outside the
+  excluded prefix chain), up to 64 total compactions and evictions per call,
+  using lazily built min-heaps reused across the batch and ordered by
+  `(is_protected, accessed, role, id)`. Eligibility for destructive leaf
+  eviction compares strictly on `(is_protected, accessed)` against the
+  candidate's subtree heat—excluding `child_count > 0`, role, and ID
+  tie-breakers—and additionally requires any descendant of the candidate to have
+  a strictly older access epoch (without letting a non-protected ancestor borrow
+  descendant protection), so a device ancestor never cannibalizes its own
+  hottest host-tier descendant or displaces an equally-hot host `Anchor`. If a
+  compaction removes a hotter descendant under the active demotion candidate,
+  that candidate's subtree heat is refreshed before destructive leaf eviction
+  begins. If an earlier compaction or leaf eviction in a batch can lower a
+  remaining device candidate's subtree heat or drop its `child_count` to zero,
+  or if a compaction moves device pages into its heir, remaining candidates
+  re-rank with refreshed subtree heat.
+  Demotion stops once no unaliased host page, no lossless host-snapshot
+  compaction, and no strictly colder host leaf remain (or the per-call bound is
+  reached).
 - **Selective promotion on hit:** decode-bound prefix hits
   (`!spec.prompt_logprobs` and `spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS`,
   where `MIN_PROMOTE_DECODE_TOKENS = 8`) promote unpinned host VMM prefix pages
@@ -685,10 +727,11 @@ accepts, so rejected requests never mutate VRAM:
 - **Proactive demotion:** while no batch is in flight and free device pages
   fall below 10 percent of `device_pages`, a background-priority batch demotes
   up to 256 cold pages toward 20 percent free (`proactive_demotion_pages`).
-  An attempt that finds no idle unpinned device checkpoint or no unaliased free
-  host page is not repeated until the worker loop makes progress, handles an
-  admin command, or enters sleep, so waiting on in-flight frames does not rescan
-  the prefix tree.
+  An attempt that finds no idle unpinned device checkpoint, or neither an
+  unaliased free host page nor a strictly colder quiescent host-tier leaf to
+  evict, is not repeated until the worker loop makes progress, handles an admin
+  command, or enters sleep, so waiting on in-flight frames does not rescan the
+  prefix tree.
 - **Lenient commit:** when a batch completes, each checkpoint is remapped
   (`remap_tail_pages`) only if the batch holds its sole pin and every use
   recorded on it has completed. A checkpoint that a reader still pins, or
@@ -757,7 +800,7 @@ Correctness relies on read-side KV masking:
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables) |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
-| `ttft_decode_interleave` | 1 | Non-forced rounds permitted between two forced rounds of one overdue prompt |
+| `ttft_decode_interleave` | 1 | Ordinary non-forced rounds permitted between two forced rounds of one overdue prompt (refresh, acceptance, and discovery rounds do not consume the count) |
 | `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
 | `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
 | `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |

@@ -257,158 +257,6 @@ impl Config {
     }
 }
 
-/// The result of parsing the command line.
-#[allow(clippy::large_enum_variant)]
-pub enum Parsed {
-    Run(Config),
-    Help,
-}
-
-pub fn help_text() -> String {
-    "selene [options]\n\
-     \n\
-     --name NAME                     default \"default\"\n\
-     --socket PATH                   default /run/selene/NAME.sock\n\
-     --root PATH                     NVMe directory, owned by this manager alone\n\
-     --memory BYTES                  shared arena, default 1G\n\
-     --nvme BYTES                    NVMe budget; required with --root\n\
-     --staging BYTES                 shared staging, default 4G\n\
-     --listen ADDR:PORT              serve instances on other hosts\n\
-     --listen-data ADDR:PORT         where they copy bytes, default --listen's next port\n\
-     --tls-cert PATH --tls-key PATH  TLS for --listen (clients verify against their CA)\n\
-     --tls-client-ca PATH            require client certificates signed by this CA (mTLS)\n\
-     --auth-token-file PATH          require bearer token from network (--listen) clients\n\
-     --rdma                          offer RDMA (experimental; not with TLS)\n\
-     --max-age DURATION|off          Last-use expiry [default: off]\n\
-     --metrics ADDR:PORT\n\
-     \n\
-     Sizes accept binary K, M, G and T suffixes."
-        .to_string()
-}
-
-/// Parse a command line (without the program name).
-pub fn parse_args<I>(args: I) -> io::Result<Parsed>
-where
-    I: IntoIterator<Item = String>,
-{
-    let args: Vec<String> = args.into_iter().collect();
-    for argument in &args {
-        if argument == "--help" || argument == "-h" {
-            return Ok(Parsed::Help);
-        }
-    }
-
-    let mut config = Config::defaults();
-    let mut explicit_socket = false;
-
-    let mut index = 0;
-    while index < args.len() {
-        let option = args[index].as_str();
-        let value = |index: usize| -> io::Result<&str> {
-            args.get(index + 1)
-                .map(String::as_str)
-                .ok_or_else(|| invalid(format!("missing value for {option}")))
-        };
-        match option {
-            "--name" => {
-                config.name = value(index)?.to_string();
-                index += 2;
-            }
-            "--socket" => {
-                config.socket = value(index)?.into();
-                config.socket_explicit = true;
-                explicit_socket = true;
-                index += 2;
-            }
-            "--root" => {
-                config.root = Some(value(index)?.into());
-                index += 2;
-            }
-            "--memory" => {
-                config.memory = parse_size(value(index)?)?;
-                index += 2;
-            }
-            "--nvme" => {
-                config.nvme = parse_size(value(index)?)?;
-                index += 2;
-            }
-            "--staging" => {
-                config.staging = parse_size(value(index)?)?;
-                index += 2;
-            }
-            "--listen" => {
-                config.listen = Some(parse_address(value(index)?)?);
-                index += 2;
-            }
-            "--listen-data" => {
-                config.listen_data = Some(parse_address(value(index)?)?);
-                index += 2;
-            }
-            "--tls-cert" => {
-                config.tls_cert = Some(value(index)?.into());
-                index += 2;
-            }
-            "--tls-key" => {
-                config.tls_key = Some(value(index)?.into());
-                index += 2;
-            }
-            "--tls-client-ca" => {
-                config.tls_client_ca = Some(value(index)?.into());
-                index += 2;
-            }
-            "--auth-token-file" => {
-                config.auth_token_file = Some(value(index)?.into());
-                index += 2;
-            }
-            "--rdma" => {
-                config.rdma = true;
-                index += 1;
-            }
-            "--max-age" => {
-                config.max_age =
-                    flare_selene::offload::parse_max_age(value(index)?).map_err(invalid)?;
-                index += 2;
-            }
-            "--metrics" => {
-                config.metrics = Some(parse_address(value(index)?)?);
-                index += 2;
-            }
-            other => {
-                return Err(invalid(format!("unknown option {other}")));
-            }
-        }
-    }
-    if !explicit_socket && !config.socket_explicit {
-        config.socket = Config::default_socket(&config.name);
-    }
-    config.validate()?;
-    Ok(Parsed::Run(config))
-}
-
-/// Parse a byte size with an optional binary K, M, G or T suffix.
-pub fn parse_size(text: &str) -> io::Result<u64> {
-    let (number, multiplier) = match text.as_bytes().last() {
-        Some(b'K' | b'k') => (&text[..text.len() - 1], 1u64 << 10),
-        Some(b'M' | b'm') => (&text[..text.len() - 1], 1u64 << 20),
-        Some(b'G' | b'g') => (&text[..text.len() - 1], 1u64 << 30),
-        Some(b'T' | b't') => (&text[..text.len() - 1], 1u64 << 40),
-        _ => (text, 1),
-    };
-    if number.is_empty() {
-        return Err(invalid(format!("invalid byte size {text:?}")));
-    }
-    number
-        .parse::<u64>()
-        .ok()
-        .and_then(|value| value.checked_mul(multiplier))
-        .ok_or_else(|| invalid(format!("invalid byte size {text:?}")))
-}
-
-fn parse_address(text: &str) -> io::Result<SocketAddr> {
-    text.parse()
-        .map_err(|_| invalid(format!("invalid address {text:?}")))
-}
-
 /// A manager name is also a directory name.
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -426,20 +274,10 @@ pub fn invalid(message: impl Into<String>) -> io::Error {
 mod tests {
     use super::*;
 
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
-    }
-
-    fn run(values: &[&str]) -> Config {
-        match parse_args(args(values)).unwrap() {
-            Parsed::Run(config) => config,
-            Parsed::Help => panic!("unexpected help"),
-        }
-    }
-
     #[test]
     fn defaults_match_the_spec() {
-        let config = run(&[]);
+        let config = Config::defaults();
+        config.validate().unwrap();
         assert_eq!(config.name, "default");
         assert_eq!(config.socket, PathBuf::from("/run/selene/default.sock"));
         assert_eq!(config.memory, 1 << 30);
@@ -448,86 +286,41 @@ mod tests {
     }
 
     #[test]
-    fn size_suffixes_are_binary() {
-        assert_eq!(parse_size("1K").unwrap(), 1024);
-        assert_eq!(parse_size("2M").unwrap(), 2 << 20);
-        assert_eq!(parse_size("3G").unwrap(), 3 << 30);
-        assert_eq!(parse_size("1T").unwrap(), 1 << 40);
-        assert_eq!(parse_size("4096").unwrap(), 4096);
-        assert!(parse_size("").is_err());
-        assert!(parse_size("1X").is_err());
-        assert!(parse_size("K").is_err());
-    }
-
-    #[test]
-    fn socket_default_follows_name_unless_set() {
-        let config = run(&["--name", "pool-a"]);
-        assert_eq!(config.socket, PathBuf::from("/run/selene/pool-a.sock"));
-        let config = run(&["--name", "pool-a", "--socket", "/tmp/x.sock"]);
-        assert_eq!(config.socket, PathBuf::from("/tmp/x.sock"));
-    }
-
-    #[test]
-    fn flags_parse_and_validate() {
-        let config = run(&[
-            "--name",
-            "pool",
-            "--root",
-            "/var/lib/selene",
-            "--nvme",
-            "1G",
-            "--memory",
-            "2G",
-            "--staging",
-            "16M",
-        ]);
-        assert_eq!(config.nvme, 1 << 30);
-        assert_eq!(config.memory, 2 << 30);
-        assert_eq!(config.staging, 16 << 20);
-        assert_eq!(config.max_age, std::time::Duration::ZERO);
+    fn default_socket_follows_name() {
         assert_eq!(
-            run(&["--max-age", "off"]).max_age,
-            std::time::Duration::ZERO
+            Config::default_socket("pool-a"),
+            PathBuf::from("/run/selene/pool-a.sock")
         );
-        assert_eq!(
-            run(&["--max-age", "3m"]).max_age,
-            std::time::Duration::from_secs(180)
-        );
-        assert!(parse_args(args(&["--max-age", "on"])).is_err());
     }
 
     #[test]
     fn nvme_and_root_go_together() {
-        assert!(parse_args(args(&["--nvme", "1G"])).is_err());
-        assert!(parse_args(args(&["--root", "/r", "--nvme", "4096"])).is_err());
-        assert!(parse_args(args(&["--root", "/r", "--nvme", "1G"])).is_ok());
-    }
+        let mut config = Config::defaults();
+        config.nvme = 1 << 30;
+        assert!(config.validate().is_err());
 
-    #[test]
-    fn unknown_options_and_missing_values_are_errors() {
-        assert!(parse_args(args(&["--bogus"])).is_err());
-        assert!(parse_args(args(&["--memory"])).is_err());
-        // The peer options of the first protocol are gone.
-        assert!(parse_args(args(&["--listen-peer", "127.0.0.1:1"])).is_err());
-        assert!(parse_args(args(&["--upstream", "a=b"])).is_err());
+        let mut config = Config::defaults();
+        config.root = Some("/r".into());
+        config.nvme = 4096;
+        assert!(config.validate().is_err());
+
+        config.nvme = 1 << 30;
+        assert!(config.validate().is_ok());
     }
 
     #[test]
     fn tls_goes_with_listen_and_in_pairs() {
-        assert!(parse_args(args(&["--tls-cert", "/c", "--tls-key", "/k"])).is_err());
-        assert!(
-            parse_args(args(&["--listen", "127.0.0.1:9000", "--tls-cert", "/c"])).is_err(),
-            "a certificate needs its key"
-        );
-        let config = run(&[
-            "--listen",
-            "127.0.0.1:9000",
-            "--tls-cert",
-            "/c",
-            "--tls-key",
-            "/k",
-        ]);
-        assert!(config.listen.is_some() && config.tls_cert.is_some());
+        let mut config = Config::defaults();
+        config.tls_cert = Some("/c".into());
+        config.tls_key = Some("/k".into());
+        assert!(config.validate().is_err());
+
+        config.listen = Some("127.0.0.1:9000".parse().unwrap());
+        config.tls_key = None;
+        assert!(config.validate().is_err(), "a certificate needs its key");
+
+        config.tls_key = Some("/k".into());
+        config.validate().unwrap();
     }
 
     #[test]
@@ -572,14 +365,9 @@ mod tests {
         config.listen = None;
         config.listen_data = Some("127.0.0.1:7000".parse().unwrap());
         assert!(config.validate().is_err());
-        let parsed = run(&[
-            "--listen",
-            "127.0.0.1:9000",
-            "--listen-data",
-            "127.0.0.1:9100",
-        ]);
-        assert_eq!(parsed.listen_data, Some("127.0.0.1:9100".parse().unwrap()));
-        let warnings = parsed.startup_warnings();
+        config.listen = Some("127.0.0.1:9000".parse().unwrap());
+        config.listen_data = Some("127.0.0.1:9100".parse().unwrap());
+        let warnings = config.startup_warnings();
         assert!(
             warnings[0].contains("data on 127.0.0.1:9100"),
             "{warnings:?}"
@@ -621,54 +409,34 @@ mod tests {
 
     #[test]
     fn tls_client_ca_requires_server_tls_and_auth_token_file_requires_listen() {
-        // --tls-client-ca without --tls-cert/--tls-key fails.
         let mut config = Config::defaults();
         config.listen = Some("127.0.0.1:9200".parse().unwrap());
         config.tls_client_ca = Some("/ca.pem".into());
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("--tls-client-ca"), "{err}");
 
-        // --tls-client-ca with --tls-cert and --tls-key succeeds.
-        let parsed = run(&[
-            "--listen",
-            "127.0.0.1:9200",
-            "--tls-cert",
-            "/srv.pem",
-            "--tls-key",
-            "/srv.key",
-            "--tls-client-ca",
-            "/ca.pem",
-        ]);
-        assert_eq!(parsed.tls_client_ca, Some(PathBuf::from("/ca.pem")));
+        config.tls_cert = Some("/srv.pem".into());
+        config.tls_key = Some("/srv.key".into());
+        config.validate().unwrap();
 
-        // --auth-token-file without --listen fails.
         let mut config = Config::defaults();
         config.auth_token_file = Some("/tok".into());
         let err = config.validate().unwrap_err().to_string();
         assert!(err.contains("--auth-token-file"), "{err}");
 
-        // --auth-token-file works with both plaintext --listen and TLS + mTLS.
-        let plain = run(&["--listen", "127.0.0.1:9200", "--auth-token-file", "/tok"]);
-        assert_eq!(plain.auth_token_file, Some(PathBuf::from("/tok")));
-        let combined = run(&[
-            "--listen",
-            "127.0.0.1:9200",
-            "--tls-cert",
-            "/srv.pem",
-            "--tls-key",
-            "/srv.key",
-            "--tls-client-ca",
-            "/ca.pem",
-            "--auth-token-file",
-            "/tok",
-        ]);
-        assert_eq!(combined.tls_client_ca, Some(PathBuf::from("/ca.pem")));
-        assert_eq!(combined.auth_token_file, Some(PathBuf::from("/tok")));
+        config.listen = Some("127.0.0.1:9200".parse().unwrap());
+        config.validate().unwrap();
+        config.tls_cert = Some("/srv.pem".into());
+        config.tls_key = Some("/srv.key".into());
+        config.tls_client_ca = Some("/ca.pem".into());
+        config.validate().unwrap();
     }
 
     #[test]
     fn startup_warnings_describe_network_authentication_mode() {
-        let unauth_plain = run(&["--listen", "127.0.0.1:9200"]).startup_warnings();
+        let mut config = Config::defaults();
+        config.listen = Some("127.0.0.1:9200".parse().unwrap());
+        let unauth_plain = config.startup_warnings();
         assert!(
             unauth_plain[0].contains("plaintext")
                 && unauth_plain[0].contains("unauthenticated")
@@ -677,8 +445,8 @@ mod tests {
             "{unauth_plain:?}"
         );
 
-        let token_plain = run(&["--listen", "127.0.0.1:9200", "--auth-token-file", "/tok"])
-            .startup_warnings();
+        config.auth_token_file = Some("/tok".into());
+        let token_plain = config.startup_warnings();
         assert!(
             token_plain[0].contains("plaintext")
                 && token_plain[0].contains("token auth")
@@ -686,31 +454,17 @@ mod tests {
             "{token_plain:?}"
         );
 
-        let unauth_tls = run(&[
-            "--listen",
-            "127.0.0.1:9200",
-            "--tls-cert",
-            "/srv.pem",
-            "--tls-key",
-            "/srv.key",
-        ])
-        .startup_warnings();
+        config.auth_token_file = None;
+        config.tls_cert = Some("/srv.pem".into());
+        config.tls_key = Some("/srv.key".into());
+        let unauth_tls = config.startup_warnings();
         assert!(
             unauth_tls[0].contains("TLS") && unauth_tls[0].contains("unauthenticated"),
             "{unauth_tls:?}"
         );
 
-        let mtls = run(&[
-            "--listen",
-            "127.0.0.1:9200",
-            "--tls-cert",
-            "/srv.pem",
-            "--tls-key",
-            "/srv.key",
-            "--tls-client-ca",
-            "/ca.pem",
-        ])
-        .startup_warnings();
+        config.tls_client_ca = Some("/ca.pem".into());
+        let mtls = config.startup_warnings();
         assert!(
             mtls[0].contains("TLS")
                 && mtls[0].contains("mTLS")
@@ -718,19 +472,8 @@ mod tests {
             "{mtls:?}"
         );
 
-        let both = run(&[
-            "--listen",
-            "127.0.0.1:9200",
-            "--tls-cert",
-            "/srv.pem",
-            "--tls-key",
-            "/srv.key",
-            "--tls-client-ca",
-            "/ca.pem",
-            "--auth-token-file",
-            "/tok",
-        ])
-        .startup_warnings();
+        config.auth_token_file = Some("/tok".into());
+        let both = config.startup_warnings();
         assert!(
             both[0].contains("TLS")
                 && both[0].contains("mTLS+token auth")

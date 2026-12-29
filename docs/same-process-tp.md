@@ -77,9 +77,15 @@ while peer, pre-commit local, or post-commit errors publish `Drain`. Peers inspe
 for their epoch before `drain` so already-committed frames launch and drain. Parity slot
 `epoch & 1` is reused for `epoch >= 3` only after `wait_peer_acks((epoch - 1) << 1)` acquires
 every peer's readiness store, strictly after peers drop `epoch - 2` slot borrows. Fences
-retire only when all ranks agree on epochs, consumed tokens, and status; a 120-second
-deadline bounds stranded collectives, and frame, graph, and collective owners stay live until
-all referencing ranks complete.
+retire only when all ranks agree on epochs, consumed tokens, and status. Each rank starts
+its graph deadline at `Commit`, before local submission. A queued frame gets a fresh
+window when it reaches the head of the queue. Rank zero includes readiness and queue time
+in `timing.wall_ns`. Only successful demand reads from Engram disk tables renew the
+120-second stall limit for an Engram-consuming graph (`engram::consumes`). Advisory cache
+warming does not count. The completion deadline cannot extend beyond 600 seconds from
+head activation. Other graphs keep a fixed 120-second limit. Every thread observes the
+shared and partitioned readers across local ranks. Frame, graph, and collective owners
+stay live until all referencing ranks complete.
 
 At most two steps are outstanding: a second step enters only after the first commits and is
 non-blocking (`can_submit_pending_step` / `step_requires_empty_queue` in
@@ -109,7 +115,7 @@ single-rank `GraphExecutor`, same-process `ThreadedExecutor`, and multi-process
 `RankPeers::Processes` (`TensorParallelExecutor`) all enforce the same split
 `(requires_empty_queue, blocks_following)` rules via `can_submit_pending_step` and
 `step_requires_empty_queue`. Multi-process ranks advertise these admission rules through
-rank-control protocol version 15, so mixed-build ranks fail `HELLO` before serving.
+rank-control protocol version 16, so incompatible ranks fail `HELLO` before serving.
 
 ## 4. Execution modes and preparation diagnostics
 

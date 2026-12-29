@@ -10,7 +10,9 @@
 pub(crate) mod host_wait;
 pub(crate) mod kv_migration;
 mod manifest;
-pub(crate) use manifest::{checked_output_readback_bytes, valid_packed_prefill_geometry};
+pub(crate) use manifest::{
+    checked_output_readback_bytes, valid_encode_geometry, valid_packed_prefill_geometry,
+};
 mod parallel;
 mod rank_stream;
 mod ranks;

@@ -318,8 +318,9 @@ core descriptor under `"package"` for wire compatibility (`export`, `length`, `f
 `rendezvous_token` is populated only on `RUN` grants sent to serving group members—never on
 `TRANSFER`, `FETCH`, or `stage_only` grants—so external non-member source nodes never receive
 the serving secret. On multi-host `RUN`, agents validate that `Grant.rendezvous` names a
-concrete host/IP and nonzero port (rejecting wildcard binds such as `0.0.0.0`, `[::]`, or
-`[::ffff:0.0.0.0]`), pin rank zero to `Grant.rendezvous`, and pass `--expected-envelope` to
+concrete host/IP (including bracketed IPv6 with an optional numeric `%scope_id`) and nonzero
+port, rejecting wildcard binds (`0.0.0.0`, `[::]`, `[::ffff:0.0.0.0]`, and zoned wildcards) and
+leading-`-` hosts, pin rank zero to `Grant.rendezvous`, and pass `--expected-envelope` to
 every rank when the grant carries an envelope digest. Grants expire 10 minutes after issue (bounding launch/transfer start, not running
 groups). Controllers re-sign before each transfer phase and before `RUN`; on peer `TRANSFER`
 `GRANT_EXPIRED`, the controller reconnects, re-pins binaries and staged files, and resumes
@@ -351,10 +352,14 @@ fabric. Orbit does not configure RoCE interfaces, routes, or firewalls.
   the same shape and rail count as serving. Ring and chain default to hardware hairpinning
   (2 to 4 ranks); `--roce-proxy` selects CPU relaying (2 to 16 ranks). The check validates the
   proposed ring or listed chain order, then exercises direct IPv4 rails with authenticated
-  TCP probes. NIC transit routes are planned but not TCP-probed. `--roce-ring --write`
-  saves only the order, not the relay mode, after whole-shape planning and direct-rail checks
-  succeed. Use the same topology and relay options when serving. TCP
-  reachability does not qualify RDMA queue pairs or hardware forwarding (see [TODO.txt](TODO.txt)).
+  TCP probes. When both endpoints run RoCE-capable Linux builds, each direct rail also executes
+  an authenticated one-shot RC queue-pair `IBV_WR_RDMA_WRITE` (4 KiB payload at the negotiated
+  path MTU, verified in the target memory region and torn down before returning) so link-layer,
+  GID, and wire path-MTU forwarding mismatches surface before launch; non-RoCE peers complete the TCP-only check. NIC transit
+  routes are planned but not probed. `--roce-ring --write` saves only the order, not the relay
+  mode, after whole-shape planning and direct-rail checks succeed. Use the same topology and
+  relay options when serving. Direct-rail checks do not qualify hardware transit forwarding
+  across intermediate nodes (see [TODO.txt](TODO.txt)).
 - **Agent-managed preparation (`flare orbit prepare`, `PREPARE` frame 27):** Verifies uniform
   `[preparation] checkout` source identity across ranks, distributes an ephemeral `0600`
   32-byte token passed via `--checkpoint-token-file`, streams bounded logs, and tears down

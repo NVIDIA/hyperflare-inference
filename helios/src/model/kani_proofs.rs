@@ -81,6 +81,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
                 image_tokens: None,
                 speech: None,
                 reasoning_effort: None,
+                encode: None,
             },
             core_parameters: Vec::new(),
             iteration_bounds: None,
@@ -204,7 +205,7 @@ fn output_readback_bytes_matches_wide_arithmetic_and_rejects_overflow() {
 fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
     use crate::execution::Dtype;
 
-    let kind = match kani::any::<u8>() % 9 {
+    let kind = match kani::any::<u8>() % 11 {
         0 => OutputKind::ImageRgbU8,
         1 => OutputKind::ImageRgbaU8,
         2 => OutputKind::ImagePreviewRgbU8,
@@ -213,7 +214,9 @@ fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
         5 => OutputKind::TextTokens,
         6 => OutputKind::Logprobs,
         7 => OutputKind::PromptLogprobs,
-        _ => OutputKind::VideoNv12U8,
+        8 => OutputKind::VideoNv12U8,
+        9 => OutputKind::EmbeddingF32,
+        _ => OutputKind::ScoreF32,
     };
     let dtype = match kani::any::<u8>() % 8 {
         0 => Dtype::Bool,
@@ -296,6 +299,14 @@ fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
                 {
                     Some((shape[1] as u128) * (shape[2] as u128))
                 }
+                OutputKind::EmbeddingF32 | OutputKind::ScoreF32
+                    if dtype == Dtype::Float32
+                        && rate_hz == 0
+                        && shape.len() == 2
+                        && shape[1] > 0 =>
+                {
+                    Some(shape[1] as u128)
+                }
                 _ => None,
             }
         };
@@ -324,11 +335,41 @@ fn output_kind_canonical_layout_matches_wide_byte_arithmetic() {
                     Some((shape[3] as u32, ((shape[2] / 3) * 2) as u32, shape[1] as u32))
                 );
             }
+            OutputKind::EmbeddingF32 | OutputKind::ScoreF32 => {
+                assert_eq!(kind.image_dimensions(shape), None);
+                assert_eq!(kind.video_nv12_dimensions(shape), None);
+                assert_eq!(kind.encode_vector_dim(shape), Some(shape[1]));
+            }
             OutputKind::TextTokens | OutputKind::Logprobs | OutputKind::PromptLogprobs => {
                 unreachable!();
             }
         }
     }
+}
+
+#[kani::proof]
+fn valid_encode_geometry_matches_wide_arithmetic() {
+    let batch: usize = kani::any();
+    let tokens: usize = kani::any();
+    let packed: usize = kani::any();
+    let max_batch: usize = kani::any();
+
+    let rect = (batch as u128) * (tokens as u128);
+    let eff_packed = if packed == 0 { rect } else { packed as u128 };
+    let expected = batch >= 1
+        && batch <= max_batch
+        && tokens >= 1
+        && tokens <= i32::MAX as usize
+        && rect <= usize::MAX as u128
+        && eff_packed >= batch as u128
+        && eff_packed >= tokens as u128
+        && eff_packed <= rect
+        && eff_packed <= i32::MAX as u128;
+
+    assert_eq!(
+        crate::execution::valid_encode_geometry(batch, tokens, packed, max_batch),
+        expected
+    );
 }
 
 #[kani::proof]

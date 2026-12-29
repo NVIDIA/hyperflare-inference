@@ -426,7 +426,10 @@ def rebuild(args) -> int:
                     recorder = ModuleImages()
                     with recorder:
                         torch.cuda.set_device(0)
-                        storage = CoreStorage(world=plan.world_size)
+                        storage = CoreStorage(
+                            world=plan.world_size,
+                            worker_sm_count=plan.worker_sm_count,
+                        )
                         with storage:
                             prepared = prepare_recipe(
                                 model.recipe.rebuild,
