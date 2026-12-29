@@ -1284,9 +1284,8 @@ fn encode_speech_prompt_tokens(
             "input produced zero tokens",
         ));
     }
-    let per_input = speech.map_or(0, |s| s.default_max_tokens_per_input_token);
     // Conditioning consumes context but is not spoken.
-    let spoken_input_tokens = if compute_spoken_count && per_input != 0 && conditioned.is_some() {
+    let spoken_input_tokens = if compute_spoken_count && conditioned.is_some() {
         encode(input, true)?.len()
     } else {
         tokens.len()
@@ -1889,13 +1888,14 @@ async fn handle_ar_speech(
 
     let instructions = req.instructions.as_deref().filter(|s| !s.is_empty());
     let ref_text = resolved_ref_text.as_deref().filter(|s| !s.is_empty());
+    let per_input = speech.map_or(0, |s| s.default_max_tokens_per_input_token);
     let (tokens, input_tokens) = encode_speech_prompt_tokens(
         state.frontend.tokenizer(),
         speech,
         instructions,
         ref_text,
         &req.input,
-        req.max_tokens.is_none(),
+        req.max_tokens.is_none() && per_input != 0,
     )?;
 
     let max_new_tokens = match req.max_tokens {
@@ -1906,16 +1906,13 @@ async fn handle_ar_speech(
             ));
         }
         Some(limit) => limit,
-        None => {
-            let per_input = speech.map_or(0, |s| s.default_max_tokens_per_input_token);
-            default_speech_max_tokens(
-                runtime.config().limits.max_sequence_tokens,
-                tokens.len(),
-                input_tokens,
-                per_input,
-                speech.map_or(0, |s| s.default_max_tokens_offset),
-            )
-        }
+        None => default_speech_max_tokens(
+            runtime.config().limits.max_sequence_tokens,
+            tokens.len(),
+            input_tokens,
+            per_input,
+            speech.map_or(0, |s| s.default_max_tokens_offset),
+        ),
     };
 
     drop(req.input);
