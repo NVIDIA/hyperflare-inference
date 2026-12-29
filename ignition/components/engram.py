@@ -155,6 +155,10 @@ def _validate_compact_lookup_devices(
     hashes: torch.Tensor,
     count: torch.Tensor,
     out: torch.Tensor,
+    timings: torch.Tensor,
+    frame: torch.Tensor,
+    barrier_input: torch.Tensor,
+    barrier_output: torch.Tensor,
 ) -> torch.device:
     target = weight.device
     for name, tensor in (
@@ -163,6 +167,10 @@ def _validate_compact_lookup_devices(
         ("hashes", hashes),
         ("count", count),
         ("out", out),
+        ("timings", timings),
+        ("frame", frame),
+        ("barrier_input", barrier_input),
+        ("barrier_output", barrier_output),
     ):
         if tensor.device != target:
             raise ValueError(
@@ -178,7 +186,10 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
                     timings: torch.Tensor, frame: torch.Tensor, barrier_input: torch.Tensor,
                     barrier_output: torch.Tensor, interval: int, barrier: int,
                     rows: int, event: int) -> None:
-    target = _validate_compact_lookup_devices(source, weight, scales, hashes, count, out)
+    target = _validate_compact_lookup_devices(
+        source, weight, scales, hashes, count, out,
+        timings, frame, barrier_input, barrier_output,
+    )
     tokens, heads = hashes.shape
     if (
         weight.ndim != 2
@@ -200,15 +211,15 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
             f"flare::staged_engram_compact requires 8-byte uint8 E8M0 scales with >= {tokens * heads} rows, "
             f"got shape {tuple(scales.shape)} {scales.dtype}"
         )
-    wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-    if tokens:
-        weight_fp8 = weight.view(torch.float8_e4m3fn)
-        device_ctx = (
-            torch.cuda.device(target)
-            if target.type == "cuda" and torch.cuda.is_available()
-            else nullcontext()
-        )
-        with device_ctx:
+    device_ctx = (
+        torch.cuda.device(target)
+        if target.type == "cuda" and torch.cuda.is_available()
+        else nullcontext()
+    )
+    with device_ctx:
+        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
+        if tokens:
+            weight_fp8 = weight.view(torch.float8_e4m3fn)
             if (
                 weight.is_contiguous()
                 and scales.is_contiguous()
@@ -234,7 +245,10 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
 @_lookup_compact.register_fake
 def _lookup_compact_fake(source, weight, scales, hashes, count, out, timings, frame,
                          barrier_input, barrier_output, interval, barrier, rows, event):
-    _validate_compact_lookup_devices(source, weight, scales, hashes, count, out)
+    _validate_compact_lookup_devices(
+        source, weight, scales, hashes, count, out,
+        timings, frame, barrier_input, barrier_output,
+    )
 
 
 _CANONICAL_HEADS = 24

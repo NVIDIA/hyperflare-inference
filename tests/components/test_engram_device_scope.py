@@ -50,7 +50,7 @@ def _make_compact_operands(device: str, *, tokens: int = 2, heads: int = 4, cont
 
 
 @pytest.mark.parametrize("contiguous,expected_kernel", [(True, "vec"), (False, "scalar")])
-def test_lookup_compact_scopes_triton_launch_to_operand_device(
+def test_lookup_compact_scopes_readiness_and_triton_launch_to_operand_device(
     monkeypatch: pytest.MonkeyPatch,
     contiguous: bool,
     expected_kernel: str,
@@ -81,7 +81,43 @@ def test_lookup_compact_scopes_triton_launch_to_operand_device(
     engram._lookup_compact._init_fn(*operands, 0, 0, 128, 0)
 
     assert harness.active == 0
-    assert events == [("wait", 0), (expected_kernel, 1)]
+    assert events == [("wait", 1), (expected_kernel, 1)]
+
+
+def test_lookup_compact_scopes_zero_token_readiness_and_restores_ambient_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _MultiGpuHarness(monkeypatch)
+    events: list[tuple[str, int]] = []
+
+    def _fake_wait(*_args, **_kwargs):
+        events.append(("wait", harness.active))
+
+    class _FailingKernel:
+        def __getitem__(self, _grid):
+            def _runner(*_args, **_kwargs):
+                events.append(("fail", harness.active))
+                raise RuntimeError("kernel launch failed")
+
+            return _runner
+
+    monkeypatch.setattr(engram, "wait_for_readiness", _fake_wait)
+    monkeypatch.setattr(engram, "_compact_lookup_vec", _FailingKernel())
+    monkeypatch.setattr(engram, "_compact_lookup", _FailingKernel())
+
+    with FakeTensorMode():
+        zero_operands = _make_compact_operands("cuda:1", tokens=0)
+        nonzero_operands = _make_compact_operands("cuda:1", tokens=2)
+
+    engram._lookup_compact._init_fn(*zero_operands, 0, 0, 128, 0)
+    assert harness.active == 0
+    assert events == [("wait", 1)]
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="kernel launch failed"):
+        engram._lookup_compact._init_fn(*nonzero_operands, 0, 0, 128, 0)
+    assert harness.active == 0
+    assert events == [("wait", 1), ("fail", 1)]
 
 
 def test_lookup_compact_rejects_mismatched_operand_devices_symmetrically(
@@ -95,8 +131,9 @@ def test_lookup_compact_rejects_mismatched_operand_devices_symmetrically(
         gpu0 = _make_compact_operands("cuda:0")
         cpu = _make_compact_operands("cpu")
 
-        # Verify both eager (_init_fn) and register_fake (FakeTensorMode custom_op dispatch) reject mismatches.
-        for idx in range(6):
+        # Verify both eager (_init_fn) and register_fake (FakeTensorMode custom_op dispatch) reject
+        # mismatches across all 10 tensor operands.
+        for idx in range(10):
             for base, other in ((gpu1, gpu0), (gpu1, cpu), (cpu, gpu1)):
                 mixed = list(base)
                 mixed[idx] = other[idx]
