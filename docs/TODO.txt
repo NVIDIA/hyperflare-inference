@@ -462,15 +462,25 @@
     on live Windows serving workloads without hangs. Close when Windows
     `AsyncTransfer` H2D batching is re-enabled and verified on Windows hardware.
 
-[ ] Qualify hardware NVDEC MP4 decoding and live `flare run` video serving on
-    an exported Qwen VL core declaring `image_tokens.video_feature_token` and
-    `FrontendSettings.video` (`VideoInputSettings`), including
+[ ] Complete remaining hardware NVDEC MP4 qualification with live `flare run`
+    `/v1/chat/completions` `video_url` serving on an exported Qwen VL core
+    declaring `image_tokens.video_feature_token` and `FrontendSettings.video`
+    (`VideoInputSettings`). On physical GB10 (SM121, 20 ARM cores: 10×
+    Cortex-X925 + 10× Cortex-A725, driver `580.196.07`, CUDA 13.2),
     `FLARE_RUN_CUDA_TESTS=1` test
     `frontend::images::video::tests::nvdec_probes_and_decodes_h264_mp4_on_gpu`
-    plus end-to-end `/v1/chat/completions` `video_url` serving, and measure
-    CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
-    Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
-    conversion latency measurements are recorded.
+    passed (`1 passed` in `1.49 s` via `libnvcuvid.so.580.196.07`), and
+    single-threaded release CPU `nv12_to_rgb8_with_lut` plus bicubic resize
+    median/p95 frame latencies (`YuvLut::new` BT.709 limited setup `1.685 us`)
+    measured `0.063/0.143 ms` (`256x192` no resize), `3.540/3.547 ms`
+    (`640x360->448x252`: `0.299` + `3.241 ms`), `8.786/8.797 ms`
+    (`1280x720->448x252`: `1.195` + `7.590 ms`), `11.462/11.488 ms`
+    (`1280x720->672x392`: `1.195` + `10.267 ms`), `14.521/14.551 ms`
+    (`1920x1080->448x252`: `2.685` + `11.835 ms`), `19.732/19.767 ms`
+    (`1920x1080->672x392`: `2.688` + `17.043 ms`), and `53.681/54.131 ms`
+    (`3840x2160->672x392`: `10.987` + `42.685 ms`), with bicubic resize
+    accounting for 79–92% of per-frame CPU time on resized frames. Close when
+    live Qwen VL `video_url` serving is verified on target hardware.
 
 [ ] Complete remaining live multi-GPU qualification of same-host disaggregated
     prefill/decode serving (`docs/disaggregated-serving.md`): an 8-GPU SM120
@@ -517,10 +527,22 @@
 
 [ ] Qualify export-time fat-cubin linking (docs/core-format-design.md) across
     full-model SM120 TP1 export and `flare run` serving under CAPMERC parity
-    validation and graph-set bucketing, multi-rank exports, SM103 and SM121
-    exports, and Windows `libnvJitLink` discovery. Only the SM120 CAPMERC
-    linker and device-execution parity tests with `libnvJitLink` 13.5.79 (and
-    an earlier gemma-4-e2b SM120 TP1 export that predated CAPMERC validation
-    and graph-set bucketing) have run. Close when each configuration exports a
-    core whose fat cubins load and serve through `flare run`, or when the
-    configuration is excluded from linking.
+    validation and graph-set bucketing, multi-rank exports, SM103 exports,
+    SM121 export with `libnvJitLink` 13.5+ (checking whether the `sm_121a`
+    Triton buckets that fell back under 13.4 link cleanly), and Windows
+    `libnvJitLink` discovery. Qualified so far: SM120 CAPMERC linker and
+    device-execution parity tests with `libnvJitLink` 13.5.79 (plus an earlier
+    gemma-4-e2b SM120 TP1 export that predated CAPMERC validation and
+    graph-set bucketing), and full-model SM121 TP1 export and live `flare run`
+    serving on GB10 (`Muse-Glimmer-1.5-30B-NVFP4` with DFlash2
+    `mtp-draft-tokens=7`, driver `580.196.07`, `libnvJitLink` 13.4), which
+    linked `336` of `480` eligible stateless modules into `43` fat cubins (`71`
+    unpaired standalone; `73` in `23` `sm_121a` Triton buckets fell back
+    cleanly to standalone after CAPMERC static shared-memory / `.nv.info`
+    parity rejection or `nvJitLinkAddData` failure), passed `flare inspect`,
+    loaded all `2,118` kernels across `36` graphs in `0.2 s`, served
+    deterministic greedy `/v1/chat/completions` (`403` completion tokens
+    exact match on content and reasoning_content across cached repeat, `177`
+    speculative rounds), and exited cleanly on `SIGTERM`. Close when each
+    remaining configuration exports a core whose fat cubins load and serve
+    through `flare run`, or when the configuration is excluded from linking.
