@@ -458,6 +458,38 @@ impl Bootstrap {
                 .ok_or("served_names must contain strings")?,
             Some(_) => return Err("served_names must be an array".into()),
         };
+        let strict_model_names = match object
+            .get("strict_model_names")
+            .filter(|value| !value.is_null())
+        {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err("server configuration strict_model_names must be a boolean".into());
+            }
+        };
+        let strict_systemone_names = match object
+            .get("strict_systemone_names")
+            .filter(|value| !value.is_null())
+        {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err("server configuration strict_systemone_names must be a boolean".into());
+            }
+        };
+        let served_systemone_names = match object
+            .get("served_systemone_names")
+            .filter(|value| !value.is_null())
+        {
+            None => Vec::new(),
+            Some(Value::Array(names)) => names
+                .iter()
+                .map(|name| name.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or("served_systemone_names must contain strings")?,
+            Some(_) => return Err("served_systemone_names must be an array".into()),
+        };
         let allowed_origins = match object.get("allowed_origins") {
             None => Vec::new(),
             Some(Value::Array(origins)) => {
@@ -706,6 +738,9 @@ impl Bootstrap {
             api_key: Some(optional_text("api_key")?).filter(|key| !key.is_empty()),
             allowed_origins,
             served_names,
+            strict_model_names,
+            strict_systemone_names,
+            served_systemone_names,
             context_hint: optional_text("context_hint")?,
             capacity_hint: optional_text("capacity_hint")?,
             video_dir: Some(optional_text("video_dir")?)
@@ -3220,5 +3255,110 @@ mod tests {
         assert!(
             validate_loaded_image_processor(&bad_width_model, &mut proc, Some(&frontend)).is_err()
         );
+    }
+
+    #[test]
+    fn bootstrap_load_parses_strict_and_served_systemone_names() {
+        use crate::model::contract::GraphOperation;
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-strict-model-names-bootstrap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tokenizer = tokenizers::Tokenizer::new(
+            tokenizers::models::wordlevel::WordLevel::builder()
+                .vocab([("<eos>".to_owned(), 0u32)].into_iter().collect())
+                .unk_token("<eos>".into())
+                .build()
+                .unwrap(),
+        );
+        let tok_bytes = tokenizer.to_string(false).unwrap().into_bytes();
+        let tok_path = dir.join("tokenizer.json");
+        std::fs::write(&tok_path, &tok_bytes).unwrap();
+        let tok_asset = json!({"path": tok_path, "sha256": format!("{:x}", Sha256::digest(&tok_bytes))});
+        let tpl_bytes = b"{% mark %}{{ messages[0].content }}";
+        let tpl_path = dir.join("chat_template.jinja");
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let tpl_asset = json!({"path": tpl_path, "sha256": format!("{:x}", Sha256::digest(tpl_bytes))});
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.prepared_sequence_tokens = 2048;
+        model.limits = SchedulerLimits {
+            request_slots: 1,
+            max_active: 1,
+            max_sequence_tokens: 2048,
+            prefill_chunk_size: 512,
+            pages: 64,
+            snapshots: 40,
+        };
+        model.eos_token_ids = vec![0];
+        model.contract.graphs.retain(|graph| {
+            graph.kind != GraphOperation::Speculative && graph.graph.split('-').nth(1) == Some("1")
+        });
+        let mut manifest: ExecutionManifest = crate::model::testing::manifest(&model);
+        for (index, graph) in manifest.graphs.iter_mut().enumerate() {
+            graph.handle = index + 1;
+        }
+        crate::model::catalog::validate(&model, &manifest).unwrap();
+
+        let base = json!({
+            "identity": "11".repeat(32),
+            "model_id": "bootstrap-strict",
+            "max_sequence_tokens": model.prepared_sequence_tokens,
+            "prefill_chunk_size": model.limits.prefill_chunk_size,
+            "pages": model.limits.pages,
+            "snapshots": model.limits.snapshots,
+            "model_contract": model.contract,
+            "sampling_defaults": model.sampling_defaults,
+            "frontend": {"tokenizer": {}, "eos_token_ids": [0]},
+            "assets": {"tokenizer": tok_asset, "chat_template": tpl_asset},
+        });
+
+        let loaded_default = Bootstrap::load(&base.to_string(), &manifest).unwrap();
+        assert!(!loaded_default.server.strict_model_names);
+        assert!(!loaded_default.server.strict_systemone_names);
+        assert!(loaded_default.server.served_systemone_names.is_empty());
+
+        let mut with_nulls = base.clone();
+        with_nulls["strict_model_names"] = Value::Null;
+        with_nulls["strict_systemone_names"] = Value::Null;
+        with_nulls["served_systemone_names"] = Value::Null;
+        let loaded_nulls = Bootstrap::load(&with_nulls.to_string(), &manifest).unwrap();
+        assert!(!loaded_nulls.server.strict_model_names);
+        assert!(!loaded_nulls.server.strict_systemone_names);
+        assert!(loaded_nulls.server.served_systemone_names.is_empty());
+
+        let mut enabled = base.clone();
+        enabled["strict_model_names"] = json!(true);
+        enabled["strict_systemone_names"] = json!(true);
+        enabled["served_systemone_names"] = json!(["jev-latest", "jev"]);
+        let loaded_enabled = Bootstrap::load(&enabled.to_string(), &manifest).unwrap();
+        assert!(loaded_enabled.server.strict_model_names);
+        assert!(loaded_enabled.server.strict_systemone_names);
+        assert_eq!(
+            loaded_enabled.server.served_systemone_names,
+            vec!["jev-latest", "jev"]
+        );
+
+        for (key, bad_value) in [
+            ("strict_model_names", json!("true")),
+            ("strict_systemone_names", json!(1)),
+            ("served_systemone_names", json!("jev")),
+            ("served_systemone_names", json!([123])),
+        ] {
+            let mut invalid = base.clone();
+            invalid[key] = bad_value;
+            assert!(
+                Bootstrap::load(&invalid.to_string(), &manifest).is_err(),
+                "expected error for {key}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

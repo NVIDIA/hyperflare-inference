@@ -129,6 +129,21 @@ impl Configuration {
                     None => {}
                 }
             }
+            if !run.strict_model_names
+                && !run.no_strict_model_names
+                && self.strict_model_names()
+            {
+                run.strict_model_names = true;
+            }
+            if !run.strict_systemone_names
+                && !run.no_strict_systemone_names
+                && self.strict_systemone_names()
+            {
+                run.strict_systemone_names = true;
+            }
+            if run.served_systemone_name.is_empty() {
+                run.served_systemone_name = self.served_systemone_names()?;
+            }
             if serving.memory_limit.is_none() {
                 run.config_memory_limit = self.memory_limit()?;
             }
@@ -297,7 +312,7 @@ impl Configuration {
     pub(crate) fn apply_model(
         &self,
         serving: &mut cli::ServingOptions,
-        served_model_name: Option<&mut Option<String>>,
+        served_model_name: Option<&mut Vec<String>>,
         names: &[&str],
     ) -> Result<(), Failure> {
         if serving.max_concurrency.is_none() {
@@ -335,22 +350,25 @@ impl Configuration {
             let effective = selected.or(self.default_embedding_table_storage()?);
             serving.embedding_table_storage = effective.map(cli::EmbeddingStorageArg::from_storage);
         }
-        if let Some(target_name) = served_model_name
-            && target_name.is_none()
+        if let Some(target_names) = served_model_name
+            && target_names.is_empty()
         {
-            let mut selected: Option<&str> = None;
+            let mut selected: Option<Vec<String>> = None;
             for name in names {
-                if let Some(value) = self.served_model_name(name) {
-                    if selected.is_some_and(|previous| previous != value) {
+                let parsed = self.served_model_names(name)?;
+                if !parsed.is_empty() {
+                    if selected.as_ref().is_some_and(|previous| previous != &parsed) {
                         return Err(
                             "conflicting served_model_name settings for the core's model ID and aliases"
                                 .into(),
                         );
                     }
-                    selected = Some(value);
+                    selected = Some(parsed);
                 }
             }
-            *target_name = selected.map(str::to_owned);
+            if let Some(values) = selected {
+                target_names.extend(values);
+            }
         }
         Ok(())
     }
@@ -1096,7 +1114,7 @@ embedding_table_storage = "ram"
         assert!(run.server.no_wake_on_request);
         assert_eq!(run.load_options().memory_limit, Some(MemoryLimit::Bytes(48 << 30)));
         assert_eq!(run.load_options().kv_cache_limit, KvCacheLimit::Concurrency);
-        assert_eq!(run.server.served_model_name.as_deref(), Some("my-recipe"));
+        assert_eq!(run.server.served_model_name, ["my-recipe"]);
         assert_eq!(
             run.load_options().embedding_table_storage,
             Some(flare_helios::engram::Storage::Ram)
@@ -1120,7 +1138,7 @@ embedding_table_storage = "ram"
         );
 
         let (_, other_model) = configured(text, &["flare", "run", "model"], &["other"]);
-        assert_eq!(other_model.server.served_model_name, None);
+        assert!(other_model.server.served_model_name.is_empty());
         assert_eq!(
             other_model.load_options().embedding_table_storage,
             Some(flare_helios::engram::Storage::Disk)
@@ -1147,7 +1165,7 @@ embedding_table_storage = "ram"
         assert_eq!(overridden.server.scheduler_policy, "balanced");
         assert_eq!(overridden.load_options().kv_cache_limit, KvCacheLimit::Auto);
         assert_eq!(overridden.load_options().embedding_table_storage, None);
-        assert_eq!(overridden.server.served_model_name.as_deref(), Some("cli-alias"));
+        assert_eq!(overridden.server.served_model_name, ["cli-alias"]);
         assert!(overridden.server.wake_on_request);
         assert!(!overridden.server.wake_on_request_from_config);
     }
@@ -1792,5 +1810,51 @@ embedding_table_storage = "ram"
         assert!(
             Configuration::parse("[server]\nprefill_handoff_policy = \"bogus\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn strict_and_served_names_config_precedence_and_comma_splitting() {
+        let toml = "[server]\n\
+            strict_model_names = true\n\
+            strict_systemone_names = true\n\
+            served_systemone_name = \"jev-latest, jev\"\n\
+            [models.\"recipe\"]\n\
+            served_model_name = \"alpha, beta\"\n";
+        let (_, from_cfg) = configured(toml, &["flare", "run", "model"], &["recipe"]);
+        assert!(from_cfg.server.strict_model_names);
+        assert!(from_cfg.server.strict_systemone_names);
+        assert_eq!(from_cfg.server.served_systemone_name, ["jev-latest", "jev"]);
+        assert_eq!(from_cfg.server.served_model_name, ["alpha", "beta"]);
+
+        let (_, overridden) = configured(
+            toml,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--no-strict-model-names",
+                "--no-strict-systemone-names",
+                "--served-systemone-name",
+                "override-a, override-b",
+                "--served-model-name",
+                "cli-one, cli-two",
+            ],
+            &["recipe"],
+        );
+        assert!(!overridden.server.strict_model_names);
+        assert!(!overridden.server.strict_systemone_names);
+        assert_eq!(
+            overridden.server.served_systemone_name,
+            ["override-a", "override-b"]
+        );
+        assert_eq!(overridden.server.served_model_name, ["cli-one", "cli-two"]);
+
+        for bad in [
+            "[server]\nserved_systemone_name = \"\"\n",
+            "[server]\nserved_systemone_name = \"jev, \"\n",
+            "[models.\"recipe\"]\nserved_model_name = \"alpha, \"\n",
+        ] {
+            assert!(Configuration::parse(bad).is_err(), "expected error for {bad}");
+        }
     }
 }

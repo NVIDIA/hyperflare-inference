@@ -151,8 +151,27 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
         ("port", config.server.port.is_some(), "default"),
         (
             "served_model_name",
-            args.server.served_model_name.is_some(),
+            !args.server.served_model_name.is_empty(),
             "core",
+        ),
+        (
+            "served_systemone_name",
+            config
+                .server
+                .served_systemone_name
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "default",
+        ),
+        (
+            "strict_model_names",
+            config.server.strict_model_names.is_some(),
+            "default",
+        ),
+        (
+            "strict_systemone_names",
+            config.server.strict_systemone_names.is_some(),
+            "default",
         ),
         (
             "scheduler_policy",
@@ -255,6 +274,8 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
     ] {
         let opposite = match id {
             "wake_on_request" => Some("no_wake_on_request"),
+            "strict_model_names" => Some("no_strict_model_names"),
+            "strict_systemone_names" => Some("no_strict_systemone_names"),
             "embedding_table_share_directory" => Some("no_embedding_table_share_directory"),
             "embedding_table_resident_scales" => Some("no_embedding_table_resident_scales"),
             "mtp_adaptive_verification" => Some("no_mtp_adaptive_verification"),

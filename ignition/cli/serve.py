@@ -1441,6 +1441,15 @@ def _debug_serve_options(configuration, model, plan, *, prepared=None) -> dict:
     allowed_origins = list(configuration.get("server.allowed_origins").value)
     if allowed_origins:
         options["allowed_origins"] = allowed_origins
+    if configuration.get("server.strict_model_names").value:
+        options["strict_model_names"] = True
+    if configuration.get("server.strict_systemone_names").value:
+        options["strict_systemone_names"] = True
+    served_systemone_raw = configuration.get("server.served_systemone_name").value
+    if served_systemone_raw:
+        options["served_systemone_names"] = [
+            part.strip() for part in served_systemone_raw.split(",") if part.strip()
+        ]
     return options
 
 
@@ -1461,6 +1470,8 @@ def debug_serve(args) -> int:
         raise UsageError("--compile-gpus applies to local preparation; multi-host ranks retain their sharding")
     if args.eager and not args.direct:
         raise UsageError("--eager applies only to --direct execution")
+    if args.direct and getattr(args, "strict_model_names", False):
+        raise UsageError("--strict-model-names is not supported with --direct")
     if args.graph_times is not None and not args.direct:
         raise UsageError("--graph-times applies only to --direct execution")
     if args.eager and args.graph_times is not None and not args.graph_times.is_file():
@@ -1489,7 +1500,6 @@ def debug_serve(args) -> int:
         close_prepared_on_error,
         prepared_is_drained,
     )
-
     rendezvous = None
     rendezvous_owned = False
     storage = None
@@ -1559,6 +1569,8 @@ def debug_serve(args) -> int:
                     **preparation_options)
                 rendezvous_owned = False
             options = _debug_serve_options(configuration, model, plan, prepared=prepared)
+            if getattr(args, "strict_model_names", False):
+                options["strict_model_names"] = True
             if plan.speculation is not None and plan.speculation.packed_verification:
                 local_model = prepared.model if hasattr(prepared, "model") else prepared
                 if not any(

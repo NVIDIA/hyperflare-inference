@@ -1049,6 +1049,7 @@ async fn websocket_oversized_entry_clears_connection_local_cache() {
     let oversized_id = loop {
         let ev = read_ws_json(&mut ws).await;
         if ev["type"] == "response.completed" {
+            assert_eq!(ev["response"]["model"].as_str(), Some("qwen-worker-phases"));
             break ev["response"]["id"].as_str().unwrap().to_owned();
         }
     };

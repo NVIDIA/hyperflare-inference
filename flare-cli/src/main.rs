@@ -746,8 +746,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             config["wake_on_request_from_config"] = true.into();
         }
     }
-    if let Some(name) = args.server.served_model_name {
-        config["served_names"] = serde_json::json!([name]);
+    if !args.server.served_model_name.is_empty() {
+        config["served_names"] = serde_json::json!(args.server.served_model_name);
+    }
+    if args.server.strict_model_names {
+        config["strict_model_names"] = true.into();
+    }
+    if args.server.strict_systemone_names {
+        config["strict_systemone_names"] = true.into();
+    }
+    if !args.server.served_systemone_name.is_empty() {
+        config["served_systemone_names"] = serde_json::json!(args.server.served_systemone_name);
     }
     if !core_parameter_defaults.is_empty() {
         config["core_parameter_defaults"] = serde_json::json!(core_parameter_defaults);

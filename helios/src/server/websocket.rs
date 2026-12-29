@@ -8,10 +8,11 @@
 //! continuation state (`previous_response_id`) dropped on disconnect.
 
 use super::{
-    HttpState, admit_generation_with_wake, check_browser_origin_headers, http, protocol::Protocol,
-    responses::CachedResponse,
+    HttpState, admit_generation_with_wake, check_browser_origin_headers, http, models,
+    protocol::Protocol, responses::CachedResponse,
 };
 use axum::{
+    Extension,
     extract::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
@@ -187,12 +188,14 @@ pub(super) fn non_websocket_error() -> Response {
 
 pub(super) async fn responses_websocket(
     State(state): State<Arc<HttpState>>,
+    Extension(model_names): Extension<Arc<models::ModelNames>>,
     headers: HeaderMap,
     uri: Uri,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
-    responses_websocket_with_limits(
+    responses_websocket_with_model_names(
         state,
+        model_names,
         &headers,
         uri.authority().map(axum::http::uri::Authority::as_str),
         upgrade,
@@ -202,8 +205,35 @@ pub(super) async fn responses_websocket(
     .await
 }
 
+#[cfg(test)]
 pub(super) async fn responses_websocket_with_limits(
     state: Arc<HttpState>,
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
+    upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+    local_max_bytes: usize,
+    timeouts: WebSocketTimeouts,
+) -> Response {
+    let model_names = Arc::new(models::ModelNames::new(
+        state.runtime.config(),
+        &state.served_names,
+        false,
+    ));
+    responses_websocket_with_model_names(
+        state,
+        model_names,
+        headers,
+        uri_authority,
+        upgrade,
+        local_max_bytes,
+        timeouts,
+    )
+    .await
+}
+
+async fn responses_websocket_with_model_names(
+    state: Arc<HttpState>,
+    model_names: Arc<models::ModelNames>,
     headers: &HeaderMap,
     uri_authority: Option<&str>,
     upgrade: std::result::Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -245,7 +275,15 @@ pub(super) async fn responses_websocket_with_limits(
     ws.max_message_size(limit)
         .max_frame_size(limit)
         .on_upgrade(move |socket| {
-            serve_socket(state, socket, ws_permit, local_max_bytes, timeouts, cache_write_policy)
+            serve_socket(
+                state,
+                model_names,
+                socket,
+                ws_permit,
+                local_max_bytes,
+                timeouts,
+                cache_write_policy,
+            )
         })
 }
 
@@ -268,13 +306,14 @@ enum WsEventType {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct WsEnvelope {
     event_type: Option<WsEventType>,
     stream_false: bool,
+    model: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ParsedWsFrame {
     Object(WsEnvelope),
     NonObject,
@@ -283,6 +322,7 @@ enum ParsedWsFrame {
 enum EnvelopeKey {
     Type,
     Stream,
+    Model,
     Other,
 }
 
@@ -300,6 +340,7 @@ impl<'de> Deserialize<'de> for EnvelopeKey {
                 Ok(match value {
                     "type" => EnvelopeKey::Type,
                     "stream" => EnvelopeKey::Stream,
+                    "model" => EnvelopeKey::Model,
                     _ => EnvelopeKey::Other,
                 })
             }
@@ -426,6 +467,24 @@ impl<'de> Deserialize<'de> for IsBoolFalse {
     }
 }
 
+struct OptionalString(Option<String>);
+
+impl StrictJsonTarget for OptionalString {
+    fn fallback() -> Self {
+        Self(None)
+    }
+
+    fn from_str(value: &str) -> Self {
+        Self(Some(value.to_owned()))
+    }
+}
+
+impl<'de> Deserialize<'de> for OptionalString {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictVisitor::<Self>(PhantomData))
+    }
+}
+
 impl StrictJsonTarget for ParsedWsFrame {
     fn expecting() -> &'static str {
         "a JSON WebSocket frame"
@@ -444,6 +503,9 @@ impl StrictJsonTarget for ParsedWsFrame {
                 }
                 EnvelopeKey::Stream => {
                     envelope.stream_false = map.next_value::<IsBoolFalse>()?.0;
+                }
+                EnvelopeKey::Model => {
+                    envelope.model = map.next_value::<OptionalString>()?.0;
                 }
                 EnvelopeKey::Other => {
                     let _: StrictSkip = map.next_value()?;
@@ -700,6 +762,7 @@ where
 
 async fn serve_socket(
     state: Arc<HttpState>,
+    model_names: Arc<models::ModelNames>,
     mut socket: WebSocket,
     _ws_permit: OwnedSemaphorePermit,
     local_max_bytes: usize,
@@ -752,6 +815,7 @@ async fn serve_socket(
                 let keep = {
                     let frame = handle_text_frame(
                         &state,
+                        &model_names,
                         &mut socket,
                         &mut local_cache,
                         cache_write_policy,
@@ -823,6 +887,7 @@ async fn serve_socket(
 
 async fn handle_text_frame(
     state: &Arc<HttpState>,
+    model_names: &Arc<models::ModelNames>,
     socket: &mut WebSocket,
     local_cache: &mut LocalCacheSlot,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
@@ -895,6 +960,12 @@ async fn handle_text_frame(
         )
         .await;
     }
+    if let Some((status, body)) = models::strict_model_rejection(
+        Protocol::Responses,
+        model_names.validate_strict_model(envelope.model.as_deref()),
+    ) {
+        return send_ws_error(socket, status, body, send_in_progress).await;
+    }
     let mut cancel_requested = false;
     let ingress = match await_while_connected(
         admit_generation_with_wake(state),
@@ -938,6 +1009,8 @@ async fn handle_text_frame(
             http::GenerationIngress {
                 bytes: raw_bytes,
                 encoding: "identity".into(),
+                predecoded: None,
+                model_names: model_names.clone(),
                 cache_write_policy,
                 ingress,
                 ws_local_cache: local_cache.get(),
@@ -1149,12 +1222,13 @@ mod tests {
     fn parsed_ws_frame_handles_envelopes_non_objects_duplicates_and_escapes() {
         assert_eq!(
             serde_json::from_slice::<ParsedWsFrame>(
-                br#"{"type":"response.create","input":[{"role":"user","content":"hi"}],"extra":{"nested":[1,2,3]}}"#
+                br#"{"type":"response.create","model":"served-alias","input":[{"role":"user","content":"hi"}],"extra":{"nested":[1,2,3]}}"#
             )
             .unwrap(),
             ParsedWsFrame::Object(WsEnvelope {
                 event_type: Some(WsEventType::Create),
                 stream_false: false,
+                model: Some("served-alias".into()),
             })
         );
         assert_eq!(
@@ -1165,17 +1239,19 @@ mod tests {
             ParsedWsFrame::Object(WsEnvelope {
                 event_type: Some(WsEventType::Create),
                 stream_false: true,
+                model: None,
             })
         );
         // Duplicate keys follow last-key-wins semantics matching serde_json::Map.
         assert_eq!(
             serde_json::from_slice::<ParsedWsFrame>(
-                br#"{"type":"bad","stream":false,"type":"response.create","stream":true}"#
+                br#"{"type":"bad","stream":false,"model":"a","type":"response.create","stream":true,"model":123}"#
             )
             .unwrap(),
             ParsedWsFrame::Object(WsEnvelope {
                 event_type: Some(WsEventType::Create),
                 stream_false: false,
+                model: None,
             })
         );
         assert_eq!(
@@ -1186,6 +1262,7 @@ mod tests {
             ParsedWsFrame::Object(WsEnvelope {
                 event_type: Some(WsEventType::Create),
                 stream_false: true,
+                model: None,
             })
         );
         // Escaped keys and values decode without DOM allocation.
@@ -1197,6 +1274,7 @@ mod tests {
             ParsedWsFrame::Object(WsEnvelope {
                 event_type: Some(WsEventType::Cancel),
                 stream_false: false,
+                model: None,
             })
         );
         // Non-string type and non-bool stream preserve Value::as_str / == Value::Bool(false) behavior.
@@ -1211,6 +1289,7 @@ mod tests {
                 ParsedWsFrame::Object(WsEnvelope {
                     event_type: None,
                     stream_false: false,
+                    model: None,
                 })
             );
         }

@@ -1079,9 +1079,29 @@ pub struct OrbitRun {
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub port: Option<u16>,
 
-    /// Replace the core's serving alias; the canonical model ID remains accepted.
-    #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
-    pub served_model_name: Option<String>,
+    /// Replace the core's serving aliases; repeat the flag or comma-separate names. The canonical model ID remains accepted.
+    #[arg(long, value_name = "ALIAS", value_parser = served_model_name, value_delimiter = ',', help_heading = "Serving options")]
+    pub served_model_name: Vec<String>,
+
+    /// Reject generation requests on chat, completions, messages, and responses routes whose model is not served.
+    #[arg(long, overrides_with = "no_strict_model_names", help_heading = "Serving options")]
+    pub strict_model_names: bool,
+
+    /// Disable strict generation-route model name enforcement, overriding server.strict_model_names.
+    #[arg(long, overrides_with = "strict_model_names", help_heading = "Serving options")]
+    pub no_strict_model_names: bool,
+
+    /// Reject `/v1/systemone` and `/v1/decisions` requests whose model is not served or listed in `--served-systemone-name`.
+    #[arg(long, overrides_with = "no_strict_systemone_names", help_heading = "Serving options")]
+    pub strict_systemone_names: bool,
+
+    /// Disable strict decision-route model name enforcement, overriding server.strict_systemone_names.
+    #[arg(long, overrides_with = "strict_systemone_names", help_heading = "Serving options")]
+    pub no_strict_systemone_names: bool,
+
+    /// Default and additional model names for `/v1/systemone` and `/v1/decisions`; repeat or comma-separate.
+    #[arg(long, value_name = "ALIAS", value_parser = served_model_name, value_delimiter = ',', help_heading = "Serving options")]
+    pub served_systemone_name: Vec<String>,
 
     /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
     #[arg(
@@ -1170,8 +1190,21 @@ impl OrbitRun {
         if let Some(port) = self.port {
             options.extend(["--port".into(), port.to_string()]);
         }
-        if let Some(name) = &self.served_model_name {
+        for name in &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
+        }
+        if self.strict_model_names {
+            options.push("--strict-model-names".into());
+        } else if self.no_strict_model_names {
+            options.push("--no-strict-model-names".into());
+        }
+        if self.strict_systemone_names {
+            options.push("--strict-systemone-names".into());
+        } else if self.no_strict_systemone_names {
+            options.push("--no-strict-systemone-names".into());
+        }
+        for name in &self.served_systemone_name {
+            options.extend(["--served-systemone-name".into(), name.clone()]);
         }
         for (name, value) in core_parameter_map(&self.core_parameter) {
             options.extend(["--core-parameter".into(), format!("{name}={value}")]);
@@ -1216,6 +1249,11 @@ impl OrbitRun {
                 host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
                 port: self.port.unwrap_or(8000),
                 served_model_name: self.served_model_name.clone(),
+                strict_model_names: self.strict_model_names,
+                no_strict_model_names: self.no_strict_model_names,
+                strict_systemone_names: self.strict_systemone_names,
+                no_strict_systemone_names: self.no_strict_systemone_names,
+                served_systemone_name: self.served_systemone_name.clone(),
                 core_parameter: self.core_parameter.clone(),
                 scheduler_policy: self.scheduler_policy.clone().unwrap_or_else(|| "balanced".into()),
                 sleep_on_idle: self.sleep_on_idle,
@@ -1303,9 +1341,29 @@ pub struct ServerOptions {
     )]
     pub port: u16,
 
-    /// Replace the core's serving alias; the canonical model ID remains accepted.
-    #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
-    pub served_model_name: Option<String>,
+    /// Replace the core's serving aliases; repeat the flag or comma-separate names. The canonical model ID remains accepted.
+    #[arg(long, value_name = "ALIAS", value_parser = served_model_name, value_delimiter = ',', help_heading = "Serving options")]
+    pub served_model_name: Vec<String>,
+
+    /// Reject generation requests on chat, completions, messages, and responses routes whose model is not served.
+    #[arg(long, overrides_with = "no_strict_model_names", help_heading = "Serving options")]
+    pub strict_model_names: bool,
+
+    /// Disable strict generation-route model name enforcement, overriding server.strict_model_names.
+    #[arg(long, overrides_with = "strict_model_names", help_heading = "Serving options")]
+    pub no_strict_model_names: bool,
+
+    /// Reject `/v1/systemone` and `/v1/decisions` requests whose model is not served or listed in `--served-systemone-name`.
+    #[arg(long, overrides_with = "no_strict_systemone_names", help_heading = "Serving options")]
+    pub strict_systemone_names: bool,
+
+    /// Disable strict decision-route model name enforcement, overriding server.strict_systemone_names.
+    #[arg(long, overrides_with = "strict_systemone_names", help_heading = "Serving options")]
+    pub no_strict_systemone_names: bool,
+
+    /// Default and additional model names for `/v1/systemone` and `/v1/decisions`; repeat or comma-separate.
+    #[arg(long, value_name = "ALIAS", value_parser = served_model_name, value_delimiter = ',', help_heading = "Serving options")]
+    pub served_systemone_name: Vec<String>,
 
     /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
     #[arg(
@@ -1905,10 +1963,11 @@ pub struct CoreOptions {
 }
 
 fn served_model_name(value: &str) -> Result<String, String> {
-    if value.trim().is_empty() {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
         Err("served model name must not be empty".into())
     } else {
-        Ok(value.to_owned())
+        Ok(trimmed.to_owned())
     }
 }
 
@@ -1974,7 +2033,12 @@ impl Run {
             server: ServerOptions {
                 host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 port: 8000,
-                served_model_name: None,
+                served_model_name: Vec::new(),
+                strict_model_names: false,
+                no_strict_model_names: false,
+                strict_systemone_names: false,
+                no_strict_systemone_names: false,
+                served_systemone_name: Vec::new(),
                 core_parameter: Vec::new(),
                 scheduler_policy: "balanced".to_owned(),
                 wake_on_request: false,
@@ -2755,7 +2819,7 @@ mod tests {
     fn omitted_limits_preserve_core_defaults() {
         let args = run(&["flare", "run", "model.safetensors"]);
         assert_eq!(args.bind_address().to_string(), "127.0.0.1:8000");
-        assert_eq!(args.server.served_model_name, None);
+        assert!(args.server.served_model_name.is_empty());
         assert_eq!(args.server.scheduler_policy, "balanced");
         let options = args.load_options();
         assert_eq!(options.device_labels, None);
@@ -3368,7 +3432,7 @@ mod tests {
     }
 
     #[test]
-    fn served_model_name_accepts_aliases_and_rejects_blank_values() {
+    fn served_model_name_accepts_repeats_and_lists_and_rejects_blank_aliases() {
         for name in ["my-model", "organization/model", "local model"] {
             let args = run(&[
                 "flare",
@@ -3377,9 +3441,37 @@ mod tests {
                 "--served-model-name",
                 name,
             ]);
-            assert_eq!(args.server.served_model_name.as_deref(), Some(name));
+            assert_eq!(args.server.served_model_name, [name]);
         }
-        for name in ["", " ", "\t"] {
+        let repeated = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--served-model-name",
+            "alpha",
+            "--served-model-name",
+            "beta",
+        ]);
+        assert_eq!(repeated.server.served_model_name, ["alpha", "beta"]);
+        let listed = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--served-model-name",
+            "alpha, beta",
+        ]);
+        assert_eq!(listed.server.served_model_name, ["alpha", "beta"]);
+        let mixed = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--served-model-name",
+            "alpha,beta",
+            "--served-model-name",
+            "gamma",
+        ]);
+        assert_eq!(mixed.server.served_model_name, ["alpha", "beta", "gamma"]);
+        for name in ["", " ", "\t", "alpha,", ",beta", "alpha, ,beta"] {
             assert!(
                 Cli::try_parse_from([
                     "flare",
@@ -3391,6 +3483,122 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn strict_model_names_defaults_off_and_forwards_in_orbit() {
+        let default_run = run(&["flare", "run", "model.safetensors"]);
+        assert!(!default_run.server.strict_model_names);
+        assert!(!default_run.server.no_strict_model_names);
+
+        let strict_run = run(&["flare", "run", "model.safetensors", "--strict-model-names"]);
+        assert!(strict_run.server.strict_model_names);
+
+        let negated_run = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--strict-model-names",
+            "--no-strict-model-names",
+        ]);
+        assert!(!negated_run.server.strict_model_names);
+        assert!(negated_run.server.no_strict_model_names);
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--strict-model-names",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit_run),
+            ..
+        }) = cli.command
+        else {
+            panic!();
+        };
+        assert!(orbit_run.strict_model_names);
+        assert!(
+            orbit_run
+                .rank_zero_options()
+                .contains(&"--strict-model-names".to_owned())
+        );
+    }
+
+    #[test]
+    fn strict_systemone_names_and_aliases_default_off_and_forward_in_orbit() {
+        let default_run = run(&["flare", "run", "model.safetensors"]);
+        assert!(!default_run.server.strict_systemone_names);
+        assert!(!default_run.server.no_strict_systemone_names);
+        assert!(default_run.server.served_systemone_name.is_empty());
+
+        let strict_run = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--strict-systemone-names",
+            "--served-systemone-name",
+            "jev-a, jev-b",
+            "--served-systemone-name",
+            "jev-c",
+        ]);
+        assert!(strict_run.server.strict_systemone_names);
+        assert_eq!(
+            strict_run.server.served_systemone_name,
+            ["jev-a", "jev-b", "jev-c"]
+        );
+
+        let negated = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--strict-systemone-names",
+            "--no-strict-systemone-names",
+        ]);
+        assert!(!negated.server.strict_systemone_names);
+        assert!(negated.server.no_strict_systemone_names);
+
+        for blank in ["", " ", "a,", ",b"] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--served-systemone-name",
+                    blank
+                ])
+                .is_err()
+            );
+        }
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--strict-systemone-names",
+            "--served-systemone-name",
+            "jev-a, jev-b",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit_run),
+            ..
+        }) = cli.command
+        else {
+            panic!();
+        };
+        let opts = orbit_run.rank_zero_options();
+        assert!(opts.contains(&"--strict-systemone-names".to_owned()));
+        assert_eq!(
+            opts.windows(2)
+                .filter(|w| w[0] == "--served-systemone-name")
+                .map(|w| w[1].as_str())
+                .collect::<Vec<_>>(),
+            ["jev-a", "jev-b"]
+        );
     }
 
     #[test]

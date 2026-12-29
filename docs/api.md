@@ -86,8 +86,13 @@ admission rules, counts every request that reaches it toward
   `input_modalities`, `output_modalities`, `embedding_dim` / `score_dim` on
   stateless encoder cores, plus text-model limits/sampling
   fields or image `resolutions`, `default_resolution`, `image_editing`, and
-  `steps` (`helios/src/server/models.rs`). Generation requests always run on the
-  loaded model and echo its advertised `id`.
+  `steps` (`helios/src/server/models.rs`). Generation requests echo any
+  requested `model` that matches the loaded model's canonical ID or a declared
+  `--served-model-name` alias, and otherwise fall back to the advertised `id`
+  unless `--strict-model-names` is enabled (which rejects undeclared string
+  model names before admission or wake with HTTP 404 `model_not_found` on
+  OpenAI/Responses routes or `not_found_error` on `/v1/messages*`, and missing
+  or non-string `model` fields with HTTP 400).
 - **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with the serving
   key (`Authorization: Bearer KEY` and/or `x-api-key: KEY`; auth errors use
   OpenAI JSON; discovery errors use `{"error": "message"}`).
@@ -219,13 +224,19 @@ OpenAI/Responses errors use
 `max_completion_tokens` is omitted or `null` and zero context remains, while
 explicit `max_tokens: 0` keeps the output-limit range error—`unsupported_feature`,
 `invalid_grammar`, `invalid_image`), `401` `authentication_error`, `403`
-`permission_error` (cross-origin browser or `Sec-Fetch-Site` rejection), `408`
+`permission_error` (cross-origin browser or `Sec-Fetch-Site` rejection), `404`
+`model_not_found` / `not_found_error` (unknown `/v1/models/{model}`, `/tokenize`,
+`/api/show`, or undeclared `model` under opt-in `--strict-model-names` /
+`--strict-systemone-names`), `408`
 `REQUEST_TIMEOUT` (60 s body-read timeout on generation/image/video/audio
 routes, 15 s on control routes), `413` `request_too_large` (or
 `invalid_request_error` on control and audio routes), `415` unsupported
 `Content-Encoding` or media type (including non-JSON `/api/show` or compressed
-System One multipart), `429` `rate_limit_error` (HTTP admission slots or
-concurrent WebSocket connection limit reached), `500` `server_error` /
+System One multipart), `429` `rate_limit_error` (HTTP admission slots, concurrent WebSocket connection
+limit, or—under opt-in `--strict-model-names` / `--strict-systemone-names`—the
+pre-admission body-read validation slot limit bounded by `ingress_capacity`,
+counted in `flare_admission_rejections_total{reason="http_slots"}` and holding
+its slot across admission/cold wake until handler entry), `500` `server_error` /
 `api_error` (execution or tool/grammar validation failure), `503` (queue full,
 admission paused, or runtime unavailable).
 
@@ -1631,7 +1642,14 @@ labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
 base64 or uncompressed `multipart/form-data` (`request` JSON part first,
 uniquely named image parts each referenced once; `part` takes precedence over
 `data_base64`; unused assets are rejected; compressed multipart returns
-415). Box, audio/video, and custom question types are unsupported.
+415). Responses echo any requested `model` matching `--served-systemone-name`,
+`--served-model-name`, or the canonical model ID, falling back to the first
+`--served-systemone-name` (else the advertised `id`). Opt-in
+`--strict-systemone-names` rejects undeclared string `model` names with HTTP 404
+`model_not_found` (and missing/non-string `model` with HTTP 400) before
+admission/wake on JSON requests and right after parsing the `request` part
+(before reading image parts) on multipart requests. Box, audio/video, and custom
+question types are unsupported.
 
 ## Decisions
 
@@ -1650,7 +1668,9 @@ non-special token. Decision scoring requires the same explicit-ID generation
 logprob capability as `POST /v1/systemone`: a core whose manifest declares
 `logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
 exported text cores include by default. `--prompt-logprobs` is not required,
-and cores without `logprob_token_ids` return HTTP 400.
+and cores without `logprob_token_ids` return HTTP 400. Response `model` echoing
+and opt-in `--strict-systemone-names` enforcement match `/v1/systemone` (JSON
+requests enforce before admission or wake).
 
 ## Transactional continuations (HTTP/2 gRPC)
 

@@ -83,7 +83,15 @@ fn rejection_details(state: &HttpState, failure: Error) -> (StatusCode, String) 
 }
 pub(super) type DecodedJsonBody<'a> = std::result::Result<(Value, Cow<'a, [u8]>), (StatusCode, String)>;
 
-pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
+fn identity_encoding(encoding: &str) -> bool {
+    encoding.is_empty() || encoding.eq_ignore_ascii_case("identity")
+}
+
+fn decompress<'a>(
+    bytes: &'a [u8],
+    encoding: &str,
+    limit: usize,
+) -> std::result::Result<Cow<'a, [u8]>, (StatusCode, String)> {
     let invalid = |e: std::io::Error| {
         (
             StatusCode::BAD_REQUEST,
@@ -97,7 +105,7 @@ pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize
         )
     };
     let reader: Option<Box<dyn Read + '_>> = match encoding {
-        name if name.is_empty() || name.eq_ignore_ascii_case("identity") => None,
+        name if identity_encoding(name) => None,
         name if name.eq_ignore_ascii_case("gzip") => {
             Some(Box::new(flate2::read::MultiGzDecoder::new(bytes)))
         }
@@ -119,12 +127,12 @@ pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize
             ));
         }
     };
-    let decoded = match reader {
+    match reader {
         None => {
             if bytes.len() > limit {
                 return Err(too_large());
             }
-            Cow::Borrowed(bytes)
+            Ok(Cow::Borrowed(bytes))
         }
         Some(reader) => {
             let mut buf = Vec::with_capacity(bytes.len().min(limit));
@@ -135,9 +143,13 @@ pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize
             if buf.len() > limit {
                 return Err(too_large());
             }
-            Cow::Owned(buf)
+            Ok(Cow::Owned(buf))
         }
-    };
+    }
+}
+
+pub(super) fn decode_json_body<'a>(bytes: &'a [u8], encoding: &str, limit: usize) -> DecodedJsonBody<'a> {
+    let decoded = decompress(bytes, encoding, limit)?;
     let body = serde_json::from_slice(&decoded).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -155,6 +167,22 @@ pub(super) fn decode_body(
     decode_json_body(bytes, encoding, limit).map(|(body, _)| body)
 }
 
+#[derive(Clone)]
+pub(super) struct PredecodedJson {
+    pub(super) body: Value,
+    pub(super) bytes: axum::body::Bytes,
+    pub(super) _body_permit: Option<Arc<OwnedSemaphorePermit>>,
+}
+
+pub(super) fn is_multipart_form_data(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("multipart/form-data"))
+}
+
+#[cfg(test)]
 fn decode_request(
     protocol: Protocol,
     bytes: &[u8],
@@ -163,19 +191,47 @@ fn decode_request(
     count: bool,
     compaction: Option<&responses::CompactionCodec>,
 ) -> std::result::Result<protocol::Decoded, PreparationError> {
-    let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
-        .map_err(|(status, message)| PreparationError::Http(status, message))?;
+    decode_request_with_model(protocol, bytes, encoding, limit, count, compaction, None)
+        .map(|(decoded, _)| decoded)
+}
+
+fn decode_request_with_model(
+    protocol: Protocol,
+    bytes: &[u8],
+    encoding: &str,
+    limit: usize,
+    count: bool,
+    compaction: Option<&responses::CompactionCodec>,
+    predecoded: Option<PredecodedJson>,
+) -> std::result::Result<(protocol::Decoded, Option<String>), PreparationError> {
+    let (body, raw_holder, decoded_cow) = match predecoded {
+        Some(pre) => (pre.body, Some(pre.bytes), None),
+        None => {
+            let (body, decoded_bytes) = decode_json_body(bytes, encoding, limit)
+                .map_err(|(status, message)| PreparationError::Http(status, message))?;
+            (body, None, Some(decoded_bytes))
+        }
+    };
+    let requested_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let mut decoded = protocol::decode_with_compaction(protocol, body, count, compaction)
         .map_err(preparation_error)?;
     if decoded.request.tools.iter().any(|tool| tool.strict) {
+        let decoded_bytes: &[u8] = match (&raw_holder, &decoded_cow) {
+            (Some(raw), _) => raw.as_ref(),
+            (_, Some(cow)) => cow.as_ref(),
+            _ => unreachable!(),
+        };
         protocol::attach_raw_strict_tool_parameters(
             protocol,
-            &decoded_bytes,
+            decoded_bytes,
             &mut decoded.request.tools,
         )
         .map_err(preparation_error)?;
     }
-    Ok(decoded)
+    Ok((decoded, requested_model))
 }
 pub(super) enum PreparationError {
     Http(StatusCode, String),
@@ -401,6 +457,8 @@ pub(super) fn parse_cache_control_write_policy(
 pub(super) struct GenerationIngress {
     pub(super) bytes: axum::body::Bytes,
     pub(super) encoding: String,
+    pub(super) predecoded: Option<PredecodedJson>,
+    pub(super) model_names: Arc<models::ModelNames>,
     pub(super) cache_write_policy: crate::cache::PrefixCacheWritePolicy,
     pub(super) ingress: Arc<OwnedSemaphorePermit>,
     pub(super) ws_local_cache: Option<Arc<CachedResponse>>,
@@ -417,6 +475,8 @@ pub(super) async fn start_generation(
     let GenerationIngress {
         bytes,
         encoding,
+        predecoded,
+        model_names,
         cache_write_policy,
         ingress,
         ws_local_cache,
@@ -443,14 +503,16 @@ pub(super) async fn start_generation(
     let preparation = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let mut decoded = decode_request(
+        let (mut decoded, requested_model) = decode_request_with_model(
             protocol,
             &bytes,
             &encoding,
             prepare_state.max_body_bytes,
             count,
             Some(prepare_state.responses.compaction().as_ref()),
+            predecoded,
         )?;
+        let response_model = model_names.response_model(requested_model.as_deref());
         decoded.request.options.cache_write_policy = cache_write_policy;
         if is_websocket {
             decoded.stream = true;
@@ -610,6 +672,7 @@ pub(super) async fn start_generation(
         }
         Ok((
             decoded,
+            response_model,
             prepared,
             extra,
             tool_grammars,
@@ -621,6 +684,7 @@ pub(super) async fn start_generation(
     .await;
     let (
         decoded,
+        response_model,
         mut prepared,
         extra,
         tool_grammars,
@@ -819,7 +883,7 @@ pub(super) async fn start_generation(
     let mut encoder = Encoder::new(
         protocol,
         id.clone(),
-        state.response_model.clone(),
+        response_model.clone(),
         created,
         decoded.request.choices,
         prompt_usage,
@@ -1061,7 +1125,7 @@ pub(super) async fn start_generation(
                             yield Delivery::Frame(encoder.start_choice(index));
                         }
                         let mut data = super::observed_chunk(
-                            &id, created, &state.response_model,
+                            &id, created, &response_model,
                             index, token, timestamp_ns, observation.include_usage);
                         if continuous_usage {
                             data["usage"] = encoder.usage_value();
@@ -1225,10 +1289,152 @@ pub(super) async fn start_generation(
     })
 }
 
+#[derive(Clone)]
+pub(super) struct ModelAliasEnforcement {
+    pub(super) state: Arc<HttpState>,
+    pub(super) names: Arc<models::ModelNames>,
+    pub(super) body_read_slots: Arc<tokio::sync::Semaphore>,
+    pub(super) allow_multipart: bool,
+}
+
+pub(super) async fn enforce_model_alias(
+    State(enforcement): State<ModelAliasEnforcement>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let ModelAliasEnforcement {
+        state,
+        names,
+        body_read_slots,
+        allow_multipart,
+    } = enforcement;
+    if !names.enforce {
+        return next.run(request).await;
+    }
+    let protocol = Protocol::from_path(request.uri().path());
+    if protocol == Protocol::Messages
+        && request
+            .headers()
+            .get("anthropic-version")
+            .and_then(|v| v.to_str().ok())
+            != Some("2023-06-01")
+    {
+        return error(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "anthropic-version must be 2023-06-01",
+        );
+    }
+    if allow_multipart && is_multipart_form_data(request.headers()) {
+        return next.run(request).await;
+    }
+    if !allow_multipart
+        && request.uri().path() == "/v1/decisions"
+        && request
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .get(..10)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("multipart/"))
+            })
+    {
+        return error(
+            protocol,
+            StatusCode::BAD_REQUEST,
+            "decisions accepts text-only JSON input",
+        );
+    }
+    let Ok(body_permit) = body_read_slots.try_acquire_owned() else {
+        state
+            .runtime
+            .metrics()
+            .admission_rejected(super::metrics::AdmissionLimit::HttpSlots);
+        return error(
+            protocol,
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many concurrent requests awaiting model validation",
+        );
+    };
+    let encoding = request
+        .headers()
+        .get("content-encoding")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("identity")
+        .to_owned();
+    let (mut parts, body) = request.into_parts();
+    let bytes = match tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        axum::body::to_bytes(body, state.max_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
+        Err(_) => {
+            return error(
+                protocol,
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            );
+        }
+    };
+    let Ok(permit) = state.frontend_slots.clone().acquire_owned().await else {
+        return error(
+            protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "native frontend is shutting down",
+        );
+    };
+    let limit = state.max_body_bytes;
+    let raw_encoding = encoding.clone();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let inflated = !identity_encoding(&raw_encoding);
+        let decompressed = if inflated {
+            axum::body::Bytes::from(decompress(&bytes, &raw_encoding, limit)?.into_owned())
+        } else {
+            bytes
+        };
+        let value = serde_json::from_slice::<Value>(&decompressed).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid JSON request: {e}"),
+            )
+        })?;
+        Ok::<_, (StatusCode, String)>((decompressed, inflated, value))
+    })
+    .await;
+    let (bytes, inflated, value) = match parsed {
+        Err(join) => return error(protocol, StatusCode::INTERNAL_SERVER_ERROR, join),
+        Ok(Err((status, message))) => return error(protocol, status, message),
+        Ok(Ok(result)) => result,
+    };
+    if let Some((status, body)) =
+        models::strict_model_rejection(protocol, names.validate_strict(&value))
+    {
+        return (status, Json(body)).into_response();
+    }
+    if inflated {
+        parts.headers.insert(
+            "content-encoding",
+            axum::http::HeaderValue::from_static("identity"),
+        );
+    }
+    parts.extensions.insert(PredecodedJson {
+        body: value,
+        bytes,
+        _body_permit: Some(Arc::new(body_permit)),
+    });
+    next.run(Request::from_parts(parts, axum::body::Body::empty()))
+        .await
+}
+
 pub(super) async fn generate(
     State(state): State<Arc<HttpState>>,
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let admitted_at = request.extensions().get::<super::AdmittedAt>().map(|at| at.0).unwrap_or_else(Instant::now);
     let mut first_response = state.first_response.observe(admitted_at, state.runtime.metrics_handle());
@@ -1270,20 +1476,39 @@ pub(super) async fn generate(
     } else {
         parse_cache_control_write_policy(request.headers())
     };
-    let bytes = match tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        axum::body::to_bytes(request.into_body(), state.max_body_bytes),
-    )
-    .await
-    {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
-        Err(_) => {
-            return error(
-                protocol,
-                StatusCode::REQUEST_TIMEOUT,
-                "request body read timed out",
-            );
+    let mut predecoded = request.extensions_mut().remove::<PredecodedJson>();
+    if let Some(pre) = predecoded.as_mut() {
+        pre._body_permit = None;
+    }
+    let model_names = request
+        .extensions()
+        .get::<Arc<models::ModelNames>>()
+        .cloned()
+        .unwrap_or_else(|| {
+            Arc::new(models::ModelNames::with_default(
+                state.response_model.clone(),
+                models::model_names(state.runtime.config(), &state.served_names),
+                false,
+            ))
+        });
+    let bytes = if predecoded.is_some() {
+        axum::body::Bytes::new()
+    } else {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            axum::body::to_bytes(request.into_body(), state.max_body_bytes),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => return error(protocol, StatusCode::PAYLOAD_TOO_LARGE, e),
+            Err(_) => {
+                return error(
+                    protocol,
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body read timed out",
+                );
+            }
         }
     };
     let StartedGeneration {
@@ -1301,6 +1526,8 @@ pub(super) async fn generate(
         GenerationIngress {
             bytes,
             encoding,
+            predecoded,
+            model_names,
             cache_write_policy,
             ingress,
             ws_local_cache: None,

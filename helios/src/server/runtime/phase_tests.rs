@@ -28943,3 +28943,642 @@ fn queued_vision_request_readmits_after_a_successful_handoff_store() {
             });
     });
 }
+
+#[tokio::test]
+async fn strict_model_names_enforces_only_generation_routes_when_enabled() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::io::{Read, Write};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    async fn request(
+        address: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &str,
+        payload: &[u8],
+    ) -> (u16, serde_json::Value) {
+        let method = method.to_owned();
+        let path = path.to_owned();
+        let headers = headers.to_owned();
+        let payload = payload.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                stream,
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
+            stream.write_all(&payload).unwrap();
+            stream.flush().unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            (status, serde_json::from_str(body).unwrap())
+        })
+        .await
+        .unwrap()
+    }
+    fn gzip(payload: &str) -> Vec<u8> {
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        encoder.finish().unwrap()
+    }
+    fn probe(model: &str) -> String {
+        serde_json::json!({
+            "model": model,
+            "messages": 42,
+            "prompt": 42,
+            "input": 42,
+            "questions": 42,
+            "stream": "yes",
+        })
+        .to_string()
+    }
+
+    let served_names = ["served-alias".to_owned(), "served-alias-2".to_owned()];
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(Fixture::new(), sender, None, &served_names);
+
+    let default_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let default_addr = default_listener.local_addr().unwrap();
+    let default_router = super::super::router(state.clone(), &served_names, 65536);
+    let default_server =
+        tokio::spawn(async move { axum::serve(default_listener, default_router).await });
+
+    let strict_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let strict_addr = strict_listener.local_addr().unwrap();
+    let strict_router =
+        super::super::router_with_policy(state.clone(), &served_names, &[], 65536, true, false);
+    let strict_server =
+        tokio::spawn(async move { axum::serve(strict_listener, strict_router).await });
+
+    let generation_paths = [
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/messages",
+        "/v1/messages/count_tokens",
+        "/v1/responses",
+    ];
+    for path in generation_paths {
+        let version = if path.starts_with("/v1/messages") {
+            "anthropic-version: 2023-06-01\r\n"
+        } else {
+            ""
+        };
+        let headers = format!("content-type: application/json\r\n{version}");
+
+        let (status, _) =
+            request(default_addr, "POST", path, &headers, probe("other-model").as_bytes()).await;
+        assert_eq!(status, 400, "{path} default router must not reject unserved model with 404");
+
+        for bad in [probe("other-model"), probe(""), probe("   ")] {
+            let (status, body) = request(strict_addr, "POST", path, &headers, bad.as_bytes()).await;
+            assert_eq!(status, 404, "{path} strict rejects {bad}: {body}");
+            if path.starts_with("/v1/messages") {
+                assert_eq!(body["type"].as_str(), Some("error"));
+                assert_eq!(body["error"]["type"].as_str(), Some("not_found_error"));
+            } else {
+                assert_eq!(body["error"]["code"].as_str(), Some("model_not_found"));
+                assert_eq!(body["error"]["param"].as_str(), Some("model"));
+            }
+        }
+
+        for missing_or_non_string in [
+            r#"{"messages":42,"prompt":42,"input":42}"#,
+            r#"{"model":null,"messages":42,"prompt":42,"input":42}"#,
+            r#"{"model":123,"messages":42,"prompt":42,"input":42}"#,
+        ] {
+            let (status, body) =
+                request(strict_addr, "POST", path, &headers, missing_or_non_string.as_bytes())
+                    .await;
+            assert_eq!(
+                status, 400,
+                "{path} strict rejects missing/non-string model with 400: {body}"
+            );
+        }
+
+        let mp_headers = format!("content-type: multipart/form-data; boundary=x\r\n{version}");
+        let (status, body) =
+            request(strict_addr, "POST", path, &mp_headers, b"--x--\r\n").await;
+        assert_eq!(
+            status, 400,
+            "{path} multipart on JSON-only route stays 400, not 404: {body}"
+        );
+
+        for accepted in ["qwen-worker-phases", "served-alias", "served-alias-2"] {
+            let (status, body) =
+                request(strict_addr, "POST", path, &headers, probe(accepted).as_bytes()).await;
+            assert_eq!(status, 400, "{path} strict admits served name {accepted}: {body}");
+        }
+
+        let gz_headers = format!("content-type: application/json\r\ncontent-encoding: gzip\r\n{version}");
+        let (status, _) =
+            request(strict_addr, "POST", path, &gz_headers, &gzip(&probe("other-model"))).await;
+        assert_eq!(status, 404, "{path} strict rejects gzip unserved model");
+        let (status, _) =
+            request(strict_addr, "POST", path, &gz_headers, &gzip(&probe("served-alias"))).await;
+        assert_eq!(status, 400, "{path} strict admits gzip served model");
+
+        let (status, _) = request(strict_addr, "POST", path, &headers, b"{not json").await;
+        assert_eq!(status, 400, "{path} malformed JSON stays 400");
+    }
+
+    for decision_path in ["/v1/systemone", "/v1/decisions"] {
+        let (status, body) = request(
+            strict_addr,
+            "POST",
+            decision_path,
+            "content-type: application/json\r\n",
+            probe("other-model").as_bytes(),
+        )
+        .await;
+        assert_ne!(
+            status, 404,
+            "{decision_path} must not be enforced by --strict-model-names: {body}"
+        );
+    }
+
+    let (mut ws, _) = connect_async(format!("ws://{strict_addr}/v1/responses"))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        serde_json::json!({
+            "type": "response.create",
+            "model": "other-model",
+            "input": "hello"
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    let event: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    assert_eq!(event["type"].as_str(), Some("error"));
+    assert_eq!(event["status"].as_u64(), Some(404));
+    assert_eq!(event["error"]["code"].as_str(), Some("model_not_found"));
+
+    // Sleeping server must reject strict 404 before admission without attempting wake.
+    let (sleep_tx, sleep_rx) = mpsc::sync_channel(4);
+    let mut sleep_state = http_state_for(Fixture::new(), sleep_tx, None, &served_names);
+    {
+        let s = Arc::get_mut(&mut sleep_state).unwrap();
+        s.wake_on_request = true;
+        *s.accepting.lock().unwrap() = false;
+        s.sleep_paused_admission.store(true, Ordering::Release);
+    }
+    let sleep_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sleep_addr = sleep_listener.local_addr().unwrap();
+    let sleep_router = super::super::router_with_policy(
+        sleep_state.clone(),
+        &served_names,
+        &["jev-latest".to_owned()],
+        65536,
+        true,
+        true,
+    );
+    let sleep_server =
+        tokio::spawn(async move { axum::serve(sleep_listener, sleep_router).await });
+    for path in ["/v1/chat/completions", "/v1/systemone", "/v1/decisions"] {
+        let (status, body) = request(
+            sleep_addr,
+            "POST",
+            path,
+            "content-type: application/json\r\n",
+            probe("other-model").as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 404, "{path} sleeping strict 404: {body}");
+        assert_eq!(body["error"]["code"].as_str(), Some("model_not_found"));
+
+        for bad_json in [b"{not json".as_slice(), b"[]".as_slice()] {
+            let (status, body) = request(
+                sleep_addr,
+                "POST",
+                path,
+                "content-type: application/json\r\n",
+                bad_json,
+            )
+            .await;
+            assert_eq!(status, 400, "{path} sleeping strict 400: {body}");
+        }
+    }
+    assert!(
+        sleep_state.sleep_paused_admission.load(Ordering::Acquire),
+        "strict 404/400 must not clear sleep state"
+    );
+    assert!(
+        sleep_rx.try_recv().is_err(),
+        "strict 404/400 must not send wake or generation messages to sleeping worker"
+    );
+
+    // Slow body reads must not hold scarce frontend_slots permits on either the default
+    // decision route or strict pre-admission middleware, and strict body reads stay bounded.
+    let mut stalled = Vec::new();
+    let initial_frontend_permits = state.frontend_slots.available_permits();
+    for (addr, path) in [
+        (default_addr, "/v1/decisions"),
+        (strict_addr, "/v1/chat/completions"),
+    ] {
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        stalled.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        state.frontend_slots.available_permits(),
+        initial_frontend_permits,
+        "incomplete HTTP body reads must not hold frontend_slots permits"
+    );
+    for _ in 1..state.ingress_capacity {
+        let mut stream = std::net::TcpStream::connect(strict_addr).unwrap();
+        write!(
+            stream,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{{"
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        stalled.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let before_http_slot_rejections = state
+        .runtime
+        .metrics()
+        .render()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("flare_admission_rejections_total{reason=\"http_slots\"} ")
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let (overflow_status, _) = request(
+        strict_addr,
+        "POST",
+        "/v1/chat/completions",
+        "content-type: application/json\r\n",
+        probe("other-model").as_bytes(),
+    )
+    .await;
+    assert_eq!(
+        overflow_status, 429,
+        "pre-admission strict body buffer saturation must return 429"
+    );
+    let after_http_slot_rejections = state
+        .runtime
+        .metrics()
+        .render()
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("flare_admission_rejections_total{reason=\"http_slots\"} ")
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        after_http_slot_rejections,
+        before_http_slot_rejections + 1,
+        "pre-admission strict 429 must increment http_slots admission_rejected telemetry"
+    );
+    assert_eq!(
+        state.frontend_slots.available_permits(),
+        initial_frontend_permits,
+        "saturated strict body readers must still leave all frontend_slots free"
+    );
+    drop(stalled);
+
+    // Strict /v1/messages preserves missing anthropic-version 400 ahead of strict 404.
+    let (status, body) = request(
+        strict_addr,
+        "POST",
+        "/v1/messages",
+        "content-type: application/json\r\n",
+        probe("other-model").as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 400, "missing anthropic-version returns 400: {body}");
+    assert_eq!(
+        body["error"]["message"].as_str(),
+        Some("anthropic-version must be 2023-06-01")
+    );
+
+    sleep_server.abort();
+    default_server.abort();
+    strict_server.abort();
+}
+
+#[tokio::test]
+async fn strict_systemone_names_enforces_only_decision_routes_with_own_aliases() {
+    use std::io::{Read, Write};
+
+    async fn request(
+        address: std::net::SocketAddr,
+        path: &str,
+        payload: &[u8],
+    ) -> (u16, serde_json::Value) {
+        let path = path.to_owned();
+        let payload = payload.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                stream,
+                "POST {path} HTTP/1.0\r\nHost: localhost\r\ncontent-type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .unwrap();
+            stream.write_all(&payload).unwrap();
+            stream.flush().unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+            (status, serde_json::from_str(body).unwrap())
+        })
+        .await
+        .unwrap()
+    }
+
+    let served_names = ["served-alias".to_owned(), "served-alias-2".to_owned()];
+    let decision_aliases = ["jev-latest".to_owned(), "harness-v3".to_owned()];
+    let mut fixture = Fixture::with_template(b"{% mark %}a", &["<eos>"], &["A", "B"]);
+    fixture.config.max_top_logprobs = 20;
+    fixture.config.logprob_token_id_capacity = crate::execution::MAX_LOGPROB_TOKEN_IDS;
+    let (sender, mut receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(fixture, sender, None, &served_names);
+
+    let non_strict_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let non_strict_addr = non_strict_listener.local_addr().unwrap();
+    let non_strict_router = super::super::router_with_policy(
+        state.clone(),
+        &served_names,
+        &decision_aliases,
+        65536,
+        false,
+        false,
+    );
+    let non_strict_server =
+        tokio::spawn(async move { axum::serve(non_strict_listener, non_strict_router).await });
+
+    let decision_only_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let decision_only_addr = decision_only_listener.local_addr().unwrap();
+    let decision_only_router = super::super::router_with_policy(
+        state.clone(),
+        &served_names,
+        &decision_aliases,
+        65536,
+        false,
+        true,
+    );
+    let decision_only_server = tokio::spawn(async move {
+        axum::serve(decision_only_listener, decision_only_router).await
+    });
+
+    let both_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let both_addr = both_listener.local_addr().unwrap();
+    let both_router = super::super::router_with_policy(
+        state.clone(),
+        &served_names,
+        &decision_aliases,
+        65536,
+        true,
+        true,
+    );
+    let both_server = tokio::spawn(async move { axum::serve(both_listener, both_router).await });
+
+    // Non-strict decision routes echo declared aliases and fall back to served_systemone_names[0]
+    // (never echoing undeclared client input).
+    for (queried, expected) in [
+        ("harness-v3", "harness-v3"),
+        ("served-alias-2", "served-alias-2"),
+        ("qwen-worker-phases", "qwen-worker-phases"),
+        ("ugabuga", "jev-latest"),
+    ] {
+        let req_body = serde_json::json!({
+            "model": queried,
+            "input": "a",
+            "questions": [{"type": "predicate", "instructions": "x"}]
+        })
+        .to_string()
+        .into_bytes();
+        let handle =
+            tokio::spawn(async move { request(non_strict_addr, "/v1/decisions", &req_body).await });
+        let (next_rx, incoming) = tokio::task::spawn_blocking(move || {
+            let incoming = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .into_text();
+            (receiver, incoming)
+        })
+        .await
+        .unwrap();
+        receiver = next_rx;
+        let prompt_tokens = incoming[0].prompt.tokens.len();
+        let ids = incoming[0].prompt.logprob_token_ids.clone();
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].emit(GenerationEvent::LogprobToken(
+            crate::execution::TokenLogprobs {
+                token: ids[0],
+                logprob: -0.5,
+                top: ids.iter().copied().map(|id| (id, -0.5f32)).collect(),
+            },
+        ));
+        incoming[0].emit_finished(GenerationEvent::Finished {
+            prompt_tokens,
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        });
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "decisions queried {queried}: {body}");
+        assert_eq!(body["model"].as_str(), Some(expected));
+    }
+
+    // Non-strict chat route echoes declared aliases and falls back to served_names[0].
+    for (queried, expected) in [
+        ("served-alias-2", "served-alias-2"),
+        ("qwen-worker-phases", "qwen-worker-phases"),
+        ("ugabuga", "served-alias"),
+    ] {
+        let req_body = serde_json::json!({
+            "model": queried,
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1
+        })
+        .to_string()
+        .into_bytes();
+        let handle = tokio::spawn(async move {
+            request(non_strict_addr, "/v1/chat/completions", &req_body).await
+        });
+        let (next_rx, incoming) = tokio::task::spawn_blocking(move || {
+            let incoming = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .into_text();
+            (receiver, incoming)
+        })
+        .await
+        .unwrap();
+        receiver = next_rx;
+        let prompt_tokens = incoming[0].prompt.tokens.len();
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].emit(GenerationEvent::Token(1));
+        incoming[0].emit_finished(GenerationEvent::Finished {
+            prompt_tokens,
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        });
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "chat queried {queried}: {body}");
+        assert_eq!(body["model"].as_str(), Some(expected));
+    }
+
+    for (path, payload) in [
+        (
+            "/v1/systemone",
+            r#"{"model":"harness-v3","state":"a","questions":{"q":{"type":"noul","instructions":"x"}}}"#,
+        ),
+        (
+            "/v1/decisions",
+            r#"{"model":"harness-v3","input":"a","questions":[{"type":"predicate","instructions":"x"}]}"#,
+        ),
+    ] {
+        let req_path = path.to_owned();
+        let req_body = payload.as_bytes().to_vec();
+        let handle =
+            tokio::spawn(async move { request(decision_only_addr, &req_path, &req_body).await });
+        let (next_rx, incoming) = tokio::task::spawn_blocking(move || {
+            let incoming = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .into_text();
+            (receiver, incoming)
+        })
+        .await
+        .unwrap();
+        receiver = next_rx;
+        let prompt_tokens = incoming[0].prompt.tokens.len();
+        let ids = incoming[0].prompt.logprob_token_ids.clone();
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].emit(GenerationEvent::LogprobToken(
+            crate::execution::TokenLogprobs {
+                token: ids[0],
+                logprob: -0.5,
+                top: ids.iter().copied().map(|id| (id, -0.5f32)).collect(),
+            },
+        ));
+        incoming[0].emit_finished(GenerationEvent::Finished {
+            prompt_tokens,
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        });
+        let (status, body) = handle.await.unwrap();
+        assert_eq!(status, 200, "{path} accepts decision alias: {body}");
+        assert_eq!(body["model"].as_str(), Some("harness-v3"));
+
+        let (status, body) = request(
+            decision_only_addr,
+            path,
+            br#"{"model":"other-model","state":"a","input":"a","questions":[]}"#,
+        )
+        .await;
+        assert_eq!(status, 404, "{path} rejects unserved name: {body}");
+        assert_eq!(body["error"]["code"].as_str(), Some("model_not_found"));
+
+        let (status, _) = request(decision_only_addr, path, b"[]").await;
+        assert_eq!(status, 400, "{path} rejects non-object body");
+    }
+
+    let (status, _) = request(
+        decision_only_addr,
+        "/v1/chat/completions",
+        br#"{"model":"other-model","messages":42}"#,
+    )
+    .await;
+    assert_eq!(status, 400, "strict_systemone_names must not enforce chat routes");
+
+    for path in ["/v1/chat/completions", "/v1/responses"] {
+        let (status, body) = request(
+            both_addr,
+            path,
+            br#"{"model":"harness-v3","messages":42,"input":42}"#,
+        )
+        .await;
+        assert_eq!(status, 404, "{path} must not accept systemone-only alias: {body}");
+    }
+
+    // Strict /v1/decisions rejects multipart with the route-specific error message, and
+    // strict multipart /v1/systemone rejects undeclared models with 404 model_not_found.
+    let multipart_body = concat!(
+        "--b1\r\n",
+        "Content-Disposition: form-data; name=\"request\"\r\n",
+        "Content-Type: application/json\r\n\r\n",
+        "{\"model\":\"other-model\",\"state\":\"a\",\"questions\":{\"q\":{\"type\":\"noul\",\"instructions\":\"x\"}}}\r\n",
+        "--b1--\r\n"
+    );
+    for (path, expected_status, expected_msg) in [
+        ("/v1/decisions", 400u16, Some("decisions accepts text-only JSON input")),
+        ("/v1/systemone", 404u16, None),
+    ] {
+        let path_owned = path.to_owned();
+        let body_bytes = multipart_body.as_bytes().to_vec();
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            let mut stream = std::net::TcpStream::connect(decision_only_addr).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                stream,
+                "POST {path_owned} HTTP/1.0\r\nHost: localhost\r\nContent-Type: multipart/form-data; boundary=b1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_bytes.len()
+            )
+            .unwrap();
+            stream.write_all(&body_bytes).unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).unwrap();
+            let text = String::from_utf8_lossy(&response);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status: u16 = head
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (status, serde_json::from_str::<serde_json::Value>(body).unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, expected_status, "multipart {path}: {body}");
+        if let Some(msg) = expected_msg {
+            assert_eq!(body["error"]["message"].as_str(), Some(msg));
+        } else {
+            assert_eq!(body["error"]["code"].as_str(), Some("model_not_found"));
+        }
+    }
+
+    non_strict_server.abort();
+    decision_only_server.abort();
+    both_server.abort();
+}

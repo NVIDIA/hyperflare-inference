@@ -7,7 +7,7 @@
 
 mod adapter;
 
-use crate::server::{GenerationEvent, HttpState, Prompt, http, inference, protocol, request};
+use crate::server::{GenerationEvent, HttpState, Prompt, http, inference, models, protocol, request};
 use crate::{AdmissionError, Error, ExecutionError, Result};
 use axum::{
     Extension, Json,
@@ -143,8 +143,9 @@ fn parse_systemone(
 
 pub(in crate::server) async fn generate(
     State(state): State<Arc<HttpState>>,
+    Extension(model_names): Extension<Arc<models::ModelNames>>,
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     if let Err(error) = state.text_runtime() {
         return failure(error);
@@ -154,7 +155,12 @@ pub(in crate::server) async fn generate(
         && request
             .headers()
             .get("content-type")
-            .is_some_and(|value| value.as_bytes().starts_with(b"multipart/"))
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .get(..10)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("multipart/"))
+            })
     {
         return http::error(
             protocol::Protocol::Chat,
@@ -167,12 +173,20 @@ pub(in crate::server) async fn generate(
         .get("typesafe-danger-zone-images")
         .is_some_and(|value| value == "true");
     let cache_write_policy = http::parse_cache_control_write_policy(request.headers());
-    let raw = match read_raw_body(state.max_body_bytes, request).await {
-        Ok(value) => value,
-        Err(response) => return response,
+    let mut predecoded = request.extensions_mut().remove::<http::PredecodedJson>();
+    if let Some(pre) = predecoded.as_mut() {
+        pre._body_permit = None;
+    }
+    let raw = if predecoded.is_some() {
+        None
+    } else {
+        match read_raw_body(state.max_body_bytes, request).await {
+            Ok(value) => Some(value),
+            Err(response) => return response,
+        }
     };
     let permit = match state.frontend_slots.clone().acquire_owned().await {
-        Ok(permit) => permit,
+        Ok(permit) => Arc::new(permit),
         Err(_) => {
             return http::error(
                 protocol::Protocol::Chat,
@@ -181,11 +195,22 @@ pub(in crate::server) async fn generate(
             );
         }
     };
-    let permit = Arc::new(permit);
-    let (body, parts) = match decode_raw_body(state.max_body_bytes, raw, permit.clone()).await {
-        Ok(value) => value,
-        Err(response) => return response,
+    let (body, parts) = if let Some(pre) = predecoded {
+        (pre.body, Map::new())
+    } else {
+        match decode_raw_body(
+            state.max_body_bytes,
+            raw.unwrap(),
+            permit.clone(),
+            Some(&model_names),
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(response) => return response,
+        }
     };
+    let response_model = model_names.response_model(body.get("model").and_then(Value::as_str));
     let prepare_state = state.clone();
     let preparation_ingress = ingress.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -277,7 +302,7 @@ pub(in crate::server) async fn generate(
                 json!({"input_tokens":usage[0],"output_tokens":usage[2]})
             };
             Json(
-                json!({"model":state.runtime.config().model_id,"answers":answers,
+                json!({"model":response_model,"answers":answers,
                 "usage":usage}),
             )
             .into_response()
@@ -306,12 +331,7 @@ struct RawBody {
 }
 
 async fn read_raw_body(limit: usize, request: Request) -> std::result::Result<RawBody, Response> {
-    let content_type = request
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("");
-    let multipart = content_type.split(';').next() == Some("multipart/form-data");
+    let multipart = http::is_multipart_form_data(request.headers());
     let encoding = request
         .headers()
         .get("content-encoding")
@@ -356,13 +376,26 @@ async fn read_body(
     permit: Arc<OwnedSemaphorePermit>,
 ) -> std::result::Result<(Value, Map<String, Value>), Response> {
     let raw = read_raw_body(limit, request).await?;
-    decode_raw_body(limit, raw, permit).await
+    decode_raw_body(limit, raw, permit, None).await
+}
+
+fn check_decision_model(
+    model_names: &models::ModelNames,
+    body: &Value,
+) -> std::result::Result<(), Response> {
+    if let Some((status, payload)) =
+        models::strict_model_rejection(protocol::Protocol::Chat, model_names.validate_strict(body))
+    {
+        return Err((status, Json(payload)).into_response());
+    }
+    Ok(())
 }
 
 async fn decode_raw_body(
     limit: usize,
     raw: RawBody,
     permit: Arc<OwnedSemaphorePermit>,
+    model_names: Option<&models::ModelNames>,
 ) -> std::result::Result<(Value, Map<String, Value>), Response> {
     let RawBody {
         parts,
@@ -429,23 +462,23 @@ async fn decode_raw_body(
                 ));
             }
             let permit = permit.clone();
-            body = Some(
-                tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    http::decode_body(&bytes, "identity", limit)
-                })
-                .await
-                .map_err(|error| {
-                    http::error(
-                        protocol::Protocol::Chat,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        error,
-                    )
-                })?
-                .map_err(|(status, message)| {
-                    http::error(protocol::Protocol::Chat, status, message)
-                })?,
-            );
+            let parsed = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                http::decode_body(&bytes, "identity", limit)
+            })
+            .await
+            .map_err(|error| {
+                http::error(
+                    protocol::Protocol::Chat,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    error,
+                )
+            })?
+            .map_err(|(status, message)| http::error(protocol::Protocol::Chat, status, message))?;
+            if let Some(names) = model_names {
+                check_decision_model(names, &parsed)?;
+            }
+            body = Some(parsed);
         } else {
             if ![
                 "",

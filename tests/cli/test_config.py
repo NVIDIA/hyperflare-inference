@@ -453,6 +453,9 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
         ("server", "wake_on_request"): "true",
+        ("server", "strict_model_names"): "true",
+        ("server", "strict_systemone_names"): "true",
+        ("server", "served_systemone_name"): '"jev-latest, jev"',
         ("server", "prefill_servers"): '["http://127.0.0.1:8001", "http://127.0.0.1:8002"]',
         ("server", "prefill_handoff_policy"): '"strict"',
         ("server", "prefill_api_key_file"): '"/tmp/prefill.key"',
@@ -744,3 +747,59 @@ def test_diagnostic_options_and_serve_prepared_cover_text_diffusion_and_encode()
 def test_prefill_servers_rejects_invalid_urls(tmp_path, bad_url):
     with pytest.raises(UsageError):
         load(tmp_path, f'[server]\nprefill_servers = ["{bad_url}"]\n')
+
+
+def test_strict_and_served_name_config_settings_and_debug_serve(tmp_path):
+    from types import SimpleNamespace
+
+    from ignition.cli.serve import _debug_serve_options, _server_options, debug_serve
+
+    default_cfg = load(tmp_path, "")
+    assert default_cfg.get("server.strict_model_names") == Setting(False, "default")
+    assert default_cfg.get("server.strict_systemone_names") == Setting(False, "default")
+    assert default_cfg.get("server.served_systemone_name") == Setting("", "default")
+
+    enabled_cfg = load(
+        tmp_path,
+        '[server]\nstrict_model_names = true\nstrict_systemone_names = true\nserved_systemone_name = "jev-latest, jev"\n'
+        '[models."demo"]\nserved_model_name = "alpha, beta"\n',
+    )
+    assert enabled_cfg.get("server.strict_model_names") == Setting(True, "[server]")
+    assert enabled_cfg.get("server.strict_systemone_names") == Setting(True, "[server]")
+    assert enabled_cfg.get("server.served_systemone_name") == Setting("jev-latest, jev", "[server]")
+
+    for bad in [
+        '[server]\nstrict_model_names = "yes"\n',
+        '[server]\nstrict_systemone_names = "yes"\n',
+        '[server]\nserved_systemone_name = ""\n',
+        '[server]\nserved_systemone_name = "jev, "\n',
+        '[models."demo"]\nserved_model_name = "alpha, "\n',
+    ]:
+        with pytest.raises(UsageError):
+            load(tmp_path, bad)
+
+    model = SimpleNamespace(model_id="demo-model")
+    recipe = SimpleNamespace(served_name=lambda _cp: "demo-served", image_bytes=1024)
+    checkpoint = SimpleNamespace(decode_weight_bytes=0)
+    plan = SimpleNamespace(
+        recipe=recipe,
+        checkpoint=checkpoint,
+        reserve_bytes=0,
+        concurrency=2,
+        max_images=0,
+        declared_context=4096,
+    )
+    export_opts = _server_options(enabled_cfg, model, plan)
+    assert "strict_model_names" not in export_opts
+    assert "strict_systemone_names" not in export_opts
+    assert "served_systemone_names" not in export_opts
+    debug_opts = _debug_serve_options(enabled_cfg, model, plan)
+    assert debug_opts["strict_model_names"] is True
+    assert debug_opts["strict_systemone_names"] is True
+    assert debug_opts["served_systemone_names"] == ["jev-latest", "jev"]
+
+    from ignition.cli import _parser
+
+    direct_args = _parser().parse_args(["debug-serve", "demo", "--direct", "--strict-model-names"])
+    with pytest.raises(UsageError, match="not supported with --direct"):
+        debug_serve(direct_args)

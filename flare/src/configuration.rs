@@ -50,6 +50,9 @@ pub struct Server {
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
+    pub strict_model_names: Option<bool>,
+    pub strict_systemone_names: Option<bool>,
+    pub served_systemone_name: Option<String>,
     pub prefill_servers: Vec<String>,
     pub prefill_handoff_policy: Option<String>,
     pub prefill_api_key_file: Option<String>,
@@ -189,6 +192,7 @@ impl Configuration {
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;
         configuration.allowed_origins()?;
+        configuration.served_systemone_names()?;
         configuration.prefill_servers()?;
         configuration.prefill_handoff_policy()?;
         if let Some(value) = nonempty(configuration.defaults.embedding_table_storage.as_deref()) {
@@ -201,10 +205,8 @@ impl Configuration {
                     &format!("models.{name}.embedding_table_storage"),
                 )?;
             }
-            if let Some(alias) = model.served_model_name.as_deref()
-                && alias.trim().is_empty()
-            {
-                return Err(format!("models.{name}.served_model_name must not be empty").into());
+            if let Some(alias) = model.served_model_name.as_deref() {
+                parse_served_names(alias, &format!("models.{name}.served_model_name"))?;
             }
         }
         configuration.memory_limit()?;
@@ -494,6 +496,28 @@ impl Configuration {
             .map(str::trim)
     }
 
+    pub fn served_model_names(&self, model: &str) -> Result<Vec<String>, Failure> {
+        match self.served_model_name(model) {
+            Some(raw) => parse_served_names(raw, &format!("models.{model}.served_model_name")),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn served_systemone_names(&self) -> Result<Vec<String>, Failure> {
+        match self.server.served_systemone_name.as_deref() {
+            Some(raw) => parse_served_names(raw, "server.served_systemone_name"),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn strict_model_names(&self) -> bool {
+        self.server.strict_model_names.unwrap_or(false)
+    }
+
+    pub fn strict_systemone_names(&self) -> bool {
+        self.server.strict_systemone_names.unwrap_or(false)
+    }
+
     pub fn prefix_cache_pool(&self, home: &Path) -> Result<Option<PoolOptions>, Failure> {
         let Some(raw) = nonempty(self.prefix_cache.pool.as_deref()) else {
             return Ok(None);
@@ -568,6 +592,21 @@ pub fn parse_embedding_storage(value: &str, key: &str) -> Result<Option<Storage>
         "ram" => Ok(Some(Storage::Ram)),
         _ => Err(format!("{key} must be auto, disk, or ram").into()),
     }
+}
+
+pub fn parse_served_names(raw: &str, label: &str) -> Result<Vec<String>, Failure> {
+    if raw.trim().is_empty() {
+        return Err(format!("{label} must not be empty").into());
+    }
+    let mut names = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{label} must not contain empty aliases").into());
+        }
+        names.push(trimmed.to_owned());
+    }
+    Ok(names)
 }
 
 pub fn nonempty(value: Option<&str>) -> Option<&str> {

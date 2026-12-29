@@ -271,6 +271,9 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     )
     serving.add_argument("--host", metavar="ADDR", help="listening address (default: server.host, else 127.0.0.1)")
     serving.add_argument("--port", type=int, metavar="N", help="listening port (default: server.port, else 8000)")
+    serving.add_argument("--strict-model-names", action="store_true",
+                         help="reject generation requests on chat, completions, messages, and responses routes"
+                              " whose model is not served")
     _add_preparation_base_arguments(serving, command="debug-serve", recipes=recipes, prog=prog,
                                     recipe=recipe, checkpoint=checkpoint)
     serving.add_argument("--prefix-cache-states", type=int, metavar="N",
