@@ -257,10 +257,19 @@
     multi-host.md#roce-ring-and-chain-transport.
 
 [ ] Verify ConnectX-7 peer reachability and measure throughput with MTU 1500
-    and MTU 9000 on direct and switched DGX Spark fabrics before preferring
-    an MTU in flare doctor. Run the local preflight on Linux RTX Spark N1X
-    hardware and verify that hosts without a ConnectX-7 adapter skip it.
-    See cli-design.md#54-flare-doctor.
+    and MTU 9000 on switched DGX Spark fabrics before preferring an MTU in
+    flare doctor, and run the local preflight on Linux RTX Spark N1X hardware.
+    Verified so far: on a direct-cabled dual-rail GB10 ConnectX-7 pair
+    (`rocep1s0f0` / `roceP2p1s0f0`, RoCEv2 GID index 3), `flare doctor --json`
+    passes on both hosts at MTU 9000 and MTU 1500 without warning, DF-bit ping
+    confirms peer reachability (`-s 1472` and `-s 8972` pass at MTU 9000;
+    `-s 1472` passes and `-s 8972` fails at MTU 1500), `ib_write_bw` stays flat
+    (`108.82–109.13 Gbps` at MTU 9000 vs `108.62–109.01 Gbps` at MTU 1500
+    across 64 KiB, 1 MiB, and 16 MiB), and `ib_read_bw` drops ~26% at MTU 1500
+    (`active_mtu` 4096 -> 1024: `108.96–109.20 Gbps` vs `80.45–80.86 Gbps`);
+    on a Linux x86_64 host without a ConnectX-7 adapter (`15b3:1021`), `flare
+    doctor --json` skips the `spark.cx7` check. See
+    cli-design.md#54-flare-doctor.
 
 [ ] Qualify x86_64 RoCE serving on RDMA hardware; its coverage is functional,
     over Soft-RoCE. See multi-host.md.
@@ -395,14 +404,27 @@
     and `helios/src/server/{runtime,diffusion_runtime}.rs`. Close when verified
     end-to-end on physical multi-host RoCE hardware.
 
-[ ] Qualify `ignition join --local-checkpoint [require|prefer]` on multi-host
-    GPU hardware against an equivalent base export, recording per-rank weight
-    load time, local and wire bytes, and peak shared memory (including a
-    mixed-shard `prefer` run with both local and remote shards) and serving
-    the exported core with `flare run` to verify output correctness. Close
-    when the multi-host qualification run passes and its measurements are
-    recorded alongside the maintainer decision on pinned-revision payload
-    trust (issue #126).
+[ ] Record the maintainer decision on pinned-revision payload trust for
+    `ignition join --local-checkpoint [require|prefer]` (issue #126).
+    Multi-host GPU qualification is complete on a two-host GB10 SM121
+    ConnectX-7 pair (`Muse-Glimmer-1.5-30B-NVFP4`, 5 shards, cold OS page
+    caches, warm kernel cache): compared against base `fabric-tcp` streaming
+    (rank 0 `26.74 s`, rank 1 `15.93 s`, `0.00 GiB` local / `7.30 GiB` wire in
+    `15.37 s` at `4.08 Gbit/s`, rank-1 peak `memfd` `8.00 MiB` / `RssShmem`
+    `72.02 MiB` / pre-export system `Shmem` `50.45 MiB`), `--local-checkpoint
+    require` (5/5 local shards) reduced rank-1 weight load to `6.67 s`
+    (`2.39×` faster; rank 0 `19.62 s`, `7.30 GiB` local at `10.21 Gbit/s`,
+    `0.00 GiB` wire, `0.00 MiB` `memfd`, `48.45 MiB` pre-export `Shmem`), and
+    mixed-shard `--local-checkpoint prefer` (3/5 local shards, 2/5 remote)
+    loaded rank 1 in `9.00 s` (`1.77×` faster; rank 0 `23.81 s`, `4.16 GiB`
+    local at `4.32 Gbit/s` + `3.13 GiB` wire at `3.21 Gbit/s`, `8.00 MiB`
+    `memfd`, `50.83 MiB` pre-export `Shmem`); missing-shard `require` failed
+    fast in `3.60 s`. All `106/106` exported weight blobs matched by SHA-256
+    across `base`, `require`, and `prefer`, and two-host `flare run` serving
+    over dual-rail RoCE (`rocep1s0f0,roceP2p1s0f0`) produced exact
+    `temperature=0.0` cross-core token agreement (`253` completion tokens,
+    including `242` reasoning tokens) with clean `SIGTERM` shutdown. Close
+    once the issue #126 trust decision is recorded.
 
 [ ] Implement serving routes for `VIDEO_RGB_U8`. Close when implemented,
     covered by scheduler/API and lifecycle tests, and the corresponding

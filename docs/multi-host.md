@@ -316,8 +316,13 @@ Key preparation constraints:
   `RemoteSource.read()` use buffered `os.pread` with `POSIX_FADV_RANDOM` and
   `release_read_pages`) and falls back to rank zero for unadmitted shards.
   Beyond size, header SHA-256, and file identity, payload bytes are trusted per
-  pinned commit. Single-host SM120 loopback native `b12x` loading is qualified;
-  physical two-host multi-node GPU qualification remains open.
+  pinned commit. Single-host SM120 loopback native `b12x` loading and physical
+  two-host GB10 SM121 ConnectX-7 exports (`Muse-Glimmer-1.5-30B-NVFP4`, 5
+  shards: base `fabric-tcp`, `require` 5/5 local, mixed-shard `prefer` 3/5
+  local + 2/5 remote, missing-shard `require` rejection, identical `106/106`
+  weight-blob SHA-256 digests, and exact `temperature=0.0` cross-core two-host
+  `flare run` serving over dual-rail RoCE) are qualified. Not qualified:
+  discrete multi-host SM120/SM103 clusters, 3+-host exports, and other recipes.
 - **Warmup timeout widening:** RoCEnante collectives time out after ~20 seconds during
   serving and captured graphs; preparation widens this wait to ~10 minutes during
   compiled-forward warmup alone to tolerate first-use Triton compilation skew across ranks.
