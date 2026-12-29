@@ -85,12 +85,50 @@ impl Rdma for Arc<Device> {
     }
 }
 
+fn ensure_open(qp: *mut ffi::ibv_qp, cq: *mut ffi::ibv_cq) -> io::Result<()> {
+    if qp.is_null() || cq.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "RDMA pair is closed",
+        ));
+    }
+    Ok(())
+}
+
+fn interpret_poll_result(
+    rc: i32,
+    completion_error: Option<(ffi::ibv_wc_status::Type, u32)>,
+) -> io::Result<bool> {
+    match rc {
+        0 => Ok(false),
+        1 => match completion_error {
+            None => Ok(true),
+            Some((status, vendor_err)) => Err(io::Error::other(format!(
+                "RDMA work completion failed (status={status}, vendor_err={vendor_err:#x})"
+            ))),
+        },
+        rc if rc < 0 => Err(io::Error::other(format!("ibv_poll_cq failed (rc={rc})"))),
+        rc => Err(io::Error::other(format!(
+            "ibv_poll_cq returned unexpected completion count {rc} for requested 1"
+        ))),
+    }
+}
+
+fn interpret_poll_completion(rc: i32, completion: &ffi::ibv_wc) -> io::Result<bool> {
+    interpret_poll_result(rc, completion.error())
+}
+
 impl Pair for LocalRdma {
     fn handshake(&self) -> Vec<u8> {
+        assert!(
+            ensure_open(self.pair.qp, self.pair.cq).is_ok(),
+            "RDMA pair is closed"
+        );
         self.pair.handshake(0, 0).encode().to_vec()
     }
 
     fn connect(&mut self, peer: &[u8], peer_ip: IpAddr) -> io::Result<()> {
+        ensure_open(self.pair.qp, self.pair.cq)?;
         let peer = Handshake::decode(peer)?;
         if peer.rkey_staging == 0 {
             return Err(invalid("the instance registered no staging"));
@@ -108,6 +146,7 @@ impl Pair for LocalRdma {
         len: u64,
         remote_offset: u64,
     ) -> io::Result<()> {
+        ensure_open(self.pair.qp, self.pair.cq)?;
         let peer = self
             .peer
             .as_ref()
@@ -156,15 +195,17 @@ impl Pair for LocalRdma {
             rkey: peer.rkey_staging,
         };
         let mut bad: *mut ffi::ibv_send_wr = ptr::null_mut();
-        // SAFETY: the queue pair is RTS and the work request refers to registered memory.
+        // SAFETY: `self.pair.qp` is live and RTS, and the work request refers to registered memory.
         let errno = unsafe {
-            let ops = &mut (*self.pair.qp).context.as_mut().unwrap().ops;
-            (ops.post_send
-                .ok_or_else(|| invalid("libibverbs has no post_send"))?)(
-                self.pair.qp,
-                &mut wr,
-                &mut bad,
-            )
+            let context = (*self.pair.qp)
+                .context
+                .as_ref()
+                .ok_or_else(|| invalid("libibverbs QP has no device context"))?;
+            let post_send = context
+                .ops
+                .post_send
+                .ok_or_else(|| invalid("libibverbs has no post_send"))?;
+            post_send(self.pair.qp, &mut wr, &mut bad)
         };
         if errno != 0 {
             return Err(io::Error::from_raw_os_error(errno));
@@ -173,20 +214,25 @@ impl Pair for LocalRdma {
     }
 
     fn poll_done(&mut self) -> io::Result<bool> {
-        // SAFETY: the pair is live until the handler fences it on exit.
-        let poll = unsafe { (*self.pair.qp).context.as_ref().unwrap().ops.poll_cq }
-            .ok_or_else(|| invalid("libibverbs has no poll_cq"))?;
-        let mut completion = unsafe { mem::zeroed::<ffi::ibv_wc>() };
-        // SAFETY: the CQ is live and completion holds one entry.
-        match unsafe { poll(self.pair.cq, 1, &mut completion) } {
-            0 => Ok(false),
-            1 if completion.is_valid() => Ok(true),
-            1 => Err(io::Error::other("RDMA work completion failed")),
-            _ => Err(io::Error::last_os_error()),
+        ensure_open(self.pair.qp, self.pair.cq)?;
+        // SAFETY: `self.pair.qp` and `self.pair.cq` are non-null live handles until `close`.
+        let poll = unsafe {
+            (*self.pair.qp)
+                .context
+                .as_ref()
+                .ok_or_else(|| invalid("libibverbs QP has no device context"))?
+                .ops
+                .poll_cq
         }
+        .ok_or_else(|| invalid("libibverbs has no poll_cq"))?;
+        let mut completion = ffi::ibv_wc::default();
+        // SAFETY: the CQ is live and `completion` holds one entry.
+        let rc = unsafe { poll(self.pair.cq, 1, &mut completion) };
+        interpret_poll_completion(rc, &completion)
     }
 
     fn close(&mut self) -> io::Result<()> {
+        self.peer = None;
         self.pair.close()
     }
 }
@@ -319,6 +365,94 @@ pub(crate) mod tests {
         assert_eq!(
             unsafe { regions_b.bytes(Region::Staging, 0, len as u64).unwrap() },
             unsafe { regions_a.bytes(Region::Arena, 0, len as u64).unwrap() }
+        );
+        a.close().unwrap();
+        assert!(a.peer.is_none());
+        assert_eq!(
+            a.write(Region::Arena, 0, 4096, 0).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(a.poll_done().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            a.connect(&b.handshake().encode(), local_address)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a.handshake())).is_err());
+        a.close().unwrap();
+    }
+
+    #[test]
+    fn poll_completion_reports_status_vendor_err_and_negative_rc() {
+        // Zeroed ibv_wc has status == IBV_WC_SUCCESS (0).
+        let ok_wc = unsafe { mem::zeroed::<ffi::ibv_wc>() };
+        assert!(!interpret_poll_completion(0, &ok_wc).unwrap());
+        assert!(interpret_poll_completion(1, &ok_wc).unwrap());
+
+        // Default ibv_wc carries IBV_WC_GENERAL_ERR.
+        let default_err_wc = ffi::ibv_wc::default();
+        let err = interpret_poll_completion(1, &default_err_wc).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            err.to_string().contains(&format!(
+                "status={}, vendor_err=0x0",
+                ffi::ibv_wc_status::IBV_WC_GENERAL_ERR
+            )),
+            "unexpected completion error: {err}"
+        );
+
+        let rnr_err = interpret_poll_result(
+            1,
+            Some((ffi::ibv_wc_status::IBV_WC_RNR_RETRY_EXC_ERR, 0x81)),
+        )
+        .unwrap_err();
+        assert!(
+            rnr_err.to_string().contains(&format!(
+                "status={}, vendor_err=0x81",
+                ffi::ibv_wc_status::IBV_WC_RNR_RETRY_EXC_ERR
+            )),
+            "unexpected RNR completion error: {rnr_err}"
+        );
+
+        let neg = interpret_poll_completion(-5, &ok_wc).unwrap_err();
+        assert_eq!(neg.kind(), io::ErrorKind::Other);
+        assert!(
+            neg.to_string().contains("ibv_poll_cq failed (rc=-5)"),
+            "unexpected negative poll error: {neg}"
+        );
+
+        let extra = interpret_poll_completion(2, &ok_wc).unwrap_err();
+        assert_eq!(extra.kind(), io::ErrorKind::Other);
+        assert!(
+            extra
+                .to_string()
+                .contains("unexpected completion count 2 for requested 1"),
+            "unexpected count error: {extra}"
+        );
+    }
+
+    #[test]
+    fn ensure_open_rejects_null_qp_or_cq() {
+        let mut dummy_qp = 0u8;
+        let mut dummy_cq = 0u8;
+        let qp = (&mut dummy_qp as *mut u8).cast::<ffi::ibv_qp>();
+        let cq = (&mut dummy_cq as *mut u8).cast::<ffi::ibv_cq>();
+
+        assert!(ensure_open(qp, cq).is_ok());
+        assert_eq!(
+            ensure_open(ptr::null_mut(), cq).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            ensure_open(qp, ptr::null_mut()).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            ensure_open(ptr::null_mut(), ptr::null_mut())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
         );
     }
 
