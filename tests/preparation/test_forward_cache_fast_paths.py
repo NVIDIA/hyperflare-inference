@@ -47,6 +47,15 @@ def _ast_reference_device_source(source, original, target, kernel_keys=None):
                     if not isinstance(keyword.value, ast.Constant) or keyword.value.value != original:
                         raise ValueError("compiled kernel spans multiple CUDA devices")
                     replace(keyword.value, str(target))
+        elif name == "device":
+            keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+            if (keywords.get("type") is not None and isinstance(keywords["type"], ast.Constant)
+                    and keywords["type"].value == "cuda" and "index" in keywords):
+                index = keywords["index"]
+                if not (isinstance(index, ast.Constant) and index.value is None):
+                    if not isinstance(index, ast.Constant) or index.value != original:
+                        raise ValueError("compiled forward must use one CUDA device")
+                    replace(index, str(target))
         elif name == "async_compile.triton":
             from torch._inductor.async_compile import CompiledTritonKernels
 
@@ -68,9 +77,11 @@ def _ast_reference_device_source(source, original, target, kernel_keys=None):
 def test_device_source_matches_ast_reference_across_strings_comments_and_triton(original, target):
     source = f"""
 # comment mentioning get_raw_stream(99) and DeviceProperties(index=99) and ''' and ''' and '''
-msg = "literal get_raw_stream(99) and ''' not triple"
+# comment mentioning device(type='cuda', index=99)
+msg = "literal get_raw_stream(99) and device(type='cuda', index=99) and ''' not triple"
 doc = '''
 triple string mentioning torch.cuda.set_device(99) and DeviceProperties(index=99)
+and device(type='cuda', index=99)
 '''
 triton_k0 = async_compile.triton('triton_k0', '''
 import triton
@@ -82,6 +93,14 @@ def call(args):
     with torch.cuda._DeviceGuard({original}):
         torch.cuda.set_device({original})
         stream0 = get_raw_stream({original})
+        fallback = device(type='cuda', index={original})
+        attribute = obj.device(type='cuda', index={original})
+        host = device(type='cpu', index={original})
+        positional = device({original})
+        other_positional = device(1)
+        reversed_keywords = device(index={original}, type='cuda')
+        spaced = device (type = 'cuda', index={original})
+        unindexed = device(type='cuda', index=None)
         triton_k0.run(stream=stream0)
 """
     expected_keys, actual_keys = {}, {}
@@ -98,6 +117,54 @@ def test_device_source_rejects_mismatched_and_non_constant_bindings():
         device_binding._device_source("s = get_raw_stream(dev_id)\n", 0, 2)
     with pytest.raises(ValueError, match="multiple CUDA devices"):
         device_binding._device_source("p = DeviceProperties(type='cuda', index=1)\n", 0, 2)
+
+
+def test_device_source_relocates_fallback_device_operand():
+    source = (
+        "def call(args):\n"
+        "    # device(type='cuda', index=0) stays in this comment\n"
+        "    doc = '''device(type='cuda', index=0)'''\n"
+        "    fallback = aten.empty.memory_format([4], device=device(type='cuda', index=0))\n"
+        "    cpu = aten.empty([4], device=device(type='cpu', index=0))\n"
+        "    string_device = torch.zeros(4, device='cuda:0')\n"
+        "    attribute = obj.device(type='cuda', index=0)\n"
+        "    return fallback, cpu, string_device, attribute\n"
+    )
+    expected = source.replace(
+        "fallback = aten.empty.memory_format([4], device=device(type='cuda', index=0))",
+        "fallback = aten.empty.memory_format([4], device=device(type='cuda', index=1))",
+    )
+
+    assert device_binding._device_source(source, 0, 1) == expected
+
+
+def test_device_source_relocates_formatted_fallback_device_without_other_markers():
+    source = (
+        "def call(args):\n"
+        "    a = device(index=0, type='cuda')\n"
+        "    b = device (type = 'cuda', index=0)\n"
+        "    c = device(\n        type='cuda', index=0,\n    )\n"
+        "    return a, b, c\n"
+    )
+    assert device_binding._device_source(source, 0, 1) == source.replace("index=0", "index=1")
+    assert device_binding._device_source(source, 0, 1).count("index=1") == 3
+
+
+def test_device_source_rejects_foreign_fallback_device():
+    source = "fallback = aten.empty([4], device=device(type='cuda', index=2))\n"
+
+    with pytest.raises(ValueError, match="^compiled forward must use one CUDA device$"):
+        device_binding._device_source(source, 0, 1)
+
+
+def test_execution_identity_normalizes_fallback_device_ordinals():
+    source0 = "def call(args):\n    return aten.empty([4], device=device(type='cuda', index=0))\n"
+    source1 = source0.replace("index=0", "index=1")
+
+    identity0 = inductor_tuning._execution_identity("source-identity", source0, 0, ())
+    identity1 = inductor_tuning._execution_identity("source-identity", source1, 1, ())
+
+    assert identity0 == identity1
 
 
 def test_iter_triton_assignments_extracts_names_and_rejects_bad_targets():
