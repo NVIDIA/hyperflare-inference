@@ -101,10 +101,11 @@ pub fn verify_record(bytes: &[u8], header: &Header, row: bool) -> Result<()> {
         )
         .map_err(|e| invalid(e.to_string()));
     }
+    let checksum_at = header.checksum_segment() as usize;
     for page in 0..header.tail_pages as usize {
         let start = header.page_segment as usize + page * header.stored_page_bytes() as usize;
         let expected = u64::from_le_bytes(
-            bytes[4096 + page * 8..4096 + page * 8 + 8]
+            bytes[checksum_at + page * 8..checksum_at + page * 8 + 8]
                 .try_into()
                 .unwrap(),
         );
@@ -156,6 +157,53 @@ mod tests {
             assert!(Header::decode(&invalid).is_err());
         }
     }
+    #[test]
+    fn verify_record_uses_v5_checksum_segment() {
+        let ranks = vec![
+            RankSizes {
+                planes: vec![4096; 333],
+                row_bytes: 4096,
+            };
+            4
+        ];
+        let mut header = Header::from_sizes(
+            64,
+            ranks,
+            [1; 32],
+            [2; 16],
+            key(128),
+            Some(key(64)),
+            [4; 16],
+            1,
+            1_700_000_000,
+        )
+        .unwrap();
+        let page_bytes = header.stored_page_bytes() as usize;
+        let row_bytes = header.stored_row_bytes() as usize;
+        let page = vec![0x3c; page_bytes];
+        let row = vec![0xa5; row_bytes];
+        header.row_checksum = checksum(&row);
+        let mut bytes = vec![0u8; header.length_with_row() as usize];
+        let metadata = header.encode_metadata().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(metadata[8..12].try_into().unwrap()),
+            flare_selene::shared::record::WIDE_VERSION
+        );
+        bytes[..metadata.len()].copy_from_slice(&metadata);
+        let metadata_bytes = header.metadata_bytes() as usize;
+        assert!(metadata_bytes > 4096);
+        let checksum_at = header.checksum_segment() as usize;
+        assert_eq!(checksum_at, metadata_bytes);
+        bytes[checksum_at..checksum_at + 8].copy_from_slice(&checksum(&page).to_le_bytes());
+        bytes[header.page_segment as usize..header.page_segment as usize + page_bytes]
+            .copy_from_slice(&page);
+        bytes[header.row_segment as usize..header.row_segment as usize + row_bytes]
+            .copy_from_slice(&row);
+        verify_record(&bytes, &header, true).unwrap();
+        bytes[checksum_at] ^= 1;
+        assert!(verify_record(&bytes, &header, true).is_err());
+    }
+
     #[test]
     fn namespace_id_vectors() {
         let id = namespace_id(&[0x63; 32], &[0x1b; 16], "test");

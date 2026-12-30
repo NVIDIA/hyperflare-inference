@@ -1493,7 +1493,7 @@ impl Engine {
                 return header.packed_metadata();
             }
             header.row_checksum = put.row_sum.unwrap_or(0);
-            let mut bytes = header.encode()?.to_vec();
+            let mut bytes = header.encode_metadata()?;
             let mut sums = vec![0u8; header.checksum_bytes() as usize];
             for (i, sum) in put.sums.iter().enumerate() {
                 sums[i * 8..i * 8 + 8].copy_from_slice(&sum.to_le_bytes());

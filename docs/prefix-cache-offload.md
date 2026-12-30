@@ -447,13 +447,22 @@ contiguous VMA before CUDA registration.
   integrated hosts keeps that contiguous mapping pageable.
 - **Record files and disk I/O.** Files live at
   `<directory>/<identity prefix>-<layout fingerprint>/<consumed:016x>-<digest:032x>.ckpt`.
-  Header layouts (v1–v3 raw, v4 packed), replication/role flags, checksum
-  segments, and 4 KiB-aligned segments are defined in
+  Header layouts (v1–v3 raw, v4 packed, v5 wide raw), replication/role flags,
+  checksum segments, and 4 KiB-aligned segments are defined in
   [`selene/src/shared/record.rs`](../selene/src/shared/record.rs) (see also
   [`PROTOCOL.md#14-opaque-checkpoint-envelopes-revision-4`](../selene-manager/PROTOCOL.md#14-opaque-checkpoint-envelopes-revision-4)).
   Raw v3 uses `u32` plane sizes when all planes fit; v1/v2 preserve encoding on
-  rewrite. **A binary that does not support a record's version deletes it during
-  recovery.** Compaction truncates at the row segment offset; writes stream to a
+  rewrite. When a raw header's rank directory does not fit the fixed 4096-byte
+  block, version 5 writes the fixed block with a directory descriptor
+  (`directory_offset = 4096`, `directory_len`, CRC-32 and `stored_len`), then a
+  `packed::Directory` carrying only `RankPlanes` (no packed offer), zero-padded
+  to a block. `Header::metadata_bytes()`/`checksum_segment()` return the aligned
+  metadata end; the checksum segment, page segment and row segment follow with
+  unchanged layout. Narrow geometries continue to emit raw v3 or v4 packed
+  records; new binaries read v1–v5, while older binaries reject v5 and may
+  require clearing the cache on downgrade. **A binary that does not support
+  a record's version deletes it during recovery.** Compaction truncates at
+  the row segment offset; writes stream to a
   `fallocate`-preallocated temp file and rename into place. The loader holds an
   exclusive nonblocking directory lock through shutdown; startup scan validates
   headers, seeds LRU from `mtime`, removes temp files and orphans, and fails
@@ -472,10 +481,12 @@ contiguous VMA before CUDA registration.
   transfer (whole-record v4 writes use `O_DIRECT` via 4 KiB-aligned zero-padded
   tail buffers truncated to exact v4 length before `fdatasync`/rename, falling
   back to buffered I/O only on `EINVAL`; partial streaming writes stay
-  buffered). Raw opens and single-window `ReadWindow` jobs coalesce the 4 KiB
-  header and page checksums within a 1 MiB scratch buffer (`MAX_TAIL_PAGES`),
-  validating the header before touching caller buffers and retrying header-only
-  on failure; raw xxh3 hashing fans out across up to 4 scoped threads
+  buffered). Raw opens and single-window `ReadWindow` jobs coalesce the
+  record's metadata prefix (4 KiB header plus any block-aligned v5 rank
+  directory) and page checksums within one scratch buffer (checksums bounded
+  by `MAX_TAIL_PAGES` / 1 MiB), validating the header before touching caller
+  buffers and retrying metadata-only on failure; raw xxh3 hashing fans out
+  across up to 4 scoped threads
   (`std::thread::scope`) for `>= 4` pages and `>= 4` CPUs. Failed ring
   submissions drain all kernel-owned buffers before reporting; undrained
   shutdown retains worker and buffers.
