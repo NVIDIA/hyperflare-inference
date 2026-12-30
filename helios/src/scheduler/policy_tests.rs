@@ -11161,8 +11161,21 @@ fn zero_fill_only_mixed_model_does_not_inflate_prefill_service_rates() {
         }],
         requires_feedback: true,
     };
+    // Post-TTL decode-only (work==0) observation updates zero_fill without wiping the existing
+    // 700 ms positive-fill strata or inflating prefill service_rates.
     s.costs.observe(&decode_only_step, gpu_time(MS));
+    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 0, 0), Some(MS));
+    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 2048, 0), Some(700 * MS));
+    let after_preserved_rate = s.service_rates(s.request(prompt).unwrap()).0.unwrap();
+    assert!(
+        (after_preserved_rate - baseline_rate).abs() < 1e-6,
+        "decode-only Mixed observation must not inflate prefill service_rates: before={baseline_rate}, after={after_preserved_rate}"
+    );
 
+    // On a genuinely zero-fill-only Mixed entry (never observed with work > 0), positive-fill
+    // queries stay unmeasured (0 ns) and must not inflate prefill service_rates.
+    s.costs.set_measured(&decode_only_step, 0);
+    s.costs.observe(&decode_only_step, gpu_time(MS));
     assert_eq!(s.costs.mixed_duration(4, 1, 2048, 0, 0), Some(MS));
     assert_eq!(s.costs.mixed_duration(4, 1, 2048, 2048, 0), Some(0));
     let after_rate = s.service_rates(s.request(prompt).unwrap()).0.unwrap();
@@ -17165,4 +17178,223 @@ fn ttft_note_round_still_tracks_inflight_non_pipelinable_overdue_request() {
     assert!(!s.eligible(s.request(image).unwrap()));
     assert_eq!(s.ttft_overdue().map(|r| r.handle), Some(image));
     assert_eq!(s.ttft_interleave, 2);
+}
+
+#[test]
+fn post_ttl_prefill_spike_retains_large_chunk_and_preserves_refresh_queue_fairness() {
+    let mut s = prefill_catalog_engine(
+        SchedulerLimits {
+            max_active: 4,
+            request_slots: 4,
+            max_sequence_tokens: 32_768,
+            prefill_chunk_size: 8_192,
+            pages: 2_048,
+            snapshots: 64,
+        },
+        &[2048, 4096, 8192],
+        &[],
+        false,
+        |_| 0,
+        |_| 0,
+    );
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(1_000).unwrap();
+    set_cost(&mut s, GraphKind::Init, 1, 1, 5 * MS);
+    set_cost(&mut s, GraphKind::Snapshot, 1, 1, 2 * MS);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 20 * MS);
+
+    // Establish confirmed (>= 3-sample) baselines: 8192 @ 500ms (16.38 tok/ms) beats
+    // 4096 @ 320ms (12.8 tok/ms) and 2048 @ 200ms (10.24 tok/ms).
+    let prefill_step = |cap| ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Prefill,
+        batch_capacity: 1,
+        token_capacity: cap,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            start_position: 0,
+            tokens: cap,
+        }],
+        requires_feedback: true,
+    };
+    for _ in 0..3 {
+        s.costs.observe(&prefill_step(2048), gpu_time(200 * MS));
+        s.costs.observe(&prefill_step(4096), gpu_time(320 * MS));
+        s.costs.observe(&prefill_step(8192), gpu_time(500 * MS));
+    }
+
+    // Advance past 30s TTL and inject an isolated 10x spike (5000 ms) on Prefill(8192).
+    let t_spike = ttl + 10_000;
+    s.advance_to(t_spike).unwrap();
+    let req = add(&mut s, 1, 16_384, 16);
+    initialize(&mut s, req);
+    let first = measured_step(&mut s, 5_000 * MS, 0);
+    assert_eq!((first.kind, first.token_capacity), (GraphKind::Prefill, 8192));
+    // Estimator holds 500 ms and advances last_attempt_ns so Prefill(8192) is NOT locked out
+    // AND does NOT jump ahead of untouched stale peers in the refresh queue.
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 8192, 8192, 0), Some(500 * MS));
+    let k8192 = cost::Key::from_step(&prefill_step(8192));
+    let k4096 = cost::Key::from_step(&prefill_step(4096));
+    let k2048 = cost::Key::from_step(&prefill_step(2048));
+    assert!(!s.costs.is_fresh(k8192));
+    assert!(s.costs.refresh_order(k4096) < s.costs.refresh_order(k8192));
+    assert!(s.costs.refresh_order(k2048) < s.costs.refresh_order(k8192));
+
+    // With full refresh credit, RefreshStart probes an untouched stale peer (2048 or 4096),
+    // never spending a probe on the held incumbent 8192.
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let refresh_plan = s.plan().unwrap();
+    assert!(matches!(
+        refresh_plan.origin,
+        PlanOrigin::RefreshStart(k) if k == k2048 || k == k4096
+    ));
+
+    // Ordinary selection (without refresh credit) continues choosing Prefill(8192) for the next
+    // 8192-token chunk instead of regressing to 2 x Prefill(4096), and a normal 500ms replay
+    // resolves [500, 5000, 500] -> 500ms and marks Prefill(8192) fresh.
+    s.refresh.credit_ns = 0.0;
+    let second = measured_step(&mut s, 500 * MS, 0);
+    assert_eq!((second.kind, second.token_capacity), (GraphKind::Prefill, 8192));
+    assert_eq!(s.costs.prefill_duration(GraphKind::Prefill, 8192, 8192, 0), Some(500 * MS));
+    assert!(s.costs.is_fresh(k8192));
+}
+
+#[test]
+fn decode_only_workload_does_not_loop_refresh_start_on_mixed_with_fresh_zero_fill_and_stale_strata() {
+    let mut s = mixed_engine(4, false, &[(4, 1, 2048, 200 * MS)]);
+    let ttl = s.policy.estimate_ttl_ns;
+    s.advance_to(1_000).unwrap();
+
+    let decode_only = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: 4,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep {
+            prefill_capacity: 2048,
+            prefill_row: None,
+            speculative: false,
+        }),
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            start_position: 128,
+            tokens: 1,
+        }],
+        requires_feedback: true,
+    };
+    let with_prefill = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: 4,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep {
+            prefill_capacity: 2048,
+            prefill_row: Some(0),
+            speculative: false,
+        }),
+        lanes: vec![
+            ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens: 2048,
+            },
+            ScheduledLane {
+                request: RequestHandle { slot: 1, generation: 1 },
+                start_position: 128,
+                tokens: 1,
+            },
+        ],
+        requires_feedback: true,
+    };
+    let mixed_key = cost::Key::from_step(&decode_only);
+    for _ in 0..3 {
+        s.costs.observe(&decode_only, gpu_time(30 * MS));
+        s.costs.observe(&with_prefill, gpu_time(200 * MS));
+    }
+
+    // Pure decode workload: make Decode faster than Mixed(work==0) so Decode wins ordinary.
+    let d0 = add(&mut s, 1, 64, 128);
+    ready(&mut s, &[d0]);
+
+    // Expire both Mixed modes past TTL, keep Decode fresh, then refresh zero_fill once.
+    s.advance_to(ttl + 5_000).unwrap();
+    let dec_step = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Decode,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: None,
+        lanes: vec![ScheduledLane {
+            request: d0,
+            start_position: 64,
+            tokens: 1,
+        }],
+        requires_feedback: false,
+    };
+    s.costs.observe(&dec_step, gpu_time(5 * MS));
+    s.costs.observe(&decode_only, gpu_time(30 * MS));
+    assert!(s.costs.is_fresh_for_mixed(mixed_key, false));
+    assert!(!s.costs.is_fresh_for_mixed(mixed_key, true));
+
+    // Even with full refresh credit, a pure-decode workload must NOT emit RefreshStart(Mixed)
+    // when zero_fill is already fresh (only strata is stale, which a work==0 step cannot refresh).
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let plan = s.plan().unwrap();
+    assert_ne!(
+        plan.origin,
+        PlanOrigin::RefreshStart(mixed_key),
+        "decode-only Mixed must not loop RefreshStart while zero_fill is fresh"
+    );
+
+    // Opposite mode: fresh positive-fill strata + stale zero_fill MUST emit RefreshStart(Mixed)
+    // with CostFreshness::Stale telemetry (reporting zero_fill's duration and freshness), and
+    // commit cleanly.
+    s.advance_to(2 * ttl + 10_000).unwrap();
+    for batch in [1usize, 2, 4] {
+        let mut d = dec_step.clone();
+        d.batch_capacity = batch;
+        s.costs.observe(&d, gpu_time(5 * MS));
+    }
+    s.costs.observe(&with_prefill, gpu_time(200 * MS));
+    assert_eq!(s.costs.duration_for_step(&decode_only, mixed_key), Some(30 * MS));
+    assert_eq!(s.costs.duration_for_step(&with_prefill, mixed_key), Some(200 * MS));
+    assert!(s.costs.is_fresh_for_mixed(mixed_key, true));
+    assert!(!s.costs.is_fresh_for_mixed(mixed_key, false));
+    s.refresh.credit_ns = refresh::CREDIT_CAP_NS;
+    let refresh_plan = s.plan().unwrap();
+    assert_eq!(refresh_plan.origin, PlanOrigin::RefreshStart(mixed_key));
+    assert_eq!(refresh_plan.selected_cost.freshness, CostFreshness::Stale);
+    assert_eq!(refresh_plan.selected_cost.retained_ns, 30 * MS);
+    s.commit(&refresh_plan, Fence(s.submitted.0 + 1)).unwrap();
+
+    // Commit must reject RefreshStart on an unmeasured Mixed mode (only zero_fill measured,
+    // strata unmeasured).
+    let mut unmeasured = mixed_engine(4, false, &[(4, 1, 2048, 0)]);
+    unmeasured.advance_to(1_000).unwrap();
+    unmeasured.costs.observe(&decode_only, gpu_time(30 * MS));
+    assert_eq!(unmeasured.costs.duration_for_step(&with_prefill, mixed_key), Some(0));
+    let mut bad_plan = refresh_plan.clone();
+    bad_plan.origin = PlanOrigin::RefreshStart(mixed_key);
+    bad_plan.selected_cost = unmeasured.selected_cost_for_mixed(mixed_key, true);
+    bad_plan.owner = unmeasured.plan_owner.clone();
+    bad_plan.epochs.clear();
+    bad_plan.step = with_prefill.clone();
+    assert!(unmeasured.commit(&bad_plan, Fence(unmeasured.submitted.0 + 1)).is_err());
+
+    // Conversely, when positive-fill strata are measured (e.g. after warm cost-cache restore)
+    // and zero_fill is not yet measured, decode-only Mixed has a positive fallback prediction
+    // (CostFreshness::Stale, observed_at_ns = None) and stays PlanOrigin::Ordinary on commit.
+    let mut strata_only = mixed_engine(4, false, &[(4, 1, 2048, 0)]);
+    strata_only.advance_to(1_000).unwrap();
+    strata_only.costs.observe(&with_prefill, gpu_time(200 * MS));
+    assert!(strata_only.costs.duration_for_step(&decode_only, mixed_key).unwrap_or(0) > 0);
+    let sel = strata_only.selected_cost_for_mixed(mixed_key, false);
+    assert_eq!(sel.freshness, CostFreshness::Stale);
+    assert_eq!(sel.observed_at_ns, None);
+    assert!(sel.retained_ns > 0);
 }

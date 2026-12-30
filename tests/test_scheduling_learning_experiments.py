@@ -786,3 +786,22 @@ def test_interpolated_initial_discovery_cli_and_validate_rejection(tmp_path):
         main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"),
               "--initial-discovery", "interpolated"])
     assert error.value.code == 2
+
+
+def test_retained_estimator_cli_and_validate_rejection(tmp_path):
+    from scripts.scheduling_sim.learning import build_configurations, configuration_id, main, parser
+    from scripts.scheduling_sim.learning_policy import PolicyConfig
+
+    for est in ("median9", "trim9"):
+        cfg = build_configurations(parser().parse_args([
+            "--policies", "retained-refresh", "--alpha", "0.002", "--retained-estimator", est,
+        ]), PolicyConfig)[-1]
+        assert cfg.config.retained_estimator == est
+        assert cfg.id == f"retained-refresh:funded:cumulative:alpha=0.002:retained_estimator={est}"
+        assert configuration_id(PolicyConfig(policy="retained-refresh", alpha=0.002, retained_estimator=est)) == (
+            f"retained-refresh:funded:cumulative:alpha=0.002:retained_estimator={est}"
+        )
+        with pytest.raises(SystemExit) as error:
+            main(["--preset", "validate", "--configs", str(tmp_path / "unused.json"),
+                  "--retained-estimator", est])
+        assert error.value.code == 2

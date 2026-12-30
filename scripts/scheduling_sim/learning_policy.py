@@ -3,10 +3,11 @@
 
 """Observed-cost graph selection with explicit foreground exploration accounting."""
 
+from collections import deque
 from dataclasses import dataclass, replace
 from math import exp, isfinite, sqrt
 from random import Random
-from statistics import median
+from statistics import fmean, median
 
 from .model import Action, Graph, Lane, Value, View, expected_output
 from .scheduler import candidates
@@ -45,6 +46,7 @@ class PolicyConfig:
     harm_alpha: float | None = None
     initial_discovery: str = "productive"
     mean_estimator: str = "arithmetic"
+    retained_estimator: str = "ema"
     partial_blocks: bool = False
     retain_idle_credit: bool = _UNSET
 
@@ -82,6 +84,10 @@ class PolicyConfig:
             raise ValueError("initial discovery must be productive, native, or interpolated")
         if self.mean_estimator not in ("arithmetic", "ema"):
             raise ValueError("operational mean must be arithmetic or ema")
+        if self.retained_estimator not in ("ema", "median9", "trim9"):
+            raise ValueError("retained timing estimator must be ema, median9, or trim9")
+        if self.retained_estimator != "ema" and self.policy != "retained-refresh":
+            raise ValueError("ring9 retained estimators are only supported by retained-refresh")
         if type(self.partial_blocks) is not bool:
             raise ValueError("partial timing blocks must be a boolean")
         if type(self.retain_idle_credit) is not bool:
@@ -90,6 +96,57 @@ class PolicyConfig:
             raise ValueError("retained-refresh requires funding and the cumulative timing estimator")
         if self.policy == "retained-refresh" and (self.probe_harm_ms is not None or self.harm_alpha is not None):
             raise ValueError("retained-refresh does not use peer service-delay controls")
+
+
+class _Ring9ReplayEstimator:
+    """9-sample rolling median or symmetric trimmed mean (dropping 2 extremes per side for
+    7-9 samples and 1 per side for 3-6 samples) with symmetric max(4*MAD, 5%) post-TTL
+    two-step confirmation."""
+
+    __slots__ = ("ring", "pending", "trimmed")
+
+    def __init__(self, *, trimmed: bool = False):
+        self.ring: deque[float] = deque(maxlen=9)
+        self.pending: float | None = None
+        self.trimmed = trimmed
+
+    def _readout(self) -> float:
+        ordered = sorted(self.ring)
+        n = len(ordered)
+        if not self.trimmed:
+            return median(ordered)
+        trim = 2 if n >= 7 else (1 if n >= 3 else 0)
+        core = ordered[trim:n - trim]
+        return min(max(fmean(core), core[0]), core[-1])
+
+    def _within_mad_band(self, sample: float) -> bool:
+        med = median(self.ring)
+        mad = median(abs(value - med) for value in self.ring)
+        return abs(sample - med) <= max(4.0 * mad, med / 20.0)
+
+    def observe(self, sample: float, fresh: bool) -> tuple[float, bool]:
+        if self.pending is not None:
+            first = self.pending
+            self.pending = None
+            if self._within_mad_band(sample):
+                self.ring.append(sample)
+                return self._readout(), True
+            anchor = self._readout()
+            self.ring.clear()
+            self.ring.extend((anchor, first, sample))
+            return self._readout(), True
+        if not fresh:
+            if len(self.ring) < 3:
+                self.ring.clear()
+                self.ring.append(sample)
+                return self._readout(), True
+            if self._within_mad_band(sample):
+                self.ring.append(sample)
+                return self._readout(), True
+            self.pending = sample
+            return self._readout(), False
+        self.ring.append(sample)
+        return self._readout(), True
 
 
 @dataclass(frozen=True)
@@ -118,6 +175,7 @@ class LearningScheduler:
         self.utility = UtilityScheduler(value, utility_config)
         self.estimates: dict[str, TimingEstimate] = {}
         self._ema: dict[str, float] = {}
+        self._ring9: dict[str, _Ring9ReplayEstimator] = {}
         self._observed_at: dict[str, float] = {}
         self._expires: dict[str, float] = {}
         self._attempted: dict[str, float] = {}
@@ -805,6 +863,19 @@ class LearningScheduler:
                                    if self.config.policy != "known" else {g.name: None for g in self.catalog}, None)
         self.estimates[name].observe(total, gpu_ms=observation.gpu_ms, handoff_ms=observation.handoff_ms)
         fresh = observation.end_ms < self._expires.get(name, float("-inf"))
+        if self.config.policy == "retained-refresh" and self.config.retained_estimator in ("median9", "trim9"):
+            estimator = self._ring9.get(name)
+            if estimator is None:
+                estimator = _Ring9ReplayEstimator(trimmed=self.config.retained_estimator == "trim9")
+                self._ring9[name] = estimator
+            estimate_ms, became_fresh = estimator.observe(total, fresh)
+            self._ema[name] = estimate_ms
+            if became_fresh:
+                self._observed_at[name] = observation.end_ms
+                self._expires[name] = observation.end_ms + self.config.ttl_ms
+            else:
+                self._attempted[name] = max(self._attempted.get(name, float("-inf")), observation.end_ms)
+            return
         self._ema[name] = ((7 * self._ema[name] + total) / 8
                            if name in self._ema and (self.config.policy == "ema" or fresh) else total)
         self._observed_at[name] = observation.end_ms
@@ -816,7 +887,10 @@ class LearningScheduler:
         if self._planned is not None or self._inflight is not None:
             raise ValueError("historical observations cannot change a planned or executing operation")
         self._observe(observation)
-        self._attempted[observation.graph_id] = observation.start_ms
+        self._attempted[observation.graph_id] = max(
+            self._attempted.get(observation.graph_id, float("-inf")),
+            observation.start_ms,
+        )
 
     def complete(self, operation_id, observation: TimingObservation, committed: list[dict]):
         if self._inflight is None or self._inflight[0] != operation_id:

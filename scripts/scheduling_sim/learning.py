@@ -107,7 +107,7 @@ def build_configurations(args, policy_type):
         "epsilon", "temperature", "quantile", "alpha", "credit_cap_ms", "refresh_every",
         "block_size", "estimator", "anneal", "probe_loss_ms", "probe_extra_ms",
         "refresh_busy_ms", "audit_every", "probe_harm_ms", "harm_alpha", "initial_discovery",
-        "mean_estimator", "partial_blocks", "retain_idle_credit") if getattr(args, name) is not None}
+        "mean_estimator", "retained_estimator", "partial_blocks", "retain_idle_credit") if getattr(args, name) is not None}
     if args.screen_grid:
         if args.sweep or parameters or args.policies != "all" or args.funding != "funded":
             raise ValueError("--screen-grid defines its policy-specific parameters and both funding variants")
@@ -130,7 +130,7 @@ def build_configurations(args, policy_type):
     variants = []
     for expression in args.sweep:
         name, separator, values = expression.partition("=")
-        if separator and name in ("estimator", "anneal", "initial_discovery", "mean_estimator", "partial_blocks", "retain_idle_credit"):
+        if separator and name in ("estimator", "anneal", "initial_discovery", "mean_estimator", "retained_estimator", "partial_blocks", "retain_idle_credit"):
             raise ValueError("categorical and boolean parameters use explicit flags; sweeps are numeric")
         if not separator or name not in parameters.keys() | {
                 "epsilon", "temperature", "quantile", "alpha", "credit_cap_ms", "refresh_every", "block_size",
@@ -157,7 +157,8 @@ def build_configurations(args, policy_type):
             (True, False) if args.funding == "both" else (args.funding == "funded",))
         for funded in funding:
             policy_parameters = {field: value for field, value in parameters.items()
-                                 if field not in ("probe_harm_ms", "harm_alpha") or name == "targeted"}
+                                 if (field not in ("probe_harm_ms", "harm_alpha") or name == "targeted")
+                                 and (field != "retained_estimator" or name == "retained-refresh")}
             base = policy_type(policy=name, funded=funded, **policy_parameters)
             for changes in ({}, *variants):
                 applicable = {"epsilon": {"epsilon"}, "temperature": {"softmax"},
@@ -435,6 +436,8 @@ def parser():
                         help="targeted peer-delay credit fraction; omitted disables peer-delay financing")
     result.add_argument("--initial-discovery", choices=("productive", "native", "interpolated"))
     result.add_argument("--mean-estimator", choices=("arithmetic", "ema"))
+    result.add_argument("--retained-estimator", choices=("ema", "median9", "trim9"),
+                        help="retained-refresh timing estimator: 1/8 EMA, or 9-sample rolling median/trimmed mean with post-TTL 2-step confirmation")
     result.add_argument("--partial-blocks", action="store_true", default=None,
                         help="condition timing uncertainty on fractional unfinished blocks")
     result.add_argument("--retain-idle-credit", action="store_true", default=None,
@@ -480,8 +483,8 @@ def main(argv=None):
                         "epsilon", "temperature", "quantile", "alpha", "credit_cap_ms",
                         "refresh_every", "block_size", "estimator", "anneal", "probe_loss_ms",
                         "probe_extra_ms", "refresh_busy_ms", "audit_every", "probe_harm_ms",
-                        "harm_alpha", "initial_discovery", "mean_estimator", "partial_blocks",
-                        "retain_idle_credit"))):
+                        "harm_alpha", "initial_discovery", "mean_estimator", "retained_estimator",
+                        "partial_blocks", "retain_idle_credit"))):
                 raise ValueError("validation policy parameters come exclusively from --configs")
         if args.bootstrap_replicates < 100 or args.max_steps < 1:
             raise ValueError("bootstrap needs at least 100 replicates and max-steps must be positive")

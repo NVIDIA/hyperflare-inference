@@ -2030,6 +2030,16 @@ impl RequestScheduler {
                 else if fresh { CostFreshness::Fresh } else { CostFreshness::Stale } }
     }
 
+    fn selected_cost_for_mixed(&self, key: cost::Key, has_prefill: bool) -> SelectedCost {
+        let (retained_ns, observed_at_ns, fresh) = self
+            .costs
+            .observation_for_mixed(key, has_prefill)
+            .unwrap_or((0, None, false));
+        SelectedCost { retained_ns, observed_at_ns, selected_at_ns: self.now_ns,
+            freshness: if retained_ns == 0 { CostFreshness::Unknown }
+                else if fresh { CostFreshness::Fresh } else { CostFreshness::Stale } }
+    }
+
     fn refresh_ready(&self) -> bool {
         self.refresh.ready()
     }

@@ -4142,10 +4142,15 @@ impl RequestScheduler {
             });
             let ordinary_spec_bin = (ordinary.kind == GraphKind::Speculative)
                 .then(|| self.active_spec_bin_for_mask(ordinary.mask));
+            let ordinary_mixed_prefill =
+                (ordinary.kind == GraphKind::Mixed).then_some(ordinary.prefill_slot.is_some());
             let mut targets: Vec<_> = self
                 .costs
                 .stale_keys_for_refresh(has_deep_spec_candidate)
-                .filter(|key| key.kind == GraphKind::Speculative || *key != ordinary.cost_key())
+                .filter(|key| {
+                    matches!(key.kind, GraphKind::Speculative | GraphKind::Mixed)
+                        || *key != ordinary.cost_key()
+                })
                 .map(|key| {
                     (
                         self.costs
@@ -4170,6 +4175,15 @@ impl RequestScheduler {
                             && Some(bin) == ordinary_spec_bin)
                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                             || self.costs.is_fresh_for_spec_bin(target, bin)
+                        {
+                            return false;
+                        }
+                    } else if candidate.kind == GraphKind::Mixed {
+                        let has_prefill = candidate.prefill_slot.is_some();
+                        if (candidate.cost_key() == ordinary.cost_key()
+                            && Some(has_prefill) == ordinary_mixed_prefill)
+                            || !self.costs.has_measured_mixed_mode(target, has_prefill)
+                            || self.costs.is_fresh_for_mixed(target, has_prefill)
                         {
                             return false;
                         }
@@ -4819,7 +4833,11 @@ impl RequestScheduler {
             checkpoint_plans: Vec::new(),
             cold_seed_prefill: candidate.cold_seed_prefill && origin == PlanOrigin::Discovery,
             origin,
-            selected_cost: self.selected_cost_for_spec_bin(candidate.cost_key(), selected_spec_bin),
+            selected_cost: if candidate.kind == GraphKind::Mixed {
+                self.selected_cost_for_mixed(candidate.cost_key(), candidate.prefill_slot.is_some())
+            } else {
+                self.selected_cost_for_spec_bin(candidate.cost_key(), selected_spec_bin)
+            },
             owner: self.plan_owner.clone(),
             epochs,
             estimated_duration_ns: candidate.duration_ns,

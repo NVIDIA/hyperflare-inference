@@ -358,11 +358,13 @@ raw replay/wall times, host dispatch/polling are excluded, and missing/zero
 intervals neither update nor freshen estimates.
 
 Fixed-work graphs and packed multi-request prefill graphs (`batch >= 2`) take
-the flat 9-sample rolling median (middle-pair mean for even counts `< 9`). Solo
+the flat 9-sample rolling trimmed mean (dropping 2 extremes from each end for
+7–9 samples—averaging the middle 3–5 with 2-outlier breakdown per side—1 from
+each end for 3–6 samples, and the arithmetic mean for 1–2 samples). Solo
 (`batch == 1`) pure prefill (`PREFILL`, `TERMINAL_PREFILL`, `SCORED_PREFILL`)
 and `MIXED` graphs define fill fraction `u = clamp(work, 1, capacity) / capacity`
 and context feature `h = u * (start_position / 4096)`, stratifying 9-sample
-medians across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`,
+trimmed means across 16 positive-fill × context buckets (4 fill strata: `u <= 0.0625`,
 `0.0625 < u <= 0.45`, `0.45 < u <= 0.85`, `u > 0.85` × 4 context strata:
 `< 4096`, `4096..32768`, `32768..131072`, `>= 131072`) plus 1 `zero_fill` bucket
 for decode-only `MIXED` (`work == 0`), fitting `theta_0 + theta_1*u + theta_2*h`
@@ -393,11 +395,42 @@ keep `work > 0` at `0`); capacities without observations in at least two distinc
 context strata spanning at least 4096 tokens borrow `theta_2 / peer_capacity` from the largest fresh strictly
 larger peer of the same kind (falling back from `TERMINAL_PREFILL` to `PREFILL`,
 and matching `(batch, width)` for `MIXED`). Entries turn stale after 30 s
-(`estimate_ttl_ns`), remain usable for ranking and normalizers, and clear/replace
-on the next valid sample (time never turns a measured graph unknown), except that
-a stale `Confirmed` speculative context bin receiving an isolated `> 20%` spike
-(`sample * 5 > prev * 6`) retains the prior duration in `StaleSingleSample` and
-replaces it on a follow-up replay within the freshness window. Packed
+(`estimate_ttl_ns`) and remain usable for ranking and normalizers (time never
+turns a measured graph unknown). Across all graph families (`ReplayTimes`,
+speculative context bins, `PrefillCostModel`, and `FixedCostTable`), unconfirmed
+entries (`< 3` samples, distinct from `ObservationState::Confirmed` on
+speculative bins which marks 2-sample confirmation for cold-start sibling
+clamping) replace directly on the next valid post-TTL sample, while confirmed
+entries (`>= 3` samples, including restored cost-cache priors loaded via
+`ActionCosts::restore_durations` from `~/.cache/flare/scheduler-costs`, schema
+4, seeded as 3-anchor baselines) apply symmetric post-TTL confirmation using
+median absolute deviation (MAD) with a 5% minimum jitter floor
+(`max(4 * MAD, median / 20)`): in-band samples append to the rolling window and
+refresh immediately without clearing sibling prefill strata; out-of-band samples
+(upward or downward spikes, or regime shifts) retain the prior trimmed mean,
+advance `last_attempt_ns` to avoid refresh-queue priority inversion, remain
+stale, and record a per-window pending sample. When the follow-up observation
+lands inside the prior band, the isolated outlier is discarded and the sample
+appends to the existing rolling window (preserving its full breakdown point);
+otherwise the window resolves to `[prior_estimate, first, second]` (adopting
+sustained slowdowns or speedups in two samples even when funded refresh cycles
+span more than one TTL; on restored speculative priors, two consecutive live replays strictly faster
+than the prior with `second < 0.75 * first` discard the cold-start first replay
+and confirm at `second`). In `PrefillCostModel`, once positive-fill strata hold
+at least 3 total samples, stale buckets and empty post-TTL strata also evaluate
+against the fitted model prediction band (`max(4 * pred * max_strata_rel_mad, 5%)`,
+where each stratum's relative MAD contribution is bounded by its residual relative
+MAD against the fitted predictor so deterministic intra-bin `(u, h)` spread does
+not widen the noise band): in-model `(u, h)` shifts inside a coarse stratum
+refresh directly without holding or clearing siblings, empty strata confirm
+out-of-band observations using real samples (never injecting a synthetic
+prediction anchor), and stale sibling strata are cleared only when a confirmed
+regime shift resolves (preserving any restored deep-context slope across in-band
+shallow replays until live deep context or a regime shift replaces it). In
+`PrefillCostModel`, `zero_fill` (`work == 0`) and positive-fill `strata` (`work > 0`) age, refresh, and report freshness
+independently (matching `Speculative`'s per-bin refresh filtering for `MIXED`
+candidates) so post-TTL decode-only `MIXED` steps never wipe positive-fill
+strata or trigger repeated refresh probes while `zero_fill` is fresh. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
