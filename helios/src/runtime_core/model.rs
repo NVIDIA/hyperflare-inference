@@ -626,6 +626,57 @@ impl NativeModel {
     }
 }
 
+/// Validate disjoint rank allocations and merge all recorded reservations for rank zero.
+/// Cold retries call this repeatedly, so rank reservations must remain intact.
+fn stage_memory_layout(cores: &mut [Core]) -> Result<()> {
+    let mut allocations = Vec::new();
+    let mut ranges = Vec::new();
+    for core in cores.iter() {
+        // Peer allocations name storage another rank owns and are checked against the model index below.
+        for allocation in core
+            .allocations
+            .iter()
+            .filter(|a| !matches!(a.memory, Memory::Peer))
+        {
+            let address = allocation
+                .address
+                .ok_or_else(|| invalid("model allocations require recorded addresses"))?;
+            let end = address
+                .checked_add(allocation.extent() as u64)
+                .ok_or_else(|| invalid("allocation range overflow"))?;
+            allocations.push((address, end));
+        }
+        for reservation in &core.reservations {
+            ranges.push((
+                reservation.address,
+                reservation.address + reservation.nbytes as u64,
+            ));
+        }
+    }
+    allocations.sort_unstable();
+    if allocations.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(invalid("rank allocation addresses overlap"));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<Reservation> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(previous) = merged
+            .last_mut()
+            .filter(|r| start <= r.address + r.nbytes as u64)
+        {
+            previous.nbytes = (end.max(previous.address + previous.nbytes as u64)
+                - previous.address) as usize;
+        } else {
+            merged.push(Reservation {
+                address: start,
+                nbytes: (end - start) as usize,
+            });
+        }
+    }
+    cores[0].reservations = merged;
+    Ok(())
+}
+
 impl LoadCatalog {
     fn open(
         authorized: AuthorizedCore,
@@ -907,51 +958,7 @@ impl LoadCatalog {
             return Err(invalid("graph requires an absent embedding-table resource"));
         }
         validate_staged_state_geometry(&prepared, server_config, cores)?;
-        let mut allocations = Vec::new();
-        let mut ranges = Vec::new();
-        for core in cores.iter_mut() {
-            // Peer allocations name storage another rank owns and are checked against the model index below.
-            for allocation in core
-                .allocations
-                .iter()
-                .filter(|a| !matches!(a.memory, Memory::Peer))
-            {
-                let address = allocation
-                    .address
-                    .ok_or_else(|| invalid("model allocations require recorded addresses"))?;
-                let end = address
-                    .checked_add(allocation.extent() as u64)
-                    .ok_or_else(|| invalid("allocation range overflow"))?;
-                allocations.push((address, end));
-            }
-            for reservation in core.reservations.drain(..) {
-                ranges.push((
-                    reservation.address,
-                    reservation.address + reservation.nbytes as u64,
-                ));
-            }
-        }
-        allocations.sort_unstable();
-        if allocations.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            return Err(invalid("rank allocation addresses overlap"));
-        }
-        ranges.sort_unstable();
-        let mut merged: Vec<Reservation> = Vec::new();
-        for (start, end) in ranges {
-            if let Some(previous) = merged
-                .last_mut()
-                .filter(|r| start <= r.address + r.nbytes as u64)
-            {
-                previous.nbytes = (end.max(previous.address + previous.nbytes as u64)
-                    - previous.address) as usize;
-            } else {
-                merged.push(Reservation {
-                    address: start,
-                    nbytes: (end - start) as usize,
-                });
-            }
-        }
-        cores[0].reservations = merged;
+        stage_memory_layout(cores)?;
         validate_peer_memory(cores, peer_memory)?;
         let peer_readers = actual_peer_readers(cores, peer_memory);
         phase.finish(format!(
@@ -4213,6 +4220,52 @@ mod tests {
     }
 
     use protobuf::wire;
+
+    #[test]
+    fn cold_retry_preserves_tp_rank_reservations() {
+        let reservation_core = |rank: usize| {
+            let reservation = 0x8000_0000_0000 + (rank as u64) * (1 << 40);
+            protobuf::decode(wire::BundleIndex {
+                architecture: vec![12, 0],
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: format!("device-{rank}"),
+                    address: Some(reservation + 0x3e0_0000),
+                    alignment: 4096,
+                    nbytes: 4096,
+                    memory: wire::Memory::Device as i32,
+                    ..Default::default()
+                }],
+                graphs: vec![wire::GraphIndex {
+                    name: "decode".into(),
+                    resource: "graph".into(),
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                reservations: vec![wire::Reservation {
+                    address: reservation,
+                    nbytes: 1 << 40,
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let mut cores = vec![reservation_core(0), reservation_core(1)];
+
+        for _ in 0..2 {
+            for core in &cores {
+                core.validate().unwrap();
+            }
+            stage_memory_layout(&mut cores).unwrap();
+        }
+
+        assert_eq!(cores[0].reservations.len(), 1);
+        assert_eq!(cores[0].reservations[0].nbytes, 2 << 40);
+        assert_eq!(cores[1].reservations.len(), 1);
+        for core in &cores {
+            core.validate().unwrap();
+        }
+    }
 
     #[test]
     fn actual_imports_preserve_tp16_static_access_and_scope_dcp_cache_access() {
