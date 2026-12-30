@@ -912,7 +912,7 @@ impl DeploymentCapabilities {
             Err(reason) => return Err(invalid(reason)),
         };
         Ok(self
-            .plan_engram_for_ranks(&selected_ranks, integrated, options)?
+            .plan_engram_for_ranks(&selected_ranks, integrated, options, false)?
             .total_bytes)
     }
 
@@ -944,6 +944,7 @@ impl DeploymentCapabilities {
         selected_ranks: &[&RankMemoryProfile],
         integrated: bool,
         options: &LoadOptions,
+        prefer_row_cache: bool,
     ) -> Result<EngramHostPlan> {
         let weight_bytes = selected_ranks.iter().try_fold(
             self.engram.shared_weight_bytes,
@@ -973,8 +974,15 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        // Zero discretionary bytes still cover staging and any explicit cache or scale settings.
-        let auto_budget = options.embedding_table_storage.is_none().then_some(0);
+        let auto_budget = options.embedding_table_storage.is_none().then(|| {
+            if prefer_row_cache {
+                staging_bytes
+                    .saturating_add(prefetch_queue_bytes)
+                    .saturating_add(super::policy::DEFAULT_UNIFIED_EMBEDDING_CACHE_CAP)
+            } else {
+                0
+            }
+        });
         super::memory::plan_engram_host_memory_with_budget(
             self.engram.has_tables,
             self.engram.has_scale_planes,
@@ -1965,7 +1973,18 @@ fn evaluate_memory(
             });
         }
     }
-    let engram_plan = match cap.plan_engram_for_ranks(&selected_ranks, any_integrated, options) {
+    // A preferred fit for an explicit KV target must leave room for the automatic
+    // embedding row cache that competes with KV at load time. Minimum fits still
+    // charge only mandatory storage and explicit cache settings.
+    let prefer_row_cache = host_class == DeviceMemoryClass::UnifiedShared
+        && options.memory_limit.is_none()
+        && cap.cluster_world.is_none()
+        && preferred_tokens.is_some()
+        && matches!(options.kv_cache_limit, KvCacheLimit::Tokens(_))
+        && options.embedding_table_cache_bytes.is_none();
+    let engram_plan = match cap.plan_engram_for_ranks(
+        &selected_ranks, any_integrated, options, prefer_row_cache,
+    ) {
         Ok(plan) => plan,
         Err(err) => {
             return Ok(Feasibility::Infeasible {
@@ -3856,12 +3875,20 @@ mod tests {
     }
 
     #[test]
-    fn shared_workstation_recovers_the_first_fit_and_prefers_resident_context() {
+    fn shared_workstation_compares_explicit_kv_with_the_automatic_embedding_cache() {
         let mut resident = qwen38_resident(0);
         let mut pooled = qwen38_pooled(1);
-        resident.architecture = [12, 1];
-        pooled.architecture = [12, 1];
-        let memory = ram(80 * GIB, 102 * GIB);
+        for cap in [&mut resident, &mut pooled] {
+            cap.architecture = [12, 1];
+            cap.ranks[0].kv_planes[0].unit_bytes = 4 * MIB;
+            cap.engram.has_tables = true;
+            cap.engram.shared_weight_bytes = 10 * GIB;
+            cap.engram.shared_staging_bytes = 9 * MIB;
+        }
+        // The 64 GiB budget covers fixed weights and 8 GiB of KV, but the automatic
+        // row cache would displace KV. The first retry provides 65 GiB.
+        resident.ranks[0].fixed_device_bytes = 55 * GIB;
+        let memory = ram(100 * GIB, 102 * GIB);
         let mut selection = CapabilitySelection {
             devices: vec![DeviceCapability {
                 architecture: [12, 1],
@@ -3870,7 +3897,40 @@ mod tests {
                 installed_ram_bytes: Some(128 * GIB),
                 multi_processor_count: Some(40),
             }],
-            host_ram: Some(ram(80 * GIB, 122 * GIB)),
+            host_ram: Some(memory),
+            ..Default::default()
+        };
+        let candidates = [resident, pooled];
+        let choose = |selection: &CapabilitySelection| {
+            let choice = select_deployment(&candidates, Some(1), None, selection).unwrap();
+            (choice.index, choice.shared_ceiling.free_percent)
+        };
+        assert_eq!(choose(&selection), (0, None));
+        selection.options.kv_cache_limit = KvCacheLimit::Tokens(NonZeroU64::new(131_072).unwrap());
+        assert_eq!(choose(&selection), (0, Some(65)));
+        selection.options.embedding_table_cache_bytes = Some(0);
+        assert_eq!(choose(&selection), (0, None));
+        selection.options.embedding_table_cache_bytes = None;
+        selection.options.memory_limit = Some(MemoryLimit::Bytes(64 * GIB));
+        assert_eq!(choose(&selection), (0, None));
+    }
+
+    #[test]
+    fn shared_workstation_recovers_the_first_fit_and_prefers_resident_context() {
+        let mut resident = qwen38_resident(0);
+        let mut pooled = qwen38_pooled(1);
+        resident.architecture = [12, 1];
+        pooled.architecture = [12, 1];
+        let memory = ram(80 * GIB, 88 * GIB);
+        let mut selection = CapabilitySelection {
+            devices: vec![DeviceCapability {
+                architecture: [12, 1],
+                memory_class: DeviceMemoryClass::UnifiedShared,
+                memory,
+                installed_ram_bytes: Some(96 * GIB),
+                multi_processor_count: Some(40),
+            }],
+            host_ram: Some(ram(80 * GIB, 92 * GIB)),
             ..Default::default()
         };
         let choose = |fixed, pool, selection: &CapabilitySelection| {
@@ -3882,7 +3942,7 @@ mod tests {
             assert!(choice.summary.contains("no deployment fit the initial budget"), "{}", choice.summary);
             (choice.index, choice.shared_ceiling.free_percent)
         };
-        // The initial 48.125 GiB misses both. Only the pooled deployment fits at 52 GiB.
+        // The initial 48 GiB misses both. Only the pooled deployment fits at 52 GiB.
         pooled.ranks[0].fixed_device_bytes = 50 * GIB;
         assert_eq!(choose(resident.clone(), pooled.clone(), &selection), (1, Some(65)));
         // The preferred 128 Ki tokens now cost 8 GiB. Keep looking past the first usable KV.
@@ -3925,7 +3985,7 @@ mod tests {
                 &[candidate, pooled.clone()], Some(1), None, &selection,
             ).unwrap();
             assert_eq!(chosen.index, pooled.index);
-            assert_eq!(chosen.shared_ceiling, SharedMemoryCeiling::default());
+            assert_eq!(chosen.shared_ceiling.free_percent, None);
             let selected = decisions.iter().find(|d| d.outcome == "selected").unwrap();
             let retried = chosen.summary.contains("trials up to 80% of free unified memory");
             assert_eq!(selected.reason.contains("trials up to 80% of free unified memory"), retried);

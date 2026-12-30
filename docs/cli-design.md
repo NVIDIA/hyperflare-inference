@@ -482,10 +482,9 @@ classes outside the serving policy engine:
   to `memory`.
 - `unified_shared`: unified-DRAM workstations shared with an interactive
   desktop (Windows integrated SM121, such as RTX Spark). When `--memory-limit`
-  is omitted, the combined GPU and host budget uses 50% to 80% of initially
-  free unified memory, depending on the share of installed RAM visible to
-  CUDA. Available unified DRAM after
-  reserves and obtainable Windows commit bound every budget. Flare caps
+  is omitted, the combined GPU and host budget starts at half of installed
+  RAM, capped at 80% of initially free unified memory. Available unified
+  DRAM after reserves and obtainable Windows commit bound every budget. Flare caps
   automatic concurrency at `min(max_active, 4)` and resolves
   `--kv-cache-limit auto` to `shared`
   (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)`
@@ -545,17 +544,24 @@ retry. Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 On RTX Spark workstations running Windows (`unified_shared`, integrated SM121),
-the initial fraction is `clamp(1 - CUDA_total / (2 × installed_RAM), 0.50, 0.80)`.
-If Windows cannot report installed RAM, Flare uses 50%. Flare applies the
-fraction once to free unified memory before CUDA context creation, across
-all integrated ranks on the host. With 32 GiB installed and 16 GiB visible
-to CUDA, the fraction is 75%. With 12 GiB free, that gives Flare 9 GiB.
+the initial budget is `min(50% of installed RAM, 80% of free unified memory)`.
+Flare measures free memory before CUDA context creation and bounds it by
+CUDA-visible capacity and available Windows commit. All integrated ranks on
+the host share this budget. If Windows cannot report installed RAM, Flare
+starts at 50% of free unified memory.
 
-Automatic single-host selection compares deployments using the next higher
-multiple of five percentage points and then five-point steps through 80%.
+With 32 GiB installed, the initial budget stays at 16 GiB while at least
+20 GiB is free. With 16 GiB free, the 80% ceiling limits Flare to 12.8 GiB.
+
+Automatic single-host selection retries at the next multiple of 5% of free
+memory above the initial budget, then in five-point steps through 80%.
 If the initial choice offloads weights, Flare keeps that plan unless a
 resident deployment meets the preferred KV target without a single-request
-retry. If nothing fits initially, Flare tries both resident and offload
+retry. For an explicit token target, the preferred fit includes up to 1 GiB
+for the automatic disk embedding row cache. The minimum fit still allows a
+smaller cache. Explicit embedding cache sizes take precedence.
+
+If nothing fits initially, Flare tries both resident and offload
 deployments. It keeps the first usable budget for each deployment while
 looking for a multi-request fit at the preferred context. A resident plan
 meeting that target ends the search. Pinning a deployment with

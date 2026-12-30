@@ -1004,7 +1004,7 @@ mod tests {
             vec![shared_dev],
         )
         .unwrap();
-        assert_eq!(shared_auto.ranks[0].occupied_limit_bytes, Some(9 << 30));
+        assert_eq!(shared_auto.ranks[0].occupied_limit_bytes, Some((12u64 << 30) * 4 / 5));
         assert_eq!(shared_auto.ranks[0].memory_class, DeviceMemoryClass::UnifiedShared);
         let shared_est = shared_auto.estimates.unwrap();
         assert!(shared_est.memory.device_headroom_bytes > 0);
@@ -1018,7 +1018,7 @@ mod tests {
             vec![shared_dev],
         )
         .unwrap();
-        assert_eq!(pinned.ranks[0].occupied_limit_bytes, Some(9 << 30));
+        assert_eq!(pinned.ranks[0].occupied_limit_bytes, shared_auto.ranks[0].occupied_limit_bytes);
         let greedy = plan(
             arguments(dir, &core, &profile, &config, &["--memory-limit", "greedy"]),
             &config,
@@ -1105,13 +1105,13 @@ mod tests {
         let config = Configuration::default();
         let shared = DeviceCapability {
             memory_class: DeviceMemoryClass::UnifiedShared,
-            installed_ram_bytes: Some(24 << 30),
+            installed_ram_bytes: Some(16 << 30),
             ..device([12, 1], true)
         };
         let preview = |flags: &[&str]| {
             plan(arguments(dir, &core, &profile, &config, flags), &config, vec![shared])
         };
-        // The initial two thirds and 70% of 12 GiB free both miss 8 GiB plus context overhead.
+        // Half of installed RAM and 70% of 12 GiB free both miss 8 GiB plus context overhead.
         let report = preview(&[]).unwrap();
         assert_eq!(report.deployment.as_deref(), Some("fixed"));
         assert_eq!(report.ranks[0].occupied_limit_bytes, Some(9 << 30));
@@ -1125,6 +1125,23 @@ mod tests {
         let capped = preview(&["--memory-limit", "0.5"]).unwrap();
         assert_eq!(capped.deployment.as_deref(), Some("pooled"));
         assert_eq!(capped.ranks[0].occupied_limit_bytes, Some(8 << 30));
+
+        // The same 32 GiB workstation can expose different CUDA capacities across carveouts.
+        let gib = 1u64 << 30;
+        for (total, free, expected) in [
+            (214 * gib / 10, 2058 * gib / 100, 16 * gib),
+            (214 * gib / 10, 20 * gib, 16 * gib),
+            (16 * gib, 16 * gib, 16 * gib * 4 / 5),
+        ] {
+            let laptop = DeviceCapability {
+                installed_ram_bytes: Some(32 * gib),
+                memory: MemorySnapshot { free, total },
+                ..shared
+            };
+            let plan = plan(arguments(dir, &core, &profile, &config, &[]), &config, vec![laptop]).unwrap();
+            assert_eq!(plan.ranks[0].occupied_limit_bytes, Some(expected));
+            assert_eq!(plan.deployment.as_deref(), Some("fixed"));
+        }
 
         let selection = CapabilitySelection {
             devices: vec![shared],

@@ -4946,11 +4946,8 @@ impl NativeModel {
             gib(&loaded_bytes),
             gib(&available),
         );
-        if policy.shared_unified_ceiling() {
-            summary.push_str(&format!(
-                " · shared unified limit {:.2}% of initially free memory",
-                options.shared_ceiling.percent()
-            ));
+        if let Some(cap) = policy.occupied.filter(|_| policy.shared_unified_ceiling()) {
+            summary.push_str(&format!(" · shared unified limit {} GiB", gib(&[cap])));
         } else if options.memory_limit == Some(MemoryLimit::Greedy) {
             summary.push_str(" · greedy");
         }

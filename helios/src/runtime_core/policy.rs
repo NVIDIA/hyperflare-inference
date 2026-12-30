@@ -239,54 +239,52 @@ impl std::fmt::Display for PlacementError {
 /// Automatic shared-workstation budget, applied to free memory before context creation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SharedMemoryCeiling {
-    /// CUDA-visible and installed capacity determine the initial fraction independently of load.
-    capacity: Option<(u64, u64)>,
+    installed_ram_bytes: Option<u64>,
+    /// Used only to skip retry steps that cannot raise the budget during selection.
+    initial_free_bytes: u64,
     /// A successful retry fixes the fraction for placement and loading.
     pub(super) free_percent: Option<u8>,
 }
 
 impl SharedMemoryCeiling {
+    const MAX_FREE_PERCENT: u8 = 80;
+
     /// Resolve automatic sizing from the target host, preserving any successful retry.
     pub fn for_devices(self, devices: &[DeviceCapability]) -> Self {
         if self.free_percent.is_some() {
             return self;
         }
-        let capacity = devices
+        let installed_ram_bytes = devices
             .iter()
             .filter(|d| d.memory_class == DeviceMemoryClass::UnifiedShared)
-            .filter_map(|d| Some((d.memory.total, d.installed_ram_bytes?)))
-            .filter(|&(cuda, installed)| cuda > 0 && installed > 0)
-            .reduce(|(c, s), (cuda, installed)| (c.min(cuda), s.min(installed)));
-        Self { capacity, ..self }
+            .filter_map(|d| d.installed_ram_bytes)
+            .filter(|&bytes| bytes > 0)
+            .min();
+        let initial_free_bytes = ServingMemoryBudget::unified_snapshot(
+            devices.iter().map(|d| (d.memory_class, d.memory)),
+        )
+        .map_or(0, |(_, memory)| memory.free.min(memory.total));
+        Self { installed_ram_bytes, initial_free_bytes, ..self }
     }
 
     pub(super) fn trials(self) -> impl Iterator<Item = Self> {
-        let initial = self.occupied(100);
-        (55..=80)
+        let free = self.initial_free_bytes;
+        let initial = self.occupied(free);
+        (55..=Self::MAX_FREE_PERCENT)
             .step_by(5)
-            .filter(move |&p| u64::from(p) > initial)
-            .map(|percent| Self {
+            .map(move |percent| Self {
                 free_percent: Some(percent),
-                ..Default::default()
+                ..self
             })
+            .filter(move |trial| trial.occupied(free) > initial)
     }
 
     fn occupied(self, free: u64) -> u64 {
-        let free = u128::from(free);
-        if let Some(percent) = self.free_percent {
-            return (free * u128::from(percent) / 100) as u64;
-        }
-        let Some((cuda, installed)) = self.capacity else {
-            return (free / 2) as u64;
-        };
-        // Keep half the CUDA-visible share of installed RAM free for other work.
-        // Round the reserve up so the occupied ceiling never rounds past the target.
-        let reserve = (free * u128::from(cuda.min(installed))).div_ceil(2 * u128::from(installed));
-        (free - reserve).min(free * 80 / 100) as u64
-    }
-
-    pub(super) fn percent(self) -> f64 {
-        self.occupied(1_000_000) as f64 / 10_000.0
+        let fraction = |percent: u8| (u128::from(free) * u128::from(percent) / 100) as u64;
+        let target = self.installed_ram_bytes.unwrap_or(free) / 2;
+        // A retry may only raise the default, even if free memory changes before loading.
+        let retry = self.free_percent.map_or(0, fraction);
+        target.max(retry).min(fraction(Self::MAX_FREE_PERCENT))
     }
 }
 
@@ -1900,16 +1898,21 @@ mod tests {
     }
 
     #[test]
-    fn desktop_budget_scales_with_visibility_and_charges_initial_free_memory_once() {
+    fn desktop_budget_targets_half_installed_ram_within_the_free_memory_ceiling() {
         let shared = DeviceMemoryClass::UnifiedShared;
         for (installed, total, free, expected, next) in [
-            (32, 16, 16, 12 * GIB, Some(80)),
-            (32, 17, 17, 17 * GIB * 47 / 64, Some(75)),
-            (32, 22, 22, 22 * GIB * 21 / 32, Some(70)),
-            (128, 102, 102, 102 * GIB * 77 / 128, Some(65)),
-            (128, 102, 80, 80 * GIB * 77 / 128, Some(65)),
-            (128, 128, 80, 40 * GIB, Some(55)),
-            (128, 132, 80, 40 * GIB, Some(55)),
+            (32, 16, 16, 16 * GIB * 4 / 5, None),
+            (32, 17, 17, 17 * GIB * 4 / 5, None),
+            (32, 22, 22, 16 * GIB, Some(75)),
+            (32, 22, 21, 16 * GIB, Some(80)),
+            (32, 22, 20, 16 * GIB, None),
+            (32, 22, 19, 19 * GIB * 4 / 5, None),
+            (32, 22, 0, 0, None),
+            (128, 102, 102, 64 * GIB, Some(65)),
+            (128, 102, 90, 64 * GIB, Some(75)),
+            (128, 102, 80, 64 * GIB, None),
+            (128, 128, 128, 64 * GIB, Some(55)),
+            (128, 132, 80, 64 * GIB, None),
             (128, 32, 36, 32 * GIB * 4 / 5, None),
             (0, 16, 12, 6 * GIB, Some(55)),
         ] {
@@ -1935,11 +1938,32 @@ mod tests {
     }
 
     #[test]
+    fn resident_retry_respects_the_installed_target_and_live_free_ceiling() {
+        let ceiling = SharedMemoryCeiling {
+            installed_ram_bytes: Some(128 * GIB),
+            initial_free_bytes: 100 * GIB,
+            ..Default::default()
+        };
+        let mut trials = ceiling.trials();
+        let step = trials.next().unwrap();
+        assert_eq!(step.free_percent, Some(65));
+        assert_eq!(step.occupied(100 * GIB), 65 * GIB);
+        // Other applications can start between the deployment probe and context creation.
+        assert_eq!(step.occupied(90 * GIB), 64 * GIB);
+        assert_eq!(step.occupied(75 * GIB), 60 * GIB);
+        assert_eq!(trials.map(|s| s.free_percent.unwrap()).collect::<Vec<_>>(), [70, 75, 80]);
+    }
+
+    #[test]
     fn resident_budget_uses_initial_host_free_memory_and_preserves_reserves() {
         let initial = MemorySnapshot { free: 100 * GIB, total: 128 * GIB };
         let shared = DeviceMemoryClass::UnifiedShared;
         let other = MemorySnapshot { free: 108 * GIB, ..initial };
-        let trials = SharedMemoryCeiling::default().trials();
+        let trials = SharedMemoryCeiling {
+            initial_free_bytes: initial.free,
+            ..Default::default()
+        }
+        .trials();
         let mut caps = Vec::new();
         for step in trials {
             let resolve = |limit| {

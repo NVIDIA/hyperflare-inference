@@ -1691,9 +1691,9 @@ pub struct CoreOptions {
 
     /// Set a serving budget per GPU with a size (30G), free reserve (-30G), total fraction (0.8)
     /// or greedy. Defaults to memory.limit or memory.reserve from config. Otherwise RTX Spark
-    /// on Windows uses 50% to 80% of initially free memory based on the share of installed
-    /// RAM visible to CUDA. It can raise the budget in steps up to 80% to fit a deployment
-    /// or avoid weight offload. Greedy removes the ceiling and
+    /// on Windows starts at half of installed RAM, capped at 80% of initially free
+    /// unified memory. It can raise the budget in steps up to that cap to fit a
+    /// deployment or avoid weight offload. Greedy removes the ceiling and
     /// keeps the usual reserves on all GPUs. Numeric limits replace those reserves.
     #[arg(
         long,
