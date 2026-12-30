@@ -988,8 +988,23 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   injects the unique legal control token (without logprobs) or parks for a
   single width-1 masked step (`one_shot_mask`), terminating cleanly via
   `Termination::ProtocolStop` on empty-frame spin or intervention-cap overflow.
-- **Multi-window vision, video inputs, & Anthropic specifics.** Accepts base64
-  PNG, JPEG, static WebP, and non-animated GIF (no remote fetch/animation). On
+- **Multi-window vision, video, chat audio inputs, & Anthropic specifics.**
+  Accepts base64 PNG, JPEG, static WebP, and non-animated GIF (no remote
+  fetch/animation). On text-outputting chat cores using a Jinja text chat
+  template and declaring `ModelContract.audio_input`, a non-empty
+  `FrontendContract.transcription.prompt_template`, an `AUDIO_ENCODE` graph,
+  and a `Prefill` `AudioFeatureSlot` binding, user messages on
+  `/v1/chat/completions` and `/v1/responses` also accept up to one base64 WAV
+  clip (`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`
+  or `audio_url` with `data:audio/wav;base64,...`, `audio/x-wav`, or
+  `audio/wave`, up to 64 MiB decoded WAV subject to `server.max_body_bytes`,
+  resampled to `audio_input` geometry within
+  `16..=audio_input.max_samples`), expanding the chat template's audio
+  placeholder into the core's audio soft-token span and encoding the waveform
+  through `AUDIO_ENCODE` alongside images (isolated in prefix-cache hashing by
+  resampled PCM SHA-256 and excluded from disaggregated prefill handoff;
+  non-WAV formats, non-user/tool-result audio parts, multiple clips, and
+  unsupported cores fail closed with HTTP 400). On
   vision cores declaring `image_tokens.video_feature_token` and video
   preprocessing settings whose host passes hardware NVDEC H.264 probing at
   startup, `video_url` content parts also accept base64 MP4
@@ -1535,8 +1550,10 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
 Enabled on single-clip text-outputting cores declaring
 `FrontendContract.transcription` alongside `ModelContract.audio_input` and an
 `AUDIO_ENCODE` graph (mutually exclusive with `AUDIO_PCM_F32` /
-`FrontendContract.speech` on the shared `audio_input`; distinct from multi-turn
-omni chat `input_audio`). Cores with non-empty `prompt_template` advertise
+`FrontendContract.speech` on the shared `audio_input`; chat-capable cores with a
+non-empty `prompt_template` and a `Prefill` `AudioFeatureSlot` binding also
+accept single-clip WAV `input_audio` / `audio_url` parts on user turns in
+`/v1/chat/completions` and `/v1/responses`). Cores with non-empty `prompt_template` advertise
 `"/v1/audio/transcriptions"` in `model_info.supported_endpoints`,
 `"audio_transcription"` in Ollama `capabilities`, and `"audio-transcriptions"`
 in mDNS `protocols`; cores with non-empty `translation_prompt_template`

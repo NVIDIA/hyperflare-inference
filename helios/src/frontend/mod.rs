@@ -2267,6 +2267,253 @@ impl Frontend {
             })
     }
 
+    /// Returns whether `token_id` belongs to the tokenizer's added/special vocabulary.
+    pub fn is_added_token(&self, token_id: u32) -> bool {
+        self.tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .contains_key(&token_id)
+    }
+
+    /// Returns whether this frontend uses a Jinja text chat template compatible with chat
+    /// `input_audio` placeholder splicing.
+    pub fn supports_chat_audio_template(&self) -> bool {
+        self.prompt_encoder == PromptEncoder::Jinja
+            && !matches!(self.template_encoding, TemplateEncoding::TokenSegments)
+    }
+
+    /// Splices the audio soft-token span from `transcription_tokens` (`[pad_start..pad_end]`
+    /// repeating audio pad tokens plus adjacent non-turn audio delimiter tokens not present in
+    /// the chat template's turn framing or `extra_turn_controls`) over the single
+    /// template-emitted (non-ordinary) audio placeholder in `rendered`, re-tokenizing around the
+    /// placeholder's UTF-8 byte boundaries so BPE merges across adjacent request text cannot fail
+    /// or corrupt neighboring tokens. Returns the pre-splice token coordinate edit
+    /// `(at, plen, elen)` applied to `rendered.token_ids`.
+    #[cfg(feature = "server")]
+    pub fn splice_chat_audio(
+        &self,
+        rendered: &mut RenderedPrompt,
+        options: &Map<String, Json>,
+        transcription_tokens: &[u32],
+        pad_start: usize,
+        pad_end: usize,
+        extra_turn_controls: &[u32],
+    ) -> Result<(usize, usize, usize)> {
+        if !self.supports_chat_audio_template() {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "input_audio requires a Jinja text chat template",
+            ));
+        }
+        if pad_start >= pad_end || pad_end > transcription_tokens.len() {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Invalid,
+                "audio clip is too short to produce an audio soft-token span",
+            ));
+        }
+        let mut probe_opts = options.clone();
+        probe_opts.remove("continue_final_message");
+        let p_audio = self.render_chat(
+            &[serde_json::json!({"role": "user", "content": [{"type": "audio"}]})],
+            &probe_opts,
+        )?;
+        let p_text = self.render_chat(
+            &[serde_json::json!({"role": "user", "content": [{"type": "text", "text": "\0"}]})],
+            &probe_opts,
+        )?;
+        let Some(ord_slot) = p_text
+            .ordinary
+            .iter()
+            .find(|r| p_text.text.get((*r).clone()) == Some("\0"))
+        else {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "chat template does not emit user content parts",
+            ));
+        };
+        let prefix_str = &p_text.text[..ord_slot.start];
+        let suffix_str = &p_text.text[ord_slot.end..];
+        if p_audio.text.len() <= prefix_str.len() + suffix_str.len()
+            || !p_audio.text.starts_with(prefix_str)
+            || !p_audio.text.ends_with(suffix_str)
+        {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "chat template does not emit an audio placeholder for input_audio content parts",
+            ));
+        }
+        let placeholder = &p_audio.text[prefix_str.len()..p_audio.text.len() - suffix_str.len()];
+        if placeholder.is_empty() {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Feature,
+                "chat template does not emit an audio placeholder for input_audio content parts",
+            ));
+        }
+
+        let mut chat_control_ids: std::collections::HashSet<u32> = p_text
+            .token_ids
+            .iter()
+            .copied()
+            .filter(|&id| self.is_added_token(id))
+            .collect();
+        chat_control_ids.extend(extra_turn_controls.iter().copied());
+        let pad_id = transcription_tokens[pad_start];
+        let is_audio_delimiter =
+            |id: u32| id != pad_id && self.is_added_token(id) && !chat_control_ids.contains(&id);
+        let mut span_start = pad_start;
+        while span_start > 0 && is_audio_delimiter(transcription_tokens[span_start - 1]) {
+            span_start -= 1;
+        }
+        let mut span_end = pad_end;
+        while span_end < transcription_tokens.len()
+            && is_audio_delimiter(transcription_tokens[span_end])
+        {
+            span_end += 1;
+        }
+        let expanded_audio_tokens = &transcription_tokens[span_start..span_end];
+        let pad_start_rel = pad_start - span_start;
+        let pad_end_rel = pad_end - span_start;
+
+        let mut non_ordinary_matches = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel) = rendered.text[cursor..].find(placeholder) {
+            let start = cursor + rel;
+            let end = start + placeholder.len();
+            if !overlaps_ordinary(&rendered.ordinary, start, end) {
+                non_ordinary_matches.push((start, end));
+                cursor = end;
+            } else {
+                cursor = start + placeholder.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        if non_ordinary_matches.len() != 1 {
+            return Err(Error::admission(
+                crate::error::AdmissionError::Invalid,
+                "chat audio placeholder count does not match input_audio parts",
+            ));
+        }
+        let (b_start, b_end) = non_ordinary_matches[0];
+
+        let left_text = &rendered.text[..b_start];
+        let right_text = &rendered.text[b_end..];
+        let left_ordinary: Vec<std::ops::Range<usize>> = rendered
+            .ordinary
+            .iter()
+            .filter(|r| r.start < b_start)
+            .map(|r| r.start..r.end.min(b_start))
+            .collect();
+        let right_ordinary = prefix::shift_ordinary_suffix(&rendered.ordinary, b_end);
+
+        let (seg_left_ids, seg_left_offsets) =
+            encode_with_budget(&self.tokenizer, left_text, false, &self.encode_threads)?;
+        let (seg_right_ids, seg_right_offsets) =
+            encode_with_budget(&self.tokenizer, right_text, false, &self.encode_threads)?;
+
+        let total_images = rendered.image_sources.len();
+        let (left_images, right_images) = if let Some(img_id) = self.spelled_image_placeholder {
+            let lc = seg_left_ids.iter().filter(|&&t| t == img_id).count();
+            let rc = seg_right_ids.iter().filter(|&&t| t == img_id).count();
+            if lc + rc == total_images {
+                (lc, rc)
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
+
+        let mut left_ids = Vec::with_capacity(seg_left_ids.len().saturating_add(16));
+        let mut left_offsets = Vec::with_capacity(seg_left_offsets.len().saturating_add(16));
+        if !left_text.is_empty() {
+            self.push_segment(
+                left_text,
+                &left_ordinary,
+                &seg_left_ids,
+                &seg_left_offsets,
+                left_images,
+                false,
+                &mut left_ids,
+                &mut left_offsets,
+                None,
+                None,
+            )?;
+        }
+        let mut right_ids = Vec::with_capacity(seg_right_ids.len().saturating_add(16));
+        let mut right_offsets = Vec::with_capacity(seg_right_offsets.len().saturating_add(16));
+        if !right_text.is_empty() {
+            self.push_segment(
+                right_text,
+                &right_ordinary,
+                &seg_right_ids,
+                &seg_right_offsets,
+                right_images,
+                false,
+                &mut right_ids,
+                &mut right_offsets,
+                None,
+                None,
+            )?;
+        }
+
+        let lead = &expanded_audio_tokens[..pad_start_rel];
+        let trail = &expanded_audio_tokens[pad_end_rel..];
+        let trim_start = if !lead.is_empty() && left_ids.ends_with(lead) {
+            pad_start_rel
+        } else {
+            0
+        };
+        let trim_end = if !trail.is_empty() && right_ids.starts_with(trail) {
+            pad_end_rel
+        } else {
+            expanded_audio_tokens.len()
+        };
+        let audio_span = &expanded_audio_tokens[trim_start..trim_end];
+
+        let lcp_tok = rendered
+            .token_ids
+            .iter()
+            .zip(&left_ids)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let max_lcs = rendered
+            .token_ids
+            .len()
+            .saturating_sub(lcp_tok)
+            .min(right_ids.len());
+        let lcs_tok = (0..max_lcs)
+            .take_while(|&k| {
+                rendered.token_ids[rendered.token_ids.len() - 1 - k]
+                    == right_ids[right_ids.len() - 1 - k]
+            })
+            .count();
+
+        let at = lcp_tok;
+        let plen = rendered.token_ids.len() - lcp_tok - lcs_tok;
+        let left_tail = &left_ids[lcp_tok..];
+        let right_head = &right_ids[..right_ids.len() - lcs_tok];
+        let elen = left_tail.len() + audio_span.len() + right_head.len();
+
+        let mut replacement = Vec::with_capacity(elen);
+        replacement.extend_from_slice(left_tail);
+        replacement.extend_from_slice(audio_span);
+        replacement.extend_from_slice(right_head);
+
+        rendered.token_ids.splice(at..at + plen, replacement);
+        let new_len = rendered.token_ids.len();
+        for boundary in &mut rendered.message_boundaries {
+            if *boundary >= at + plen {
+                *boundary = (*boundary + elen) - plen;
+            } else if *boundary > at {
+                *boundary = at + elen;
+            }
+        }
+        rendered
+            .message_boundaries
+            .retain(|&b| b > 0 && b < new_len);
+        rendered.message_boundaries.dedup();
+        Ok((at, plen, elen))
+    }
+
     /// Renders the compiled transcription or translation prompt template attached to this
     /// frontend and tokenizes it while keeping any untrusted request fields (omitted from
     /// `control_keys`) encoded with the ordinary tokenizer so user-supplied text such as

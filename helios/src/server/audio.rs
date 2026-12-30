@@ -2244,13 +2244,19 @@ fn prepare_transcription_audio(
     audio_input: &AudioInputCapabilities,
     wav_bytes: axum::body::Bytes,
 ) -> Result<PreparedAudioInput> {
-    let decoded = tinymp4::decode_wav(&wav_bytes).map_err(|e| {
+    prepare_audio_wav_slice(audio_input, &wav_bytes)
+}
+
+pub(super) fn prepare_audio_wav_slice(
+    audio_input: &AudioInputCapabilities,
+    wav_bytes: &[u8],
+) -> Result<PreparedAudioInput> {
+    let decoded = tinymp4::decode_wav(wav_bytes).map_err(|e| {
         Error::admission(
             AdmissionError::Invalid,
             format!("invalid WAV audio: {e}"),
         )
     })?;
-    drop(wav_bytes);
     let ch_usize = usize::from(decoded.channels);
     if ch_usize == 0 || decoded.sample_rate == 0 || !decoded.planar.len().is_multiple_of(ch_usize) {
         return Err(Error::admission(

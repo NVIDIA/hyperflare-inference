@@ -1869,6 +1869,10 @@ fn hash_part_for_prefix(hasher: &mut impl std::hash::Hasher, part: &inference::P
             6u8.hash(hasher);
             u.hash(hasher);
         }
+        inference::Part::Audio(u) => {
+            8u8.hash(hasher);
+            u.hash(hasher);
+        }
         inference::Part::Reasoning(r) => {
             2u8.hash(hasher);
             r.hash(hasher);

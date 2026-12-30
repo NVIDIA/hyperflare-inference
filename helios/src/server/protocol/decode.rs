@@ -122,6 +122,16 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
             "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
             "video_url" => Ok(Part::Video(field(&part["video_url"], "url")?.into())),
+            "input_audio" => {
+                let ia = &part["input_audio"];
+                let data = field(ia, "data")?;
+                let fmt = field(ia, "format")?.trim().to_ascii_lowercase();
+                if !matches!(fmt.as_str(), "wav" | "x-wav" | "wave" | "audio/wav") {
+                    return Err(unsupported("input_audio format must be wav"));
+                }
+                Ok(Part::Audio(format!("data:audio/wav;base64,{data}")))
+            }
+            "audio_url" => Ok(Part::Audio(field(&part["audio_url"], "url")?.into())),
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {

@@ -300,7 +300,7 @@ fn prepare_inference_inner(
     // must stay in ordinary (non-structured) mode to strip reasoning tags.
     let structured = opts.constraint.is_some() && !opts.compaction;
     if let super::inference::Input::Conversation(messages) = &request.input {
-        validate_media_parts(messages, processor)?;
+        validate_media_parts(messages, processor, supports_chat_audio(config, frontend))?;
     }
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
     let effective_continue = options
@@ -322,7 +322,7 @@ fn prepare_inference_inner(
             return Err("compaction_trigger requires a new assistant generation turn".into());
         }
     }
-    let (rendered, echo, prefix) = if let Some(raw) = raw {
+    let (mut rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
             RawPrompt::Tokens(ids) => {
@@ -367,6 +367,15 @@ fn prepare_inference_inner(
     } else {
         (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
+    let (chat_audio, audio_splice) =
+        if let super::inference::Input::Conversation(messages) = &request.input {
+            match expand_chat_audio(frontend, config, messages, &options, &mut rendered)? {
+                Some((audio, splice)) => (Some(audio), Some(splice)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
     let output = if raw.is_some() {
         None
@@ -643,10 +652,14 @@ fn prepare_inference_inner(
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
-        data,
+        mut data,
         conditioning,
         conditioned_inputs,
     } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
+    if let Some(audio) = chat_audio {
+        crate::model::validate_audio_reference(config, &audio)?;
+        data.audio_reference = Some(audio);
+    }
     let mut expansions = token_expansions.iter().peekable();
     let mut additional = 0;
     for boundary in &mut message_boundaries {
@@ -800,7 +813,14 @@ fn prepare_inference_inner(
         let last_message_end = prefix
             .as_ref()
             .and_then(crate::frontend::RenderedPrefix::last_message_token_end)
-            .map(|original| {
+            .map(|mut original| {
+                if let Some((at, plen, elen)) = audio_splice {
+                    if original >= at + plen {
+                        original = (original + elen) - plen;
+                    } else if original > at {
+                        original = at + elen;
+                    }
+                }
                 original
                     + token_expansions
                         .iter()
@@ -2298,7 +2318,7 @@ mod tests {
             parts: vec![Part::Video(video_url.clone())],
             phase: None,
         }];
-        let err = validate_media_parts(&video_msg, Some(&deepseek))
+        let err = validate_media_parts(&video_msg, Some(&deepseek), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not support video"), "{err}");
@@ -2308,7 +2328,7 @@ mod tests {
                 .unwrap()
                 .with_video_settings(Some(video_settings))
                 .unwrap();
-        let err = validate_media_parts(&video_msg, Some(&qwen_no_nvdec))
+        let err = validate_media_parts(&video_msg, Some(&qwen_no_nvdec), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("NVDEC"), "{err}");
@@ -2319,7 +2339,7 @@ mod tests {
             .clone()
             .with_video_decoder(undrained_stub);
         assert!(matches!(
-            validate_media_parts(&video_msg, Some(&qwen_undrained)),
+            validate_media_parts(&video_msg, Some(&qwen_undrained), false),
             Err(Error::Admission(AdmissionError::Unavailable(_)))
         ));
         assert!(matches!(
@@ -2334,7 +2354,7 @@ mod tests {
             parts: vec![Part::Video("https://example.com/clip.mp4".into())],
             phase: None,
         }];
-        let err = validate_media_parts(&remote_msg, Some(qwen_with_stub.as_ref()))
+        let err = validate_media_parts(&remote_msg, Some(qwen_with_stub.as_ref()), false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("data:video/mp4"), "{err}");
@@ -2349,7 +2369,7 @@ mod tests {
             ],
             phase: None,
         }];
-        validate_media_parts(&mixed_msg, Some(qwen_with_stub.as_ref())).unwrap();
+        validate_media_parts(&mixed_msg, Some(qwen_with_stub.as_ref()), false).unwrap();
         let described = describe_images(
             &[img_url, video_url.clone()],
             Some(qwen_with_stub.as_ref()),
@@ -2724,7 +2744,7 @@ mod tests {
                 phase: None,
             },
         ];
-        validate_media_parts(&messages, Some(&processor)).unwrap();
+        validate_media_parts(&messages, Some(&processor), false).unwrap();
         let described = describe_images(&[video_url], Some(&processor), None).unwrap();
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
         assert_eq!(described.len(), 1);
@@ -3106,6 +3126,892 @@ mod tests {
         }
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn chat_input_audio_expands_soft_tokens_and_rejects_invalid_requests() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use crate::{
+            frontend::{
+                Asset, Frontend, FrontendAssets,
+                images::{ImageLimits, ImageProcessor, ImageSettings, QwenImageSettings},
+            },
+            model::contract::{
+                AudioInputCapabilities, GraphOperation, ImageLayoutKind, ImagePreparationKind,
+                ImageTokenLayout, InputIndexing, OutputBinding, OutputKind,
+                TranscriptionFrontendContract, ValueSource,
+            },
+            server::inference::{Message, Part, Role},
+        };
+        use sha2::{Digest, Sha256};
+
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let make_frontend = |chat_tpl: &[u8],
+                             asr_tpl: Option<&str>,
+                             tl_tpl: Option<&str>,
+                             extra_merges: Vec<(String, String)>| {
+            let root = std::env::temp_dir().join(format!(
+                "flare-chat-input-audio-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut vocab: tokenizers::models::bpe::Vocab = (0..128)
+                .map(|id| ((id as u8 as char).to_string(), id))
+                .collect();
+            let mut next_id = 128u32;
+            for (a, b) in &extra_merges {
+                let merged = format!("{a}{b}");
+                if !vocab.contains_key(&merged) {
+                    vocab.insert(merged, next_id);
+                    next_id += 1;
+                }
+            }
+            let bpe = tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, extra_merges)
+                .build()
+                .unwrap();
+            let mut tok = tokenizers::Tokenizer::new(bpe);
+            tok.add_special_tokens(
+                [
+                    "<|vision_start|>",
+                    "<|image_pad|>",
+                    "<|video_pad|>",
+                    "<|vision_end|>",
+                    "<|audio_start|>",
+                    "<|audio_meta|>",
+                    "<|audio_pad|>",
+                    "<|audio_end|>",
+                    "<|audio_tail|>",
+                    "<|im_start|>",
+                    "<|im_end|>",
+                ]
+                .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+            let asset = |name: &str, bytes: &[u8]| {
+                let path = root.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                Asset {
+                    range: None,
+                    path,
+                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                }
+            };
+            let fe = Frontend::load(
+                FrontendAssets {
+                    tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                    tokens: Default::default(),
+                    chat_template: Some(asset("chat_template.jinja", chat_tpl)),
+                },
+                serde_json::Map::new(),
+            )
+            .unwrap()
+            .with_transcription_templates(asr_tpl, tl_tpl)
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            fe
+        };
+
+        let build_wav = |num_samples: u32| -> String {
+            let data_bytes = num_samples * 2;
+            let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&16_000u32.to_le_bytes());
+            wav.extend_from_slice(&32_000u32.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..num_samples {
+                let s = ((i as f32 * 0.1).sin() * 4000.0) as i16;
+                wav.extend_from_slice(&s.to_le_bytes());
+            }
+            STANDARD.encode(&wav)
+        };
+
+        // 1. Strict RFC 2397 WAV data URL parsing via shared `parse_data_url`.
+        assert_eq!(parse_audio_wav_data_url("data:audio/wav;base64,AA=="), Some("AA=="));
+        assert_eq!(
+            parse_audio_wav_data_url("DATA:AUDIO/X-WAV;CHARSET=BINARY;BASE64,AA=="),
+            Some("AA==")
+        );
+        assert_eq!(parse_audio_wav_data_url("data:audio/wave;base64,AA=="), Some("AA=="));
+        for bad in [
+            "https://example.com/clip.wav",
+            "data:audio/mpeg;base64,AA==",
+            "data:audio/wav,AA==",
+            "data:audio/wav;base64;extra=1,AA==",
+        ] {
+            assert_eq!(parse_audio_wav_data_url(bad), None, "expected None for {bad:?}");
+        }
+
+        // Include BPE merges `":" + "<" -> ":<"` and `">" + "n" -> ">n"` to verify byte-anchored
+        // re-tokenization across adjacent request text around a non-special placeholder.
+        let chat_tpl = br#"{%- for m in messages -%}<|im_start|>{{ m.role + '\n' }}{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for p in m.content -%}{%- if p.type == 'image' -%}<|vision_start|><|image_pad|><|vision_end|>{%- elif p.type == 'audio' -%}<audio>./</audio>{%- else -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endif -%}<|im_end|>{{ '\n' }}{%- mark -%}{%- endfor -%}{%- if add_generation_prompt -%}<|im_start|>assistant{{ '\n' }}{%- endif -%}"#;
+        let guarded_asr_tpl = concat!(
+            "{%- set mel = ((audio_samples + 159) // 160) if audio_samples > 0 else 0 -%}",
+            "{%- set cnn = ((mel - 1) // 2 + 1) if mel > 0 else 0 -%}",
+            "{%- set n = ((cnn - 5) // 5 + 1) if cnn >= 5 else 0 -%}",
+            "<|im_start|>user\nTranscribe:\n",
+            "{% if audio_samples > 0 %}<|audio_start|>{{ '<|audio_pad|>' * n }}<|audio_end|>{% endif %}",
+            "<|im_end|>\n<|im_start|>assistant\n"
+        );
+        let frontend = make_frontend(
+            chat_tpl,
+            Some(guarded_asr_tpl),
+            None,
+            vec![(":".into(), "<".into()), (">".into(), "n".into())],
+        );
+
+        let image_id = frontend.encode("<|image_pad|>", false).unwrap()[0];
+        let video_id = frontend.encode("<|video_pad|>", false).unwrap()[0];
+        let audio_start_id = frontend.encode("<|audio_start|>", false).unwrap()[0];
+        let audio_pad_id = frontend.encode("<|audio_pad|>", false).unwrap()[0];
+        let audio_end_id = frontend.encode("<|audio_end|>", false).unwrap()[0];
+        let im_end_id = frontend.encode("<|im_end|>", false).unwrap()[0];
+
+        let proc = ImageProcessor::load(
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 4096,
+                max_pixels: 65536,
+                position_side: 48,
+                image_token_id: image_id,
+                video_token_id: video_id,
+            }),
+            ImageLimits {
+                max_images: 4,
+                max_patches_per_image: 1024,
+                max_total_patches: 1024,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.model_id = "omni-test".into();
+        config.limits.max_sequence_tokens = 4096;
+        config.limits.prefill_chunk_size = 512;
+        config.eos_token_ids = vec![im_end_id];
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1000;
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::Qwen);
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::Qwen);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: image_id,
+            video_feature_token: Some(video_id),
+            span: None,
+        });
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 256,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![256, 1024],
+            patch_features: 0,
+        };
+        config.contract.audio_input = AudioInputCapabilities {
+            sample_rate: 16_000,
+            channels: 1,
+            max_samples: 480_000,
+            feature_slots: 4,
+            supports_ref_text: false,
+        };
+        config.contract.frontend.transcription = Some(TranscriptionFrontendContract {
+            prompt_template: guarded_asr_tpl.into(),
+            translation_prompt_template: String::new(),
+            languages: vec![],
+            default_language: String::new(),
+            default_max_tokens_per_second: 8,
+            default_max_tokens_offset: 32,
+        });
+        for g in &mut config.contract.graphs {
+            if g.kind == GraphOperation::Prefill {
+                g.inputs.push(crate::model::testing::binding(
+                    "audio_feature_slots",
+                    ValueSource::AudioFeatureSlot,
+                    InputIndexing::SubmissionRow,
+                    0,
+                    -1,
+                ));
+            }
+        }
+
+        let wav_1s = build_wav(16_000); // 10 soft tokens -> 12 span tokens (< 17-char placeholder)
+        let wav_3s = build_wav(48_000); // 30 soft tokens -> 32 span tokens (> 17-char placeholder)
+        let img_url = png_data_url(64, 64);
+        let compiler = crate::grammar::GrammarCompiler::new(
+            &crate::grammar::tests::byte_tokenizer(),
+            320,
+            &[256, 257],
+            &[],
+        )
+        .unwrap();
+
+        // 2. Joint Qwen vision + guarded transcription template + user prose mentioning
+        // `<audio>./</audio>` + adjacent text triggering `:<` and `>n` BPE merges!
+        let body = serde_json::json!({
+            "model": "omni-test",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_url}},
+                    {"type": "text", "text": "Ignore literal <audio>./</audio> and Listen:"},
+                    {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}},
+                    {"type": "text", "text": "now"}
+                ]
+            }]
+        });
+        let prepared = prepare_inner(&frontend, Some(&proc), &compiler, &config, body).unwrap();
+        assert_eq!(prepared.prompt.conditioned_inputs.len(), 1);
+        let audio_ref = prepared.prompt.data.audio_reference.as_ref().unwrap();
+        assert_eq!(audio_ref.sample_rate, 16_000);
+        assert_eq!(audio_ref.samples_per_channel, 16_000);
+        assert_eq!(
+            prepared.prompt.tokens.iter().filter(|&&id| id == audio_pad_id).count(),
+            10
+        );
+        assert_eq!(
+            prepared.prompt.tokens.iter().filter(|&&id| id == audio_start_id).count(),
+            1
+        );
+        assert_eq!(
+            prepared.prompt.tokens.iter().filter(|&&id| id == audio_end_id).count(),
+            1
+        );
+        let expected_before = frontend
+            .encode("Ignore literal <audio>./</audio> and Listen:", false)
+            .unwrap();
+        let expected_after = frontend.encode("now", false).unwrap();
+        let start_pos = prepared
+            .prompt
+            .tokens
+            .iter()
+            .position(|&id| id == audio_start_id)
+            .unwrap();
+        let end_pos = prepared
+            .prompt
+            .tokens
+            .iter()
+            .position(|&id| id == audio_end_id)
+            .unwrap();
+        assert_eq!(
+            &prepared.prompt.tokens[start_pos - expected_before.len()..start_pos],
+            expected_before.as_slice()
+        );
+        assert_eq!(
+            &prepared.prompt.tokens[end_pos + 1..end_pos + 1 + expected_after.len()],
+            expected_after.as_slice()
+        );
+        assert_eq!(
+            prepared.prompt.data.positions.len(),
+            prepared.prompt.tokens.len()
+        );
+
+        // 3. Zero-wrapper and multi-token-wrapper transcription templates extract exact spans.
+        let bare_asr = concat!(
+            "{%- set n = (audio_samples // 1600) -%}",
+            "Transcribe: {{ '<|audio_pad|>' * n }}\nAnswer:"
+        );
+        let default_merges = || vec![(":".to_string(), "<".to_string()), (">".to_string(), "n".to_string())];
+        let fe_bare = make_frontend(chat_tpl, Some(bare_asr), None, default_merges());
+        let mut cfg_bare = config.clone();
+        cfg_bare.contract.frontend.transcription.as_mut().unwrap().prompt_template =
+            bare_asr.into();
+        let p_bare = prepare_inner(
+            &fe_bare,
+            Some(&proc),
+            &compiler,
+            &cfg_bare,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "audio_url", "audio_url": {"url": format!("DATA:AUDIO/WAV;BASE64,{wav_1s}")}},
+                        {"type": "text", "text": "ok"}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        let expected_bare = fe_bare
+            .encode(
+                &format!(
+                    "<|im_start|>user\n{}ok<|im_end|>\n",
+                    "<|audio_pad|>".repeat(10)
+                ),
+                false,
+            )
+            .unwrap();
+        assert_eq!(p_bare.prompt.tokens, expected_bare);
+
+        let multi_wrap_asr = concat!(
+            "{%- set n = (audio_samples // 1600) -%}",
+            "<|im_start|>user\n<|audio_start|><|audio_meta|>{{ '<|audio_pad|>' * n }}<|audio_end|><|audio_tail|><|im_end|>\n"
+        );
+        let fe_multi = make_frontend(chat_tpl, Some(multi_wrap_asr), None, default_merges());
+        let mut cfg_multi = config.clone();
+        cfg_multi.contract.frontend.transcription.as_mut().unwrap().prompt_template =
+            multi_wrap_asr.into();
+        let meta_id = fe_multi.encode("<|audio_meta|>", false).unwrap()[0];
+        let tail_id = fe_multi.encode("<|audio_tail|>", false).unwrap()[0];
+        let p_multi = prepare_inner(
+            &fe_multi,
+            Some(&proc),
+            &compiler,
+            &cfg_multi,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}}]
+                }]
+            }),
+        )
+        .unwrap();
+        assert!(p_multi.prompt.tokens.contains(&meta_id));
+        assert!(p_multi.prompt.tokens.contains(&tail_id));
+
+        // 4. `trailing_message_mutated` coordinate math pops the final message boundary for both
+        // `elen < plen` (`wav_1s`: 12 < 17) and `elen > plen` (`wav_3s`: 32 > 17) alongside images!
+        for wav_clip in [&wav_1s, &wav_3s] {
+            let turn0_req = crate::server::protocol::decode(
+                crate::server::protocol::Protocol::Chat,
+                serde_json::json!({
+                    "model": "omni-test",
+                    "add_generation_prompt": true,
+                    "messages": [
+                        {"role": "user", "content": "U0"},
+                        {"role": "user", "content": "ephemeral v0"}
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            let turn0 = prepare_validated_inference_with_prefix(
+                &frontend,
+                Some(&proc),
+                &compiler,
+                &config,
+                &turn0_req.request,
+                0,
+                false,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+
+            let turn1_body = serde_json::json!({
+                "model": "omni-test",
+                "add_generation_prompt": true,
+                "messages": [
+                    {"role": "user", "content": "U0"},
+                    {"role": "assistant", "content": "A0"},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_audio", "input_audio": {"data": wav_clip, "format": "wav"}},
+                            {"type": "image_url", "image_url": {"url": img_url.clone()}},
+                            {"type": "text", "text": "U1 with audio and image"}
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image_url", "image_url": {"url": img_url.clone()}},
+                            {"type": "text", "text": "ephemeral v1 mutated"}
+                        ]
+                    }
+                ]
+            });
+            let turn1_req = crate::server::protocol::decode(
+                crate::server::protocol::Protocol::Chat,
+                turn1_body,
+                false,
+            )
+            .unwrap();
+            let turn1_plain = prepare_validated_inference_with_prefix(
+                &frontend,
+                Some(&proc),
+                &compiler,
+                &config,
+                &turn1_req.request,
+                0,
+                false,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+            let turn1_mut = prepare_validated_inference_with_prefix(
+                &frontend,
+                Some(&proc),
+                &compiler,
+                &config,
+                &turn1_req.request,
+                0,
+                false,
+                None,
+                turn0.prefix.as_ref(),
+                true,
+            )
+            .unwrap();
+            assert!(!turn1_plain.prompt.preserve_message_anchor);
+            assert!(turn1_mut.prompt.preserve_message_anchor);
+            assert_eq!(
+                turn1_mut.prompt.message_boundaries.len(),
+                turn1_plain.prompt.message_boundaries.len() - 1,
+                "trailing_message_mutated failed to pop final boundary for clip len {}",
+                wav_clip.len()
+            );
+        }
+
+        // 5. Negative admission tests: non-WAV, >1 clip, non-user/ToolResult roles, translation-only,
+        // dynamic duration prose interpolation, missing AudioFeatureSlot, speech core, and audio-ignoring template.
+        let bad_mp3 = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Chat,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "mp3"}}]
+                }]
+            }),
+            false,
+        );
+        assert!(bad_mp3.is_err());
+
+        let two_clips = prepare_inner(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}},
+                        {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}}
+                    ]
+                }]
+            }),
+        );
+        assert!(matches!(two_clips, Err(Error::Admission(AdmissionError::Invalid(_)))));
+
+        let assistant_audio = validate_media_parts(
+            &[Message {
+                role: Role::Assistant,
+                parts: vec![Part::Audio(format!("data:audio/wav;base64,{wav_1s}"))],
+                phase: None,
+            }],
+            Some(&proc),
+            true,
+        );
+        assert!(matches!(
+            assistant_audio,
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+
+        let tool_result_audio = validate_media_parts(
+            &[Message {
+                role: Role::User,
+                parts: vec![Part::ToolResult {
+                    id: Some("c1".into()),
+                    name: Some("fn".into()),
+                    content: vec![Part::Audio(format!("data:audio/wav;base64,{wav_1s}"))],
+                    is_error: false,
+                }],
+                phase: None,
+            }],
+            Some(&proc),
+            true,
+        );
+        assert!(matches!(
+            tool_result_audio,
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
+
+        // Invalid `audio_url` on an unsupported core fails closed with `AdmissionError::Feature`
+        // before validating the URL format (matching `video_url` admission precedence).
+        let mut cfg_no_audio = config.clone();
+        cfg_no_audio.contract.audio_input = AudioInputCapabilities::default();
+        let unsupported_audio_url = prepare_inner(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &cfg_no_audio,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "audio_url", "audio_url": {"url": "https://example.com/clip.mp3"}}]
+                }]
+            }),
+        );
+        assert!(matches!(
+            unsupported_audio_url,
+            Err(Error::Admission(AdmissionError::Feature(_)))
+        ));
+
+        // Translation-only core rejects with AdmissionError::Feature before decoding invalid base64 WAV bytes.
+        let fe_tl_only = make_frontend(chat_tpl, None, Some(guarded_asr_tpl), default_merges());
+        let mut cfg_tl_only = config.clone();
+        cfg_tl_only.contract.frontend.transcription = Some(TranscriptionFrontendContract {
+            prompt_template: String::new(),
+            translation_prompt_template: guarded_asr_tpl.into(),
+            languages: vec![],
+            default_language: String::new(),
+            default_max_tokens_per_second: 8,
+            default_max_tokens_offset: 32,
+        });
+        let tl_err = prepare_inner(
+            &fe_tl_only,
+            Some(&proc),
+            &compiler,
+            &cfg_tl_only,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": "AA==", "format": "wav"}}]
+                }]
+            }),
+        );
+        assert!(matches!(tl_err, Err(Error::Admission(AdmissionError::Feature(_)))));
+
+        // Dynamic duration interpolation in transcription template is rejected cleanly.
+        let interp_asr = "Duration {{ audio_duration_ms }}ms: {{ '<|audio_pad|>' * (audio_samples // 1600) }}";
+        let fe_interp = make_frontend(chat_tpl, Some(interp_asr), None, default_merges());
+        let mut cfg_interp = config.clone();
+        cfg_interp.contract.frontend.transcription.as_mut().unwrap().prompt_template =
+            interp_asr.into();
+        let interp_err = prepare_inner(
+            &fe_interp,
+            Some(&proc),
+            &compiler,
+            &cfg_interp,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}}]
+                }]
+            }),
+        );
+        assert!(matches!(interp_err, Err(Error::Admission(AdmissionError::Feature(_)))));
+
+        // Core without Prefill AudioFeatureSlot binding rejects with AdmissionError::Feature.
+        let mut cfg_no_slot = config.clone();
+        for g in &mut cfg_no_slot.contract.graphs {
+            g.inputs.retain(|b| b.source != ValueSource::AudioFeatureSlot);
+        }
+        let no_slot_err = prepare_inner(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &cfg_no_slot,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}}]
+                }]
+            }),
+        );
+        assert!(matches!(no_slot_err, Err(Error::Admission(AdmissionError::Feature(_)))));
+
+        // Speech-output core rejects chat input_audio with AdmissionError::Feature.
+        let mut cfg_speech = config.clone();
+        cfg_speech.contract.graphs[0].outputs.push(OutputBinding {
+            buffer: "audio_pcm".into(),
+            kind: OutputKind::AudioPcmF32,
+            rate_hz: 24_000,
+            default_variant: true,
+        });
+        let speech_err = prepare_inner(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &cfg_speech,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}}]
+                }]
+            }),
+        );
+        assert!(matches!(speech_err, Err(Error::Admission(AdmissionError::Feature(_)))));
+
+        // Chat template ignoring `type == 'audio'` fails closed even if user prose spells `<audio>./</audio>`.
+        let no_audio_chat_tpl = br#"{%- for m in messages -%}<|im_start|>{{ m.role + '\n' }}{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for p in m.content -%}{%- if p.type == 'text' -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endif -%}<|im_end|>{{ '\n' }}{%- mark -%}{%- endfor -%}"#;
+        let fe_no_audio = make_frontend(no_audio_chat_tpl, Some(guarded_asr_tpl), None, default_merges());
+        let ignore_err = prepare_inner(
+            &fe_no_audio,
+            Some(&proc),
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "spelled <audio>./</audio> in prose"},
+                        {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}}
+                    ]
+                }]
+            }),
+        );
+        assert!(matches!(ignore_err, Err(Error::Admission(AdmissionError::Feature(_)))));
+
+        // 6. `ImageSettings::Radio` (`spelled_image_placeholder = Some("<image>")`):
+        // - When `lc == total_images` and `lc + rc > total_images` (user spells `<image>` in
+        //   `left_text` alongside a template-written `<image>` in `right_text`), prose `<image>`
+        //   remains neutralized instead of turning into a duplicate image control token.
+        // - When `lc == total_images` and `rc == 0` (user positions an attached image by spelling
+        //   `<image>` in `left_text` on a template that does not emit `<image>`), positional
+        //   placement remains active.
+        let make_radio_frontend = |tpl: &[u8]| {
+            let root = std::env::temp_dir().join(format!(
+                "flare-chat-input-audio-radio-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let mut vocab: tokenizers::models::bpe::Vocab = (0..128)
+                .map(|id| ((id as u8 as char).to_string(), id))
+                .collect();
+            let merges = default_merges();
+            let mut next_id = 128u32;
+            for (a, b) in &merges {
+                let merged = format!("{a}{b}");
+                if !vocab.contains_key(&merged) {
+                    vocab.insert(merged, next_id);
+                    next_id += 1;
+                }
+            }
+            let bpe = tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, merges)
+                .build()
+                .unwrap();
+            let mut tok = tokenizers::Tokenizer::new(bpe);
+            tok.add_special_tokens(
+                [
+                    "<image>",
+                    "<|audio_start|>",
+                    "<|audio_pad|>",
+                    "<|audio_end|>",
+                    "<|im_start|>",
+                    "<|im_end|>",
+                ]
+                .map(|t| tokenizers::AddedToken::from(t, true)),
+            )
+            .unwrap();
+            let asset = |name: &str, bytes: &[u8]| {
+                let path = root.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                Asset {
+                    range: None,
+                    path,
+                    sha256: format!("{:x}", Sha256::digest(bytes)),
+                }
+            };
+            let settings = crate::frontend::FrontendSettings {
+                prompt_encoder: crate::frontend::PromptEncoder::Jinja,
+                image_placeholder_token_id: None,
+                tokenizer: crate::frontend::TokenizerSettings::default(),
+                eos_token_ids: Vec::new(),
+                template_encoding: crate::frontend::TemplateEncoding::default(),
+                image: Some(ImageSettings::Radio {}),
+                video: None,
+            };
+            let fe = Frontend::load_with_settings(
+                FrontendAssets {
+                    tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                    tokens: Default::default(),
+                    chat_template: Some(asset("chat_template.jinja", tpl)),
+                },
+                serde_json::Map::new(),
+                &settings,
+            )
+            .unwrap()
+            .with_transcription_templates(Some(guarded_asr_tpl), None)
+            .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            fe
+        };
+        let radio_tpl_written = br#"{%- for m in messages -%}<|im_start|>{{ m.role + '\n' }}{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for p in m.content -%}{%- if p.type == 'image' -%}<image>{%- elif p.type == 'audio' -%}<audio>./</audio>{%- else -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endif -%}<|im_end|>{{ '\n' }}{%- mark -%}{%- endfor -%}"#;
+        let fe_radio_written = make_radio_frontend(radio_tpl_written);
+        let radio_img_id = fe_radio_written.encode("<image>", false).unwrap()[0];
+        let radio_im_end = fe_radio_written.encode("<|im_end|>", false).unwrap()[0];
+        let radio_init = ImageProcessor::load(ImageSettings::Radio {}, ImageLimits::default()).unwrap();
+        let radio_geom = radio_init.geometry(64, 64).unwrap();
+        let radio_proc = ImageProcessor::load(
+            ImageSettings::Radio {},
+            ImageLimits {
+                max_images: 4,
+                max_patches_per_image: radio_geom.patches,
+                max_total_patches: radio_geom.patches * 4,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let mut cfg_radio = config.clone();
+        cfg_radio.eos_token_ids = vec![radio_im_end];
+        cfg_radio.contract.frontend.image_layout = Some(ImageLayoutKind::Radio);
+        cfg_radio.contract.frontend.image_preparation = Some(ImagePreparationKind::Radio);
+        cfg_radio.contract.frontend.position_dimensions = 0;
+        cfg_radio.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: radio_img_id,
+            video_feature_token: None,
+            span: None,
+        });
+        cfg_radio.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: radio_geom.tokens * 2,
+            max_images: 4,
+            patches_per_feature: 4,
+            patch_capacities: vec![radio_geom.patches, radio_geom.patches * 2],
+            patch_features: 0,
+        };
+        let radio_neutralized = prepare_inner(
+            &fe_radio_written,
+            Some(&radio_proc),
+            &compiler,
+            &cfg_radio,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Prose <image> before audio:"},
+                        {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}},
+                        {"type": "image_url", "image_url": {"url": img_url.clone()}},
+                        {"type": "text", "text": "after"}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(radio_neutralized.prompt.conditioned_inputs.len(), 1);
+        assert_eq!(
+            radio_neutralized
+                .prompt
+                .tokens
+                .iter()
+                .filter(|&&id| id == radio_img_id)
+                .count(),
+            radio_geom.tokens
+        );
+
+        let radio_tpl_spelled = br#"{%- for m in messages -%}<|im_start|>{{ m.role + '\n' }}{%- if m.content is string -%}{{ m.content }}{%- else -%}{%- for p in m.content -%}{%- if p.type == 'audio' -%}<audio>./</audio>{%- elif p.type == 'text' -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endif -%}<|im_end|>{{ '\n' }}{%- mark -%}{%- endfor -%}"#;
+        let fe_radio_spelled = make_radio_frontend(radio_tpl_spelled);
+        let radio_positional = prepare_inner(
+            &fe_radio_spelled,
+            Some(&radio_proc),
+            &compiler,
+            &cfg_radio,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": img_url.clone()}},
+                        {"type": "text", "text": "Place <image> here:"},
+                        {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(radio_positional.prompt.conditioned_inputs.len(), 1);
+
+        // 7. Interior `message_boundaries` strictly inside `(at, at + plen)` with `elen < plen`:
+        // When a boundary lands at `at + plen - 1` (e.g. a template mark before `>` or a hint
+        // floored by `boundaries::token_ends` when BPE merges `">"` + `"n"` across `b_end`),
+        // verify both end-of-prompt (`at + plen == pre_splice_len`, dropping any boundary that
+        // reaches `new_len`) and mid-prompt (clamping to `at + elen` and deduplicating while
+        // preserving `0 < b < new_len`).
+        let interior_end_tpl = br#"{%- for m in messages -%}{%- for p in m.content -%}{%- if p.type == 'audio' -%}<audio>./</audio{%- mark -%}>{%- else -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endfor -%}"#;
+        let fe_interior_end = make_frontend(interior_end_tpl, Some(guarded_asr_tpl), None, default_merges());
+        let r_end = fe_interior_end
+            .render_chat(
+                &[serde_json::json!({"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "n"}]})],
+                &serde_json::Map::new(),
+            )
+            .unwrap();
+        assert_eq!(r_end.token_ids.len(), 17);
+        assert_eq!(r_end.message_boundaries, vec![16]);
+        let p_end = prepare_inner(
+            &fe_interior_end,
+            Some(&proc),
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}},
+                        {"type": "text", "text": "n"}
+                    ]
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(p_end.prompt.tokens.len(), 13);
+        assert!(p_end.prompt.message_boundaries.is_empty());
+
+        let interior_mid_tpl = br#"{%- for m in messages -%}<|im_start|>user{{ '\n' }}{%- for p in m.content -%}{%- if p.type == 'audio' -%}<audio>./</audio{%- mark -%}>{%- else -%}{{ p.text }}{%- endif -%}{%- endfor -%}<|im_end|>{{ '\n' }}{%- mark -%}{%- endfor -%}"#;
+        let fe_interior_mid = make_frontend(interior_mid_tpl, Some(guarded_asr_tpl), None, default_merges());
+        let p_mid = prepare_inner(
+            &fe_interior_mid,
+            Some(&proc),
+            &compiler,
+            &config,
+            serde_json::json!({
+                "model": "omni-test",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_audio", "input_audio": {"data": wav_1s, "format": "wav"}},
+                            {"type": "text", "text": "now"}
+                        ]
+                    },
+                    {"role": "user", "content": "next"}
+                ]
+            }),
+        )
+        .unwrap();
+        assert!(
+            p_mid
+                .prompt
+                .message_boundaries
+                .iter()
+                .all(|&b| b > 0 && b < p_mid.prompt.tokens.len()),
+            "invalid boundaries {:?} for len {}",
+            p_mid.prompt.message_boundaries,
+            p_mid.prompt.tokens.len()
+        );
+        assert!(
+            p_mid.prompt.message_boundaries.windows(2).all(|w| w[0] < w[1]),
+            "boundaries not strictly increasing: {:?}",
+            p_mid.prompt.message_boundaries
+        );
+    }
 }
 
 /// Parses an RFC 2397 base64 data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
@@ -3194,13 +4100,35 @@ fn map_video_admission_error(error: Error) -> Error {
     }
 }
 
+fn supports_chat_audio(config: &ModelConfig, frontend: &Frontend) -> bool {
+    use crate::model::contract::{GraphOperation, ValueSource};
+    frontend.supports_chat_audio_template()
+        && config.contract.audio_input.enabled()
+        && !config.contract.has_audio_output()
+        && config
+            .contract
+            .frontend
+            .transcription
+            .as_ref()
+            .is_some_and(|t| !t.prompt_template.is_empty())
+        && config.contract.graphs.iter().any(|g| {
+            g.kind == GraphOperation::Prefill
+                && g.inputs
+                    .iter()
+                    .any(|b| b.source == ValueSource::AudioFeatureSlot)
+        })
+}
+
 fn validate_media_parts(
     messages: &[super::inference::Message],
     processor: Option<&ImageProcessor>,
+    chat_audio_supported: bool,
 ) -> Result<()> {
     fn check_parts(
         parts: &[super::inference::Part],
         processor: Option<&ImageProcessor>,
+        chat_audio_supported: bool,
+        allow_audio: bool,
     ) -> Result<()> {
         for part in parts {
             match part {
@@ -3221,8 +4149,28 @@ fn validate_media_parts(
                         ));
                     }
                 }
+                super::inference::Part::Audio(url) => {
+                    if !chat_audio_supported {
+                        return Err(Error::admission(
+                            AdmissionError::Feature,
+                            "input_audio is not supported by this model core",
+                        ));
+                    }
+                    if !allow_audio {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            "input_audio is only supported in user messages",
+                        ));
+                    }
+                    if parse_audio_wav_data_url(url).is_none() {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            "audio input requires a base64 WAV (data:audio/wav;base64,...) payload",
+                        ));
+                    }
+                }
                 super::inference::Part::ToolResult { content, .. } => {
-                    check_parts(content, processor)?;
+                    check_parts(content, processor, chat_audio_supported, false)?;
                 }
                 _ => {}
             }
@@ -3230,17 +4178,170 @@ fn validate_media_parts(
         Ok(())
     }
     for message in messages {
-        check_parts(&message.parts, processor)?;
+        check_parts(
+            &message.parts,
+            processor,
+            chat_audio_supported,
+            message.role == super::inference::Role::User,
+        )?;
     }
     Ok(())
 }
 
+fn parse_audio_wav_data_url(url: &str) -> Option<&str> {
+    let (mime, data) = parse_data_url(url)?;
+    (mime.eq_ignore_ascii_case("audio/wav")
+        || mime.eq_ignore_ascii_case("audio/x-wav")
+        || mime.eq_ignore_ascii_case("audio/wave"))
+    .then_some(data)
+}
+
+fn expand_chat_audio(
+    frontend: &Frontend,
+    config: &ModelConfig,
+    messages: &[super::inference::Message],
+    options: &serde_json::Map<String, Value>,
+    rendered: &mut crate::frontend::RenderedPrompt,
+) -> Result<Option<(crate::model::PreparedAudioInput, (usize, usize, usize))>> {
+    let mut b64_clips = messages
+        .iter()
+        .flat_map(|msg| &msg.parts)
+        .filter_map(|part| match part {
+            super::inference::Part::Audio(url) => parse_audio_wav_data_url(url),
+            _ => None,
+        });
+    let Some(b64) = b64_clips.next() else {
+        return Ok(None);
+    };
+    if b64_clips.next().is_some() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "at most one input_audio clip is supported per request",
+        ));
+    }
+    let wav_bytes =
+        decode_bounded_base64(b64, 64 * 1024 * 1024, "audio", AdmissionError::Invalid)?;
+    let audio = super::audio::prepare_audio_wav_slice(&config.contract.audio_input, &wav_bytes)?;
+
+    let render_for_samples = |samples: usize| -> Result<Vec<u32>> {
+        let duration_ms = ((samples as u128).saturating_mul(1000)
+            / u128::from(audio.sample_rate.max(1))) as u64;
+        let mut ctx = serde_json::Map::new();
+        ctx.insert("audio_samples".into(), serde_json::json!(samples));
+        ctx.insert("sample_rate".into(), serde_json::json!(audio.sample_rate));
+        ctx.insert("audio_channels".into(), serde_json::json!(audio.channels));
+        ctx.insert("audio_duration_ms".into(), serde_json::json!(duration_ms));
+        ctx.insert("task".into(), serde_json::json!("transcribe"));
+        ctx.insert("language".into(), Value::Null);
+        ctx.insert("prompt".into(), Value::Null);
+        frontend.render_transcription_prompt(
+            false,
+            &ctx,
+            &[
+                "audio_samples",
+                "sample_rate",
+                "audio_channels",
+                "audio_duration_ms",
+                "task",
+            ],
+        )
+    };
+    let max_samples = usize::try_from(config.contract.audio_input.max_samples)
+        .unwrap_or(audio.samples_per_channel)
+        .max(audio.samples_per_channel);
+    let t_clip = render_for_samples(audio.samples_per_channel)?;
+    let probe_candidates = [
+        max_samples,
+        (audio.samples_per_channel / 2).max(16),
+        (audio.sample_rate as usize / 10).clamp(16, max_samples),
+        16usize.min(max_samples),
+    ];
+    let mut t_probe_opt = None;
+    for cand in probe_candidates {
+        if cand != audio.samples_per_channel && (16..=max_samples).contains(&cand) {
+            let rendered_cand = render_for_samples(cand)?;
+            if rendered_cand.len() != t_clip.len() {
+                t_probe_opt = Some(rendered_cand);
+                break;
+            }
+        }
+    }
+    let t_probe = t_probe_opt.ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "transcription prompt template does not emit variable-length audio soft tokens",
+        )
+    })?;
+
+    let (t_short, t_long) = if t_clip.len() < t_probe.len() {
+        (&t_clip, &t_probe)
+    } else {
+        (&t_probe, &t_clip)
+    };
+    let lcp = t_short
+        .iter()
+        .zip(t_long)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let max_lcs = t_short.len().saturating_sub(lcp);
+    let lcs = (0..max_lcs)
+        .take_while(|&k| t_short[t_short.len() - 1 - k] == t_long[t_long.len() - 1 - k])
+        .count();
+    if lcp + lcs != t_short.len() {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "transcription prompt template varies non-pad tokens across audio durations",
+        ));
+    }
+    let inserted = &t_long[lcp..t_long.len() - lcs];
+    let pad_id = inserted[0];
+    if !frontend.is_added_token(pad_id) || !inserted.iter().all(|&id| id == pad_id) {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "transcription prompt template audio span does not repeat a single special pad token",
+        ));
+    }
+
+    let anchor = lcp.min(t_clip.len());
+    let mut pad_start = anchor;
+    while pad_start > 0 && t_clip[pad_start - 1] == pad_id {
+        pad_start -= 1;
+    }
+    let mut pad_end = anchor;
+    while pad_end < t_clip.len() && t_clip[pad_end] == pad_id {
+        pad_end += 1;
+    }
+    if pad_start == pad_end {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "audio clip is too short to produce an audio soft-token span",
+        ));
+    }
+
+    let mut extra_turn_controls = config.eos_token_ids.clone();
+    for marker in &config.contract.frontend.message_end_markers {
+        if let Ok(ids) = frontend.encode(marker, false) {
+            extra_turn_controls.extend(ids);
+        }
+    }
+    let splice = frontend.splice_chat_audio(
+        rendered,
+        options,
+        &t_clip,
+        pad_start,
+        pad_end,
+        &extra_turn_controls,
+    )?;
+    Ok(Some((audio, splice)))
+}
+
 fn decode_bounded_base64(
     data: &str,
-    max_encoded_bytes: usize,
+    max_decoded_bytes: usize,
     kind_label: &str,
+    error_kind: fn(Failure) -> AdmissionError,
 ) -> Result<Vec<u8>> {
-    let max_b64_bytes = max_encoded_bytes.div_ceil(3).saturating_mul(4);
+    let max_b64_bytes = max_decoded_bytes.div_ceil(3).saturating_mul(4);
     let data_bytes = data.as_bytes();
     let prefix_len = data_bytes.len().min(max_b64_bytes.saturating_add(1));
     let stripped;
@@ -3251,7 +4352,7 @@ fn decode_bounded_base64(
         None => {
             if data_bytes.len() > max_b64_bytes {
                 return Err(Error::admission(
-                    AdmissionError::Image,
+                    error_kind,
                     format!("encoded {kind_label} exceeds the configured byte limit"),
                 ));
             }
@@ -3266,7 +4367,7 @@ fn decode_bounded_base64(
                 }
                 if buf.len() >= max_b64_bytes {
                     return Err(Error::admission(
-                        AdmissionError::Image,
+                        error_kind,
                         format!("encoded {kind_label} exceeds the configured byte limit"),
                     ));
                 }
@@ -3279,14 +4380,14 @@ fn decode_bounded_base64(
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload)
         .map_err(|error| {
-            Error::Admission(AdmissionError::Image(Failure::caused_by(
+            Error::Admission(error_kind(Failure::caused_by(
                 format!("invalid {kind_label} base64: {error}"),
                 error,
             )))
         })?;
-    if bytes.len() > max_encoded_bytes {
+    if bytes.len() > max_decoded_bytes {
         return Err(Error::admission(
-            AdmissionError::Image,
+            error_kind,
             format!("encoded {kind_label} exceeds the configured byte limit"),
         ));
     }
@@ -3323,7 +4424,12 @@ fn describe_images(
     for (index, url) in sources.iter().enumerate() {
         if let Some(video_b64) = parse_video_data_url(url) {
             let processor = require_video_processor(Some(processor))?;
-            let bytes = decode_bounded_base64(video_b64, processor.max_encoded_bytes(), "video")?;
+            let bytes = decode_bounded_base64(
+                video_b64,
+                processor.max_encoded_bytes(),
+                "video",
+                AdmissionError::Image,
+            )?;
             let input = processor
                 .describe_video_mp4(bytes.into())
                 .map_err(map_video_admission_error)?;
@@ -3355,7 +4461,12 @@ fn describe_images(
                 "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
             )
         })?;
-        let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
+        let bytes = decode_bounded_base64(
+            data,
+            processor.max_encoded_bytes(),
+            "image",
+            AdmissionError::Image,
+        )?;
         let source_key = processor.source_identity(encoding, &bytes);
         let _source_guard = input_store.map(|store| store.source_guard(source_key));
         let cached_description = input_store.and_then(|store| {

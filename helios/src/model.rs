@@ -614,18 +614,7 @@ pub fn validate_continuation_prompt_data(
         }
     }
     if let Some(audio) = &data.audio_reference {
-        let cap = &config.contract.audio_input;
-        if !cap.enabled()
-            || audio.sample_rate != cap.sample_rate
-            || audio.channels != cap.channels
-            || audio.samples_per_channel == 0
-            || audio.samples_per_channel > cap.max_samples
-            || usize::from(audio.channels)
-                .checked_mul(audio.samples_per_channel)
-                .is_none_or(|expected| expected != audio.planar.len())
-        {
-            return Err("prompt reference audio violates prepared audio_input geometry".into());
-        }
+        validate_audio_reference(config, audio)?;
     }
     if let Some(language_index) = data.language_index {
         let speech_len = config
@@ -650,6 +639,25 @@ pub fn validate_continuation_prompt_data(
         if !valid {
             return Err("prompt language_index violates prepared speech/transcription contract".into());
         }
+    }
+    Ok(())
+}
+
+pub fn validate_audio_reference(
+    config: &ModelConfig,
+    audio: &PreparedAudioInput,
+) -> Result<()> {
+    let cap = &config.contract.audio_input;
+    if !cap.enabled()
+        || audio.sample_rate != cap.sample_rate
+        || audio.channels != cap.channels
+        || audio.samples_per_channel == 0
+        || audio.samples_per_channel > cap.max_samples
+        || usize::from(audio.channels)
+            .checked_mul(audio.samples_per_channel)
+            .is_none_or(|expected| expected != audio.planar.len())
+    {
+        return Err("prompt reference audio violates prepared audio_input geometry".into());
     }
     Ok(())
 }
