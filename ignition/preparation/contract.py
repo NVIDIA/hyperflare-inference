@@ -372,9 +372,10 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             )
         else:
             graph_outputs = []
+        is_encode_core = continuation is None and any(s.kind == "encode" for s in signatures.values())
         state_rows = (
             0
-            if kind == "encode"
+            if kind == "encode" or (kind == "vision" and is_encode_core)
             else (signature.token_capacity if rows is None and kind == "speculative" else (rows or 1))
         )
         result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, outputs=graph_outputs,
@@ -739,8 +740,6 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
     if has_encode:
         if vocabulary != 0 or page_tokens != 0 or page_tables or regions or codec_layout is not None:
             raise ValueError("encode model_contract requires vocabulary == 0 and zero-KV cache contract")
-        if not is_disabled_vision(vision):
-            raise ValueError("encode model_contract cannot enable vision")
         if not is_disabled_audio_input(audio_input):
             raise ValueError("encode model_contract cannot enable audio_input")
         if not resolved_input_vocabulary:

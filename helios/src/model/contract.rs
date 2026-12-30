@@ -1366,11 +1366,10 @@ impl PreparedContract {
                 || self.cache.page_tokens != 0
                 || !self.cache.regions.is_empty()
                 || !self.cache.page_tables.is_empty()
-                || self.vision.enabled()
                 || self.audio_input.enabled())
         {
             return Err(
-                "stateless encode model contract requires zero vocabulary, cache, vision, and audio input"
+                "stateless encode model contract requires zero vocabulary, cache, and audio input"
                     .into(),
             );
         }
@@ -1484,7 +1483,9 @@ impl PreparedContract {
                     "duplicate graph contract or invalid continuation-row requirement".into(),
                 );
             }
-            if graph.kind == GraphOperation::Encode {
+            if graph.kind == GraphOperation::Encode
+                || (encode_only && graph.kind == GraphOperation::Vision)
+            {
                 if !graph.state.is_empty()
                     || graph.draft_cursor.is_some()
                     || graph.pending_token.is_some()

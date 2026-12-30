@@ -32,12 +32,12 @@ use crate::{
 const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct RerankDocument {
-    text: String,
+    item: super::embeddings::MultimodalItem,
     wire_value: Value,
 }
 
 struct DecodedRerankRequest {
-    query: String,
+    query: super::embeddings::MultimodalItem,
     documents: Vec<RerankDocument>,
     top_n: Option<usize>,
     return_documents: bool,
@@ -74,16 +74,13 @@ fn decode_request(state: &HttpState, root: &Value) -> Result<DecodedRerankReques
             "model must be a string",
         ));
     }
-    let query = object
-        .get("query")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Invalid,
-                "missing required string field 'query'",
-            )
-        })?
-        .to_owned();
+    let raw_query = object.get("query").ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            "missing required field 'query'",
+        )
+    })?;
+    let query = super::embeddings::parse_multimodal_item(raw_query)?;
     let raw_docs = object
         .get("documents")
         .and_then(Value::as_array)
@@ -113,30 +110,21 @@ fn decode_request(state: &HttpState, root: &Value) -> Result<DecodedRerankReques
         match doc {
             Value::String(text) => {
                 documents.push(RerankDocument {
-                    text: text.clone(),
+                    item: super::embeddings::parse_multimodal_item(doc)?,
                     wire_value: json!({ "text": text }),
                 });
             }
-            Value::Object(map) => {
-                let text = map
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        Error::admission(
-                            AdmissionError::Invalid,
-                            "document objects must contain a string 'text' field",
-                        )
-                    })?
-                    .to_owned();
+            Value::Object(_) | Value::Array(_) => {
+                let item = super::embeddings::parse_multimodal_item(doc)?;
                 documents.push(RerankDocument {
-                    text,
+                    item,
                     wire_value: doc.clone(),
                 });
             }
             _ => {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
-                    "each document must be a string or an object containing a string 'text' field",
+                    "each document must be a string, multimodal object, or array of content parts",
                 ));
             }
         }
@@ -271,101 +259,192 @@ pub(super) async fn create(
     let state_for_tok = state.clone();
     let query = decoded.query.clone();
     let instruct_override = decoded.instruct.clone();
-    let doc_texts: Vec<String> = decoded.documents.iter().map(|d| d.text.clone()).collect();
+    let doc_items: Vec<super::embeddings::MultimodalItem> =
+        decoded.documents.iter().map(|d| d.item.clone()).collect();
 
-    let tokenized = tokio::task::spawn_blocking(move || -> Result<Vec<EncodeItem>> {
-        let _permit = frontend_permit;
-        let contract = &state_for_tok.runtime.config().contract;
-        let input_vocab = contract.input_vocabulary;
-        let rejected_tokens = &contract.frontend.rejected_tokens;
-        let default_encode = EncodeFrontendContract::default();
-        let encode_frontend = contract.frontend.encode.as_ref().unwrap_or(&default_encode);
-        let validate_tokens = |tokens: &[u32]| -> Result<()> {
-            if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "rerank input token exceeds model input vocabulary",
-                ));
-            }
-            if !rejected_tokens.is_empty() && tokens.iter().any(|t| rejected_tokens.contains(t)) {
-                return Err(Error::admission(
-                    AdmissionError::Invalid,
-                    "rerank input contains a token outside the prepared frontend contract",
-                ));
-            }
-            Ok(())
-        };
+    let tokenized = tokio::task::spawn_blocking(
+        move || -> Result<(
+            Vec<EncodeItem>,
+            Vec<Option<Arc<crate::frontend::images::ProcessedImages>>>,
+        )> {
+            let _permit = frontend_permit;
+            let contract = &state_for_tok.runtime.config().contract;
+            let input_vocab = contract.input_vocabulary;
+            let rejected_tokens = &contract.frontend.rejected_tokens;
+            let default_encode = EncodeFrontendContract::default();
+            let encode_frontend = contract.frontend.encode.as_ref().unwrap_or(&default_encode);
+            let validate_tokens = |tokens: &[u32]| -> Result<()> {
+                if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "rerank input token exceeds model input vocabulary",
+                    ));
+                }
+                if !rejected_tokens.is_empty()
+                    && tokens.iter().any(|t| rejected_tokens.contains(t))
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "rerank input contains a token outside the prepared frontend contract",
+                    ));
+                }
+                Ok(())
+            };
 
-        let effective_instruction = instruct_override
-            .as_deref()
-            .unwrap_or(encode_frontend.default_instruction.as_str());
-        let instruct_tokens = if effective_instruction.is_empty() {
-            Vec::new()
-        } else {
-            state_for_tok
+            let effective_instruction = instruct_override
+                .as_deref()
+                .unwrap_or(encode_frontend.default_instruction.as_str());
+            let any_images = query.has_images() || doc_items.iter().any(|d| d.has_images());
+
+            if !any_images {
+                let instruct_tokens = if effective_instruction.is_empty() {
+                    Vec::new()
+                } else {
+                    state_for_tok
+                        .frontend
+                        .encode_ordinary_fast(effective_instruction)?
+                };
+                let query_text: String = query
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        super::embeddings::MultimodalPart::Text(s) => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                let query_tokens = state_for_tok.frontend.encode_ordinary_fast(&query_text)?;
+                let mut shared_prefix = Vec::with_capacity(
+                    encode_frontend.pair_prefix_tokens.len()
+                        + instruct_tokens.len()
+                        + encode_frontend.pair_query_prefix_tokens.len()
+                        + query_tokens.len()
+                        + encode_frontend.pair_doc_prefix_tokens.len(),
+                );
+                shared_prefix.extend_from_slice(&encode_frontend.pair_prefix_tokens);
+                shared_prefix.extend_from_slice(&instruct_tokens);
+                shared_prefix.extend_from_slice(&encode_frontend.pair_query_prefix_tokens);
+                shared_prefix.extend_from_slice(&query_tokens);
+                shared_prefix.extend_from_slice(&encode_frontend.pair_doc_prefix_tokens);
+                validate_tokens(&shared_prefix)?;
+                validate_tokens(&encode_frontend.pair_suffix_tokens)?;
+                let shared_prefix_len = shared_prefix.len();
+
+                let doc_texts: Vec<String> = doc_items
+                    .iter()
+                    .map(|d| {
+                        d.parts
+                            .iter()
+                            .filter_map(|p| match p {
+                                super::embeddings::MultimodalPart::Text(s) => Some(s.as_str()),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let refs: Vec<&str> = doc_texts.iter().map(String::as_str).collect();
+                let doc_token_lists = state_for_tok.frontend.encode_ordinary_batch(&refs)?;
+                let mut items = Vec::with_capacity(doc_token_lists.len());
+                let mut total_tokens = 0usize;
+                for doc_ids in doc_token_lists {
+                    validate_tokens(&doc_ids)?;
+                    let item_len = shared_prefix
+                        .len()
+                        .checked_add(doc_ids.len())
+                        .and_then(|n| n.checked_add(encode_frontend.pair_suffix_tokens.len()))
+                        .ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Invalid,
+                                "rerank pair token count overflow",
+                            )
+                        })?;
+                    total_tokens = total_tokens
+                        .checked_add(item_len)
+                        .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+                        .ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Invalid,
+                                format!(
+                                    "total materialized rerank tokens exceed maximum of {} per request",
+                                    super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+                                ),
+                            )
+                        })?;
+                    let mut tokens = Vec::with_capacity(item_len);
+                    tokens.extend_from_slice(&shared_prefix);
+                    tokens.extend_from_slice(&doc_ids);
+                    tokens.extend_from_slice(&encode_frontend.pair_suffix_tokens);
+                    items.push(EncodeItem {
+                        tokens,
+                        shared_prefix_len,
+                    });
+                }
+                return Ok((items, Vec::new()));
+            }
+
+            // Multimodal path: combine query parts + doc parts per pair and expand image spans.
+            let instruct_tokens = if effective_instruction.is_empty() {
+                Vec::new()
+            } else {
+                state_for_tok
+                    .frontend
+                    .encode_ordinary_fast(effective_instruction)?
+            };
+            let mut prefix_tokens = Vec::with_capacity(
+                encode_frontend.pair_prefix_tokens.len()
+                    + instruct_tokens.len()
+                    + encode_frontend.pair_query_prefix_tokens.len(),
+            );
+            prefix_tokens.extend_from_slice(&encode_frontend.pair_prefix_tokens);
+            prefix_tokens.extend_from_slice(&instruct_tokens);
+            prefix_tokens.extend_from_slice(&encode_frontend.pair_query_prefix_tokens);
+
+            let doc_sep_text = state_for_tok
                 .frontend
-                .encode_ordinary_fast(effective_instruction)?
-        };
-        let query_tokens = state_for_tok.frontend.encode_ordinary_fast(&query)?;
-        let mut shared_prefix = Vec::with_capacity(
-            encode_frontend.pair_prefix_tokens.len()
-                + instruct_tokens.len()
-                + encode_frontend.pair_query_prefix_tokens.len()
-                + query_tokens.len()
-                + encode_frontend.pair_doc_prefix_tokens.len(),
-        );
-        shared_prefix.extend_from_slice(&encode_frontend.pair_prefix_tokens);
-        shared_prefix.extend_from_slice(&instruct_tokens);
-        shared_prefix.extend_from_slice(&encode_frontend.pair_query_prefix_tokens);
-        shared_prefix.extend_from_slice(&query_tokens);
-        shared_prefix.extend_from_slice(&encode_frontend.pair_doc_prefix_tokens);
-        validate_tokens(&shared_prefix)?;
-        validate_tokens(&encode_frontend.pair_suffix_tokens)?;
-        let shared_prefix_len = shared_prefix.len();
+                .decode(&encode_frontend.pair_doc_prefix_tokens, false)
+                .unwrap_or_default();
 
-        let refs: Vec<&str> = doc_texts.iter().map(String::as_str).collect();
-        let doc_token_lists = state_for_tok.frontend.encode_ordinary_batch(&refs)?;
-        let mut items = Vec::with_capacity(doc_token_lists.len());
-        let mut total_tokens = 0usize;
-        for doc_ids in doc_token_lists {
-            validate_tokens(&doc_ids)?;
-            let item_len = shared_prefix
-                .len()
-                .checked_add(doc_ids.len())
-                .and_then(|n| n.checked_add(encode_frontend.pair_suffix_tokens.len()))
-                .ok_or_else(|| {
-                    Error::admission(
-                        AdmissionError::Invalid,
-                        "rerank pair token count overflow",
-                    )
-                })?;
-            total_tokens = total_tokens
-                .checked_add(item_len)
-                .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
-                .ok_or_else(|| {
-                    Error::admission(
-                        AdmissionError::Invalid,
-                        format!(
-                            "total materialized rerank tokens exceed maximum of {} per request",
-                            super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
-                        ),
-                    )
-                })?;
-            let mut tokens = Vec::with_capacity(item_len);
-            tokens.extend_from_slice(&shared_prefix);
-            tokens.extend_from_slice(&doc_ids);
-            tokens.extend_from_slice(&encode_frontend.pair_suffix_tokens);
-            items.push(EncodeItem {
-                tokens,
-                shared_prefix_len,
-            });
-        }
-        Ok(items)
-    })
+            let mut items = Vec::with_capacity(doc_items.len());
+            let mut item_images = Vec::with_capacity(doc_items.len());
+            let mut total_tokens = 0usize;
+            for doc in &doc_items {
+                let mut combined = Vec::with_capacity(query.parts.len() + doc.parts.len() + 1);
+                combined.extend(query.parts.iter().cloned());
+                if !doc_sep_text.is_empty() {
+                    combined.push(super::embeddings::MultimodalPart::Text(doc_sep_text.clone()));
+                }
+                combined.extend(doc.parts.iter().cloned());
+                let (tokens, processed) = super::embeddings::encode_multimodal_parts(
+                    &state_for_tok,
+                    &combined,
+                    &prefix_tokens,
+                    &encode_frontend.pair_suffix_tokens,
+                )?;
+                validate_tokens(&tokens)?;
+                total_tokens = total_tokens
+                    .checked_add(tokens.len())
+                    .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+                    .ok_or_else(|| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            format!(
+                                "total materialized rerank tokens exceed maximum of {} per request",
+                                super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+                            ),
+                        )
+                    })?;
+                items.push(EncodeItem {
+                    tokens,
+                    shared_prefix_len: 0,
+                });
+                item_images.push(processed);
+            }
+            Ok((items, item_images))
+        },
+    )
     .await;
 
-    let items = match tokenized {
-        Ok(Ok(items)) => items,
+    let (items, item_images) = match tokenized {
+        Ok(Ok(pair)) => pair,
         Ok(Err(error)) => {
             let error = match error {
                 Error::Admission(_) => error,
@@ -387,11 +466,14 @@ pub(super) async fn create(
     };
 
     let total_tokens: usize = items.iter().map(|i| i.tokens.len()).sum();
-    let ticket = match encode_runtime.submit(EncodeRequest {
-        items,
-        output: EncodeOutputSelection::Score,
-        core_parameters: decoded.core_parameters,
-    }) {
+    let ticket = match encode_runtime.submit_with_images(
+        EncodeRequest {
+            items,
+            output: EncodeOutputSelection::Score,
+            core_parameters: decoded.core_parameters,
+        },
+        item_images,
+    ) {
         Ok(ticket) => ticket,
         Err(error) => return rejection(&state, &id, "submit", error),
     };

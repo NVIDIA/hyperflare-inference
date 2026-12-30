@@ -454,9 +454,10 @@ pub fn validate_contract_mode(
     for graph in &model.graphs {
         let op = GraphOperation::try_from(graph.kind).ok();
         let is_encode_graph = op == Some(GraphOperation::Encode);
+        let is_vision_graph = op == Some(GraphOperation::Vision);
         if is_encode_graph {
             has_encode = true;
-        } else {
+        } else if !is_vision_graph {
             has_non_encode = true;
         }
         match op {

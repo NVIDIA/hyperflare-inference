@@ -21,6 +21,8 @@ DEFAULT_ENCODE_MAX_BODY_BYTES = 32 << 20
 _MAX_BODY_BYTES = 256 << 20
 
 _ENCODE_GRAPH_OPS = frozenset({pb.ENCODE, "ENCODE"})
+_VISION_GRAPH_OPS = frozenset({pb.VISION, "VISION"})
+_ENCODE_OR_VISION_GRAPH_OPS = _ENCODE_GRAPH_OPS | _VISION_GRAPH_OPS
 _EMBEDDING_OUTPUT_KINDS = frozenset({pb.EMBEDDING_F32, "EMBEDDING_F32"})
 _SCORE_OUTPUT_KINDS = frozenset({pb.SCORE_F32, "SCORE_F32"})
 
@@ -54,8 +56,6 @@ def encode_server_config(
         raise ValueError("encode server_config cannot declare iteration_bounds")
     if model_contract.get("vocabulary", 0) != 0:
         raise ValueError("encode server_config requires vocabulary == 0")
-    if not is_disabled_vision(model_contract.get("vision")):
-        raise ValueError("encode server_config cannot enable vision")
     if not is_disabled_audio_input(model_contract.get("audio_input")):
         raise ValueError("encode server_config cannot enable audio_input")
     cache = model_contract.get("cache")
@@ -67,16 +67,24 @@ def encode_server_config(
     ):
         raise ValueError("encode server_config requires an empty zero-KV cache contract")
     graphs = model_contract.get("graphs") or ()
-    if not graphs or not all(
-        isinstance(graph, Mapping) and graph.get("kind") in _ENCODE_GRAPH_OPS
-        for graph in graphs
+    if (
+        not graphs
+        or not any(isinstance(graph, Mapping) and graph.get("kind") in _ENCODE_GRAPH_OPS for graph in graphs)
+        or not all(
+            isinstance(graph, Mapping) and graph.get("kind") in _ENCODE_OR_VISION_GRAPH_OPS
+            for graph in graphs
+        )
     ):
         raise ValueError(
-            "encode server_config requires at least one graph and only GraphOperation::ENCODE graphs"
+            "encode server_config requires at least one encode graph and only ENCODE/VISION graphs"
         )
     expected_outputs: tuple[bool, bool] | None = None
     default_variant_kinds: set[str] = set()
     for graph in graphs:
+        if graph.get("kind") in _VISION_GRAPH_OPS:
+            if graph.get("outputs"):
+                raise ValueError("vision graphs in an encode core must declare no outputs")
+            continue
         embedding_count = 0
         score_count = 0
         seen_buffers: set[str] = set()
@@ -137,9 +145,10 @@ def encode_server_config(
         raise ValueError(
             f"encode max_body_bytes must be a positive integer up to {_MAX_BODY_BYTES}"
         )
+    vision_cfg = model_contract.get("vision")
     normalized_contract = {
         **model_contract,
-        "vision": disabled_vision(),
+        "vision": disabled_vision() if is_disabled_vision(vision_cfg) else vision_cfg,
     }
     config: dict[str, Any] = {
         "model_id": model_id,

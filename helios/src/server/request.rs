@@ -2990,6 +2990,22 @@ fn decode_bounded_base64(
     Ok(bytes)
 }
 
+pub(super) fn decode_image_data_url_rgb(
+    url: &str,
+    processor: &ImageProcessor,
+) -> Result<crate::frontend::images::RgbImage> {
+    let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Image,
+            "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
+        )
+    })?;
+    let bytes = decode_bounded_base64(data, processor.max_encoded_bytes(), "image")?;
+    processor
+        .decode_encoded(encoding, &bytes)
+        .map_err(|error| error.admission_context(AdmissionError::Image))
+}
+
 fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,

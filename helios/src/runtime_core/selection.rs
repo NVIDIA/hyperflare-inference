@@ -497,7 +497,7 @@ impl LoadOptions {
             {
                 return Err(invalid("selected graph families differ between ranks"));
             }
-            if saw_encode && (saw_text || saw_diffusion || saw_vision || saw_text_lifecycle) {
+            if saw_encode && (saw_text || saw_diffusion || saw_text_lifecycle) {
                 return Err(invalid(
                     "stateless encode graphs cannot be mixed with other graph families",
                 ));

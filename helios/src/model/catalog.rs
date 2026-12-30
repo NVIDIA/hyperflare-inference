@@ -68,22 +68,26 @@ fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> 
     {
         return Err("invalid prepared encode model configuration".into());
     }
-    if manifest.graphs.is_empty()
-        || manifest.graphs.iter().any(|graph| graph.kind != GraphKind::Encode)
+    if !manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Encode)
+        || manifest
+            .graphs
+            .iter()
+            .any(|graph| !matches!(graph.kind, GraphKind::Encode | GraphKind::Vision))
     {
-        return Err("stateless encode core must declare only encode graphs".into());
+        return Err("stateless encode core must declare only encode and vision graphs".into());
     }
     let mut seen_buckets = std::collections::HashSet::new();
     for graph in &manifest.graphs {
         let key = (
+            graph.kind,
             graph.batch_capacity,
             graph.token_capacity,
             graph.packed_tokens(),
         );
         if !seen_buckets.insert(key) {
             return Err(format!(
-                "duplicate encode bucket (B={}, T={}, P={})",
-                key.0, key.1, key.2
+                "duplicate encode/vision bucket ({:?}, B={}, T={}, P={})",
+                key.0, key.1, key.2, key.3
             )
             .into());
         }
