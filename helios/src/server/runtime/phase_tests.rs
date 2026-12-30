@@ -10,7 +10,7 @@ use crate::{
     execution::{CompletionRecord, FrameCompletion},
     frontend::{Asset, Frontend, FrontendAssets},
     model::PromptData,
-    scheduler::SchedulerLimits,
+    scheduler::{PUBLICATION_BUILDS, SchedulerLimits},
 };
 use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
@@ -9294,10 +9294,13 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
         worker.service_store().unwrap();
         assert_eq!(pins(&worker, id), 0);
         assert_eq!(worker.deferred_stores, [(id, reason)]);
+        let builds = PUBLICATION_BUILDS.get();
         assert!(!worker.service_store().unwrap());
+        assert_eq!(PUBLICATION_BUILDS.get() - builds, 0, "deferred {reason:?}");
         assert_eq!(fake_store(&mut worker).stored.len(), 1);
         fake_store(&mut worker).progress += 1;
         worker.service_store().unwrap();
+        assert_eq!(PUBLICATION_BUILDS.get() - builds, 1, "retrying {reason:?}");
         assert!(worker.deferred_stores.is_empty());
         assert_eq!(pins(&worker, id), 1);
         assert_eq!(
@@ -9880,10 +9883,13 @@ fn local_copyout_defers_without_a_pin_until_pending_admission_headroom_returns()
     assert_eq!(pins(&worker, id), 0);
     assert_eq!(worker.deferred_copyouts, [id]);
     assert_eq!(fixture.metrics.copyout_headroom_deferrals.load(Ordering::Relaxed), 1);
+    let builds = PUBLICATION_BUILDS.get();
     assert!(!worker.service_store().unwrap());
+    assert_eq!(PUBLICATION_BUILDS.get() - builds, 0);
     assert_eq!(fixture.metrics.copyout_headroom_deferrals.load(Ordering::Relaxed), 1);
     worker.pending.clear();
     assert!(worker.service_store().unwrap());
+    assert_eq!(PUBLICATION_BUILDS.get() - builds, 1);
     assert_eq!(fake_store(&mut worker).stored.len(), 1);
     assert_eq!(pins(&worker, id), 1);
     assert!(worker.deferred_copyouts.is_empty());

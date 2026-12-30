@@ -256,8 +256,12 @@ fn disk_only_enospc_backlog_above_in_flight_holds_queue_waiters_until_recovery()
         })
     });
     acks.borrow_mut().release = Some(first_job);
+    let progress = worker.store_progress;
+    let builds = PUBLICATION_BUILDS.get();
     assert!(worker.service_store().unwrap());
+    assert_ne!(worker.store_progress, progress);
     assert!(worker.store.as_ref().unwrap().stats().disk_write_backoff);
+    assert_eq!(PUBLICATION_BUILDS.get() - builds, 0);
     assert_eq!(pins(&worker, first_cp), 0);
     assert!(worker.deferred_stores.contains(&(first_cp, flare_selene::StoreReason::Budget)));
     for &cp in &checkpoints[RECORDS_IN_FLIGHT..] {

@@ -1020,6 +1020,11 @@ impl Ticket {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PUBLICATION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub struct RequestScheduler {
     plan_owner: Arc<()>,
     limits: SchedulerLimits,
@@ -4968,6 +4973,8 @@ impl RequestScheduler {
 
     pub(crate) fn publication(&self, id: CheckpointId) -> Option<PublishedCheckpoint> {
         let checkpoint = self.cache.checkpoint(id).ok()?;
+        #[cfg(test)]
+        PUBLICATION_BUILDS.set(PUBLICATION_BUILDS.get() + 1);
         let ancestors =
             self.offered_ancestors(checkpoint.parent(), checkpoint.prefix().consumed_tokens)?;
         let parent = ancestors.first().copied();
