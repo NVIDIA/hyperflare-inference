@@ -11,10 +11,73 @@ use serde_json::Value;
 
 pub struct TaggedJson;
 
+/// Strip trailing commas before `}` or `]` outside JSON string literals.
+/// Returns `None` when no strippable trailing comma is present (avoiding
+/// allocation and preserving the original `serde_json` error location on
+/// non-comma parse failures). Lone or repeated commas such as `{,}`, `[,]`,
+/// and `[1,,]` are never stripped. Safe on UTF-8 because ASCII `,`, `"`, `\`,
+/// `}`, `]`, `{`, `[`, `:`, and whitespace bytes never appear inside
+/// multi-byte UTF-8 sequences.
+fn strip_trailing_commas(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut prev_non_ws: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        let was_in_string = in_string;
+        super::tagged::step_json_string_byte(b, &mut in_string, &mut escaped);
+        if was_in_string || in_string {
+            if was_in_string && !in_string {
+                // Closing `"` terminates a JSON string value.
+                prev_non_ws = Some(b'"');
+            }
+            if let Some(buf) = &mut out {
+                buf.push(b);
+            }
+            continue;
+        }
+        if b == b',' && !matches!(prev_non_ws, None | Some(b'{' | b'[' | b',' | b':')) {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'}' | b']') {
+                if out.is_none() {
+                    let mut buf = Vec::with_capacity(bytes.len() - 1);
+                    buf.extend_from_slice(&bytes[..i]);
+                    out = Some(buf);
+                }
+                continue;
+            }
+        }
+        if !b.is_ascii_whitespace() {
+            prev_non_ws = Some(b);
+        }
+        if let Some(buf) = &mut out {
+            buf.push(b);
+        }
+    }
+    out.map(|buf| String::from_utf8(buf).expect("removing ASCII commas preserves valid UTF-8"))
+}
+
+fn parse_json_lenient(input: &str) -> std::result::Result<Value, serde_json::Error> {
+    match serde_json::from_str(input) {
+        Ok(value) => Ok(value),
+        Err(error) => match strip_trailing_commas(input) {
+            Some(repaired) => serde_json::from_str(&repaired),
+            None => Err(error),
+        },
+    }
+}
+
 impl TaggedJson {
     fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Vec<(String, String)>> {
         let trimmed = body.trim();
-        let value: Value = serde_json::from_str(trimmed)
+        if trimmed.is_empty() && !eos {
+            return Ok(vec![]);
+        }
+        let value: Value = parse_json_lenient(trimmed)
             .map_err(|error| format!("invalid tagged JSON tool call: {error}"))?;
         let object = value
             .as_object()
@@ -36,7 +99,7 @@ impl TaggedJson {
             None | Some(Value::Null) => "{}".to_owned(),
             Some(Value::Object(_)) => object["arguments"].to_string(),
             Some(Value::String(raw)) => {
-                let parsed: Value = serde_json::from_str(raw.trim())
+                let parsed: Value = parse_json_lenient(raw.trim())
                     .map_err(|error| format!("tagged JSON tool call arguments string is invalid JSON: {error}"))?;
                 if !parsed.is_object() {
                     return Err("tagged JSON tool call arguments must be a JSON object".into());
@@ -95,17 +158,141 @@ mod tests {
     #[test]
     fn rejects_malformed_or_non_object_payloads() {
         for body in [
-            "",
             "[]",
+            "{,}",
             r#"{"name":""}"#,
             r#"{"arguments":{}}"#,
             r#"{"name":"f","arguments":[1,2]}"#,
             r#"{"name":"f","arguments":"not json"}"#,
             r#"{"name":"f","arguments":"[]"}"#,
             r#"{"name":"f","arguments":{}} trailing"#,
+            r#"{"name":"edit","arguments":{,}}"#,
+            r#"{"name":"edit","arguments":{"items":[,]}}"#,
+            r#"{"name":"edit","arguments":{"items":[ , ]}}"#,
+            r#"{"name":"edit","arguments":{"items":[1,,]}}"#,
+            r#"{"name":"edit","arguments":{"items":[1, , ]}}"#,
+            r#"{"name":"edit","arguments":{"a":1,,}}"#,
+            r#"{"name":"edit","arguments":{"a":,}}"#,
+            r#"{"name":"edit","arguments":"{,}"}"#,
+            r#"{"name":"edit","arguments":"{\"items\":[1,,]}"}"#,
         ] {
             assert!(TaggedJson::parse(body, &[]).is_err(), "{body}");
         }
+        assert!(TaggedJson::parse_eos("", &[]).is_err());
+        assert!(strip_trailing_commas("{,}").is_none());
+        assert!(strip_trailing_commas("[,]").is_none());
+        assert!(strip_trailing_commas("[1,,]").is_none());
+    }
+
+    #[test]
+    fn ignores_empty_tagged_body_in_stream() {
+        assert_eq!(TaggedJson::parse("", &[]).unwrap(), vec![]);
+        assert_eq!(TaggedJson::parse("   \n\t ", &[]).unwrap(), vec![]);
+        let tools = vec![json!({"function":{"name":"echo","parameters":{"type":"object"}}})];
+        for stream in ["before<ctrl3><ctrl4>after", "before<ctrl3> \n\t <ctrl4>after"] {
+            let mut parser = TaggedOutput::<TaggedJson>::new(OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: tools.clone(),
+            })
+            .with_tool_delimiters("<ctrl3>", "<ctrl4>");
+            let mut events = Vec::new();
+            for ch in stream.chars() {
+                events.extend(parser.push(Input::Text(&ch.to_string())).unwrap());
+            }
+            events.extend(parser.finish(Termination::Eos).unwrap());
+            let content: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Content(t) => Some(t.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let tool_events = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Event::ToolBegin { .. }
+                            | Event::ToolArguments { .. }
+                            | Event::ToolEnd { .. }
+                    )
+                })
+                .count();
+            assert_eq!(content, "beforeafter", "{stream}");
+            assert_eq!(tool_events, 0, "{stream}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_tagged_envelope_in_structured_output() {
+        let tools = vec![json!({"function":{"name":"echo","parameters":{"type":"object"}}})];
+        for (start, stream) in [
+            (OutputStart::Content, "<ctrl3><ctrl4>"),
+            (OutputStart::Content, "<ctrl3> \n <ctrl4>"),
+            (OutputStart::ToolBody, "<ctrl4>"),
+        ] {
+            let mut parser = TaggedOutput::<TaggedJson>::new(OutputConfig {
+                structured: true,
+                start,
+                tools: tools.clone(),
+            })
+            .with_tool_delimiters("<ctrl3>", "<ctrl4>");
+            let mut failed = false;
+            for ch in stream.chars() {
+                if parser.push(Input::Text(&ch.to_string())).is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            assert!(
+                failed,
+                "structured: true must reject empty envelope ({start:?}, {stream:?})"
+            );
+        }
+        // A non-empty tool call under structured: true still succeeds.
+        let mut parser = TaggedOutput::<TaggedJson>::new(OutputConfig {
+            structured: true,
+            start: OutputStart::Content,
+            tools,
+        })
+        .with_tool_delimiters("<ctrl3>", "<ctrl4>");
+        let mut events = Vec::new();
+        for ch in r#"<ctrl3>{"name":"echo","arguments":{"a":1,}}<ctrl4>"#.chars() {
+            events.extend(parser.push(Input::Text(&ch.to_string())).unwrap());
+        }
+        events.extend(parser.finish(Termination::Eos).unwrap());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ToolBegin { name, .. } if name == "echo"))
+        );
+    }
+
+    #[test]
+    fn repairs_trailing_commas_outside_strings() {
+        assert_eq!(
+            TaggedJson::parse(
+                r#"{"name":"edit","arguments":{"a":1,"empty":"","esc":"\\","items":[1,2,],"keep":"x,},]",},}"#,
+                &[]
+            )
+            .unwrap(),
+            vec![(
+                "edit".into(),
+                r#"{"a":1,"empty":"","esc":"\\","items":[1,2],"keep":"x,},]"}"#.into()
+            )]
+        );
+        assert_eq!(
+            TaggedJson::parse(r#"{"name":"edit","arguments":"{\"a\":1,}"}"#, &[]).unwrap(),
+            vec![("edit".into(), r#"{"a":1}"#.into())]
+        );
+        let non_strict = vec![json!({"function":{"name":"edit"}})];
+        let strict = vec![json!({"function":{"name":"edit","strict":true}})];
+        assert_eq!(
+            TaggedJson::parse_eos(r#"{"name":"edit","arguments":{"a":1,},}"#, &non_strict).unwrap(),
+            vec![("edit".into(), r#"{"a":1}"#.into())]
+        );
+        assert!(TaggedJson::parse_eos(r#"{"name":"edit","arguments":{"a":1,},}"#, &strict).is_err());
     }
 
     #[test]
