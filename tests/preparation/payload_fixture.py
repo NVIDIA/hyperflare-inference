@@ -6,6 +6,7 @@
 from functools import lru_cache
 from pathlib import Path
 import hashlib
+import json
 import struct
 import subprocess
 import tempfile
@@ -84,3 +85,53 @@ def verify_signatures(path, public):
                   struct.pack('<I', second), body)
         public.verify(signature, b''.join(struct.pack('<Q', len(field)) + field for field in fields))
     return envelope
+
+
+def write_primary(path, tensors):
+    """Write a payload container with the alignment tensors its reader requires."""
+    entries, data, padding = {}, b'', 0
+    for name, content in tensors.items():
+        gap = -len(data) % 4096
+        if gap:
+            entries[f'align.{padding:06}'] = (len(data), bytes(gap))
+            data += bytes(gap)
+            padding += 1
+        entries[name] = (len(data), content)
+        data += content
+    header = {'__metadata__': {'format': 'flare-payload'}}
+    header.update({name: {'dtype': 'U8', 'shape': [len(content)],
+                          'data_offsets': [offset, offset + len(content)]}
+                   for name, (offset, content) in entries.items()})
+    encoded = json.dumps(header).encode()
+    encoded += b' ' * (-(len(encoded) + 8) % 4096)
+    path.write_bytes(struct.pack('<Q', len(encoded)) + encoded + data)
+
+
+def resign(path, key, change):
+    """Apply `change(core, deployment, rank)` to a one-rank core and sign the result."""
+    envelope = manifest(path)
+    record, = envelope.deployments
+    rank_record, = envelope.ranks
+    core = schema()('CoreBody').FromString(envelope.core_body)
+    deployment = schema()('DeploymentBody').FromString(record.body)
+    rank = schema()('RankBody').FromString(rank_record.body)
+    change(core, deployment, rank)
+    rank_record.body = rank.SerializeToString()
+    deployment.ranks[0].body_digest = hashlib.sha256(rank_record.body).digest()
+    record.body = deployment.SerializeToString()
+    core.deployments[0].body_digest = hashlib.sha256(record.body).digest()
+    envelope.core_body = core.SerializeToString()
+
+    def sign(kind, body):
+        fields = (b'flare-package-signature-v5', struct.pack('<I', 2), envelope.core_id, envelope.signer,
+                  struct.pack('<I', kind), struct.pack('<I', 0), struct.pack('<I', 0), body)
+        return key.sign(b''.join(struct.pack('<Q', len(field)) + field for field in fields))
+
+    envelope.core_signature = sign(1, envelope.core_body)
+    record.signature = sign(2, record.body)
+    rank_record.signature = sign(3, rank_record.body)
+    primary = path / 'model.safetensors'
+    with safe_open(primary, framework='numpy') as file:
+        tensors = {name: file.get_tensor(name).tobytes() for name in file.keys() if not name.startswith('align.')}
+    tensors['flare.manifest'] = envelope.SerializeToString()
+    write_primary(primary, tensors)

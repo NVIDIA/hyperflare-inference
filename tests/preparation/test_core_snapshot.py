@@ -266,6 +266,77 @@ def test_payload_assemble_lcm_and_relocate_weights_cli_cpu(tmp_path):
         assert not (relocated_dir / rel).exists()
 
 
+def test_refit_replicated_cpu(tmp_path):
+    """Refit one BF16 weight through Python and Heliopause without a GPU."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from safetensors import safe_open
+    from ignition.preparation import runtime_core_pb2 as proto
+    from ignition.preparation.core_file import combine
+    from ignition.preparation.core_snapshot import refit_replicated
+    from ignition.preparation.protection import Publisher
+    from tests.preparation import payload_fixture as pf
+
+    key = Ed25519PrivateKey.from_private_bytes(bytes([7]) * 32)
+    signer = Publisher(key, 'local-development', 'local-development', development=True)
+    profiles = [{'namespace': signer.namespace, 'development': True, 'public_key': list(signer.public_key)}]
+    base, draft = tmp_path / 'base', tmp_path / 'draft'
+    base.mkdir()
+    draft.mkdir()
+    index = proto.ModelIndex(version=4)
+    index.contract.model_id = 'base'
+    index.contract.identity = '01' * 32
+    source, output = tmp_path / 'core', tmp_path / 'refitted'
+    combine(source, [pf.rank_source(tmp_path / 'source', data=b'abcd1234', index=index)], [], publisher=signer)
+
+    def prepare(core, deployment, rank):
+        preparation = deployment.preparation
+        preparation.version = 1
+        preparation.recipe = 'fixture'
+        preparation.checkpoint_repository = str(base.resolve())
+        preparation.local_checkpoint = True
+        preparation.reproduction_args[:] = ['ignition', 'export', 'base']
+        rank.initializers[0].source.role = 1  # WEIGHTS
+        rank.prepared_weights.version = 1
+        view = rank.prepared_weights.views.add(
+            name='draft.weight', group='draft', dtype='bfloat16', element_bytes=2, shape=[2], stride=[1],
+            layout_type='packed', allocation=0, offset=4, nbytes=4)
+        view.packing.format = 'bfloat16'
+        view.sources.add(tensor='draft.weight').ranges.add(begin=0, end=2)
+
+    pf.resign(source, key, prepare)
+    before = pf.verify_signatures(source, key.public_key())
+
+    def refit(expected, checkpoint=draft):
+        refit_replicated(source, output, checkpoint, [('draft.weight', [2], expected, b'5678')],
+                         source_checkpoint=base, publisher=signer, profiles=profiles)
+
+    with pytest.raises(ValueError, match='checkpoint directories'):
+        refit(b'1234', tmp_path / 'missing')
+    with pytest.raises(ValueError, match='differs from expected bytes: draft.weight'):
+        refit(b'0000')
+    assert not output.exists()
+    refit(b'1234')
+    with pytest.raises(FileExistsError):
+        refit(b'1234')
+    assert pf.manifest(source) == before
+
+    after = pf.verify_signatures(output, key.public_key())
+    old, new = (pf.schema()('DeploymentBody').FromString(envelope.deployments[0].body)
+                for envelope in (before, after))
+    assert pf.schema()('CoreBody').FromString(after.core_body).model_identity == 'draft'
+    assert new.contract.model_id == 'draft'
+    assert len(bytes.fromhex(new.contract.identity)) == 32
+    assert new.contract.identity != old.contract.identity
+    assert new.preparation.checkpoint_repository == str(draft.resolve())
+    rank = pf.schema()('RankBody').FromString(after.ranks[0].body)
+    payload = rank.initializers[0].source.slice.payload_id
+    with safe_open(output / 'model.safetensors', framework='numpy') as primary:
+        locations = pf.schema()('LocationSet').FromString(primary.get_tensor('flare.locations').tobytes())
+    companion, = [item.file for item in locations.locations if item.payload_id == payload]
+    with safe_open(output / companion, framework='numpy') as weights:
+        assert weights.get_tensor('flare.payload').tobytes() == b'abcd5678'
+
+
 def test_chained_relocate_weights_allocates_distinct_hint_ids_and_validates_prefix(tmp_path):
     """Two-step relocate-weights preserves flare.manifest, assigns hint ids 1 and 2, and rejects invalid prefixes."""
     from types import SimpleNamespace
