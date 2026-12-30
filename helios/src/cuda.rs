@@ -34,6 +34,8 @@ type BatchMemOp = unsafe extern "C" fn(Handle, c_uint, *mut StreamBatchMemOpPara
 type HostPointer = unsafe extern "C" fn(*mut u64, Handle, c_uint) -> c_int;
 type PointerAttribute = unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int;
 type StreamCreatePriority = unsafe extern "C" fn(*mut Handle, c_uint, c_int) -> c_int;
+#[cfg(test)]
+type StreamGetPriority = unsafe extern "C" fn(Handle, *mut c_int) -> c_int;
 type PriorityRange = unsafe extern "C" fn(*mut c_int, *mut c_int) -> c_int;
 type HostRegister = unsafe extern "C" fn(Handle, usize, c_uint) -> c_int;
 type HostUnregister = unsafe extern "C" fn(Handle) -> c_int;
@@ -274,6 +276,8 @@ struct Driver {
     host_pointer: HostPointer,
     pointer_attribute: PointerAttribute,
     stream_create_priority: StreamCreatePriority,
+    #[cfg(test)]
+    stream_get_priority: StreamGetPriority,
     priority_range: PriorityRange,
     host_register: HostRegister,
     host_unregister: HostUnregister,
@@ -367,6 +371,8 @@ impl Driver {
                 host_pointer: symbol!("cuMemHostGetDevicePointer_v2"),
                 pointer_attribute: symbol!("cuPointerGetAttribute"),
                 stream_create_priority: symbol!("cuStreamCreateWithPriority"),
+                #[cfg(test)]
+                stream_get_priority: symbol!("cuStreamGetPriority"),
                 priority_range: symbol!("cuCtxGetStreamPriorityRange"),
                 host_register: symbol!("cuMemHostRegister_v2"),
                 host_unregister: symbol!("cuMemHostUnregister"),
@@ -854,7 +860,6 @@ impl std::str::FromStr for StreamPriority {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_cuda_stream_priority(
     priority: StreamPriority,
     least: i32,
@@ -942,6 +947,16 @@ impl Stream {
     #[cfg(test)]
     pub(crate) fn is_green_ctx(&self) -> bool {
         self.is_green_ctx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn priority(&self) -> Result<i32> {
+        let mut priority = 0;
+        // SAFETY: `self.handle` is a live CUDA stream handle and `priority` is a valid output pointer.
+        self.driver.check("cuStreamGetPriority", unsafe {
+            (self.driver.stream_get_priority)(self.handle as Handle, &mut priority)
+        })?;
+        Ok(priority)
     }
 
     pub(crate) fn open(context: usize, expected_device: i32) -> Result<Self> {
@@ -2716,5 +2731,60 @@ mod stream_priority_tests {
         assert_eq!(resolve_cuda_stream_priority(StreamPriority::Low, 0, -5), Some(0));
         assert_eq!(resolve_cuda_stream_priority(StreamPriority::High, 0, 0), Some(0));
         assert_eq!(resolve_cuda_stream_priority(StreamPriority::Low, 0, 0), Some(0));
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn open_with_priority_matches_driver_range() {
+        use crate::runtime_core::driver::Driver as Loader;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let ctx = context as usize;
+        let driver = Driver::load().unwrap();
+        let (mut least, mut greatest) = (0, 0);
+        // SAFETY: Context is current on this thread and both outputs are valid pointers.
+        driver
+            .check("cuCtxGetStreamPriorityRange", unsafe {
+                (driver.priority_range)(&mut least, &mut greatest)
+            })
+            .unwrap();
+
+        let normal = Stream::open_with_priority(ctx, 0, StreamPriority::Normal).unwrap();
+        let high = Stream::open_with_priority(ctx, 0, StreamPriority::High).unwrap();
+        let low = Stream::open_with_priority(ctx, 0, StreamPriority::Low).unwrap();
+        let lowest = Stream::open_lowest_priority(ctx, 0).unwrap();
+
+        assert_eq!(normal.priority().unwrap(), 0);
+        assert_eq!(high.priority().unwrap(), greatest);
+        assert_eq!(low.priority().unwrap(), least);
+        assert_eq!(lowest.priority().unwrap(), least);
+        println!("CUDA priority range: least={least}, greatest={greatest}, normal={}, high={}, low={}, lowest={}",
+            normal.priority().unwrap(), high.priority().unwrap(), low.priority().unwrap(), lowest.priority().unwrap());
+
+        drop(lowest);
+        drop(low);
+        drop(high);
+        drop(normal);
+        // SAFETY: All streams belonging to `context` have been dropped above.
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
     }
 }

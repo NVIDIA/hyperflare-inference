@@ -449,6 +449,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_policy"): '"throughput"',
+        ("server", "cuda_stream_priority"): '"high"',
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
         ("server", "sleep_on_idle"): '"5m"',
         ("server", "sleep_on_idle_level"): '"auto"',
@@ -511,6 +512,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
     assert loaded.get("memory.kv_cache_limit") == Setting("auto", "[memory]")
     assert loaded.get("server.scheduler_policy") == Setting("throughput", "[server]")
+    assert loaded.get("server.cuda_stream_priority") == Setting("high", "[server]")
     assert loaded.get("server.prefill_servers") == Setting(
         ["http://127.0.0.1:8001", "http://127.0.0.1:8002"], "[server]"
     )
@@ -549,6 +551,10 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
             load(tmp_path, f'[server]\nprefill_servers = {bad_prefill}\n')
     with pytest.raises(UsageError, match="prefill_handoff_policy"):
         load(tmp_path, '[server]\nprefill_handoff_policy = "local"\n')
+    for bad_prio in ('"HIGH"', '"Normal"', '"max"'):
+        with pytest.raises(UsageError, match="cuda_stream_priority"):
+            load(tmp_path, f'[server]\ncuda_stream_priority = {bad_prio}\n')
+    assert load(tmp_path, '[server]\ncuda_stream_priority = ""\n').get("server.cuda_stream_priority") == Setting("", "[server]")
     with pytest.raises(UsageError, match="limit and reserve"):
         load(tmp_path, '[memory]\nlimit = "48G"\nreserve = "8G"\n')
     with pytest.raises(UsageError, match="pool_ca in \\[prefix_cache\\] requires"):

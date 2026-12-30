@@ -2324,7 +2324,8 @@ impl Transfers {
     pub fn new(binding: Binding, manifest: &ExecutionManifest, map_data: bool) -> Result<Self> {
         let desc = binding.controller.descriptor();
         desc.validate(manifest.request_capacity(), manifest.completion_token_capacity)?;
-        let stream = Stream::open(manifest.context, manifest.device)?;
+        let stream =
+            Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
         let mailbox_buf = manifest.buffer(&desc.mailbox_buffer)?;
         let required_words =
             mailbox_words(manifest.request_capacity(), desc.commit_token_capacity).ok_or_else(

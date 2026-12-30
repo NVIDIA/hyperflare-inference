@@ -1628,7 +1628,7 @@ impl GraphExecutor {
             Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
         let copy =
             Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
-        // Load and probe NVENC after `Stream::open` has bound and verified `manifest.context`.
+        // Load and probe NVENC after `Stream::open_with_priority` has bound and verified `manifest.context`.
         let nvenc = if rank_zero && !video_dimensions.is_empty() {
             let lib = tinymp4::NvencLibrary::load().map_err(|error| {
                 Error::execution(
@@ -1637,7 +1637,7 @@ impl GraphExecutor {
                 )
             })?;
             for (width, height) in video_dimensions {
-                // SAFETY: `Stream::open` has bound and validated `manifest.context` for this rank.
+                // SAFETY: `Stream::open_with_priority` has bound and validated `manifest.context` for this rank.
                 unsafe {
                     lib.probe_h264_nv12(
                         manifest.context as *mut std::ffi::c_void,

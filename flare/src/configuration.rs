@@ -181,6 +181,7 @@ impl Configuration {
             );
         }
         configuration.scheduler_policy()?;
+        configuration.cuda_stream_priority()?;
         if configuration
             .server
             .scheduler_checkpoint_extra_work_fraction
@@ -786,12 +787,7 @@ embedding_table_storage = "disk"
             prio_cfg.cuda_stream_priority().unwrap(),
             Some(StreamPriority::High)
         );
-        assert!(
-            Configuration::parse("[server]\ncuda_stream_priority = \"HIGH\"\n")
-                .unwrap()
-                .cuda_stream_priority()
-                .is_err()
-        );
+        assert!(Configuration::parse("[server]\ncuda_stream_priority = \"HIGH\"\n").is_err());
         assert_eq!(
             Configuration::parse("[server]\ncuda_stream_priority = \"\"\n")
                 .unwrap()

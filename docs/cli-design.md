@@ -301,9 +301,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `scripts/scheduling_sim/` rather than CLI flags. `--cuda-stream-priority
   normal|high|low` (`[server] cuda_stream_priority`, default `normal`) sets the
   CUDA stream priority hint passed to `cuStreamCreateWithPriority` for the
-  executor's `model` and `copy` streams (`normal` keeps default
-  `cuStreamCreate`); background offload and KV-migration copy streams remain at
-  the lowest driver priority. `[server]
+  executor's critical-path `model`, `copy`, `engram`, and `grammar_delivery`
+  streams (`normal` keeps default `cuStreamCreate`); background offload and
+  KV-migration copy streams remain at the lowest driver priority (while the
+  async-transfer worker independently opens its demand H2D stream at greatest
+  priority and its D2H stream at least priority). `[server]
   scheduler_checkpoint_extra_work_fraction` (default `0.05`, finite `[0,1]`)
   remains accepted in `config.toml` for backward compatibility, and
   `--no-scheduler-cost-cache` stays hidden for profiling runs.

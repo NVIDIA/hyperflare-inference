@@ -2131,6 +2131,9 @@ impl ServingOptions {
         if let Some(id) = &self.deployment {
             options.extend(["--deployment".into(), id.clone()]);
         }
+        if let Some(priority) = self.cuda_stream_priority {
+            options.extend(["--cuda-stream-priority".into(), priority.as_str().into()]);
+        }
         if let Some(n) = self.max_concurrency {
             options.extend(["--max-concurrency".into(), n.to_string()]);
         }
@@ -4268,6 +4271,57 @@ mod cache_cli_tests {
             run.rank_options(run_matches),
             vec!["--tensor-parallel", "4"]
         );
+    }
+
+    #[test]
+    fn rank_options_forward_cuda_stream_priority() {
+        use clap::{CommandFactory, FromArgMatches};
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--cuda-stream-priority",
+            "high",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            run.rank_options(),
+            vec!["--cuda-stream-priority", "high"]
+        );
+
+        let cli_default = Cli::try_parse_from(["flare", "run", "model.safetensors"]).unwrap();
+        let Command::Run(run_default) = cli_default.command else {
+            panic!("expected run");
+        };
+        assert!(!run_default.rank_options().iter().any(|arg| arg == "--cuda-stream-priority"));
+
+        // Explicit `normal` must forward on Orbit so it can override saved persistent values.
+        for args in [
+            vec!["flare", "orbit", "run", "model.safetensors", "--cuda-stream-priority", "high"],
+            vec!["flare", "orbit", "run", "model.safetensors", "--cuda-stream-priority", "normal"],
+        ] {
+            let expected = args[5];
+            let matches = Cli::command().try_get_matches_from(args).unwrap();
+            let cli = Cli::from_arg_matches(&matches).unwrap();
+            let Command::Orbit(orbit) = cli.command else {
+                panic!("expected orbit");
+            };
+            let OrbitCommand::Run(run) = orbit.command else {
+                panic!("expected orbit run");
+            };
+            let run_matches = matches
+                .subcommand_matches("orbit")
+                .unwrap()
+                .subcommand_matches("run")
+                .unwrap();
+            assert_eq!(
+                run.rank_options(run_matches),
+                vec!["--cuda-stream-priority", expected]
+            );
+        }
     }
 
     #[test]
