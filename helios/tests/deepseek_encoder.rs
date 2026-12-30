@@ -708,3 +708,52 @@ fn assistant_block_checkpoint_follows_rendered_content_after_reasoning() {
         assert!(marked.message_boundaries.contains(&cut));
     }
 }
+
+#[test]
+fn non_tool_thinking_preserves_explicit_assistant_reasoning() {
+    for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
+        let frontend = frontend(encoder, json!({}));
+        let with_reasoning = [
+            json!({"role":"user", "content":"question"}),
+            json!({"role":"assistant", "reasoning_content":"remembered thought", "content":"reply"}),
+            json!({"role":"user", "content":"next"}),
+        ];
+        let rendered = frontend.render_chat(&with_reasoning, &Map::new()).unwrap();
+        assert!(
+            rendered
+                .text
+                .contains("<｜Assistant｜><think>remembered thought</think>reply<｜end▁of▁sentence｜>"),
+            "{encoder:?}: {}",
+            rendered.text
+        );
+
+        let without_reasoning = [
+            json!({"role":"user", "content":"question"}),
+            json!({"role":"assistant", "content":"reply"}),
+            json!({"role":"user", "content":"next"}),
+        ];
+        let rendered = frontend
+            .render_chat(&without_reasoning, &Map::new())
+            .unwrap();
+        assert!(
+            rendered
+                .text
+                .contains("<｜Assistant｜></think>reply<｜end▁of▁sentence｜>"),
+            "{encoder:?}: {}",
+            rendered.text
+        );
+
+        let chat_opts = json!({"enable_thinking": false})
+            .as_object()
+            .unwrap()
+            .clone();
+        let rendered = frontend.render_chat(&with_reasoning, &chat_opts).unwrap();
+        assert!(
+            rendered
+                .text
+                .contains("<｜Assistant｜></think>reply<｜end▁of▁sentence｜>"),
+            "{encoder:?}: {}",
+            rendered.text
+        );
+    }
+}

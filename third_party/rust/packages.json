@@ -1707,8 +1707,8 @@
     "name": "deepseek-recipe",
     "version": "0.2.0",
     "license": "MIT",
-    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553",
-    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553",
+    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
+    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
     "targets": {
       "x86_64-unknown-linux-gnu": [
         "runtime"
@@ -1731,8 +1731,8 @@
     "name": "deepseek-recipe-core",
     "version": "0.2.0",
     "license": "MIT",
-    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553",
-    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553",
+    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
+    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
     "targets": {
       "x86_64-unknown-linux-gnu": [
         "runtime"
@@ -1755,8 +1755,8 @@
     "name": "deepseek-recipe-encoding",
     "version": "0.2.0",
     "license": "MIT",
-    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553",
-    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553",
+    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
+    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
     "targets": {
       "x86_64-unknown-linux-gnu": [
         "runtime"
@@ -1779,8 +1779,8 @@
     "name": "deepseek-recipe-macros",
     "version": "0.2.0",
     "license": "MIT",
-    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553",
-    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553",
+    "source": "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
+    "source_url": "https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326",
     "targets": {
       "x86_64-unknown-linux-gnu": [
         "build"

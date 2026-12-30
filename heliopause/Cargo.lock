@@ -494,7 +494,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 [[package]]
 name = "deepseek-recipe"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326"
 dependencies = [
  "async-stream",
  "base64 0.22.1",
@@ -516,7 +516,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-core"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326"
 dependencies = [
  "deepseek-recipe-macros",
  "serde",
@@ -526,7 +526,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-encoding"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326"
 dependencies = [
  "aho-corasick",
  "deepseek-recipe-core",
@@ -540,7 +540,7 @@ dependencies = [
 [[package]]
 name = "deepseek-recipe-macros"
 version = "0.2.0"
-source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=5a548e5caf206009cef9b3c7266c4dd7d29a7553#5a548e5caf206009cef9b3c7266c4dd7d29a7553"
+source = "git+https://github.com/local-inference-lab/deepseek-recipe?rev=3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326#3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326"
 dependencies = [
  "proc-macro2",
  "quote",

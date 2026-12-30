@@ -192,10 +192,10 @@ Embedded native code may have additional terms in the linked license files.
 | darling_core 0.20.11 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/darling_core/0.20.11/download) | [LICENSE](darling_core-0.20.11/LICENSE) |
 | darling_macro 0.20.11 | Build/proc-macro only | [source](https://crates.io/api/v1/crates/darling_macro/0.20.11/download) | [LICENSE](darling_macro-0.20.11/LICENSE) |
 | data-encoding 2.11.1 | Runtime | [source](https://crates.io/api/v1/crates/data-encoding/2.11.1/download) | [LICENSE](data-encoding-2.11.1/LICENSE) |
-| deepseek-recipe 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553) | [LICENSE](deepseek-recipe-0.2.0/LICENSE) |
-| deepseek-recipe-core 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553) | [LICENSE](deepseek-recipe-core-0.2.0/LICENSE) |
-| deepseek-recipe-encoding 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553) | [LICENSE](deepseek-recipe-encoding-0.2.0/LICENSE) |
-| deepseek-recipe-macros 0.2.0 | Build/proc-macro only | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/5a548e5caf206009cef9b3c7266c4dd7d29a7553) | [LICENSE](deepseek-recipe-macros-0.2.0/LICENSE) |
+| deepseek-recipe 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326) | [LICENSE](deepseek-recipe-0.2.0/LICENSE) |
+| deepseek-recipe-core 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326) | [LICENSE](deepseek-recipe-core-0.2.0/LICENSE) |
+| deepseek-recipe-encoding 0.2.0 | Runtime | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326) | [LICENSE](deepseek-recipe-encoding-0.2.0/LICENSE) |
+| deepseek-recipe-macros 0.2.0 | Build/proc-macro only | [source](https://github.com/local-inference-lab/deepseek-recipe/tree/3422b8a6b9d6fd4ae5fb5ef70488edb44e3ec326) | [LICENSE](deepseek-recipe-macros-0.2.0/LICENSE) |
 | derivre 0.3.13 | Runtime | [source](https://crates.io/api/v1/crates/derivre/0.3.13/download) | [LICENSE](derivre-0.3.13/LICENSE) |
 | email_address 0.2.9 | Runtime | [source](https://crates.io/api/v1/crates/email_address/0.2.9/download) | [LICENSE](email_address-0.2.9/LICENSE) |
 | fancy-regex 0.14.0 | Runtime | [source](https://crates.io/api/v1/crates/fancy-regex/0.14.0/download) | [LICENSE](fancy-regex-0.14.0/LICENSE) |
