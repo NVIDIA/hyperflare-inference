@@ -9330,30 +9330,51 @@ impl<'a> Worker<'a> {
         // of its deferred parent.
         let mut blocked_ancestors: HashMap<flare_selene::PrefixKey, Option<StoreReason>> =
             HashMap::new();
+        enum Disposition {
+            Claimed,
+            Waiting,
+            Unavailable,
+        }
+        let mut reconsider = |id, reason: Option<StoreReason>, retry| {
+            if let Some(&idx) = pending.at.get(&id) {
+                if reason.is_some() {
+                    pending.list[idx].prior_retry = reason;
+                }
+                return Disposition::Claimed;
+            }
+            if retry {
+                let Some(publication) = self.scheduler.publication(id) else {
+                    return Disposition::Unavailable;
+                };
+                pending.claim(publication, reason, false);
+                Disposition::Claimed
+            } else {
+                let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) else {
+                    return Disposition::Unavailable;
+                };
+                blocked_ancestors.insert(checkpoint.prefix(), reason);
+                Disposition::Waiting
+            }
+        };
         let mut waiting = Vec::new();
         let mut seen_waiting = HashSet::new();
         for (id, reason) in self.deferred_stores.drain(..) {
-            if let Some(&idx) = pending.at.get(&id) {
-                pending.list[idx].prior_retry = Some(reason);
-                continue;
-            }
             // Rolling back a streamed write releases its pin, budget, and queue slot,
             // not disk space. Hold Budget and Queue retries until backoff expires.
             let disk_blocked = store_stats.disk_write_backoff
                 && matches!(reason, StoreReason::Budget | StoreReason::Queue);
-            if retry && !disk_blocked {
-                if let Some(publication) = self.scheduler.publication(id) {
-                    pending.claim(publication, Some(reason), false);
-                    continue;
+            match reconsider(id, Some(reason), retry && !disk_blocked) {
+                Disposition::Claimed => {}
+                Disposition::Waiting => {
+                    if seen_waiting.insert(id) {
+                        waiting.push((id, reason));
+                    }
                 }
-            } else if let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) {
-                blocked_ancestors.insert(checkpoint.prefix(), Some(reason));
-                if seen_waiting.insert(id) {
-                    waiting.push((id, reason));
+                Disposition::Unavailable => {
+                    self.metrics.host_retry_abandoned[reason as usize]
+                        .fetch_add(1, Ordering::Relaxed);
                 }
-                continue;
             }
-            self.metrics.host_retry_abandoned[reason as usize].fetch_add(1, Ordering::Relaxed);
         }
         let resources = CopyoutResources::capture(
             &self.scheduler,
@@ -9368,18 +9389,11 @@ impl<'a> Worker<'a> {
             deferred_copyouts.iter().copied().collect();
         let mut seen_copyouts = HashSet::new();
         for id in deferred_copyouts {
-            if pending.at.contains_key(&id) || seen_waiting.contains(&id) {
-                continue;
-            }
-            if retry_copyouts {
-                if let Some(publication) = self.scheduler.publication(id) {
-                    pending.claim(publication, None, false);
-                }
-            } else if let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) {
-                blocked_ancestors.insert(checkpoint.prefix(), None);
-                if seen_copyouts.insert(id) {
-                    self.deferred_copyouts.push(id);
-                }
+            if !seen_waiting.contains(&id)
+                && let Disposition::Waiting = reconsider(id, None, retry_copyouts)
+                && seen_copyouts.insert(id)
+            {
+                self.deferred_copyouts.push(id);
             }
         }
         // Enforce parent-before-child topological order across the entire pass
