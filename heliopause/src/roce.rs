@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! PyO3 bindings exposing Helios's native Rust `RoceProxy` and ABI-15
+//! PyO3 bindings exposing Helios's native Rust `RoceProxy` and ABI 15/16
 //! layout helpers to `ignition.components.roce`.
 
 use pyo3::exceptions::PyValueError;
@@ -18,15 +18,31 @@ use pyo3::types::PyBytes;
 use std::sync::Mutex;
 
 use helios_core::execution::roce_proxy::{
-    ROCE_ABI_VERSION, ROCE_BLOB_BYTES, RoceSeqAbi, roce_layout_for_abi,
+    ROCE_ABI_VERSION, ROCE_ABI_VERSION_V15, ROCE_BLOB_BYTES, RoceSeqAbi, roce_layout_for_abi,
 };
 #[cfg(target_os = "linux")]
 use helios_core::execution::roce_proxy::RoceProxy;
 
-/// RoCE proxy ABI version bound to `ignition.components.roce`'s CuTe kernels (`15`).
+fn parse_preparation_abi(abi: Option<u32>) -> Result<RoceSeqAbi, String> {
+    match abi.unwrap_or(ROCE_ABI_VERSION) {
+        ROCE_ABI_VERSION_V15 => Ok(RoceSeqAbi::V15U64),
+        ROCE_ABI_VERSION => Ok(RoceSeqAbi::V16U64),
+        other => Err(format!(
+            "unsupported preparation RoCE proxy ABI {other} (supported: {ROCE_ABI_VERSION_V15}, {ROCE_ABI_VERSION})"
+        )),
+    }
+}
+
+/// Highest RoCE proxy ABI version supported by Helios (`16`).
 #[pyfunction]
 pub fn roce_abi_version() -> u32 {
     ROCE_ABI_VERSION
+}
+
+/// RoCE proxy ABI versions supported for preparation (`[15, 16]`).
+#[pyfunction]
+pub fn roce_supported_abi_versions() -> Vec<u32> {
+    vec![ROCE_ABI_VERSION_V15, ROCE_ABI_VERSION]
 }
 
 /// Byte size of one serialized queue-pair connection blob (`2232`).
@@ -35,15 +51,18 @@ pub fn roce_blob_bytes() -> usize {
     ROCE_BLOB_BYTES
 }
 
-/// Compute the 17-word pinned-region layout offsets for `ignition.components.roce` (ABI 15).
+/// Compute the 17-word pinned-region layout offsets for `ignition.components.roce` (ABI 15 or 16).
 #[pyfunction]
+#[pyo3(signature = (world, slot_bytes, pipe_bytes, varlen_bytes, abi = None))]
 pub fn roce_layout(
     world: usize,
     slot_bytes: u64,
     pipe_bytes: u64,
     varlen_bytes: u64,
+    abi: Option<u32>,
 ) -> PyResult<Vec<u64>> {
-    roce_layout_for_abi(RoceSeqAbi::V15U64, world, slot_bytes, pipe_bytes, varlen_bytes)
+    let seq_abi = parse_preparation_abi(abi).map_err(PyValueError::new_err)?;
+    roce_layout_for_abi(seq_abi, world, slot_bytes, pipe_bytes, varlen_bytes)
         .map(|l| l.to_array().to_vec())
         .ok_or_else(|| {
             PyValueError::new_err(format!(
@@ -79,6 +98,7 @@ impl PyRoceProxy {
 impl PyRoceProxy {
     #[new]
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (world, rank, hca_names, gid_indices, traffic_class, n_lane, region_addr, region_bytes, slot_bytes, pipe_bytes, varlen_bytes, abi = None))]
     fn new(
         world: usize,
         rank: usize,
@@ -91,14 +111,17 @@ impl PyRoceProxy {
         slot_bytes: u64,
         pipe_bytes: u64,
         varlen_bytes: u64,
+        abi: Option<u32>,
     ) -> PyResult<Self> {
         if region_addr == 0 {
             return Err(PyValueError::new_err("RoCE region address is null"));
         }
+        let seq_abi = parse_preparation_abi(abi).map_err(PyValueError::new_err)?;
         let name_refs: Vec<&str> = hca_names.iter().map(|s| s.as_str()).collect();
         // SAFETY: Caller (`ignition.components.roce`) keeps the pinned region alive until `close()`.
         let proxy = unsafe {
-            RoceProxy::create_with_gids(
+            RoceProxy::create_with_gids_and_abi(
+                seq_abi,
                 world,
                 rank,
                 &name_refs,
@@ -202,9 +225,30 @@ impl PyRoceProxy {
 
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(roce_abi_version, module)?)?;
+    module.add_function(wrap_pyfunction!(roce_supported_abi_versions, module)?)?;
     module.add_function(wrap_pyfunction!(roce_blob_bytes, module)?)?;
     module.add_function(wrap_pyfunction!(roce_layout, module)?)?;
     #[cfg(target_os = "linux")]
     module.add_class::<PyRoceProxy>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_abi_accepts_v15_and_v16_and_rejects_others() {
+        assert_eq!(roce_abi_version(), 16);
+        assert_eq!(roce_supported_abi_versions(), vec![15, 16]);
+        assert_eq!(parse_preparation_abi(None).unwrap(), RoceSeqAbi::V16U64);
+        assert_eq!(parse_preparation_abi(Some(15)).unwrap(), RoceSeqAbi::V15U64);
+        assert_eq!(parse_preparation_abi(Some(16)).unwrap(), RoceSeqAbi::V16U64);
+        assert!(parse_preparation_abi(Some(14)).is_err());
+        assert!(parse_preparation_abi(Some(17)).is_err());
+
+        let l15 = roce_layout_for_abi(RoceSeqAbi::V15U64, 4, 4096, 4096, 4096).unwrap();
+        let l16 = roce_layout_for_abi(RoceSeqAbi::V16U64, 4, 4096, 4096, 4096).unwrap();
+        assert_eq!(l15.to_array(), l16.to_array());
+    }
 }

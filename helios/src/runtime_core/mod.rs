@@ -432,6 +432,28 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
+    /// Set by `NativeModel` before `prepare_graphs` strictly for legacy ABI <= 15 RoCE ranks so
+    /// ABI 16 and non-RoCE ranks perform zero probe scanning or argument binding, and matched
+    /// candidates are validated against the rank's RoCE layout before latching.
+    legacy_roce_probe_target: Option<LegacyRoceProbeTarget>,
+    /// Highest-priority captured engine-owned two-slot RoCE collective kernel node retained during
+    /// `prepare_graphs` so legacy ABI <= 15 multi-host cores can auto-detect their baked rail
+    /// count before connect.
+    legacy_roce_probe: Option<LegacyRoceProbe>,
+}
+
+struct LegacyRoceProbeTarget {
+    region_address: u64,
+    counters_address: u64,
+    layout: crate::execution::roce_proxy::RoceLayout,
+}
+
+struct LegacyRoceProbe {
+    priority: u8,
+    function_handle: Handle,
+    block: [u32; 3],
+    shared: u32,
+    arguments: Vec<Vec<u8>>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -1785,6 +1807,8 @@ impl NativeResources {
                 shared_cache_plan: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
+                legacy_roce_probe_target: None,
+                legacy_roce_probe: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -2810,6 +2834,259 @@ impl NativeResources {
         Ok(())
     }
 
+    /// Arm legacy ABI <= 15 two-slot RoCE probe capture for this rank when `spec` describes a
+    /// valid legacy RoCE transport layout. ABI 16 and non-RoCE ranks remain `None`.
+    pub(super) fn arm_legacy_roce_probe(&mut self, spec: Option<&model::RoceSpec>) {
+        self.legacy_roce_probe_target = spec.and_then(|spec| {
+            if spec.proxy_abi > 15 {
+                return None;
+            }
+            let seq_abi =
+                crate::execution::roce_proxy::RoceSeqAbi::from_core_abi(spec.proxy_abi)?;
+            if seq_abi == crate::execution::roce_proxy::RoceSeqAbi::V16U64 {
+                return None;
+            }
+            let layout = crate::execution::roce_proxy::roce_layout_for_abi(
+                seq_abi,
+                spec.world,
+                spec.slot_bytes,
+                spec.pipe_bytes,
+                spec.varlen_bytes,
+            )?;
+            if layout.ctrl_off != spec.ctrl_offset
+                || layout.total_bytes != spec.region_bytes
+                || spec.region_address == 0
+                || spec.counters_address == 0
+                || spec.counters_bytes < 64
+            {
+                return None;
+            }
+            Some(LegacyRoceProbeTarget {
+                region_address: spec.region_address,
+                counters_address: spec.counters_address,
+                layout,
+            })
+        });
+    }
+
+    /// Detect the baked `hca_count` (`1` or `2`) for a legacy ABI <= 15 RoCE core via a
+    /// single-CTA parity-timeout probe (`spin_limit = 1`) before clearing loaded function handles.
+    ///
+    /// Returns:
+    /// - `LegacyRoceRailProbe::Detected(rails)` when a matched engine-owned two-slot kernel timed
+    ///   out deterministically and reported its baked rail count (`1` or `2`).
+    /// - `LegacyRoceRailProbe::NoCandidateKernel` for ABI 16 cores or when no compatible
+    ///   engine-owned two-slot kernel node was captured.
+    /// - `LegacyRoceRailProbe::Failed(reason)` carrying the concrete CUDA driver error or raw
+    ///   control-page diagnostic words when a matched kernel failed to execute, decode, or clean
+    ///   up.
+    ///
+    /// Always restores `self.context` and zeroes `spec.region_address` and `spec.counters_address`.
+    unsafe fn probe_legacy_roce_rails(
+        &mut self,
+        spec: &model::RoceSpec,
+    ) -> policy::LegacyRoceRailProbe {
+        use crate::execution::roce_proxy::abi::{
+            decode_legacy_rail_probe_result, probe_arguments_match_roce_layout,
+            write_legacy_rail_probe_flags,
+        };
+        use crate::execution::roce_proxy::{RoceSeqAbi, roce_layout_for_abi};
+        use policy::LegacyRoceRailProbe;
+
+        struct RestoreCtxGuard<'a> {
+            driver: &'a Driver,
+            saved_ctx: Handle,
+            switched: bool,
+        }
+        impl Drop for RestoreCtxGuard<'_> {
+            fn drop(&mut self) {
+                if self.switched {
+                    let _ = unsafe { (self.driver.context_set)(self.saved_ctx) };
+                }
+            }
+        }
+
+        let Some(mut probe) = self.legacy_roce_probe.take() else {
+            return LegacyRoceRailProbe::NoCandidateKernel;
+        };
+        let Some(seq_abi) = RoceSeqAbi::from_core_abi(spec.proxy_abi) else {
+            return LegacyRoceRailProbe::Failed(format!(
+                "unsupported RoCE proxy ABI {}",
+                spec.proxy_abi
+            ));
+        };
+        if seq_abi == RoceSeqAbi::V16U64 {
+            return LegacyRoceRailProbe::NoCandidateKernel;
+        }
+        let Some(layout) = roce_layout_for_abi(
+            seq_abi,
+            spec.world,
+            spec.slot_bytes,
+            spec.pipe_bytes,
+            spec.varlen_bytes,
+        ) else {
+            return LegacyRoceRailProbe::Failed(format!(
+                "invalid RoCE layout geometry for world={} slot={} pipe={} varlen={}",
+                spec.world, spec.slot_bytes, spec.pipe_bytes, spec.varlen_bytes
+            ));
+        };
+        if layout.ctrl_off != spec.ctrl_offset
+            || layout.total_bytes != spec.region_bytes
+            || spec.region_address == 0
+            || spec.counters_address == 0
+            || spec.counters_bytes < 64
+        {
+            return LegacyRoceRailProbe::Failed(format!(
+                "RoCE region/counters geometry mismatch (ctrl_off={} vs {}, region_bytes={} vs {}, counters_bytes={})",
+                layout.ctrl_off,
+                spec.ctrl_offset,
+                layout.total_bytes,
+                spec.region_bytes,
+                spec.counters_bytes
+            ));
+        }
+        if !probe_arguments_match_roce_layout(
+            &probe.arguments,
+            spec.region_address,
+            spec.counters_address,
+            &layout,
+        ) {
+            return LegacyRoceRailProbe::Failed(
+                "captured legacy probe kernel arguments do not match RoCE region/counters layout"
+                    .into(),
+            );
+        }
+
+        let driver = self.driver.clone();
+        let (probe_ctx, probe_stream) = self
+            .green_partition
+            .as_ref()
+            .map_or((self.context, null_mut()), |p| {
+                (p.compute_context, p.compute_stream)
+            });
+
+        unsafe {
+            let _ctx_guard = RestoreCtxGuard {
+                driver: &driver,
+                saved_ctx: self.context,
+                switched: probe_ctx != self.context,
+            };
+            if let Err(err) =
+                driver.check("cuCtxSetCurrent(roce_probe)", (driver.context_set)(probe_ctx))
+            {
+                return LegacyRoceRailProbe::Failed(format!("{err}"));
+            }
+            if let Err(err) = driver
+                .check(
+                    "cuMemsetD8Async(roce_probe_counters_init)",
+                    (driver.memset_d8_async)(
+                        spec.counters_address,
+                        0,
+                        spec.counters_bytes as usize,
+                        probe_stream,
+                    ),
+                )
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_probe_init)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                })
+            {
+                return LegacyRoceRailProbe::Failed(format!("{err}"));
+            }
+
+            let region_slice = std::slice::from_raw_parts_mut(
+                spec.region_address as *mut u8,
+                spec.region_bytes as usize,
+            );
+            write_legacy_rail_probe_flags(region_slice, seq_abi, &layout, spec.world, spec.rank);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+            // Override `spin_limit` (final u32 parameter) to 1 poll so the probe times out in ~us.
+            probe
+                .arguments
+                .last_mut()
+                .expect("validated spin_limit argument")
+                .copy_from_slice(&1u32.to_ne_bytes());
+            let mut pointers: Vec<*mut std::ffi::c_void> = probe
+                .arguments
+                .iter_mut()
+                .map(|bytes| bytes.as_mut_ptr().cast())
+                .collect();
+            let config = driver::LaunchConfig {
+                grid: [1, 1, 1],
+                block: probe.block,
+                shared_mem_bytes: probe.shared,
+                stream: probe_stream,
+                attrs: null_mut(),
+                num_attrs: 0,
+            };
+            let launch_res = driver
+                .check(
+                    "cuLaunchKernelEx(roce_rail_probe)",
+                    (driver.launch_kernel_ex)(
+                        &config,
+                        probe.function_handle,
+                        pointers.as_mut_ptr(),
+                        null_mut(),
+                    ),
+                )
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_rail_probe)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                });
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+
+            let mut outcome = match launch_res {
+                Ok(()) => {
+                    let ctrl_slice = std::slice::from_raw_parts(
+                        (spec.region_address + spec.ctrl_offset) as *const u8,
+                        seq_abi.ctrl_bytes() as usize,
+                    );
+                    match decode_legacy_rail_probe_result(ctrl_slice, seq_abi) {
+                        Ok(rails) => LegacyRoceRailProbe::Detected(rails),
+                        Err(reason) => LegacyRoceRailProbe::Failed(reason),
+                    }
+                }
+                Err(err) => LegacyRoceRailProbe::Failed(format!("{err}")),
+            };
+
+            // Always reset both GPU counters and pinned host region before returning.
+            let cleanup_res = driver
+                .check(
+                    "cuMemsetD8Async(roce_probe_counters_cleanup)",
+                    (driver.memset_d8_async)(
+                        spec.counters_address,
+                        0,
+                        spec.counters_bytes as usize,
+                        probe_stream,
+                    ),
+                )
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_probe_cleanup)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                });
+            std::ptr::write_bytes(
+                spec.region_address as *mut u8,
+                0,
+                spec.region_bytes as usize,
+            );
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            if let Err(err) = cleanup_res
+                && matches!(outcome, LegacyRoceRailProbe::Detected(_))
+            {
+                outcome = LegacyRoceRailProbe::Failed(format!("{err}"));
+            }
+
+            outcome
+        }
+    }
+
     unsafe fn prepare_graphs<F: payload::Files>(
         &mut self,
         files: &F,
@@ -2972,11 +3249,64 @@ impl NativeResources {
                     phase.check_cancelled()?;
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
-                    if let Node::Kernel { function, .. } = &node {
+                    if let Node::Kernel {
+                        function,
+                        block,
+                        shared,
+                        arguments,
+                        ..
+                    } = &node
+                    {
                         if !graph.functions.contains(function) {
                             return Err(invalid(
                                 "graph kernel is absent from its dependency index",
                             ));
+                        }
+                        if let Some(target) = self.legacy_roce_probe_target.as_ref() {
+                            let symbol = function_symbols.get(function).copied().unwrap_or("");
+                            let priority =
+                                crate::execution::roce_proxy::abi::legacy_roce_2slot_probe_priority(
+                                    symbol,
+                                );
+                            if priority > 0
+                                && self
+                                    .legacy_roce_probe
+                                    .as_ref()
+                                    .is_none_or(|cur| priority > cur.priority)
+                                && arguments
+                                    .last()
+                                    .is_some_and(|a| a.data.len() == 4 && a.relocations.is_empty())
+                                && let Some(&function_handle) = self.functions.get(function)
+                            {
+                                let bound = arguments
+                                    .iter()
+                                    .map(|a| {
+                                        bind_blob_with_resolver(
+                                            &driver,
+                                            a,
+                                            &|reference: &Reference| Ok(self.address(reference)),
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                let layout_matches = crate::execution::roce_proxy::abi::probe_arguments_match_roce_layout(
+                                    &bound,
+                                    target.region_address,
+                                    target.counters_address,
+                                    &target.layout,
+                                );
+                                let accept = layout_matches
+                                    && (priority >= 2
+                                        || crate::execution::roce_proxy::abi::is_ungated_allgather_probe_args(&bound));
+                                if accept {
+                                    self.legacy_roce_probe = Some(LegacyRoceProbe {
+                                        priority,
+                                        function_handle,
+                                        block: *block,
+                                        shared: *shared,
+                                        arguments: bound,
+                                    });
+                                }
+                            }
                         }
                     }
                     let (node_copy_peer, node_access_peer) = node_peer_usage(

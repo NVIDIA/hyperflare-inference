@@ -17,7 +17,10 @@
 
 use crate::{
     engram::Storage,
-    execution::roce_fabric::Shape,
+    execution::{
+        roce_fabric::Shape,
+        roce_proxy::{RoceSeqAbi, abi::ROCE_MAX_RAILS},
+    },
     runtime_core::{
         DeviceCapability, KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit,
         memory::{DEFAULT_KV_TARGET, MemorySnapshot, limited_budget},
@@ -1593,6 +1596,103 @@ pub fn infer_roce_shape(
     ))
 }
 
+/// Outcome of the load-time baked-rail probe for legacy ABI <= 15 RoCE cores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegacyRoceRailProbe {
+    /// Probed a matched engine-owned two-slot legacy kernel and decoded its baked rail count
+    /// (`1` or `2`).
+    Detected(usize),
+    /// No compatible engine-owned two-slot legacy kernel was captured (or the core uses ABI 16).
+    NoCandidateKernel,
+    /// A matched engine-owned two-slot legacy kernel failed to execute or decode its rail count.
+    Failed(String),
+}
+
+impl LegacyRoceRailProbe {
+    /// Return the detected legacy baked rail count when `Self::Detected`.
+    pub fn detected_rails(&self) -> Option<usize> {
+        match *self {
+            Self::Detected(rails) => Some(rails),
+            Self::NoCandidateKernel | Self::Failed(_) => None,
+        }
+    }
+}
+
+/// Resolved RoCE rail plan derived from the core's proxy ABI, legacy baked-rail probe outcome
+/// (ABI <= 15), and the serving cluster's discovered physical topology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoceRailPlan {
+    /// Logical rail count passed to `RoceProxy::connect()` (`1..=ROCE_MAX_RAILS`).
+    pub core_rails: usize,
+    /// Physical rail count discovered on the serving fabric (`1..=ROCE_MAX_RAILS`).
+    pub physical_rails: usize,
+    /// True when a legacy ABI <= 15 two-rail mesh core folds onto one physical rail via
+    /// single-write chained dual-flag posting on the shared queue pair.
+    pub folded_shared_hca: bool,
+}
+
+/// Resolve the serving RoCE rail plan from the core's shared-memory ABI, legacy baked-rail probe
+/// outcome (for ABI <= 15 cores), and discovered physical topology.
+///
+/// - ABI 16 (`RoceSeqAbi::V16U64`) cores are natively rail-agnostic: `core_rails` always matches
+///   `physical_rails` across every topology (`Mesh`, `Ring`, `Chain`, `HairpinRing`,
+///   `HairpinChain`).
+/// - Legacy ABI <= 15 (`V14U32`, `V15U64`) cores bake their preparation rail count into captured
+///   kernels:
+///   - `LegacyRoceRailProbe::Failed(reason)`: fails closed at startup with the probe error.
+///   - `LegacyRoceRailProbe::NoCandidateKernel`: defaults to `physical_rails` (for synthetic or
+///     twoshot-only legacy cores lacking a compatible two-slot kernel).
+///   - `LegacyRoceRailProbe::Detected(n)`:
+///     - `n <= physical_rails`: serves natively over `n` rails (leaving extra physical rails unused
+///       when `n < physical_rails`).
+///     - `n > physical_rails` on `Shape::Mesh`: folds `n` logical rails onto the single physical
+///       route (`folded_shared_hca = true`).
+///     - `n > physical_rails` on non-mesh topologies: rejected at startup.
+pub fn resolve_roce_rails(
+    seq_abi: RoceSeqAbi,
+    legacy_probe: &LegacyRoceRailProbe,
+    shape: Shape,
+    physical_rails: usize,
+) -> Result<RoceRailPlan, String> {
+    if !(1..=ROCE_MAX_RAILS).contains(&physical_rails) {
+        return Err(format!(
+            "invalid discovered physical RoCE rail count {physical_rails} (expected 1..={ROCE_MAX_RAILS})"
+        ));
+    }
+    if seq_abi == RoceSeqAbi::V16U64 {
+        return Ok(RoceRailPlan {
+            core_rails: physical_rails,
+            physical_rails,
+            folded_shared_hca: false,
+        });
+    }
+    let core_rails = match legacy_probe {
+        LegacyRoceRailProbe::Detected(n) => *n,
+        LegacyRoceRailProbe::NoCandidateKernel => physical_rails,
+        LegacyRoceRailProbe::Failed(reason) => {
+            return Err(format!(
+                "legacy ABI <= 15 RoCE baked rail probe failed: {reason}"
+            ));
+        }
+    };
+    if !(1..=ROCE_MAX_RAILS).contains(&core_rails) {
+        return Err(format!(
+            "invalid detected legacy RoCE core rail count {core_rails} (expected 1..={ROCE_MAX_RAILS})"
+        ));
+    }
+    if core_rails > physical_rails && shape != Shape::Mesh {
+        return Err(format!(
+            "legacy ABI <= 15 core requires {core_rails} RoCE rails, but serving fabric discovered {physical_rails} physical rail on {} topology; folding onto a single physical rail is supported only for mesh topology (re-export with ABI 16 for rail-agnostic ring/chain/hairpin serving)",
+            shape.name()
+        ));
+    }
+    Ok(RoceRailPlan {
+        core_rails,
+        physical_rails,
+        folded_shared_hca: core_rails > physical_rails,
+    })
+}
+
 /// Saved Orbit cluster summary for zero-flag `flare run <MULTI_HOST_CORE>` targeting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SavedCluster {
@@ -2953,6 +3053,142 @@ mod tests {
             infer_roce_shape(4, false, None, &chain4, true, false).unwrap(),
             Shape::Chain
         );
+    }
+
+    #[test]
+    fn roce_rail_policy_adapts_abi16_natively_and_folds_legacy_mesh_only() {
+        let all_shapes = [
+            Shape::Mesh,
+            Shape::Ring,
+            Shape::Chain,
+            Shape::HairpinRing,
+            Shape::HairpinChain,
+        ];
+        // ABI 16 adapts natively to 1 or 2 physical rails on every topology, ignoring any legacy probe.
+        for shape in all_shapes {
+            for physical in [1usize, 2usize] {
+                for probe in [
+                    LegacyRoceRailProbe::NoCandidateKernel,
+                    LegacyRoceRailProbe::Detected(1),
+                    LegacyRoceRailProbe::Detected(2),
+                    LegacyRoceRailProbe::Failed("ignored on ABI 16".into()),
+                ] {
+                    let plan = resolve_roce_rails(RoceSeqAbi::V16U64, &probe, shape, physical)
+                        .expect("ABI 16 must adapt to any valid physical rail count and shape");
+                    assert_eq!(
+                        plan,
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                }
+            }
+        }
+
+        // Legacy ABI 14 and 15: 2-rail core on 1-rail mesh folds onto shared HCA; non-mesh fails.
+        for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+            assert_eq!(
+                resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(2), Shape::Mesh, 1)
+                    .unwrap(),
+                RoceRailPlan {
+                    core_rails: 2,
+                    physical_rails: 1,
+                    folded_shared_hca: true,
+                }
+            );
+            for non_mesh in [
+                Shape::Ring,
+                Shape::Chain,
+                Shape::HairpinRing,
+                Shape::HairpinChain,
+            ] {
+                let err =
+                    resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(2), non_mesh, 1)
+                        .expect_err("legacy 2-rail core on 1-rail non-mesh must fail");
+                assert!(err.contains("mesh topology"), "{non_mesh:?}: {err}");
+            }
+            // Legacy 1-rail core on 2-rail fabric uses 1 rail without folding on every shape.
+            for shape in all_shapes {
+                assert_eq!(
+                    resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(1), shape, 2)
+                        .unwrap(),
+                    RoceRailPlan {
+                        core_rails: 1,
+                        physical_rails: 2,
+                        folded_shared_hca: false,
+                    }
+                );
+                // Matching counts and NoCandidateKernel use physical rails without folding;
+                // probe execution/decode failures fail closed across every topology and rail count.
+                for physical in [1usize, 2usize] {
+                    assert_eq!(
+                        resolve_roce_rails(
+                            seq_abi,
+                            &LegacyRoceRailProbe::Detected(physical),
+                            shape,
+                            physical
+                        )
+                        .unwrap(),
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                    assert_eq!(
+                        resolve_roce_rails(
+                            seq_abi,
+                            &LegacyRoceRailProbe::NoCandidateKernel,
+                            shape,
+                            physical
+                        )
+                        .unwrap(),
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                    let err = resolve_roce_rails(
+                        seq_abi,
+                        &LegacyRoceRailProbe::Failed("err_seq=0, err_hca=0".into()),
+                        shape,
+                        physical,
+                    )
+                    .expect_err("legacy probe failure must fail closed");
+                    assert!(err.contains("err_seq=0, err_hca=0"), "{shape:?}: {err}");
+                }
+            }
+            // Out-of-range counts are rejected.
+            assert!(
+                resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(0), Shape::Mesh, 1)
+                    .is_err()
+            );
+            assert!(
+                resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(3), Shape::Mesh, 2)
+                    .is_err()
+            );
+            assert!(
+                resolve_roce_rails(
+                    seq_abi,
+                    &LegacyRoceRailProbe::NoCandidateKernel,
+                    Shape::Mesh,
+                    0
+                )
+                .is_err()
+            );
+            assert!(
+                resolve_roce_rails(
+                    seq_abi,
+                    &LegacyRoceRailProbe::NoCandidateKernel,
+                    Shape::Mesh,
+                    3
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
