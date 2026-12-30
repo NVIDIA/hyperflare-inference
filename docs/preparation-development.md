@@ -378,11 +378,12 @@ For tight-VRAM exports where resident weights approach GPU capacity:
 - `worker_device_bytes_override(nbytes)` and `tuning_growth_bytes_override(nbytes)`
   scope tighter per-worker and tuning-growth estimates without changing defaults;
   `integrated_headroom_bytes_override(nbytes)` scopes the integrated-GPU
-  OS-headroom floor for `candidate_scratch_limit`, `tuning_limits`, and
-  `CompilePool` / `compiler_resources` (taking precedence over the default
-  8 GiB / 128 MiB floors and `worker_device_bytes_override`'s 2 GiB floor while
-  still honoring larger explicit `headroom_bytes`, leaving defaults and discrete
-  GPUs unchanged);
+  OS-headroom floor for `candidate_scratch_limit`, `tuning_limits`,
+  `CompilePool` / `compiler_resources`, and `ForwardCache` deferred
+  `GuardManager` retention (taking precedence over the default 8 GiB / 128 MiB
+  floors and `worker_device_bytes_override`'s 2 GiB floor while still honoring
+  larger explicit `headroom_bytes`, leaving defaults and discrete GPUs
+  unchanged);
   while `worker_device_bytes_override` is active on an integrated GPU,
   `compiler_resources` lowers the `> 16 GiB` headroom floor to 2 GiB (unless
   overridden by `integrated_headroom_bytes_override`, and still honoring larger

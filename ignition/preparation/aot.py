@@ -954,7 +954,10 @@ def _can_retain_deferred_guards(device, *, retained_bytes: int, headroom_bytes: 
                 available = min(available, free)
         except (RuntimeError, OSError):
             return False
-    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if is_integrated else 0)
+    if is_integrated:
+        headroom = max(host_memory._integrated_headroom_bytes(), headroom_bytes)
+    else:
+        headroom = host_memory._HEADROOM_BYTES
     return available > headroom + _DEFERRED_GUARD_EXTRA_HEADROOM_BYTES
 
 

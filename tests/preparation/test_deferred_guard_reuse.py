@@ -107,10 +107,30 @@ def test_can_retain_deferred_guards_enforces_budget_headroom_and_small_integrate
     assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0, headroom_bytes=16 << 30) is False
     assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0, headroom_bytes=12 << 30) is True
 
-    # Discrete GPU VRAM headroom_bytes does not falsely disable host-RAM guard retention.
+    # Configured override below/above the 8 GiB floor governs integrated guard retention.
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 10 << 30)
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (10 << 30, 128 << 30))
+    assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0) is False
+    with host_memory.integrated_headroom_bytes_override(2 << 30):
+        assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0) is True
+        assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0, headroom_bytes=4 << 30) is True
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 14 << 30)
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (14 << 30, 128 << 30))
+    assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0) is True
+    with host_memory.integrated_headroom_bytes_override(12 << 30):
+        assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0) is False
+
+    # Discrete GPU VRAM headroom_bytes does not falsely disable host-RAM guard retention,
+    # and integrated_headroom_bytes_override leaves the 8 GiB discrete floor unchanged.
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=False))
     monkeypatch.setattr(host_memory, "available_bytes", lambda: 18 << 30)
     assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0, headroom_bytes=16 << 30) is True
+    with host_memory.integrated_headroom_bytes_override(2 << 30):
+        monkeypatch.setattr(host_memory, "available_bytes", lambda: 10 << 30)
+        assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0) is False
+    with host_memory.integrated_headroom_bytes_override(32 << 30):
+        monkeypatch.setattr(host_memory, "available_bytes", lambda: 18 << 30)
+        assert aot._can_retain_deferred_guards("cuda:0", retained_bytes=0) is True
 
 
 def test_deferred_compiled_forward_forwards_and_clears_guards_once(tmp_path):

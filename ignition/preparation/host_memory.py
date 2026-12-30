@@ -111,19 +111,17 @@ def _resolve_tuning_growth_bytes(tuning_growth_bytes: int | None) -> int | None:
     return _TUNING_GROWTH_BYTES_OVERRIDE.get()
 
 
-def _integrated_headroom_bytes(*, small: bool = False, default: int | None = None) -> int:
+def _integrated_headroom_bytes(default: int = _HEADROOM_BYTES) -> int:
     override = _INTEGRATED_HEADROOM_BYTES_OVERRIDE.get()
-    if override is not None:
-        return override
-    if small:
-        return _SMALL_INTEGRATED_HEADROOM_BYTES
-    return _HEADROOM_BYTES if default is None else default
+    return default if override is None else override
 
 
 def _integrated_tuning_budget(total_bytes: int, *, tuning_growth_bytes: int | None = None) -> tuple[int, int, int]:
     """Return (os_headroom, tuning_growth, worker_bytes) for an integrated GPU of total_bytes."""
     small = is_small_integrated_memory(total_bytes)
-    os_headroom = _integrated_headroom_bytes(small=small)
+    os_headroom = _integrated_headroom_bytes(
+        _SMALL_INTEGRATED_HEADROOM_BYTES if small else _HEADROOM_BYTES
+    )
     if small:
         growth = (
             _SMALL_INTEGRATED_TUNING_GROWTH_BYTES

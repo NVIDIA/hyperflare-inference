@@ -145,7 +145,7 @@ def _worker_memory_budget(
             _SMALL_INTEGRATED_WORKER_DEVICE_BYTES,
             _SMALL_INTEGRATED_FORWARD_WORKER_BYTES,
             _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES,
-            max(host_memory._integrated_headroom_bytes(small=True), headroom_bytes),
+            max(host_memory._integrated_headroom_bytes(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES), headroom_bytes),
         )
     device_bytes = _default_worker_device_bytes(shared=shared)
     staged_bytes = host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
@@ -157,7 +157,7 @@ def _worker_memory_budget(
             if _WORKER_DEVICE_BYTES_OVERRIDE.get() is not None
             else host_memory._HEADROOM_BYTES
         )
-        headroom = max(host_memory._integrated_headroom_bytes(default=default_headroom), headroom_bytes)
+        headroom = max(host_memory._integrated_headroom_bytes(default_headroom), headroom_bytes)
     else:
         headroom = host_memory._HEADROOM_BYTES
     return device_bytes, worker_bytes, min_worker_bytes, headroom
