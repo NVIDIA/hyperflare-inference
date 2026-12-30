@@ -93,6 +93,7 @@ impl ArgumentTags {
     }
 }
 impl ToolDialect for ArgumentTags {
+    type State = ();
     const NAME: &'static str = "GLM";
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "<tool_call>";

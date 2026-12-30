@@ -50,6 +50,7 @@ impl TaggedJson {
 }
 
 impl super::tagged::ToolDialect for TaggedJson {
+    type State = ();
     const NAME: &'static str = "tagged JSON";
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "";

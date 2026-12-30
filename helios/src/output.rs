@@ -25,6 +25,8 @@ mod tagged_json;
 #[cfg(feature = "server")]
 pub(crate) mod tml;
 pub mod tagged;
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
+mod xml_function;
 #[cfg(feature = "server")]
 mod xtml;
 #[cfg(feature = "server")]
@@ -32,7 +34,7 @@ pub use pipeline::{OutputConfig, OutputPipeline};
 
 use crate::Result;
 
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 pub(crate) enum ToolLookup<'a> {
     Found(&'a serde_json::Value),
     Ambiguous,
@@ -41,7 +43,7 @@ pub(crate) enum ToolLookup<'a> {
 
 /// Look up an emitted tool name against registered parser tool definitions,
 /// distinguishing ambiguous bare namespaced matches from missing tools.
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 pub(crate) fn lookup_tool_function<'a>(
     tools: &'a [serde_json::Value],
     emitted: &str,
@@ -76,7 +78,7 @@ pub(crate) fn lookup_tool_function<'a>(
 /// registered tool carries declared `function.namespace` metadata whose
 /// `namespace__bare` name ends in `emitted`, resolve to that unique tool.
 /// Ambiguous, un-namespaced, or unknown bare names return `None`.
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 pub(crate) fn resolve_tool_function<'a>(
     tools: &'a [serde_json::Value],
     emitted: &str,
@@ -97,7 +99,7 @@ pub(crate) fn resolve_tool_name<'a>(
         .and_then(serde_json::Value::as_str)
 }
 
-#[cfg(feature = "server")]
+#[cfg(any(feature = "server", all(kani, feature = "runtime-core")))]
 pub(crate) fn resolve_tool<'a>(
     tools: &'a [serde_json::Value],
     emitted: &'a str,

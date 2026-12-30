@@ -75,6 +75,7 @@ fn tool_parser_kind_name(kind: ToolParserKind) -> &'static str {
         ToolParserKind::TmlJson => "tml_json",
         ToolParserKind::TaggedJson => "tagged_json",
         ToolParserKind::DelimitedArgsJson => "delimited_args_json",
+        ToolParserKind::XmlFunctionElements => "xml_function_elements",
     }
 }
 
@@ -86,6 +87,7 @@ fn supports_strict_tools_dialect(kind: ToolParserKind) -> bool {
             | ToolParserKind::Dsml
             | ToolParserKind::QwenCoder
             | ToolParserKind::GlmArgumentTags
+            | ToolParserKind::XmlFunctionElements
     )
 }
 
@@ -3167,5 +3169,17 @@ mod tests {
             2,
             "session loop should observe closed outbound immediately after out_rx drops"
         );
+    }
+
+    #[test]
+    fn xml_function_elements_advertises_name_and_strict_tools_capability() {
+        assert_eq!(
+            tool_parser_kind_name(ToolParserKind::XmlFunctionElements),
+            "xml_function_elements"
+        );
+        assert!(supports_strict_tools_dialect(
+            ToolParserKind::XmlFunctionElements
+        ));
+        assert!(!supports_strict_tools_dialect(ToolParserKind::TaggedJson));
     }
 }

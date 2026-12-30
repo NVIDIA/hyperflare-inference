@@ -245,3 +245,49 @@ def test_sliced_canvas_protobuf_roundtrip(tmp_path):
     assert fc_decoded.image_preparation == p.SLICED_CANVAS_IMAGE_PREPARATION
     assert fc_decoded.image_layout == p.SLICED_CANVAS_IMAGE_LAYOUT
     assert fc_decoded.image_tokens.feature_token == 248077
+
+
+def test_xml_function_elements_frontend_contract_roundtrip_and_delimiter_rejection():
+    assert p.XML_FUNCTION_ELEMENTS == 11
+    fc_dict = contract.frontend(
+        tools=p.XML_FUNCTION_ELEMENTS,
+        reasoning_open="<think>",
+        reasoning_close="</think>",
+        terminal_markers=("<function",),
+        assistant_marker="<|im_start|>assistant",
+        message_end_markers=("<|im_end|>",),
+        prefix_boundary=None,
+    )
+    fc_proto = json_format.ParseDict(fc_dict, p.FrontendContract())
+    fc_decoded = p.FrontendContract()
+    fc_decoded.ParseFromString(fc_proto.SerializeToString())
+    assert fc_decoded.tools.kind == p.XML_FUNCTION_ELEMENTS
+    assert list(fc_decoded.reasoning.terminal_markers) == ["<function"]
+
+    for kwarg in (
+        {"tool_open": "<function"},
+        {"tool_close": "</function>"},
+        {"args_marker": "<param"},
+        {"call_id_marker": "id="},
+        {"terminal_markers": ("<tool_call>",)},
+    ):
+        with pytest.raises(ValueError):
+            contract.frontend(
+                tools=p.XML_FUNCTION_ELEMENTS,
+                reasoning_open="<think>",
+                reasoning_close="</think>",
+                assistant_marker="<|im_start|>assistant",
+                message_end_markers=("<|im_end|>",),
+                prefix_boundary=None,
+                **kwarg,
+            )
+    with pytest.raises(ValueError):
+        contract.frontend(
+            tools=None,
+            reasoning_open="<think>",
+            reasoning_close="</think>",
+            terminal_markers=("<function",),
+            assistant_marker="<|im_start|>assistant",
+            message_end_markers=("<|im_end|>",),
+            prefix_boundary=None,
+        )

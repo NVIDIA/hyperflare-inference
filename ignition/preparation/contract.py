@@ -432,8 +432,19 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
     if tools_kind is None:
         if tag_separator:
             raise ValueError("tag_separator requires a tool parser")
+        expected_tool_open = None
         tool_spec = None
     else:
+        if tools_kind in (p.DELIMITED_ARGS_JSON, p.TAGGED_JSON):
+            expected_tool_open = tool_open
+        elif tools_kind in (p.QWEN_CODER, p.GLM_ARGUMENT_TAGS):
+            expected_tool_open = "<tool_call>"
+        elif tools_kind == p.GEMMA_CALL:
+            expected_tool_open = "<|tool_call>"
+        elif tools_kind == p.XML_FUNCTION_ELEMENTS:
+            expected_tool_open = "<function"
+        else:
+            expected_tool_open = None
         tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
         if tool_open:
             tool_spec["open"] = tool_open
@@ -443,6 +454,8 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
             tool_spec["args_marker"] = args_marker
         if call_id_marker:
             tool_spec["call_id_marker"] = call_id_marker
+    if any(marker != expected_tool_open for marker in terminal_markers):
+        raise ValueError("terminal_markers must match the selected tool parser opening delimiter")
     result = dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),

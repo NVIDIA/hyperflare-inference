@@ -70,6 +70,7 @@ fn partial_marker_utf8_preserves_char_boundaries() {
 
 struct SymbolicDialect;
 impl ToolDialect for SymbolicDialect {
+    type State = ();
     const NAME: &'static str = "s";
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "<T";
@@ -100,6 +101,7 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
 
     let tools = TaggedTools::<SymbolicDialect> {
         dialect: std::marker::PhantomData,
+        state: (),
         buffer: String::new(),
         close: String::new(),
         search_from: 0,

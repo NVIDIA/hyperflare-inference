@@ -5011,6 +5011,7 @@ SOURCE: /[\s\S]+/
         for (kind, call) in [
             (ToolParserKind::QwenCoder, "<tool_call><function=get_weather></function></tool_call>"),
             (ToolParserKind::GlmArgumentTags, "<tool_call>get_weather</tool_call>"),
+            (ToolParserKind::XmlFunctionElements, "<function name=\"get_weather\"></function>"),
             (ToolParserKind::GemmaCall, ""),
         ] {
             config.contract.frontend.tools.as_mut().unwrap().kind = kind;

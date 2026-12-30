@@ -439,6 +439,7 @@ impl MiniMaxXml {
     }
 }
 impl super::tagged::ToolDialect for MiniMaxXml {
+    type State = ();
     const NAME: &'static str = "namespace XML";
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "]<]minimax[>[<tool_call>";

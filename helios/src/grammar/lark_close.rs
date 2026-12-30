@@ -1348,7 +1348,7 @@ impl LarkParser {
     }
 }
 
-fn regex_can_be_empty(pattern: &str, flags: &str) -> Result<bool> {
+pub(super) fn regex_can_be_empty(pattern: &str, flags: &str) -> Result<bool> {
     let rx = if flags.is_empty() {
         pattern.to_owned()
     } else {
@@ -2455,6 +2455,15 @@ impl<'a> Rewriter<'a> {
                     "{empty_close}: \"</\" <[{id}]> {tail_lit}\n"
                 ))?;
             }
+            (ParameterClose::Token(id), Some(skip)) => {
+                self.push_generated_line(format!(
+                    "{}_EMPTY_CLOSE: ({skip}) & /(?s:.+)/\n{empty_close}: ({}_EMPTY_CLOSE)? <[{id}]>\n",
+                    self.upper, self.upper
+                ))?;
+            }
+            (ParameterClose::Token(id), None) => {
+                self.push_generated_line(format!("{empty_close}: <[{id}]>\n"))?;
+            }
         }
         Ok(empty_close)
     }
@@ -2477,6 +2486,12 @@ impl<'a> Rewriter<'a> {
                 let tail_lit = serde_json::to_string(tail).unwrap();
                 self.push_generated_line(format!(
                     "{}_SKIP_CLOSE: {}_SKIP_RUN \"</\"\n{skip_close}: {}_SKIP_CLOSE <[{id}]> {tail_lit}\n",
+                    self.upper, self.upper, self.upper
+                ))?;
+            }
+            ParameterClose::Token(id) => {
+                self.push_generated_line(format!(
+                    "{}_SKIP_CLOSE: ({}_SKIP_RUN) & /(?s:.+)/\n{skip_close}: ({}_SKIP_CLOSE)? <[{id}]>\n",
                     self.upper, self.upper, self.upper
                 ))?;
             }
@@ -2855,6 +2870,12 @@ impl<'a> Rewriter<'a> {
                         self.lower, self.lower
                     ))?;
                 }
+                ParameterClose::Token(id) => {
+                    self.push_generated_line(format!(
+                        "{direct_rule}: {terminal_name} <[{id}]>\n{rule_name}: {}_skip_opt {direct_rule} | {}_skip_opt {terminal_name} {skip_close}\n",
+                        self.lower, self.lower
+                    ))?;
+                }
             }
         } else {
             match self.close_delimiter {
@@ -2868,6 +2889,11 @@ impl<'a> Rewriter<'a> {
                     let tail_lit = serde_json::to_string(tail).unwrap();
                     self.push_generated_line(format!(
                         "{upper_name}: {terminal_name} \"</\"\n{rule_name}: {upper_name} <[{id}]> {tail_lit}\n"
+                    ))?;
+                }
+                ParameterClose::Token(id) => {
+                    self.push_generated_line(format!(
+                        "{rule_name}: {terminal_name} <[{id}]>\n"
                     ))?;
                 }
             }
@@ -2997,6 +3023,7 @@ impl<'a> Rewriter<'a> {
         let Some(first_close_byte) = (match self.close_delimiter {
             ParameterClose::Text(close) => close.as_bytes().first().copied(),
             ParameterClose::Dsml(_, _) => Some(b'<'),
+            ParameterClose::Token(_) => None,
         }) else {
             return Ok(false);
         };

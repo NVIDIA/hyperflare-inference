@@ -37,6 +37,7 @@ pub enum Candidate {
 }
 
 pub trait ToolDialect {
+    type State: Default;
     const NAME: &'static str;
     const TRIM_NEWLINES: bool;
     const OPEN: &'static str;
@@ -53,6 +54,13 @@ pub trait ToolDialect {
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
         Self::parse(body, tools).map(Candidate::Complete)
     }
+    fn parse_candidate_with_state(
+        body: &str,
+        tools: &[Value],
+        _state: &mut Self::State,
+    ) -> Result<Candidate> {
+        Self::parse_candidate(body, tools)
+    }
     /// Advances linearly across an open non-JSON argument value after
     /// `Candidate::IncompleteValue`. Returns `Ok(advance)` when a value-ending
     /// boundary appears at `tail[..advance]` (resuming closer scanning at
@@ -60,6 +68,12 @@ pub trait ToolDialect {
     /// bytes that cannot start a value-ending boundary and wait for more input.
     fn scan_value_end(_tail: &str) -> std::result::Result<usize, usize> {
         Ok(0)
+    }
+    fn scan_value_end_with_state(
+        tail: &str,
+        _state: &mut Self::State,
+    ) -> std::result::Result<usize, usize> {
+        Self::scan_value_end(tail)
     }
     /// Parse an unclosed call body at natural end-of-sequence (`Termination::Eos`).
     /// Accepts only structurally complete, self-delimited, non-strict calls.
@@ -234,6 +248,7 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
 
 pub struct TaggedTools<D: ToolDialect> {
     dialect: std::marker::PhantomData<D>,
+    state: D::State,
     buffer: String,
     close: String,
     search_from: usize,
@@ -252,7 +267,7 @@ enum EosDecision {
     ParseEos,
 }
 
-fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
+pub(super) fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
     for &b in bytes {
         if *escaped {
             *escaped = false;
@@ -357,7 +372,7 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                 }
             }
             if self.in_value {
-                match D::scan_value_end(&self.buffer[self.search_from..]) {
+                match D::scan_value_end_with_state(&self.buffer[self.search_from..], &mut self.state) {
                     Ok(advance) => {
                         self.search_from += advance;
                         self.in_value = false;
@@ -417,9 +432,10 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                     continue;
                 }
             }
-            match D::parse_candidate(&self.buffer[..end], &self.tools)? {
+            match D::parse_candidate_with_state(&self.buffer[..end], &self.tools, &mut self.state)? {
                 Candidate::Complete(calls) => {
                     self.buffer.drain(..self.search_from);
+                    self.state = D::State::default();
                     self.search_from = 0;
                     self.in_json_string = false;
                     self.in_value = false;
@@ -439,6 +455,7 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
     fn finish(&mut self, cause: Termination) -> Result<Vec<Event>> {
         let decision = self.eos_decision(cause);
         let body = std::mem::take(&mut self.buffer);
+        self.state = D::State::default();
         self.search_from = 0;
         self.in_json_string = false;
         self.in_value = false;
@@ -572,6 +589,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             },
             tool: (config.start == OutputStart::ToolBody).then(|| TaggedTools {
                 dialect: std::marker::PhantomData,
+                state: D::State::default(),
                 buffer: String::new(),
                 close: D::CLOSE.to_owned(),
                 search_from: 0,
@@ -908,6 +926,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         if tool {
                             self.tool = Some(TaggedTools {
                                 dialect: std::marker::PhantomData,
+                                state: D::State::default(),
                                 buffer: String::new(),
                                 close: self.tool_close.clone(),
                                 search_from: 0,
@@ -997,27 +1016,32 @@ pub(super) fn partial_marker(text: &str, markers: &[&str]) -> usize {
     best
 }
 
-/// Insertion-ordered argument map that preserves raw JSON tokens.
-pub(super) struct RawArguments(Vec<(String, Box<serde_json::value::RawValue>)>);
+/// Insertion-ordered argument map that preserves raw JSON tokens with O(1) duplicate detection.
+#[derive(Default)]
+pub(super) struct RawArguments {
+    entries: Vec<(String, Box<serde_json::value::RawValue>)>,
+    keys: std::collections::HashSet<String>,
+}
 
 impl RawArguments {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self::default()
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.entries.is_empty()
     }
     pub(super) fn contains_key(&self, key: &str) -> bool {
-        self.0.iter().any(|(k, _)| k == key)
+        self.keys.contains(key)
     }
     pub(super) fn insert(&mut self, key: String, value: Box<serde_json::value::RawValue>) {
-        self.0.push((key, value));
+        self.keys.insert(key.clone());
+        self.entries.push((key, value));
     }
     pub(super) fn insert_value(&mut self, key: String, value: &Value) -> Result<()> {
         let raw = serde_json::value::to_raw_value(value).map_err(|error| {
             crate::FrontendError::Input(crate::Failure::caused_by(error.to_string(), error))
         })?;
-        self.0.push((key, raw));
+        self.insert(key, raw);
         Ok(())
     }
     pub(super) fn to_json_string(&self) -> Result<String> {
@@ -1033,8 +1057,8 @@ impl serde::Serialize for RawArguments {
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let mut map = serializer.serialize_map(Some(self.0.len()))?;
-        for (k, v) in &self.0 {
+        let mut map = serializer.serialize_map(Some(self.entries.len()))?;
+        for (k, v) in &self.entries {
             map.serialize_entry(k, v)?;
         }
         map.end()
@@ -1215,6 +1239,20 @@ impl<'a> SchemaWork<'a> {
             exhausted: false,
             masks: HashMap::new(),
         }
+    }
+
+    pub(super) fn with_call_budget(root: Option<&'a Value>, call_budget: usize) -> Self {
+        Self {
+            root,
+            budget: MAX_SCHEMA_WORK.min(call_budget),
+            call_budget,
+            exhausted: false,
+            masks: HashMap::new(),
+        }
+    }
+
+    pub(super) fn remaining_call_budget(&self) -> usize {
+        self.call_budget
     }
 
     pub(super) fn reset_budget(&mut self) {
@@ -1678,13 +1716,19 @@ pub(super) fn container_parameter<'a, 's>(
         Some(Err(e)) if e.is_eof() => {
             let (mut quoted, mut escaped) = (false, false);
             advance_json_string(trimmed.as_bytes(), &mut quoted, &mut escaped);
-            if quoted { Err(InJsonString) } else { Ok(None) }
+            if quoted {
+                Err(InJsonString { escaped })
+            } else {
+                Ok(None)
+            }
         }
         _ => Ok(None),
     }
 }
 
-pub(super) struct InJsonString;
+pub(super) struct InJsonString {
+    pub(super) escaped: bool,
+}
 
 pub(super) fn parameter_value<'a>(
     raw: &str,
@@ -1730,6 +1774,7 @@ mod tests {
 
     struct MultiCallDialect;
     impl ToolDialect for MultiCallDialect {
+        type State = ();
         const NAME: &'static str = "multi";
         const TRIM_NEWLINES: bool = false;
         const OPEN: &'static str = "<T>";
@@ -1786,6 +1831,7 @@ mod tests {
         // Unfinished JSON string inside TaggedTools is rejected at EOS even if confirmed.
         let mut tools = TaggedTools::<MultiCallDialect> {
             dialect: std::marker::PhantomData,
+            state: (),
             buffer: "a".into(),
             close: MultiCallDialect::CLOSE.into(),
             search_from: 0,
@@ -1830,6 +1876,7 @@ mod tests {
 
         let mut single = TaggedTools::<FunctionTags<true>> {
             dialect: std::marker::PhantomData,
+            state: (),
             buffer: String::new(),
             close: FunctionTags::<true>::CLOSE.into(),
             search_from: 0,
@@ -1846,6 +1893,7 @@ mod tests {
 
         let mut streamed = TaggedTools::<FunctionTags<true>> {
             dialect: std::marker::PhantomData,
+            state: (),
             buffer: String::new(),
             close: FunctionTags::<true>::CLOSE.into(),
             search_from: 0,
@@ -1965,6 +2013,7 @@ mod tests {
 
         let make_tools = |tools: Arc<[Value]>| TaggedTools::<TaggedJson> {
             dialect: std::marker::PhantomData,
+            state: (),
             buffer: String::new(),
             close: "</tool_call>".into(),
             search_from: 0,

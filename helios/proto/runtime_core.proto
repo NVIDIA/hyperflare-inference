@@ -534,6 +534,7 @@ enum ToolParserKind {
   TML_JSON = 8;
   TAGGED_JSON = 9;
   DELIMITED_ARGS_JSON = 10;
+  XML_FUNCTION_ELEMENTS = 11;
 }
 enum ReasoningParserKind {
   REASONING_PARSER_UNSPECIFIED = 0;

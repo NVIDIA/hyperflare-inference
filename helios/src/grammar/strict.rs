@@ -41,7 +41,8 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
     match kind {
         ToolParserKind::Dsml
         | ToolParserKind::QwenCoder
-        | ToolParserKind::GlmArgumentTags => matches!(syntax, "lark" | "regex"),
+        | ToolParserKind::GlmArgumentTags
+        | ToolParserKind::XmlFunctionElements => matches!(syntax, "lark" | "regex"),
         ToolParserKind::TmlJson | ToolParserKind::DelimitedArgsJson => syntax == "regex",
         _ => false,
     }
@@ -55,7 +56,9 @@ pub(crate) fn compiles_forced_tool_choice(
     use crate::output::tagged::OutputStart;
     match kind {
         ToolParserKind::DelimitedArgsJson => true,
-        ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => !has_lark_answer,
+        ToolParserKind::QwenCoder
+        | ToolParserKind::GlmArgumentTags
+        | ToolParserKind::XmlFunctionElements => !has_lark_answer,
         ToolParserKind::TmlJson | ToolParserKind::Atem => matches!(
             start,
             Some(
@@ -2360,6 +2363,7 @@ fn split_top_property(root: &Value, prop_schema: &Value) -> SplitBranches {
 pub(super) enum ParameterClose<'a> {
     Text(&'a str),
     Dsml(u32, &'a str),
+    Token(u32),
 }
 
 pub(super) fn forbidden_text_expr(
@@ -2457,6 +2461,14 @@ fn build_custom_regex_with_close_subgrammar(
                 "RAW_BODY: ({body}) \"</\"\nstart: RAW_BODY <[{id}]> {tail_lit}\n"
             )
         }
+        ParameterClose::Token(id) => {
+            let can_be_empty = super::lark_close::regex_can_be_empty(&rx, "")?;
+            if can_be_empty {
+                format!("RAW_BODY: ({body}) & /(?s:.+)/\nstart: RAW_BODY? <[{id}]>\n")
+            } else {
+                format!("RAW_BODY: ({body}) & /(?s:.+)/\nstart: RAW_BODY <[{id}]>\n")
+            }
+        }
     };
     let mut g = GrammarWithLexer::from_lark(rules);
     g.name = Some(sub_name);
@@ -2492,6 +2504,7 @@ fn lower_raw_string_with_close_expr(
         ParameterClose::Dsml(id, tag) => {
             format!("\"</\" <[{id}]> {}", serde_json::to_string(tag).unwrap())
         }
+        ParameterClose::Token(id) => format!("<[{id}]>"),
     };
     let obj = s_schema.as_object().unwrap();
 
@@ -2542,7 +2555,10 @@ fn lower_raw_string_with_close_expr(
     let pat = obj.get("pattern").and_then(Value::as_str);
 
     let mut clauses = Vec::new();
-    if matches!(close_delimiter, ParameterClose::Text(_)) {
+    if matches!(
+        close_delimiter,
+        ParameterClose::Text(_) | ParameterClose::Token(_)
+    ) {
         if let Some(forbid_expr) = forbidden_text_expr(close_delimiter, forbidden_substrings) {
             clauses.push(format!(
                 "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
@@ -2557,9 +2573,11 @@ fn lower_raw_string_with_close_expr(
         };
         clauses.push(format!("/(?s:.){q}/"));
     }
+    let mut pat_lark = None;
     if let Some(p) = pat {
         let unanch = llguidance::regex_to_lark(&unanchored_regex(p), "");
         clauses.push(format!("/{unanch}/"));
+        pat_lark = Some(unanch);
     }
 
     let term = format!("RAW_BODY_{id}");
@@ -2580,8 +2598,148 @@ fn lower_raw_string_with_close_expr(
             "{term}: ({body}) \"</\"\n{rname}: {term} <[{id}]> {}\n",
             serde_json::to_string(tag).unwrap()
         )),
+        ParameterClose::Token(id) => {
+            let can_be_empty = min_len.unwrap_or(0) == 0
+                && match pat_lark.as_deref() {
+                    Some(rx) => super::lark_close::regex_can_be_empty(rx, "")?,
+                    None => true,
+                };
+            if can_be_empty {
+                rules.push_str(&format!(
+                    "{term}: ({body}) & /(?s:.+)/\n{rname}: {term}? <[{id}]>\n"
+                ));
+            } else {
+                rules.push_str(&format!(
+                    "{term}: ({body}) & /(?s:.+)/\n{rname}: {term} <[{id}]>\n"
+                ));
+            }
+        }
     }
     Ok(rname)
+}
+
+fn xml_string_literal_expr(s: &str, param_close_id: Option<u32>) -> String {
+    let plain_close = match param_close_id {
+        Some(id) => format!("<[{id}]>"),
+        None => serde_json::to_string("</param>").unwrap(),
+    };
+    let cdata_close = match param_close_id {
+        Some(id) => format!("\"]]>\" <[{id}]>"),
+        None => serde_json::to_string("]]></param>").unwrap(),
+    };
+    let s_lit = serde_json::to_string(s).unwrap();
+    let plain_ok = !s.contains('<') && !s.contains('&');
+    let cdata_ok = !s.contains("]]>");
+    match (plain_ok, cdata_ok) {
+        (true, true) => format!("({s_lit} {plain_close} | \"<![CDATA[\" {s_lit} {cdata_close})"),
+        (false, true) => format!("\"<![CDATA[\" {s_lit} {cdata_close}"),
+        (true, false) => format!("{s_lit} {plain_close}"),
+        (false, false) => {
+            let escaped = s.replace('&', "&amp;").replace('<', "&lt;");
+            format!("{} {plain_close}", serde_json::to_string(&escaped).unwrap())
+        }
+    }
+}
+
+fn lower_xml_string_param_expr(
+    tool_name: &str,
+    s_schema: &Value,
+    param_close_id: Option<u32>,
+    rules: &mut String,
+    counter: &mut usize,
+) -> Result<String> {
+    let obj = s_schema.as_object().unwrap();
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+        let mut alts = Vec::with_capacity(any_of.len());
+        for b in any_of {
+            alts.push(lower_xml_string_param_expr(
+                tool_name,
+                b,
+                param_close_id,
+                rules,
+                counter,
+            )?);
+        }
+        let id = *counter;
+        *counter += 1;
+        let rname = format!("xstr_{id}");
+        rules.push_str(&format!("{rname}: {}\n", alts.join(" | ")));
+        return Ok(rname);
+    }
+    if let Some(s) = obj.get("const").and_then(Value::as_str) {
+        let id = *counter;
+        *counter += 1;
+        let rname = format!("xstr_{id}");
+        rules.push_str(&format!(
+            "{rname}: {}\n",
+            xml_string_literal_expr(s, param_close_id)
+        ));
+        return Ok(rname);
+    }
+    if let Some(en) = obj.get("enum").and_then(Value::as_array) {
+        let id = *counter;
+        *counter += 1;
+        let rname = format!("xstr_{id}");
+        let alts: Vec<String> = en
+            .iter()
+            .map(|v| xml_string_literal_expr(v.as_str().unwrap(), param_close_id))
+            .collect();
+        rules.push_str(&format!("{rname}: {}\n", alts.join(" | ")));
+        return Ok(rname);
+    }
+
+    let plain_close = match param_close_id {
+        Some(id) => ParameterClose::Token(id),
+        None => ParameterClose::Text("</param>"),
+    };
+    let (cdata_close, cdata_tail) = match param_close_id {
+        Some(id) => (ParameterClose::Text("]]>"), format!(" <[{id}]>")),
+        None => (ParameterClose::Text("]]></param>"), String::new()),
+    };
+    let plain_r = lower_raw_string_with_close_expr(
+        tool_name,
+        s_schema,
+        plain_close,
+        &["<", "&"],
+        rules,
+        counter,
+    )?;
+    let cdata_r = lower_raw_string_with_close_expr(
+        tool_name,
+        s_schema,
+        cdata_close,
+        &["]]>"],
+        rules,
+        counter,
+    )?;
+    let id = *counter;
+    *counter += 1;
+    let rname = format!("xstr_{id}");
+    rules.push_str(&format!(
+        "{rname}: {plain_r} | \"<![CDATA[\" {cdata_r}{cdata_tail}\n"
+    ));
+    Ok(rname)
+}
+
+fn build_xml_string_param_subgrammar(
+    tool_name: &str,
+    sub_name: String,
+    s_schema: &Value,
+    param_close_id: Option<u32>,
+) -> Result<GrammarWithLexer> {
+    let mut rules = String::new();
+    let mut counter = 0usize;
+    let start_expr = lower_xml_string_param_expr(
+        tool_name,
+        s_schema,
+        param_close_id,
+        &mut rules,
+        &mut counter,
+    )?;
+    rules.push_str(&format!("start: {start_expr}\n"));
+    let mut g = GrammarWithLexer::from_lark(rules);
+    g.name = Some(sub_name);
+    Ok(g)
 }
 
 fn push_json_param_subgrammar(
@@ -2788,6 +2946,13 @@ impl GrammarCompiler {
             ToolParserKind::GlmArgumentTags => {
                 self.compile_strict_glm(answer_constraint, envelope, plan, presentation)
             }
+            ToolParserKind::XmlFunctionElements => self.compile_strict_xml_function(
+                answer_constraint,
+                envelope,
+                plan,
+                presentation,
+                &mut budget,
+            ),
             ToolParserKind::Atem => self.compile_forced_atem(answer_constraint, envelope, plan),
             other => Err(grammar_err(format!(
                 "strict function tool schemas are not supported for {other:?} tool syntax"
@@ -4254,6 +4419,379 @@ impl GrammarCompiler {
                     "forced ATEM tool grammar cannot continue an already-opened tool body",
                 ));
             }
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn compile_strict_xml_function(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        mut presentation: Option<&mut crate::output::tagged::OutputConfig>,
+        budget: &mut ExpansionBudget,
+    ) -> Result<RequestGrammar> {
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        let mut subgrammars = Vec::new();
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
+        if !has_structured_answer && !plan.require_call {
+            push_tagged_answer(&mut subgrammars, r"<function[ \t\r\n]*name[ \t\r\n]*=");
+        }
+
+        let fn_open_id = self.token_id("<function");
+        let fn_open_tok = self.marker("<function");
+        let fn_close_tok = self.marker("</function>");
+        let param_open_tok = self.marker("<param");
+        let param_close_id = self.token_id("</param>");
+        let param_close_tok = self.marker("</param>");
+        let plain_close = match param_close_id {
+            Some(id) => ParameterClose::Token(id),
+            None => ParameterClose::Text("</param>"),
+        };
+        let (cdata_close, cdata_tail) = match param_close_id {
+            Some(id) => (ParameterClose::Text("]]>"), format!(" <[{id}]>")),
+            None => (ParameterClose::Text("]]></param>"), String::new()),
+        };
+
+        let mut func_alts = Vec::new();
+        let mut constrained_names = Vec::new();
+
+        for (t_idx, tool) in plan.tools.iter().enumerate() {
+            if tool.name.is_empty()
+                || tool.name.contains(['"', '<', '>', '\r', '\n'])
+                || tool
+                    .bare_alias
+                    .as_ref()
+                    .is_some_and(|a| a.is_empty() || a.contains(['"', '<', '>', '\r', '\n']))
+            {
+                return Err(grammar_err(format!(
+                    "tool {:?} name contains characters unsupported by XML function attribute framing",
+                    tool.name
+                )));
+            }
+            let name_close = serde_json::to_string(&format!("{}\">", tool.name)).unwrap();
+            match tool.constraint {
+                ToolConstraint::StrictSchema(schema) => {
+                    constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
+                    let empty = Map::new();
+                    let props = schema
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&empty);
+                    let mut hints =
+                        wire_hints(presentation.as_deref_mut(), &tool.name, !props.is_empty())?;
+                    let mut param_seq = Vec::with_capacity(props.len());
+                    for (p_idx, (prop_name, prop_schema)) in props.iter().enumerate() {
+                        let split = split_top_property(schema, prop_schema);
+                        if let SplitBranches::Pure {
+                            string_branch,
+                            nonstring_branch,
+                        } = &split
+                        {
+                            for branch in [string_branch, nonstring_branch].into_iter().flatten() {
+                                if branch != prop_schema {
+                                    budget.value(branch)?;
+                                }
+                            }
+                        }
+                        let param_head = format!(
+                            "{param_open_tok} {}",
+                            serde_json::to_string(&format!(" name=\"{prop_name}\">")).unwrap()
+                        );
+                        let pname = format!("xml_param_{t_idx}_{p_idx}");
+                        match split {
+                            SplitBranches::Pure {
+                                string_branch: Some(sb),
+                                nonstring_branch: None,
+                            } => {
+                                set_wire_hint(&mut hints, prop_name, prop_schema, true);
+                                let s_sub = format!("xml_s_{t_idx}_{p_idx}");
+                                let g = build_xml_string_param_subgrammar(
+                                    &tool.name,
+                                    s_sub.clone(),
+                                    &sb,
+                                    param_close_id,
+                                )?;
+                                subgrammars.push(g);
+                                rules.push_str(&format!("{pname}: {param_head} @{s_sub}\n"));
+                            }
+                            SplitBranches::Pure {
+                                string_branch: None,
+                                nonstring_branch: Some(nb),
+                            } => {
+                                set_wire_hint(&mut hints, prop_name, prop_schema, false);
+                                let j_ref = push_json_param_subgrammar(
+                                    &mut subgrammars,
+                                    format!("xml_j_{t_idx}_{p_idx}"),
+                                    schema,
+                                    &nb,
+                                );
+                                rules.push_str(&format!(
+                                    "{pname}: {param_head} {j_ref} {param_close_tok}\n"
+                                ));
+                            }
+                            _ => {
+                                return Err(grammar_err(format!(
+                                    "strict tool {:?} property {prop_name:?} mixes string and non-string types, which is ambiguous in XML function-tag tool syntax",
+                                    tool.name
+                                )));
+                            }
+                        }
+                        param_seq.push(pname);
+                    }
+                    let fname = format!("xml_fn_{t_idx}");
+                    if param_seq.is_empty() {
+                        rules.push_str(&format!("{fname}: {name_close} ws {fn_close_tok}\n"));
+                    } else {
+                        rules.push_str(&format!(
+                            "{fname}: {name_close} ws {} ws {fn_close_tok}\n",
+                            param_seq.join(" ws ")
+                        ));
+                    }
+                    func_alts.push(fname);
+                }
+                ToolConstraint::CustomGrammar { syntax, source } => {
+                    constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
+                    let param_head = format!(
+                        "{param_open_tok} {}",
+                        serde_json::to_string(" name=\"input\">").unwrap()
+                    );
+                    let pname = format!("xml_param_{t_idx}_0");
+                    let cc_sub = format!("xml_cc_{t_idx}");
+                    let gc = if syntax == "lark" {
+                        build_custom_lark_with_close_subgrammar(
+                            cc_sub.clone(),
+                            source,
+                            cdata_close,
+                            &["]]>"],
+                        )?
+                    } else {
+                        build_custom_regex_with_close_subgrammar(
+                            cc_sub.clone(),
+                            source,
+                            cdata_close,
+                            &["]]>"],
+                        )?
+                    };
+                    subgrammars.push(gc);
+                    if source.len() <= MAX_GRAMMAR_BYTES / 4 {
+                        let cp_sub = format!("xml_cp_{t_idx}");
+                        let gp = if syntax == "lark" {
+                            build_custom_lark_with_close_subgrammar(
+                                cp_sub.clone(),
+                                source,
+                                plain_close,
+                                &["<", "&"],
+                            )?
+                        } else {
+                            build_custom_regex_with_close_subgrammar(
+                                cp_sub.clone(),
+                                source,
+                                plain_close,
+                                &["<", "&"],
+                            )?
+                        };
+                        subgrammars.push(gp);
+                        rules.push_str(&format!(
+                            "{pname}: {param_head} (@{cp_sub} | \"<![CDATA[\" @{cc_sub}{cdata_tail})\n"
+                        ));
+                    } else {
+                        rules.push_str(&format!(
+                            "{pname}: {param_head} \"<![CDATA[\" @{cc_sub}{cdata_tail}\n"
+                        ));
+                    }
+                    let fname = format!("xml_fn_{t_idx}");
+                    rules.push_str(&format!("{fname}: {name_close} ws {pname} ws {fn_close_tok}\n"));
+                    func_alts.push(fname);
+                }
+                ToolConstraint::Free => {
+                    func_alts.push(format!("({name_close} @xml_free_params {fn_close_tok})"));
+                }
+            }
+        }
+
+        if plan.tools.iter().any(|t| t.constraint.is_free()) || plan.allow_undeclared {
+            let plain_val = match param_close_id {
+                Some(id) => format!(
+                    "XML_FREE_PLAIN: /[^<]+/\nxml_free_plain: XML_FREE_PLAIN? <[{id}]>\n"
+                ),
+                None => "xml_free_plain[suffix=\"</param>\"]: /[^<]*/\n".to_owned(),
+            };
+            let cdata_val = match param_close_id {
+                Some(id) => format!(
+                    "XML_FREE_CDATA: (/(?s:.*)/ & ~(/(?s:.*)/ \"]]>\" /(?s:.*)/))\n\
+                     xml_free_cdata_inner[suffix=\"]]>\"]: XML_FREE_CDATA\n\
+                     xml_free_cdata: \"<![CDATA[\" xml_free_cdata_inner <[{id}]>\n"
+                ),
+                None => String::from(
+                    "XML_FREE_CDATA: (/(?s:.*)/ & ~(/(?s:.*)/ \"]]>\" /(?s:.*)/))\n\
+                     xml_free_cdata_inner[suffix=\"]]></param>\"]: XML_FREE_CDATA\n\
+                     xml_free_cdata: \"<![CDATA[\" xml_free_cdata_inner\n",
+                ),
+            };
+            let mut fg = GrammarWithLexer::from_lark(format!(
+                "ws: /[ \\t\\r\\n]*/\n\
+                 XML_FREE_KEY: /[^\"<>\\r\\n]+/\n\
+                 {plain_val}\
+                 {cdata_val}\
+                 xml_free_param: {param_open_tok} \" name=\\\"\" XML_FREE_KEY \"\\\">\" (xml_free_plain | xml_free_cdata)\n\
+                 start: (ws xml_free_param)* ws\n"
+            ));
+            fg.name = Some("xml_free_params".into());
+            subgrammars.push(fg);
+        }
+
+        if plan.allow_undeclared {
+            let excl = constrained_names
+                .iter()
+                .map(|n| serde_json::to_string(&format!("{n}\">")).unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let other = if excl.is_empty() {
+                "OTHER: /[^\"<>\\s\\r\\n]+\">/\n".to_owned()
+            } else {
+                format!("OTHER: (/[^\"<>\\s\\r\\n]+\">/ & ~({excl}))\n")
+            };
+            let mut og = GrammarWithLexer::from_lark(format!("{other}start: OTHER\n"));
+            og.name = Some("xml_other_name".into());
+            subgrammars.push(og);
+            func_alts.push(format!("(@xml_other_name @xml_free_params {fn_close_tok})"));
+        }
+
+        if func_alts.is_empty() {
+            return Err(grammar_err(
+                "strict tool grammar requires at least one active tool",
+            ));
+        }
+
+        rules.push_str(&format!(
+            "xml_fn_after_name: {}\n\
+             tool_after_open: \" name=\\\"\" xml_fn_after_name\n\
+             tool: {fn_open_tok} tool_after_open\n",
+            func_alts.join(" | ")
+        ));
+        let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
+        rules.push_str(&format!("tools: tool{tail_tools}\n"));
+
+        let body_branches = if has_structured_answer {
+            if plan.require_call {
+                "tools".to_owned()
+            } else {
+                "(@answer | tools)".to_owned()
+            }
+        } else if plan.require_call {
+            "tools".to_owned()
+        } else {
+            let pre_call = match fn_open_id {
+                Some(_) => {
+                    let mut pg = GrammarWithLexer::from_lark(
+                        "PRE: (/(?s:.+)/ & ~(/(?s:.*)/ /<function[ \\t\\r\\n]*name[ \\t\\r\\n]*=/ /(?s:.*)/))\n\
+                         start: PRE\n"
+                            .to_owned(),
+                    );
+                    pg.name = Some("xml_pre_call".into());
+                    subgrammars.push(pg);
+                    "@xml_pre_call tools | tools".to_owned()
+                }
+                None => {
+                    let mut pg = GrammarWithLexer::from_lark(
+                        "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ /<function[ \\t\\r\\n]*name[ \\t\\r\\n]*=/ /(?s:.*)/))\n\
+                         start[suffix=\"<function name=\\\"\"]: PRE\n"
+                            .to_owned(),
+                    );
+                    pg.name = Some("xml_pre_call".into());
+                    subgrammars.push(pg);
+                    format!("@xml_pre_call xml_fn_after_name{tail_tools} | tools")
+                }
+            };
+            rules.push_str(&format!("xml_tools_from_prose: {pre_call}\n"));
+            "(@plain_answer | xml_tools_from_prose)".to_owned()
+        };
+
+        if envelope.tool_body_start {
+            rules.push_str(&format!("start: tool_after_open{tail_tools} ws\n"));
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
+            if envelope.tool_ends_reasoning {
+                let xml_reasoning_region = |name: &str, close: &str| -> String {
+                    let mut forbidden = Vec::new();
+                    if self.token_id(end).is_none() {
+                        forbidden.push(serde_json::to_string(end).unwrap());
+                    }
+                    if fn_open_id.is_none() {
+                        forbidden.push(serde_json::to_string("<function").unwrap());
+                    } else {
+                        // `ThinkReasoning` and `TaggedOutput` match `<function` on decoded text
+                        // without token-ID gating, so ordinary-byte `<function name=...` inside
+                        // reasoning must stay forbidden even when `<function` is a special token.
+                        forbidden.push("/<function[ \\t\\r\\n]*name[ \\t\\r\\n]*=/".to_owned());
+                    }
+                    let text = format!(
+                        "(/(?s:.*)/ & ~(/(?s:.*)/ ({}) /(?s:.*)/))",
+                        forbidden.join(" | ")
+                    );
+                    let excluded: Vec<u32> = [end, "<function"]
+                        .into_iter()
+                        .filter_map(|e| self.token_id(e))
+                        .collect();
+                    let specials: Vec<String> = self
+                        .special_tokens
+                        .iter()
+                        .filter(|(id, _)| !excluded.contains(id) && !self.eos_ids.contains(id))
+                        .map(|(id, _)| id.to_string())
+                        .collect();
+                    let terminal = format!("{}_TEXT", name.to_uppercase());
+                    let ending = if let Some(id) = self.token_id(close) {
+                        format!("{name}_end: {terminal} <[{id}]>\n")
+                    } else {
+                        format!(
+                            "{name}_end[suffix={}]: {terminal}\n",
+                            serde_json::to_string(close).unwrap()
+                        )
+                    };
+                    let prefix = if specials.is_empty() {
+                        String::new()
+                    } else {
+                        format!("({terminal} <[{}]>)* ", specials.join(","))
+                    };
+                    format!("{terminal}: {text}\n{ending}{name}: {prefix}{name}_end\n")
+                };
+                let mut rd = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_done\n",
+                    xml_reasoning_region("reasoning_done", end)
+                ));
+                rd.name = Some("xml_rdone".into());
+                subgrammars.push(rd);
+                let mut rt = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_tool\n",
+                    xml_reasoning_region("reasoning_tool", "<function")
+                ));
+                rt.name = Some("xml_rtool".into());
+                subgrammars.push(rt);
+                rules.push_str(&format!(
+                    "start: (@xml_rdone ws {body_branches} | @xml_rtool tool_after_open{tail_tools}) ws\n"
+                ));
+            } else {
+                let mut rg = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning\n",
+                    self.region("reasoning", end)
+                ));
+                rg.name = Some("xml_reasoning".into());
+                subgrammars.push(rg);
+                rules.push_str(&format!("start: @xml_reasoning ws {body_branches} ws\n"));
+            }
+        } else {
+            rules.push_str(&format!("start: ws {body_branches} ws\n"));
         }
         self.finish_composed(rules, subgrammars)
     }
@@ -11148,5 +11686,365 @@ SOURCE: /[\s\S]+/
                 ("tool_31".into(), json!({"y": "b"})),
             ]
         );
+    }
+
+    #[test]
+    fn xml_function_elements_strict_custom_and_forced_grammars_round_trip() {
+        assert!(compiles_custom_tool_grammar(
+            ToolParserKind::XmlFunctionElements,
+            "lark"
+        ));
+        assert!(compiles_custom_tool_grammar(
+            ToolParserKind::XmlFunctionElements,
+            "regex"
+        ));
+        assert!(compiles_forced_tool_choice(
+            ToolParserKind::XmlFunctionElements,
+            false,
+            Some(OutputStart::Reasoning)
+        ));
+        assert!(!compiles_forced_tool_choice(
+            ToolParserKind::XmlFunctionElements,
+            true,
+            Some(OutputStart::Content)
+        ));
+
+        let strict_schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 3, "maxLength": 32},
+                "mode": {"type": "string", "enum": ["plain", "a < b & c ]]> d"]},
+                "code": {"type": "string", "minLength": 4},
+                "lines": {"type": "integer", "minimum": 1, "maximum": 500},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["path", "mode", "code", "lines", "tags"],
+            "additionalProperties": false
+        });
+
+        for use_special_tags in [false, true] {
+            let tok = if use_special_tags {
+                byte_tokenizer_with_special(&["<function", "</function>", "<param", "</param>"])
+            } else {
+                byte_tokenizer()
+            };
+            let compiler = GrammarCompiler::new(&tok, 320, &[256, 257], &[]).unwrap();
+            let validator =
+                validate_strict_tool_schema(&compiler, "db__write_snippet", &strict_schema)
+                    .unwrap();
+
+            let encode = |s: &str| -> Vec<u32> {
+                if !use_special_tags {
+                    return s.bytes().map(u32::from).collect();
+                }
+                let mut ids = Vec::new();
+                let mut rest = s;
+                let mut in_cdata = false;
+                let mut json_depth = 0usize;
+                let mut in_json_quote = false;
+                let mut json_escaped = false;
+                while !rest.is_empty() {
+                    if !in_cdata && json_depth == 0 && let Some(after) = rest.strip_prefix("<![CDATA[") {
+                        ids.extend("<![CDATA[".bytes().map(u32::from));
+                        rest = after;
+                        in_cdata = true;
+                        continue;
+                    }
+                    if in_cdata {
+                        if let Some(after) = rest.strip_prefix("]]>") {
+                            ids.extend("]]>".bytes().map(u32::from));
+                            rest = after;
+                            in_cdata = false;
+                        } else {
+                            ids.push(u32::from(rest.as_bytes()[0]));
+                            rest = &rest[1..];
+                        }
+                        continue;
+                    }
+                    if json_depth > 0 {
+                        let b = rest.as_bytes()[0];
+                        ids.push(u32::from(b));
+                        rest = &rest[1..];
+                        if in_json_quote {
+                            if json_escaped {
+                                json_escaped = false;
+                            } else if b == b'\\' {
+                                json_escaped = true;
+                            } else if b == b'"' {
+                                in_json_quote = false;
+                            }
+                        } else if b == b'"' {
+                            in_json_quote = true;
+                        } else if matches!(b, b'[' | b'{') {
+                            json_depth += 1;
+                        } else if matches!(b, b']' | b'}') {
+                            json_depth -= 1;
+                        }
+                        continue;
+                    }
+                    let mut matched = false;
+                    for marker in ["</function>", "</param>", "<function", "<param"] {
+                        if let Some(after) = rest.strip_prefix(marker) {
+                            ids.push(tok.token_to_id(marker).unwrap());
+                            rest = after;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        let b = rest.as_bytes()[0];
+                        if matches!(b, b'[' | b'{') {
+                            json_depth = 1;
+                        }
+                        ids.push(u32::from(b));
+                        rest = &rest[1..];
+                    }
+                }
+                ids
+            };
+
+            let mut syntax = crate::model::testing::metadata().frontend;
+            syntax.reasoning = Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<think>".into(),
+                close: "</think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["<function".into()],
+            });
+            syntax.tools = Some(ToolParser {
+                kind: ToolParserKind::XmlFunctionElements,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            let mut out_cfg = OutputConfig {
+                syntax,
+                control_tokens: vec![],
+                content: TaggedConfig {
+                    structured: false,
+                    start: OutputStart::Reasoning,
+                    tools: vec![
+                        json!({"type":"function","function":{"name":"db__write_snippet","namespace":"db","parameters":strict_schema}}),
+                        json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
+                        json!({"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"note":{"type":"string"}}}}}),
+                    ],
+                },
+                structured_allows_tools: false,
+            };
+            let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+            let auto_plan = ToolGrammarPlan {
+                tools: vec![
+                    StrictToolSpec {
+                        name: "db__write_snippet".into(),
+                        bare_alias: Some("write_snippet".into()),
+                        constraint: ToolConstraint::StrictSchema(&strict_schema),
+                    },
+                    StrictToolSpec {
+                        name: "record_id".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::CustomGrammar {
+                            syntax: "lark",
+                            source: "start: \"ID-\" /[0-9]+/",
+                        },
+                    },
+                    StrictToolSpec {
+                        name: "ping".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::Free,
+                    },
+                ],
+                syntax: Some((ToolParserKind::XmlFunctionElements, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: true,
+                require_call: false,
+                single_call: false,
+            };
+            let grammar = compiler
+                .compile_presented_strict_tools(
+                    None,
+                    Some(&env),
+                    &auto_plan,
+                    Some(&mut out_cfg.content),
+                )
+                .unwrap();
+
+            let accepts = |g: &RequestGrammar, text: &str| -> bool {
+                let mut rg = g.clone();
+                encode(text)
+                    .into_iter()
+                    .chain([256])
+                    .all(|id| rg.advance(id).is_ok())
+            };
+
+            let cdata_call = concat!(
+                "Plan edit.</think>\n",
+                "<function name=\"db__write_snippet\">",
+                "<param name=\"path\">src/lib.rs</param>",
+                "<param name=\"mode\">a &lt; b &amp; c ]]> d</param>",
+                "<param name=\"code\"><![CDATA[if a < b && c {\n    println!(\"</param></function>\");\n}]]></param>",
+                "<param name=\"lines\">42</param>",
+                "<param name=\"tags\">[\"rust\",\"a]]>b</param></function><x>&y\"]</param>",
+                "</function>"
+            );
+            assert!(
+                accepts(&grammar, cdata_call),
+                "special={use_special_tags} rejected valid CDATA strict XML call"
+            );
+
+            // Round-trip through char-streamed OutputPipeline and strict JSON-schema validator.
+            let mut pipeline = OutputPipeline::new(out_cfg.clone());
+            let mut events = Vec::new();
+            for ch in cdata_call.chars() {
+                events.extend(pipeline.push(Input::Text(&ch.to_string())).unwrap());
+            }
+            events.extend(pipeline.finish(Termination::Eos).unwrap());
+            let calls = extracted_tool_calls(&events);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "db__write_snippet");
+            assert_eq!(calls[0].1["mode"], "a < b & c ]]> d");
+            assert_eq!(calls[0].1["tags"][1], "a]]>b</param></function><x>&y");
+            validator.validate(&calls[0].1.to_string()).unwrap();
+
+            // Direct `<function` terminating `<think>` reasoning + custom Lark tool + free tool.
+            let direct_multi = concat!(
+                "Thinking directly<function name=\"record_id\"><param name=\"input\">ID-77</param></function>\n",
+                "<function name=\"ping\"><param name=\"note\"><![CDATA[a < b]]></param></function>"
+            );
+            assert!(
+                accepts(&grammar, direct_multi),
+                "special={use_special_tags} rejected direct reasoning-ending XML call"
+            );
+
+            // Non-call `<functional>` / `<functionnames>` prose remains valid under auto.
+            if !use_special_tags {
+                assert!(accepts(
+                    &grammar,
+                    "Done.</think>\nUse <functional>, <functionnames>, or <function id=\"1\"> in prose."
+                ));
+            }
+
+            // Rejections: out-of-range integer, raw `<`/`&` outside CDATA on open strict string,
+            // CDATA-wrapped strict non-string JSON container, invalid custom Lark value,
+            // and bare alias bypass under allow_undeclared=true.
+            for bad in [
+                "Plan.</think><function name=\"db__write_snippet\"><param name=\"path\">src/lib.rs</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">999</param><param name=\"tags\">[]</param></function>",
+                "Plan.</think><function name=\"db__write_snippet\"><param name=\"path\">a&lt;b</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">5</param><param name=\"tags\">[]</param></function>",
+                "Plan.</think><function name=\"db__write_snippet\"><param name=\"path\">src/lib.rs</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">5</param><param name=\"tags\"><![CDATA[[\"a]]>b\"]]]></param></function>",
+                "Plan.</think><function name=\"record_id\"><param name=\"input\">BAD</param></function>",
+                "Plan.</think><function name=\"write_snippet\"><param name=\"path\">src/lib.rs</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">5</param><param name=\"tags\">[]</param></function>",
+            ] {
+                assert!(
+                    !accepts(&grammar, bad),
+                    "special={use_special_tags} failed to reject {bad}"
+                );
+            }
+
+            // Forced tool_choice (`require_call: true`, `single_call: true`, `allow_undeclared: false`).
+            let forced_plan = ToolGrammarPlan {
+                allow_undeclared: false,
+                require_call: true,
+                single_call: true,
+                ..auto_plan
+            };
+            let forced = compiler
+                .compile_presented_strict_tools(None, Some(&env), &forced_plan, None)
+                .unwrap();
+            assert!(accepts(
+                &forced,
+                "Think.</think><function name=\"ping\"></function>"
+            ));
+            assert!(!accepts(&forced, "Think.</think>Just prose."));
+            assert!(!accepts(
+                &forced,
+                "Think.</think><function name=\"undeclared\"></function>"
+            ));
+            assert!(!accepts(
+                &forced,
+                "Think.</think><function name=\"ping\"></function><function name=\"ping\"></function>"
+            ));
+
+            // Ordinary-byte `<function name=...>` inside `<think>` reasoning when `<function` is a
+            // `special: true` token must be rejected in both `xml_rdone` (before `</think>`) and
+            // `xml_rtool` (before special `<function`), while benign ordinary-byte `<functional>`
+            // or `<function id="1">` inside reasoning remains accepted and emits zero tool calls.
+            if use_special_tags {
+                let accepts_raw_ids = |g: &RequestGrammar, ids: Vec<u32>| -> bool {
+                    let mut rg = g.clone();
+                    ids.into_iter().chain([256]).all(|id| rg.advance(id).is_ok())
+                };
+                for smuggled in [
+                    "Plan. <function name=\"db__write_snippet\"><param name=\"lines\">999</param></function></think>Answer.",
+                    "Plan. <function name='ping'></function></think>Answer.",
+                    "Plan. <function\nname = \"undeclared\"></function></think>Answer.",
+                ] {
+                    let raw_ids: Vec<u32> = smuggled.bytes().map(u32::from).collect();
+                    assert!(
+                        !accepts_raw_ids(&grammar, raw_ids),
+                        "ordinary-byte tool call in xml_rdone escaped strict grammar: {smuggled}"
+                    );
+                }
+                let mut rtool_smuggled: Vec<u32> =
+                    b"Plan. <function name=\"undeclared\"></function> "
+                        .iter()
+                        .copied()
+                        .map(u32::from)
+                        .collect();
+                rtool_smuggled.extend(encode("<function name=\"ping\"></function>"));
+                assert!(
+                    !accepts_raw_ids(&forced, rtool_smuggled),
+                    "ordinary-byte tool call in xml_rtool escaped forced single-call grammar"
+                );
+
+                let benign_reasoning =
+                    "Plan <functional> and <function id=\"1\"> tags.</think>Answer.";
+                let benign_ids: Vec<u32> = benign_reasoning.bytes().map(u32::from).collect();
+                assert!(accepts_raw_ids(&grammar, benign_ids));
+                let mut benign_pipe = OutputPipeline::new(out_cfg.clone());
+                let mut benign_events = Vec::new();
+                for b in benign_reasoning.bytes() {
+                    let s = std::str::from_utf8(std::slice::from_ref(&b)).unwrap();
+                    benign_events.extend(benign_pipe.push(Input::Text(s)).unwrap());
+                }
+                benign_events.extend(benign_pipe.finish(Termination::Eos).unwrap());
+                assert!(extracted_tool_calls(&benign_events).is_empty());
+            }
+
+            // `ToolConstraint::Free` tool names containing `"`, `<`, `>`, `\r`, or `\n` fail
+            // closed with `AdmissionError::Grammar` (HTTP 400) rather than compiling unparseable
+            // `<function name="...">` attribute framing.
+            for bad_free_name in [
+                "bad\"quote",
+                "bad<lt",
+                "bad>gt",
+                "bad\nnewline",
+                "bad\rcr",
+                "",
+            ] {
+                let bad_plan = ToolGrammarPlan {
+                    tools: vec![StrictToolSpec {
+                        name: bad_free_name.into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::Free,
+                    }],
+                    syntax: Some((ToolParserKind::XmlFunctionElements, 0, String::new())),
+                    dsml_token: None,
+                    allow_undeclared: false,
+                    require_call: true,
+                    single_call: true,
+                };
+                let Err(err) =
+                    compiler.compile_presented_strict_tools(None, Some(&env), &bad_plan, None)
+                else {
+                    panic!("expected grammar admission error for {bad_free_name:?}");
+                };
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "unexpected error for bad free tool name {bad_free_name:?}: {err:?}"
+                );
+            }
+        }
     }
 }

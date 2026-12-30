@@ -327,6 +327,7 @@ impl GemmaCall {
     }
 }
 impl super::tagged::ToolDialect for GemmaCall {
+    type State = ();
     const NAME: &'static str = "Gemma call";
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "<|tool_call>";
