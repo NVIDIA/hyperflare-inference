@@ -556,6 +556,16 @@ impl ImageProcessor {
             .is_some_and(|decoder| decoder.is_undrained())
     }
 
+    /// Release the persistent GPU decoder session owned by the attached video decoder while
+    /// the bound CUDA context is still live. No-op when absent or undrained.
+    pub(crate) fn close_video_decoder(&self) {
+        if let Some(decoder) = self.video_decoder.as_ref()
+            && !decoder.is_undrained()
+        {
+            decoder.close();
+        }
+    }
+
     /// Video preprocessing configuration when `FrontendSettings.video` is declared.
     pub fn video_config(&self) -> Option<video::VideoConfig> {
         self.video
