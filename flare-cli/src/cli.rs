@@ -1728,7 +1728,8 @@ pub struct CoreOptions {
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
 
-    /// CUDA stream priority hint for execution (`model` and `copy`) streams: normal, high, or low
+    /// CUDA stream priority hint for execution (`model`, `copy`, `engram`, and
+    /// `grammar_delivery`) streams: normal, high, or low
     /// [default: server.cuda_stream_priority, else normal].
     #[arg(long, value_name = "PRIORITY", help_heading = "Serving options")]
     pub cuda_stream_priority: Option<StreamPriority>,

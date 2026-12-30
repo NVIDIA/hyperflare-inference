@@ -76,7 +76,7 @@ pub struct LoadOptions {
     pub prefix_cache_background_batch_bytes: Option<usize>,
     /// For a core whose ranks run on separate hosts: the one rank this host loads.
     pub cluster_rank: Option<usize>,
-    /// Execution priority hint for `model` and `copy` CUDA streams.
+    /// Execution priority hint for `model`, `copy`, `engram`, and `grammar_delivery` CUDA streams.
     pub stream_priority: crate::cuda::StreamPriority,
 }
 

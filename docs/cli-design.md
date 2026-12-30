@@ -855,7 +855,7 @@ and `[updates]`, ignoring unused keys
 everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[server] scheduler_policy`, `[memory]`, `[defaults] embedding_table_storage`,
+`[server] scheduler_policy`, `[server] cuda_stream_priority`, `[memory]`, `[defaults] embedding_table_storage`,
 the advisory `[paths] embedding_table_share` (attached only when effective
 storage is `ram`), `[models.<name>] served_model_name`, and `[models.<name>]
 embedding_table_storage`. `[roce]` applies to multi-host serving ranks, core
