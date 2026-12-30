@@ -45,6 +45,7 @@ IMAGE_PROFILES = frozenset({
     "mimo",
     "area_budget",
     "max_side_patch_merge",
+    "sliced_canvas",
 })
 
 _EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
@@ -296,6 +297,82 @@ def _validate_image_payload(profile: str, payload: Mapping[str, Any]) -> dict[st
         if len(set(tokens.values())) != 3:
             raise ValueError("max_side_patch_merge image tokens must be distinct")
         result.update(tokens)
+        return result
+    if profile == "sliced_canvas":
+        expected_keys = {
+            "patch_size",
+            "spatial_merge_size",
+            "scale_resolution",
+            "max_slice_nums",
+            "position_grid_size",
+            "image_mean",
+            "image_std",
+            "placeholder_text",
+            "image_token",
+            "image_start_token",
+            "image_end_token",
+            "slice_start_token",
+            "slice_end_token",
+            "image_id_start_token",
+            "image_id_end_token",
+        }
+        if set(payload) != expected_keys:
+            raise ValueError("unsupported sliced_canvas image payload fields")
+        patch_size = payload["patch_size"]
+        if type(patch_size) is not int or not 1 <= patch_size <= 64:
+            raise ValueError("unsupported image processor patch_size")
+        spatial_merge_size = payload["spatial_merge_size"]
+        if type(spatial_merge_size) is not int or spatial_merge_size not in (2, 4):
+            raise ValueError("unsupported image processor spatial_merge_size")
+        scale_resolution = payload["scale_resolution"]
+        if type(scale_resolution) is not int or not patch_size * spatial_merge_size <= scale_resolution <= 16384:
+            raise ValueError("unsupported image processor scale_resolution")
+        max_slice_nums = payload["max_slice_nums"]
+        if type(max_slice_nums) is not int or not 1 <= max_slice_nums <= 16:
+            raise ValueError("unsupported image processor max_slice_nums")
+        position_grid_size = payload["position_grid_size"]
+        if type(position_grid_size) is not int or not 1 <= position_grid_size <= 256:
+            raise ValueError("unsupported image processor position_grid_size")
+        result = {
+            "patch_size": patch_size,
+            "spatial_merge_size": spatial_merge_size,
+            "scale_resolution": scale_resolution,
+            "max_slice_nums": max_slice_nums,
+            "position_grid_size": position_grid_size,
+        }
+        for key in ("image_mean", "image_std"):
+            values = payload[key]
+            if (not isinstance(values, (list, tuple)) or len(values) != 3
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in values)
+                    or (key == "image_std" and any(v <= 0 for v in values))):
+                raise ValueError(f"unsupported image processor {key}")
+            result[key] = [float(v) for v in values]
+        placeholder_text = payload["placeholder_text"]
+        if not isinstance(placeholder_text, str) or not placeholder_text:
+            raise ValueError("unsupported image processor placeholder_text")
+        result["placeholder_text"] = placeholder_text
+        core_token_keys = (
+            "image_token",
+            "image_start_token",
+            "image_end_token",
+            "slice_start_token",
+            "slice_end_token",
+        )
+        tokens: dict[str, str] = {}
+        for key in core_token_keys:
+            value = payload[key]
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"unsupported image processor {key}")
+            tokens[key] = value
+        if len(set(tokens.values())) != len(core_token_keys):
+            raise ValueError("sliced_canvas image and slice delimiter tokens must be distinct")
+        id_start = payload["image_id_start_token"]
+        id_end = payload["image_id_end_token"]
+        if not isinstance(id_start, str) or not isinstance(id_end, str) or bool(id_start) != bool(id_end):
+            raise ValueError("sliced_canvas image_id_start_token and image_id_end_token must both be set or both be empty")
+        if id_start and len({*tokens.values(), id_start, id_end}) != len(core_token_keys) + 2:
+            raise ValueError("sliced_canvas image_id delimiter tokens must be distinct")
+        result.update(tokens, image_id_start_token=id_start, image_id_end_token=id_end)
         return result
     raise ValueError("unsupported image preprocessing profile")
 

@@ -246,6 +246,9 @@ pub(super) fn frontend_settings_for(
                     "image_break_token": config.image_break_token,
                     "image_end_token": config.image_end_token,
                 }}),
+                Profile::SlicedCanvas(config) => serde_json::json!({
+                    "sliced_canvas": sliced_canvas_image_json(&config, false)
+                }),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
                     "max_width_height_ratio": config.max_width_height_ratio,
@@ -284,6 +287,56 @@ pub(super) fn frontend_settings_for(
     }
     Ok(frontend)
 }
+
+pub(super) fn sliced_canvas_image_json(
+    config: &wire::SlicedCanvasImageSettings,
+    summary_only: bool,
+) -> serde_json::Map<String, serde_json::Value> {
+    let wire::SlicedCanvasImageSettings {
+        patch_size,
+        spatial_merge_size,
+        scale_resolution,
+        max_slice_nums,
+        position_grid_size,
+        image_mean,
+        image_std,
+        placeholder_text,
+        image_token,
+        image_start_token,
+        image_end_token,
+        slice_start_token,
+        slice_end_token,
+        image_id_start_token,
+        image_id_end_token,
+    } = config;
+    let mut map = serde_json::Map::new();
+    if summary_only {
+        map.insert("profile".into(), serde_json::json!("sliced_canvas"));
+    }
+    map.extend([
+        ("patch_size".into(), serde_json::json!(patch_size)),
+        ("spatial_merge_size".into(), serde_json::json!(spatial_merge_size)),
+        ("scale_resolution".into(), serde_json::json!(scale_resolution)),
+        ("max_slice_nums".into(), serde_json::json!(max_slice_nums)),
+        ("position_grid_size".into(), serde_json::json!(position_grid_size)),
+    ]);
+    if !summary_only {
+        map.extend([
+            ("image_mean".into(), serde_json::json!(image_mean)),
+            ("image_std".into(), serde_json::json!(image_std)),
+            ("placeholder_text".into(), serde_json::json!(placeholder_text)),
+            ("image_token".into(), serde_json::json!(image_token)),
+            ("image_start_token".into(), serde_json::json!(image_start_token)),
+            ("image_end_token".into(), serde_json::json!(image_end_token)),
+            ("slice_start_token".into(), serde_json::json!(slice_start_token)),
+            ("slice_end_token".into(), serde_json::json!(slice_end_token)),
+            ("image_id_start_token".into(), serde_json::json!(image_id_start_token)),
+            ("image_id_end_token".into(), serde_json::json!(image_id_end_token)),
+        ]);
+    }
+    map
+}
+
 fn required<T>(value: Option<T>, name: &str) -> Result<T> {
     value.ok_or_else(|| invalid(format!("missing protobuf {name}")))
 }

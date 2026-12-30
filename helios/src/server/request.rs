@@ -2803,6 +2803,309 @@ mod tests {
         // Sliding window decoded all 4 frames in 1 window call!
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn sliced_canvas_video_demuxes_slices_and_packs_lazy_windows() {
+        use crate::frontend::{
+            Asset, Frontend, FrontendAssets,
+            images::{
+                ImageLimits, ImageProcessor, ImageSettings, RgbImage, SlicedCanvasImageSettings,
+                video::{
+                    ChunkTimestampMode, VideoConfig, VideoDecoder, VideoFramingKind,
+                    VideoInputSettings, VideoSeekPlan, VideoTrackProbe, chunk_timestamps_ms_for_mode,
+                },
+            },
+        };
+        use crate::model::contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout};
+        use crate::server::inference::{Message, Part, Role};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::json;
+        use sha2::{Digest, Sha256};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct SlicedVideoStubDecoder {
+            decode_calls: AtomicUsize,
+        }
+        impl VideoDecoder for SlicedVideoStubDecoder {
+            fn probe_mp4(
+                &self,
+                _bytes: &[u8],
+                cfg: &VideoConfig,
+                _limits: ImageLimits,
+                timestamp_mode: ChunkTimestampMode,
+            ) -> Result<VideoTrackProbe> {
+                // 896x448 (> 448x448) produces 1 thumbnail + 2x1 slices = 3 views per frame.
+                Ok(VideoTrackProbe {
+                    width: 896,
+                    height: 448,
+                    seek_plan: VideoSeekPlan {
+                        sample_count: 3,
+                        keep_indices: vec![0, 1, 2],
+                        closed_gop_keyframes: vec![0],
+                    },
+                    chunk_timestamps_ms: chunk_timestamps_ms_for_mode(
+                        &[0.0, 1.0, 2.0],
+                        cfg.chunk_frames,
+                        timestamp_mode,
+                    ),
+                })
+            }
+
+            fn decode_mp4_window(
+                &self,
+                _bytes: &[u8],
+                _cfg: &VideoConfig,
+                _limits: ImageLimits,
+                _seek_plan: &VideoSeekPlan,
+                _expected_src_width: usize,
+                _expected_src_height: usize,
+                target_width: usize,
+                target_height: usize,
+                start_frame: usize,
+                _min_needed: usize,
+                max_keep: usize,
+            ) -> Result<Vec<Arc<RgbImage>>> {
+                self.decode_calls.fetch_add(1, Ordering::Relaxed);
+                let end = (start_frame + max_keep).min(3);
+                let mut frames = Vec::with_capacity(end - start_frame);
+                for idx in start_frame..end {
+                    frames.push(Arc::new(
+                        RgbImage::new(
+                            target_width,
+                            target_height,
+                            vec![(idx as u8 + 1) * 30; target_width * target_height * 3],
+                        )
+                        .unwrap(),
+                    ));
+                }
+                Ok(frames)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("flare-req-sc-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let bpe = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.add_special_tokens(
+            [
+                "<unk>",
+                "<|video_pad|>",
+                "<image>",
+                "</image>",
+                "<slice>",
+                "</slice>",
+                "<image_id>",
+                "</image_id>",
+            ]
+            .map(|text| tokenizers::AddedToken::from(text, true)),
+        )
+        .unwrap();
+        let unk_id = tok.token_to_id("<unk>").unwrap();
+        let vid_id = tok.token_to_id("<|video_pad|>").unwrap();
+        let slice_id = tok.token_to_id("<slice>").unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let template = b"{% for m in messages %}{% mark %}{% if m.content is iterable and m.content is not string %}{% for p in m.content %}{% if p.type == 'image' %}(<image>./</image>){% elif p.type == 'video' %}<|video_pad|>{% elif p.type == 'text' %}{{ p.text }}{% endif %}{% endfor %}{% else %}{{ m.content }}{% endif %}{% endfor %}";
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset("chat_template.jinja", template)),
+            },
+            Default::default(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 1,
+            chunk_frames: 1,
+            fps: 1.0,
+            min_frames: 1,
+            max_frames: 32,
+            min_pixels: 56 * 56,
+            max_pixels: 896 * 448,
+            framing: VideoFramingKind::Contiguous,
+        };
+        let stub = Arc::new(SlicedVideoStubDecoder {
+            decode_calls: AtomicUsize::new(0),
+        });
+        let processor = ImageProcessor::load(
+            ImageSettings::SlicedCanvas(SlicedCanvasImageSettings {
+                patch_size: 14,
+                spatial_merge_size: 4,
+                scale_resolution: 448,
+                max_slice_nums: 9,
+                position_grid_size: 70,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                placeholder_text: "<image>./</image>".into(),
+                image_token: "<unk>".into(),
+                image_start_token: "<image>".into(),
+                image_end_token: "</image>".into(),
+                slice_start_token: "<slice>".into(),
+                slice_end_token: "</slice>".into(),
+                image_id_start_token: String::new(),
+                image_id_end_token: String::new(),
+            }),
+            ImageLimits {
+                max_patches_per_image: 16_384,
+                max_total_patches: 65_536,
+                patches_per_feature: 16,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap()
+        .with_video_settings(Some(video_settings))
+        .unwrap()
+        .with_video_decoder(stub.clone());
+
+        let video_url = format!("data:video/mp4;base64,{}", STANDARD.encode(b"fake-sc-mp4"));
+        let messages = vec![
+            Message {
+                role: Role::User,
+                parts: vec![Part::Video(video_url.clone()), Part::Text("watch".into())],
+                phase: None,
+            },
+            Message {
+                role: Role::Assistant,
+                parts: vec![Part::Text("ok".into())],
+                phase: None,
+            },
+        ];
+        validate_media_parts(&messages, Some(&processor)).unwrap();
+        let described = describe_images(&[video_url], Some(&processor), None).unwrap();
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(described.len(), 1);
+        assert_eq!(described[0].description.geometry.grid_thw[0], 3);
+        let total_tokens = described[0].description.geometry.tokens;
+        let frame_tokens = total_tokens / 3;
+
+        let raw_messages = vec![
+            json!({"role": "user", "content": [
+                {"type": "video_url", "video_url": {"url": "v"}},
+                {"type": "text", "text": "watch"},
+            ]}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        let rendered = frontend.render_chat(&raw_messages, &serde_json::Map::new()).unwrap();
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.limits.max_sequence_tokens = 4096;
+        config.contract.vocabulary = 1000;
+        config.contract.input_vocabulary = 1000;
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::SlicedCanvas);
+        config.contract.frontend.image_preparation = Some(ImagePreparationKind::SlicedCanvas);
+        config.contract.frontend.position_dimensions = 3;
+        config.contract.frontend.rejected_tokens.clear();
+        config.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: unk_id,
+            video_feature_token: Some(vid_id),
+            span: None,
+        });
+        config.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 2048,
+            max_images: 8,
+            patches_per_feature: 16,
+            patch_capacities: vec![1024, 4096, 16384],
+            patch_features: 588,
+        };
+
+        let prepared = crate::model::prepare_image_inputs(
+            &config,
+            &frontend,
+            Some(&processor),
+            &rendered,
+            described.clone(),
+        )
+        .unwrap();
+        // 3 sliced frames -> 3 independent VideoChunk PreparedImageInputs, 6 `<slice>` tags total.
+        assert_eq!(prepared.conditioned_inputs.len(), 3);
+        assert_eq!(
+            prepared.tokens.iter().filter(|&&id| id == vid_id).count(),
+            total_tokens
+        );
+
+        // Parenthesized `(<|video_pad|>)` multi-token video placeholder with empty
+        // `image_id_start_token` pulls `span_start` back to frame 0's first visual token.
+        let paren_text = "A(<|video_pad|>)watch".to_string();
+        let paren_ids = frontend.encode(&paren_text, false).unwrap();
+        assert!(frontend.encode("(<|video_pad|>)", false).unwrap().len() > 1);
+        let paren_rendered = crate::frontend::RenderedPrompt {
+            token_ids: paren_ids,
+            message_boundaries: vec![],
+            text: paren_text,
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let paren_prepared = crate::model::prepare_image_inputs(
+            &config,
+            &frontend,
+            Some(&processor),
+            &paren_rendered,
+            described,
+        )
+        .unwrap();
+        assert_eq!(paren_prepared.conditioned_inputs.len(), 3);
+        for (idx, ci) in paren_prepared.conditioned_inputs.iter().enumerate() {
+            assert_eq!(ci.feature_range, idx * frame_tokens..(idx + 1) * frame_tokens);
+            assert_eq!(
+                paren_prepared.data.vision_token_indices[ci.token_span.start],
+                (idx * frame_tokens) as i32
+            );
+        }
+        assert_eq!(
+            prepared.tokens.iter().filter(|&&id| id == slice_id).count(),
+            6
+        );
+        assert_eq!(prepared.conditioning.len(), 3);
+        assert_eq!(prepared.data.positions.len(), prepared.tokens.len());
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
+
+        let handle = crate::scheduler::RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        for (idx, chunk) in prepared.conditioned_inputs.iter().enumerate() {
+            assert_eq!(chunk.geometry.grid_thw[0], 1);
+            assert_eq!(chunk.geometry.tokens, frame_tokens);
+            assert_eq!(
+                chunk.feature_range,
+                (idx * frame_tokens)..((idx + 1) * frame_tokens)
+            );
+            let processed = chunk.materialize().unwrap();
+            assert_eq!(processed.pixel_values.len(), chunk.geometry.patches * 588);
+            let batch = crate::frontend::images::packing::prepare(
+                &config,
+                handle,
+                &processed,
+                0,
+                chunk.feature_range.start,
+            )
+            .unwrap();
+            assert!(!batch.uploads().is_empty());
+        }
+        assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 1);
+    }
 }
 
 /// Parses an RFC 2397 base64 data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)

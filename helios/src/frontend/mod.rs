@@ -1967,20 +1967,34 @@ impl Frontend {
         })
     }
 
-    /// Records the token that request text may spell to position images.
-    fn with_image_placeholder_text(mut self, settings: &FrontendSettings) -> Self {
+    /// Records the token that request text may spell to position images and registers
+    /// any layout-owned added delimiter tokens as protocol controls.
+    fn with_image_placeholder_text(self, settings: &FrontendSettings) -> Self {
         #[cfg(feature = "images")]
-        let text = settings
-            .image
-            .as_ref()
-            .and_then(images::ImageSettings::spelled_placeholder);
+        {
+            self.with_image_settings(settings.image.as_ref())
+        }
         #[cfg(not(feature = "images"))]
-        let text = {
+        {
             let _ = settings;
-            None::<&str>
-        };
+            self
+        }
+    }
+
+    /// Registers `ImageSettings`-owned placeholder and delimiter tokens on this frontend.
+    #[cfg(feature = "images")]
+    pub fn with_image_settings(mut self, image: Option<&images::ImageSettings>) -> Self {
+        let text = image.and_then(images::ImageSettings::spelled_placeholder);
         self.spelled_image_placeholder = text.and_then(|text| self.tokenizer.token_to_id(text));
         self.controls.extend(self.spelled_image_placeholder);
+        if let Some(settings) = image {
+            let ids: Vec<u32> = settings
+                .declared_control_tokens()
+                .into_iter()
+                .filter_map(|tok| self.tokenizer.token_to_id(tok))
+                .collect();
+            self = self.with_controls(ids);
+        }
         self
     }
 

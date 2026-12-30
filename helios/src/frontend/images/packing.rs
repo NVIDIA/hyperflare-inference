@@ -30,9 +30,9 @@ pub(crate) fn pixel_row_width(
         square_merge_side(vision.patches_per_feature)?;
         return Ok(vision.bracketed_patch_features());
     }
-    if kind == ImageLayoutKind::RowBroken {
+    if kind == ImageLayoutKind::RowBroken || kind == ImageLayoutKind::SlicedCanvas {
         square_merge_side(vision.patches_per_feature)?;
-        return Ok(vision.row_broken_patch_features());
+        return Ok(vision.single_frame_patch_features());
     }
     let prep = match kind {
         ImageLayoutKind::Qwen => ImagePreparationKind::Qwen,
@@ -44,7 +44,9 @@ pub(crate) fn pixel_row_width(
         ImageLayoutKind::Radio => ImagePreparationKind::Radio,
         ImageLayoutKind::Glm => ImagePreparationKind::Glm,
         ImageLayoutKind::ClassToken => ImagePreparationKind::PaddedGrid,
-        ImageLayoutKind::Bracketed | ImageLayoutKind::RowBroken => unreachable!(),
+        ImageLayoutKind::Bracketed
+        | ImageLayoutKind::RowBroken
+        | ImageLayoutKind::SlicedCanvas => unreachable!(),
     };
     Ok(super::fixed_patch_features(prep).expect("every non-Bracketed layout has fixed width"))
 }
@@ -77,7 +79,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
             | ImageLayoutKind::ClassToken
-            | ImageLayoutKind::RowBroken,
+            | ImageLayoutKind::RowBroken
+            | ImageLayoutKind::SlicedCanvas,
             "vision_num_features",
         ) => (Int32, 1),
         (
@@ -133,6 +136,7 @@ pub(crate) fn prepare(
         ImageLayoutKind::Step => step(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::RowBroken => row_broken(config, handle, images, image, destination_feature_offset),
+        ImageLayoutKind::SlicedCanvas => sliced_canvas(config, handle, images, image, destination_feature_offset),
     }
 }
 
@@ -530,6 +534,7 @@ fn merged_grid_upload(
     image: usize,
     destination_feature_offset: usize,
     patch_width: usize,
+    allow_extra_slice_patches: bool,
     label: &str,
 ) -> Result<UploadBatch> {
     let patches_per_feature = config.contract.vision.patches_per_feature;
@@ -552,12 +557,19 @@ fn merged_grid_upload(
     let start: usize = images.geometry[..image].iter().map(|g| g.patches).sum();
     let end = start + geometry.patches;
     let [t, h, w] = geometry.grid_thw;
+    let grid_matches_patches = if allow_extra_slice_patches {
+        (h as usize)
+            .checked_mul(w as usize)
+            .is_some_and(|thumb_patches| thumb_patches <= geometry.patches)
+    } else {
+        (h as usize).checked_mul(w as usize) == Some(geometry.patches)
+    };
     if t != 1
         || h <= 0
         || w <= 0
         || h % merge_side != 0
         || w % merge_side != 0
-        || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
+        || !grid_matches_patches
         || geometry.tokens.checked_mul(patches_per_feature) != Some(geometry.patches)
         || geometry.patches
             > *config
@@ -627,6 +639,7 @@ fn bracketed(
         image,
         destination_feature_offset,
         patch_width,
+        false,
         "bracketed",
     )
 }
@@ -697,7 +710,7 @@ fn row_broken(
     image: usize,
     destination_feature_offset: usize,
 ) -> Result<UploadBatch> {
-    let patch_width = config.contract.vision.row_broken_patch_features();
+    let patch_width = config.contract.vision.single_frame_patch_features();
     merged_grid_upload(
         config,
         handle,
@@ -705,7 +718,28 @@ fn row_broken(
         image,
         destination_feature_offset,
         patch_width,
+        false,
         "row-broken",
+    )
+}
+
+fn sliced_canvas(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+) -> Result<UploadBatch> {
+    let patch_width = config.contract.vision.single_frame_patch_features();
+    merged_grid_upload(
+        config,
+        handle,
+        images,
+        image,
+        destination_feature_offset,
+        patch_width,
+        true,
+        "sliced-canvas",
     )
 }
 
@@ -1209,6 +1243,78 @@ mod tests {
                 prepare(&config, handle, &bad, 0, 0).is_err(),
                 "expected invalid GLM vision extent to fail for {:?}",
                 bad.geometry[0].grid_thw
+            );
+        }
+    }
+
+    #[test]
+    fn sliced_canvas_packing_validates_extents_and_rejects_invalid_shapes() {
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.frontend.image_layout = Some(ImageLayoutKind::SlicedCanvas);
+        config.contract.vision = VisionCapabilities {
+            feature_slots: 1,
+            features_per_request: 1024,
+            max_images: 4,
+            patches_per_feature: 16,
+            patch_capacities: vec![1024, 4096],
+            patch_features: 588,
+        };
+        let handle = RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let make_images = |grid_thw: [i64; 3], patches: usize, tokens: usize| ProcessedImages {
+            pixel_values: vec![0.5; patches * 588],
+            geometry: vec![ImageGeometry {
+                height: 448,
+                width: 448,
+                grid_thw,
+                patches,
+                tokens,
+            }],
+            position_ids: (0..patches).map(|i| [i as i64, (i / 1024) as i64]).collect(),
+            interpolation_indices: vec![],
+            interpolation_weights: vec![],
+            cu_seqlens: vec![0, patches as i32],
+        };
+
+        // Multi-view sliced image (1024 thumbnail + 2*1024 slices = 3072 patches, 192 tokens, grid_thw[0] == 1).
+        let sliced = make_images([1, 32, 32], 3072, 192);
+        let batch = prepare(&config, handle, &sliced, 0, 24).unwrap();
+        let uploads = batch.uploads();
+        let bytes = |name: &str| -> &[u8] {
+            &uploads
+                .iter()
+                .find(|entry| entry.buffer == name)
+                .unwrap_or_else(|| panic!("missing upload {name}"))
+                .bytes
+        };
+        assert_eq!(bytes("vision_pixel_values").len(), 3072 * 588 * 4);
+        assert_eq!(bytes("vision_position_ids").len(), 3072 * 2 * 8);
+        let cu: Vec<i32> = bytes("vision_cu_seqlens")
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(cu, vec![0, 3072]);
+        let num_patches = i32::from_le_bytes(bytes("vision_num_patches")[..4].try_into().unwrap());
+        let num_features =
+            i32::from_le_bytes(bytes("vision_num_features")[..4].try_into().unwrap());
+        let offset = i32::from_le_bytes(bytes("vision_feature_offset")[..4].try_into().unwrap());
+        assert_eq!((num_patches, num_features, offset), (3072, 192, 24));
+
+        for bad in [
+            make_images([0, 32, 32], 1024, 64),
+            make_images([2, 32, 32], 1024, 64),
+            make_images([1, 30, 32], 960, 60),
+            make_images([1, 32, 30], 960, 60),
+            make_images([1, 32, 32], 1024, 63),
+            make_images([1, 32, 32], 8192, 512),
+        ] {
+            assert!(
+                prepare(&config, handle, &bad, 0, 0).is_err(),
+                "expected invalid sliced-canvas vision extent to fail for {:?}",
+                bad.geometry[0]
             );
         }
     }

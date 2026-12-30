@@ -27,6 +27,7 @@ pub(crate) mod packing;
 mod patches;
 mod patch_merge;
 pub(crate) mod max_side_patch_merge;
+pub(crate) mod sliced_canvas;
 mod qwen;
 mod radio;
 mod resize;
@@ -339,6 +340,7 @@ pub enum ImageSettings {
     PaddedGrid {},
     AreaBudget(AreaBudgetImageSettings),
     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
+    SlicedCanvas(SlicedCanvasImageSettings),
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -350,6 +352,31 @@ impl ImageSettings {
     /// layout because cores prepared for RADIO declare no image placeholder token ID.
     pub fn spelled_placeholder(&self) -> Option<&'static str> {
         matches!(self, Self::Radio {}).then_some(RADIO_PLACEHOLDER)
+    }
+
+    /// Added delimiter token strings owned by the image layout that must be treated as
+    /// protocol controls (neutralized to ordinary text when spelled in request prose)
+    /// even when the tokenizer marks them `special: false` and the chat template does
+    /// not write them.
+    pub fn declared_control_tokens(&self) -> Vec<&str> {
+        match self {
+            Self::SlicedCanvas(cfg) => {
+                let mut out = vec![
+                    cfg.image_start_token.as_str(),
+                    cfg.image_end_token.as_str(),
+                    cfg.slice_start_token.as_str(),
+                    cfg.slice_end_token.as_str(),
+                ];
+                if !cfg.image_id_start_token.is_empty() {
+                    out.push(cfg.image_id_start_token.as_str());
+                }
+                if !cfg.image_id_end_token.is_empty() {
+                    out.push(cfg.image_id_end_token.as_str());
+                }
+                out
+            }
+            _ => Vec::new(),
+        }
     }
 
     pub fn preparation_kind(&self) -> crate::model::contract::ImagePreparationKind {
@@ -367,6 +394,7 @@ impl ImageSettings {
             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Self::SlicedCanvas(_) => ImagePreparationKind::SlicedCanvas,
         }
     }
 }
@@ -432,6 +460,26 @@ pub struct MaxSidePatchMergeImageSettings {
     pub image_end_token: String,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlicedCanvasImageSettings {
+    pub patch_size: usize,
+    pub spatial_merge_size: usize,
+    pub scale_resolution: usize,
+    pub max_slice_nums: usize,
+    pub position_grid_size: usize,
+    pub image_mean: [f32; 3],
+    pub image_std: [f32; 3],
+    pub placeholder_text: String,
+    pub image_token: String,
+    pub image_start_token: String,
+    pub image_end_token: String,
+    pub slice_start_token: String,
+    pub slice_end_token: String,
+    pub image_id_start_token: String,
+    pub image_id_end_token: String,
+}
+
 #[derive(Clone)]
 enum Profile {
     Qwen(qwen::QwenProcessor),
@@ -446,6 +494,7 @@ enum Profile {
     PaddedGrid,
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
+    SlicedCanvas(sliced_canvas::Processor),
 }
 
 impl ImageProcessor {
@@ -483,6 +532,9 @@ impl ImageProcessor {
             ImageSettings::MaxSidePatchMerge(settings) => {
                 Profile::MaxSidePatchMerge(max_side_patch_merge::Processor::load(settings, limits)?)
             }
+            ImageSettings::SlicedCanvas(settings) => {
+                Profile::SlicedCanvas(sliced_canvas::Processor::load(settings, limits)?)
+            }
             ImageSettings::Mimo(settings) => Profile::MiMo(mimo::load(&settings, limits)?),
             ImageSettings::PatchMerge(settings) => Profile::PatchMerge(patch_merge::Processor::load(settings, limits)?),
             ImageSettings::Qwen(settings) => {
@@ -515,7 +567,7 @@ impl ImageProcessor {
         // are not yet implemented; keep the generic wire contract independent of this gate.
         let supported = matches!(
             (&self.profile, cfg.temporal_patch_size, cfg.chunk_frames),
-            (Profile::Qwen(_) | Profile::Glm(_), 2, 2)
+            (Profile::Qwen(_) | Profile::Glm(_), 2, 2) | (Profile::SlicedCanvas(_), 1, 1)
         );
         if !supported {
             return Err(format!(
@@ -629,6 +681,9 @@ impl ImageProcessor {
                     .geometry_with_bounds(width, height, cfg.min_pixels, cfg.max_pixels)
             }
             Profile::Glm(_) => glm::video_geometry(self.limits, width, height, &cfg, chunk_count),
+            Profile::SlicedCanvas(sc) => {
+                sc.video_frame_geometry(width, height, cfg.min_pixels, cfg.max_pixels)
+            }
             _ => Err(Error::frontend(FrontendError::Input(Failure::new(
                 "prepared image profile does not support video inputs",
             )))),
@@ -682,6 +737,9 @@ impl ImageProcessor {
                     aligned_frames,
                     cfg.min_pixels,
                 ))
+            }
+            Profile::SlicedCanvas(sc) => {
+                sc.video_target_size(src_width, src_height, cfg.min_pixels, cfg.max_pixels)
             }
             _ => Ok((geometry.width, geometry.height)),
         }
@@ -779,6 +837,35 @@ impl ImageProcessor {
                 let second = frames.get(1).copied().unwrap_or(first);
                 glm::process_frame_pair(self.limits, first, second, geometry, resize_budget)?
             }
+            (Profile::SlicedCanvas(sc), 1, 1) => {
+                let [frame] = frames else {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "sliced-canvas video chunk requires exactly one frame",
+                    ))));
+                };
+                let out = if clip_chunks.is_some() {
+                    let (tw, th) = sc.video_target_size(
+                        frame.width(),
+                        frame.height(),
+                        cfg.min_pixels,
+                        cfg.max_pixels,
+                    )?;
+                    if (frame.width(), frame.height()) == (tw, th) {
+                        sc.process(std::slice::from_ref(*frame))?
+                    } else {
+                        let resized = resize_bicubic(frame, tw, th)?;
+                        sc.process(std::slice::from_ref(&resized))?
+                    }
+                } else {
+                    sc.process(std::slice::from_ref(*frame))?
+                };
+                if out.geometry.as_slice() != [geometry] {
+                    return Err(Error::frontend(FrontendError::Input(Failure::new(
+                        "sliced-canvas video chunk geometry differs from expected frame geometry",
+                    ))));
+                }
+                out
+            }
             _ => {
                 return Err(Error::frontend(FrontendError::Input(Failure::new(
                     "unsupported video chunk geometry for prepared image profile",
@@ -874,6 +961,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+            Profile::SlicedCanvas(_) => ImagePreparationKind::SlicedCanvas,
         }
     }
 
@@ -901,6 +989,7 @@ impl ImageProcessor {
             Profile::PatchMerge(profile) => profile.patches.pixel_width(),
             Profile::AreaBudget(processor) => processor.patch_features(),
             Profile::MaxSidePatchMerge(processor) => processor.patch_features(),
+            Profile::SlicedCanvas(processor) => processor.patch_features(),
             _ => unreachable!("every fixed profile returns Some from fixed_patch_features"),
         }
     }
@@ -930,6 +1019,7 @@ impl ImageProcessor {
             Profile::PatchMerge(_) => Some(MERGE * MERGE),
             Profile::AreaBudget(processor) => Some(processor.patches_per_feature()),
             Profile::MaxSidePatchMerge(processor) => Some(processor.patches_per_feature()),
+            Profile::SlicedCanvas(processor) => Some(processor.patches_per_feature()),
             _ => None,
         }
     }
@@ -938,6 +1028,22 @@ impl ImageProcessor {
         match &self.profile {
             Profile::MaxSidePatchMerge(processor) => Some(processor.spatial_merge_size()),
             _ => None,
+        }
+    }
+
+    pub(crate) fn sliced_canvas(&self) -> Option<&sliced_canvas::Processor> {
+        match &self.profile {
+            Profile::SlicedCanvas(processor) => Some(processor),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_sliced_canvas_tokens(
+        &mut self,
+        resolved: layouts::sliced_canvas::ResolvedTokens,
+    ) {
+        if let Profile::SlicedCanvas(processor) = &mut self.profile {
+            processor.set_resolved_tokens(Some(resolved));
         }
     }
 
@@ -1441,6 +1547,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
+            Profile::SlicedCanvas(profile) => profile.geometry(width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -1457,6 +1564,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
+            Profile::SlicedCanvas(profile) => profile.resized_rgb(image),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -1478,6 +1586,7 @@ impl ImageProcessor {
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
+            Profile::SlicedCanvas(profile) => profile.process(images),
         }
     }
     pub fn expand_prompt(
@@ -1522,6 +1631,9 @@ impl ImageProcessor {
             Profile::AreaBudget(_) => {
                 Err("area-budget image expansion requires its prepared layout".into())
             }
+            Profile::SlicedCanvas(_) => {
+                Err("sliced-canvas image expansion requires its prepared layout".into())
+            }
         }
     }
 }
@@ -1541,7 +1653,8 @@ pub(super) fn fixed_patch_features(
         ImagePreparationKind::PaddedGrid => Some(padded_grid::FEATURES),
         ImagePreparationKind::PatchMerge
         | ImagePreparationKind::AreaBudget
-        | ImagePreparationKind::MaxSidePatchMerge => None,
+        | ImagePreparationKind::MaxSidePatchMerge
+        | ImagePreparationKind::SlicedCanvas => None,
     }
 }
 fn check_input_extent(limits: ImageLimits, width: usize, height: usize) -> Result<()> {

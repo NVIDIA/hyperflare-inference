@@ -658,6 +658,7 @@ pub(super) fn vision_json(
                 "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
             Profile::MaxSidePatchMerge(c) => json!({"profile": "max_side_patch_merge", "patch_size": c.patch_size,
                 "spatial_merge_size": c.spatial_merge_size, "max_image_size": c.max_image_size}),
+            Profile::SlicedCanvas(c) => Value::Object(super::protobuf::sliced_canvas_image_json(c, true)),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
         }

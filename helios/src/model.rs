@@ -86,9 +86,9 @@ impl VisionCapabilities {
         }
     }
 
-    /// Per-patch float width for `ImageLayoutKind::RowBroken`; `0` inherits the default
-    /// single-frame patch width (`3 * 14² = 588`).
-    pub fn row_broken_patch_features(&self) -> usize {
+    /// Per-patch float width for single-frame image layouts (`RowBroken` and `SlicedCanvas`);
+    /// `0` inherits the default single-frame patch width (`3 * 14² = 588`).
+    pub fn single_frame_patch_features(&self) -> usize {
         if self.patch_features != 0 {
             self.patch_features
         } else {

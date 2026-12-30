@@ -894,6 +894,8 @@ pub(crate) fn validate_loaded_image_processor(
         == Some(crate::model::contract::ImageLayoutKind::Bracketed);
     let row_broken = model.contract.frontend.image_layout
         == Some(crate::model::contract::ImageLayoutKind::RowBroken);
+    let sliced_canvas = model.contract.frontend.image_layout
+        == Some(crate::model::contract::ImageLayoutKind::SlicedCanvas);
     let image_tokens = model.contract.frontend.image_tokens.as_ref();
     let span = image_tokens.and_then(|layout| layout.span.as_ref());
     if bracketed {
@@ -918,6 +920,18 @@ pub(crate) fn validate_loaded_image_processor(
             "row-broken image layout requires a max-side patch-merge image processor".into(),
         );
     }
+    if sliced_canvas {
+        if processor.sliced_canvas().is_none() {
+            return Err(
+                "sliced-canvas image layout requires a sliced-canvas image processor".into(),
+            );
+        }
+        if image_tokens.is_none() {
+            return Err(
+                "sliced-canvas image layout requires declared frontend.image_tokens".into(),
+            );
+        }
+    }
     let vision = &model.contract.vision;
     let width = processor.patch_features();
     if bracketed {
@@ -928,11 +942,11 @@ pub(crate) fn validate_loaded_image_processor(
             )
             .into());
         }
-    } else if row_broken {
-        let expected = vision.row_broken_patch_features();
+    } else if row_broken || sliced_canvas {
+        let expected = vision.single_frame_patch_features();
         if width != expected {
             return Err(format!(
-                "row-broken image layout patch width ({expected}) differs from image processor ({width})"
+                "image layout patch width ({expected}) differs from image processor ({width})"
             )
             .into());
         }
@@ -1041,6 +1055,17 @@ pub(crate) fn validate_loaded_image_processor(
             .into());
         }
     }
+    let sliced_canvas_tokens = if sliced_canvas && let Some(frontend) = frontend {
+        Some(
+            crate::frontend::images::layouts::sliced_canvas::resolve_tokens(
+                frontend,
+                processor,
+                image_tokens,
+            )?,
+        )
+    } else {
+        None
+    };
     let glm_markers = if let Some(frontend) = frontend {
         processor.resolve_glm_markers_uncached(frontend)?
     } else {
@@ -1090,6 +1115,9 @@ pub(crate) fn validate_loaded_image_processor(
             ) | (
                 crate::model::contract::ImagePreparationKind::Glm,
                 Some(crate::model::contract::ImageLayoutKind::Glm),
+            ) | (
+                crate::model::contract::ImagePreparationKind::SlicedCanvas,
+                Some(crate::model::contract::ImageLayoutKind::SlicedCanvas),
             )
         ) {
             return Err(format!(
@@ -1107,13 +1135,18 @@ pub(crate) fn validate_loaded_image_processor(
             )
             .into());
         }
-        if model.contract.frontend.image_layout
-            == Some(crate::model::contract::ImageLayoutKind::Glm)
-        {
+        if matches!(
+            model.contract.frontend.image_layout,
+            Some(
+                crate::model::contract::ImageLayoutKind::Glm
+                    | crate::model::contract::ImageLayoutKind::SlicedCanvas
+            )
+        ) {
             let tokens = image_tokens.expect("video_token comes from image_tokens");
             if video_token == tokens.feature_token {
                 return Err(format!(
-                    "GLM frontend.image_tokens.video_feature_token ({video_token}) must differ from feature_token ({})",
+                    "{:?} frontend.image_tokens.video_feature_token ({video_token}) must differ from feature_token ({})",
+                    model.contract.frontend.image_layout.unwrap(),
                     tokens.feature_token
                 )
                 .into());
@@ -1124,6 +1157,9 @@ pub(crate) fn validate_loaded_image_processor(
             "prepared frontend video settings require declared frontend.image_tokens.video_feature_token"
                 .into(),
         );
+    }
+    if let Some(resolved) = sliced_canvas_tokens {
+        processor.set_sliced_canvas_tokens(resolved);
     }
     if let Some(resolved) = glm_markers {
         processor.set_glm_markers(resolved);
@@ -2976,5 +3012,213 @@ mod tests {
             .video_feature_token = None;
         assert!(validate_loaded_image_processor(&image_only_model, &mut proc, Some(&frontend)).is_err());
         assert_eq!(proc.cached_glm_markers(), Some(cached));
+    }
+
+    #[test]
+    fn validate_loaded_image_processor_accepts_sliced_canvas_video_and_enforces_tokens() {
+        use crate::{
+            frontend::{
+                Asset, Frontend, FrontendAssets,
+                images::{
+                    ImageLimits, ImageSettings, SlicedCanvasImageSettings,
+                    video::{VideoFramingKind, VideoInputSettings},
+                },
+            },
+            model::{
+                CoreCapabilities, Modality, VisionCapabilities,
+                contract::{ImageLayoutKind, ImagePreparationKind, ImageTokenLayout},
+            },
+        };
+        use serde_json::Map;
+        use sha2::{Digest, Sha256};
+
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "flare-sc-cfg-video-{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vocab: tokenizers::models::bpe::Vocab = (0..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let bpe = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.add_special_tokens(
+            [
+                "<unk>",
+                "<|video_pad|>",
+                "<image>",
+                "</image>",
+                "<slice>",
+                "</slice>",
+                "<image_id>",
+                "</image_id>",
+            ]
+            .map(|t| tokenizers::AddedToken::from(t, true)),
+        )
+        .unwrap();
+        let asset = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            Asset {
+                range: None,
+                path,
+                sha256: format!("{:x}", Sha256::digest(bytes)),
+            }
+        };
+        let frontend = Frontend::load(
+            FrontendAssets {
+                tokenizer: asset("tokenizer.json", tok.to_string(false).unwrap().as_bytes()),
+                tokens: Default::default(),
+                chat_template: Some(asset(
+                    "chat_template.jinja",
+                    b"{% mark %}{{ messages[0].content }}",
+                )),
+            },
+            Map::new(),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+
+        let unk_id = frontend.encode("<unk>", false).unwrap()[0];
+        let vid_id = frontend.encode("<|video_pad|>", false).unwrap()[0];
+        let slice_id = frontend.encode("<slice>", false).unwrap()[0];
+
+        let sc_settings = ImageSettings::SlicedCanvas(SlicedCanvasImageSettings {
+            patch_size: 14,
+            spatial_merge_size: 4,
+            scale_resolution: 448,
+            max_slice_nums: 9,
+            position_grid_size: 70,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            placeholder_text: "<image>./</image>".into(),
+            image_token: "<unk>".into(),
+            image_start_token: "<image>".into(),
+            image_end_token: "</image>".into(),
+            slice_start_token: "<slice>".into(),
+            slice_end_token: "</slice>".into(),
+            image_id_start_token: "<image_id>".into(),
+            image_id_end_token: "</image_id>".into(),
+        });
+        let limits = ImageLimits {
+            max_images: 32,
+            max_patches_per_image: 16_384,
+            max_total_patches: 65_536,
+            patches_per_feature: 16,
+            ..Default::default()
+        };
+        let video_settings = VideoInputSettings {
+            temporal_patch_size: 1,
+            chunk_frames: 1,
+            fps: 2.0,
+            min_frames: 1,
+            max_frames: 64,
+            min_pixels: 56 * 56,
+            max_pixels: 1344 * 896,
+            framing: VideoFramingKind::Contiguous,
+        };
+
+        // temporal_patch_size=2 fails closed for SlicedCanvas.
+        assert!(
+            ImageProcessor::load(sc_settings.clone(), limits)
+                .unwrap()
+                .with_video_settings(Some(VideoInputSettings {
+                    temporal_patch_size: 2,
+                    chunk_frames: 2,
+                    ..video_settings
+                }))
+                .is_err()
+        );
+
+        let mut proc = ImageProcessor::load(sc_settings, limits)
+            .unwrap()
+            .with_video_settings(Some(video_settings))
+            .unwrap();
+
+        let mut model =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        model.contract.frontend.image_layout = Some(ImageLayoutKind::SlicedCanvas);
+        model.contract.frontend.image_preparation = Some(ImagePreparationKind::SlicedCanvas);
+        model.contract.frontend.position_dimensions = 3;
+        model.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: unk_id,
+            video_feature_token: Some(vid_id),
+            span: None,
+        });
+        model.contract.vision = VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 8192,
+            max_images: 4,
+            patches_per_feature: 16,
+            patch_capacities: vec![256, 1024, 4096, 16384],
+            patch_features: 588,
+        };
+
+        // Missing image_tokens fails closed before mutating `proc`.
+        let mut no_tokens_model = model.clone();
+        no_tokens_model.contract.frontend.image_tokens = None;
+        assert!(
+            validate_loaded_image_processor(&no_tokens_model, &mut proc, Some(&frontend)).is_err()
+        );
+        assert!(proc.sliced_canvas().unwrap().resolved_tokens().is_none());
+
+        validate_loaded_image_processor(&model, &mut proc, Some(&frontend)).unwrap();
+        assert!(proc.sliced_canvas().unwrap().resolved_tokens().is_some());
+        let caps = CoreCapabilities::from_contract(
+            &model.contract,
+            &crate::model::testing::manifest(&model),
+        )
+        .unwrap();
+        assert!(caps.accepts(Modality::Image));
+        assert!(caps.accepts(Modality::Video));
+
+        // Colliding video_feature_token with feature_token or delimiter tokens fails closed.
+        for bad_vid in [unk_id, slice_id] {
+            let mut bad_model = model.clone();
+            bad_model
+                .contract
+                .frontend
+                .image_tokens
+                .as_mut()
+                .unwrap()
+                .video_feature_token = Some(bad_vid);
+            assert!(
+                validate_loaded_image_processor(&bad_model, &mut proc, Some(&frontend)).is_err()
+            );
+        }
+
+        // Missing image_tokens, declared atomic span, or mismatched patch width fail closed.
+        let mut no_tokens_model = model.clone();
+        no_tokens_model.contract.frontend.image_tokens = None;
+        assert!(
+            validate_loaded_image_processor(&no_tokens_model, &mut proc, Some(&frontend)).is_err()
+        );
+
+        let mut span_model = model.clone();
+        span_model
+            .contract
+            .frontend
+            .image_tokens
+            .as_mut()
+            .unwrap()
+            .span = Some(crate::model::contract::ImageSpan {
+            start_token: frontend.encode("<image>", false).unwrap()[0],
+            end_token: frontend.encode("</image>", false).unwrap()[0],
+            max_tokens: 128,
+            interior_tokens: vec![],
+            unscoped_tokens: vec![],
+        });
+        assert!(validate_loaded_image_processor(&span_model, &mut proc, Some(&frontend)).is_err());
+
+        let mut bad_width_model = model;
+        bad_width_model.contract.vision.patch_features = 1176;
+        assert!(
+            validate_loaded_image_processor(&bad_width_model, &mut proc, Some(&frontend)).is_err()
+        );
     }
 }

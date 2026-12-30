@@ -549,6 +549,23 @@ terminated by row-break and end tokens; load-time validation requires a
 max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
 binds/verifies the feature, row-break, and end token IDs against
 `frontend.image_tokens`.
+For `SlicedCanvas` vision cores, `SLICED_CANVAS_IMAGE_PREPARATION` resizes each
+image into a global thumbnail view and an optional adaptive high-resolution
+`rows * cols` slice grid (up to `max_slice_nums` slices around
+`scale_resolution` on `patch_size * spatial_merge_size` boundaries), computes
+nearest `position_grid_size * position_grid_size` 2D patch position indices
+paired with `[pos_id, view_id]` in `vision_position_ids`, and packs CHW patches
+in hierarchical merge-block order; `SLICED_CANVAS_IMAGE_LAYOUT` replaces
+template-emitted `placeholder_text` sentinels (parenthesized or bare) with
+optional `<image_id>{index}</image_id>` prefixes, `<image>...</image>` thumbnail
+feature spans, and row-broken `<slice>...</slice>` slice feature spans while
+computing 3-axis `[T, H, W]` canvas M-RoPE positions across single images,
+multi-image prompts, and tight-gap frame groups. Load-time validation requires
+a `SLICED_CANVAS_IMAGE_PREPARATION` processor and `frontend.image_tokens`
+(forbidding `frontend.image_tokens.span`),
+checks `patch_features` and `patches_per_feature`, and verifies that all
+declared image, slice, and optional image-ID delimiter tokens resolve to single
+tokens consistent with `frontend.image_tokens.feature_token`.
 For video-capable vision cores, `ImageTokenLayout.video_feature_token` (field
 `3`) declares the optional video feature placeholder token ID (validated within
 `input_vocabulary`, and permitted to equal `feature_token` for layouts that
@@ -573,7 +590,9 @@ preparation profiles and layouts whose video preprocessing or multi-chunk layout
 expansion is not implemented (currently accepting `ImagePreparationKind::Qwen`
 paired with `ImageLayoutKind::Qwen` and `ImagePreparationKind::Glm` paired with
 `ImageLayoutKind::Glm`, each at `temporal_patch_size == 2` and
-`chunk_frames == 2`). Cores declaring
+`chunk_frames == 2`, plus `ImagePreparationKind::SlicedCanvas` paired with
+`ImageLayoutKind::SlicedCanvas` at `temporal_patch_size == 1` and
+`chunk_frames == 1` with a distinct `video_feature_token`). Cores declaring
 `image_tokens.video_feature_token` reserve 256 MiB of
 transient device VRAM headroom for per-clip NVDEC sessions (matching the
 4096×2160 NVDEC decode cap) in both `memory::headroom` and
