@@ -9337,25 +9337,23 @@ impl<'a> Worker<'a> {
                 pending.list[idx].prior_retry = Some(reason);
                 continue;
             }
-            if let Some(publication) = self.scheduler.publication(id) {
-                // Rolling back a streamed write releases its pin, budget, and queue slot,
-                // not disk space. Hold Budget and Queue retries until backoff expires.
-                if retry
-                    && !(matches!(reason, StoreReason::Budget | StoreReason::Queue)
-                        && store_stats.disk_write_backoff)
-                {
+            // Rolling back a streamed write releases its pin, budget, and queue slot,
+            // not disk space. Hold Budget and Queue retries until backoff expires.
+            let disk_blocked = store_stats.disk_write_backoff
+                && matches!(reason, StoreReason::Budget | StoreReason::Queue);
+            if retry && !disk_blocked {
+                if let Some(publication) = self.scheduler.publication(id) {
                     pending.claim(publication, Some(reason), false);
-                } else {
-                    blocked_ancestors.insert(publication.key, Some(reason));
-                    if seen_waiting.insert(id) {
-                        waiting.push((id, reason));
-                    }
+                    continue;
                 }
-            } else {
-                self.metrics
-                    .host_retry_abandoned[reason as usize]
-                    .fetch_add(1, Ordering::Relaxed);
+            } else if let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) {
+                blocked_ancestors.insert(checkpoint.prefix(), Some(reason));
+                if seen_waiting.insert(id) {
+                    waiting.push((id, reason));
+                }
+                continue;
             }
+            self.metrics.host_retry_abandoned[reason as usize].fetch_add(1, Ordering::Relaxed);
         }
         let resources = CopyoutResources::capture(
             &self.scheduler,
@@ -9370,17 +9368,17 @@ impl<'a> Worker<'a> {
             deferred_copyouts.iter().copied().collect();
         let mut seen_copyouts = HashSet::new();
         for id in deferred_copyouts {
-            if !pending.at.contains_key(&id)
-                && !seen_waiting.contains(&id)
-                && let Some(publication) = self.scheduler.publication(id)
-            {
-                if retry_copyouts {
+            if pending.at.contains_key(&id) || seen_waiting.contains(&id) {
+                continue;
+            }
+            if retry_copyouts {
+                if let Some(publication) = self.scheduler.publication(id) {
                     pending.claim(publication, None, false);
-                } else {
-                    blocked_ancestors.insert(publication.key, None);
-                    if seen_copyouts.insert(id) {
-                        self.deferred_copyouts.push(id);
-                    }
+                }
+            } else if let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) {
+                blocked_ancestors.insert(checkpoint.prefix(), None);
+                if seen_copyouts.insert(id) {
+                    self.deferred_copyouts.push(id);
                 }
             }
         }
