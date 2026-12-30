@@ -291,7 +291,7 @@ class PreparedStateTransfer:
                          tuple((region.offset, region.offset + region.nbytes)
                                for name in excluded_regions for region in (pool.layout.region(name),)))
         self.page_args = [(pointer, pool.backing, tables, c.source_slots, c.destination_slots, c.operation,
-            c.expected_consumed, c.num_ops, c.errors, c.request_slots, state_rows, pool.layout.row_bytes, size, tables.shape[1], page_tokens, _PAGE_BLOCK, self.capacity)
+            c.expected_consumed, c.num_ops, c.errors, c.request_slots, state_rows, pool.layout.row_bytes, size, tables.shape[1], page_tokens, _PAGE_BLOCK, self.capacity, -1)
             for size, pointer in self.pointers.items()]
         self.page_args.extend((pointer, pool.backing, trailing_tables, c.source_slots, c.destination_slots, c.operation,
             c.expected_consumed, c.num_ops, c.errors, c.request_slots, state_rows, pool.layout.row_bytes, size, tables.shape[1], page_tokens,
