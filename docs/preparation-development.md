@@ -402,7 +402,12 @@ For tight-VRAM exports where resident weights approach GPU capacity:
 
 PCIe collective declarations tune alongside local kernels in b12x.
 `CollectivePreparation` relays collective tuning in TP rank order (scored by
-slowest rank). When ranks hold unequal local catalogs on identical devices with
+slowest rank). Tuning sharding, partial sharding, and `--tuning-gpus` replicas
+compare GPU silicon geometry and enforced NVML power limits rather than display
+product names (failing closed across differing product names when enforced power
+limits differ or are unavailable during autotuning), and `--lock-gpu-clocks`
+locks distributed and replica ranks to their common minimum maximum graphics
+clock. When ranks hold unequal local catalogs on compatible devices with
 matching scratch limits, `RecordedPreparationSession._mixed_tuning_batches`
 exchanges dependency-closed local keys and candidate materialization
 fingerprints via `CollectivePreparation.gather_tuning_metadata`, running shared

@@ -186,6 +186,9 @@ def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections
         def same_on_every_rank(self, value):
             return True
 
+        def gather_tuning_metadata(self, compute):
+            return [compute()] * len(self.ranks)
+
         def share_selections(self, cache, *, device=None):
             events.append(("share_selections", cache, device))
 
@@ -975,3 +978,429 @@ def _gloo_reconcile_cross_component_worker(rank, store_path, queue):
 
 def test_reconcile_selections_keys_divergent_cohorts_by_name_and_component(tmp_path):
     _run_gloo_workers(_gloo_reconcile_cross_component_worker, 2, tmp_path, "gloo_reconcile_cross_comp_store")
+
+
+def test_tuning_hardware_key_matches_same_silicon_across_product_names(monkeypatch):
+    from ignition.preparation.tuning import _tuning_hardware_key
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda ordinal: SimpleNamespace(is_integrated=False),
+    )
+    workstation = DetectedDevice(
+        0,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    maxq = DetectedDevice(
+        1,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    # Different product names with verified equal enforced TDP cap match cleanly.
+    assert _tuning_hardware_key(workstation, power_limit_mw=250_000) == _tuning_hardware_key(
+        maxq, power_limit_mw=250_000
+    )
+    # Differing enforced TDP caps separate keys to prevent cross-TDP latency bias.
+    assert _tuning_hardware_key(workstation, power_limit_mw=600_000) != _tuning_hardware_key(
+        maxq, power_limit_mw=300_000
+    )
+    # Fail closed when NVML power limit is unavailable across differing product names
+    # (both None or only one rank None), while identical product names still match.
+    assert _tuning_hardware_key(workstation, query_power_limit=False) != _tuning_hardware_key(
+        maxq, query_power_limit=False
+    )
+    assert _tuning_hardware_key(workstation, power_limit_mw=250_000) != _tuning_hardware_key(
+        maxq, query_power_limit=False
+    )
+    assert _tuning_hardware_key(workstation, query_power_limit=False) == _tuning_hardware_key(
+        DetectedDevice(
+            2,
+            workstation.identity,
+            max_shared_memory_per_block=101376,
+            max_shared_memory_per_multiprocessor=101376,
+            physical_sm_count=188,
+            l2_cache_size=134_217_728,
+        ),
+        query_power_limit=False,
+    )
+    assert _tuning_hardware_key(DetectedDevice(0, None)) is None
+
+    # Every silicon-geometry difference must separate keys.
+    variants = [
+        DetectedDevice(
+            1, DeviceIdentity("nvidia", (12, 1), 188, workstation.identity.product_name),
+            max_shared_memory_per_block=101376, max_shared_memory_per_multiprocessor=101376,
+            physical_sm_count=188, l2_cache_size=134_217_728,
+        ),
+        DetectedDevice(
+            1, DeviceIdentity("nvidia", (12, 0), 170, workstation.identity.product_name),
+            max_shared_memory_per_block=101376, max_shared_memory_per_multiprocessor=101376,
+            physical_sm_count=170, l2_cache_size=134_217_728,
+        ),
+        DetectedDevice(
+            1, DeviceIdentity("nvidia", (12, 0), 188, workstation.identity.product_name),
+            max_shared_memory_per_block=65536, max_shared_memory_per_multiprocessor=101376,
+            physical_sm_count=188, l2_cache_size=134_217_728,
+        ),
+        DetectedDevice(
+            1, DeviceIdentity("nvidia", (12, 0), 188, workstation.identity.product_name),
+            max_shared_memory_per_block=101376, max_shared_memory_per_multiprocessor=101376,
+            physical_sm_count=188, l2_cache_size=67_108_864,
+        ),
+    ]
+    base_key = _tuning_hardware_key(workstation, power_limit_mw=250_000)
+    for other in variants:
+        assert _tuning_hardware_key(other, power_limit_mw=250_000) != base_key
+    assert _tuning_hardware_key(workstation, is_integrated=True, power_limit_mw=250_000) != base_key
+
+
+def test_materialization_key_normalizes_product_name_inside_compile_jobs():
+    from dataclasses import asdict
+
+    workstation = DetectedDevice(
+        0,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    maxq = DetectedDevice(
+        1,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    contract = TuningContract(
+        component_id="test.paged_like",
+        query_schema_version=1,
+        config_schema_version=1,
+        query_fields=frozenset({"size"}),
+        config_fields=frozenset({"width"}),
+        encode_query=lambda q: {"size": q},
+        encode_config=lambda c: {"width": c},
+        decode_config=lambda d: d["width"],
+        validate_query=lambda q, d: None,
+        validate_config=lambda q, c, d: None,
+        default_config=lambda q, d: 1,
+        knobs=(Knob(name="width", values=(1, 2)),),
+    )
+    plan = Plan(
+        contract=contract,
+        query=32,
+        _compile_jobs=lambda c, d: (CompileJob.create("example:paged", c, asdict(d.identity)),),
+        _memory_requirements=lambda c, d: MemoryRequirements(),
+        _materialize=lambda s, d: s.config,
+    )
+    req = plan.request(name="paged_attn", prepare_call=lambda s: None, benchmark_call=lambda s: None)
+    assert materialization_key(SimpleNamespace(device=workstation), [req]) == materialization_key(
+        SimpleNamespace(device=maxq), [req]
+    )
+
+    # Contracts whose parameters() actually branch on product_name must NOT be masked.
+    from b12x.preparation import ParameterSpace
+
+    branching_contract = TuningContract(
+        component_id="test.product_branch",
+        query_schema_version=1,
+        config_schema_version=1,
+        query_fields=frozenset({"size"}),
+        config_fields=frozenset({"width"}),
+        encode_query=lambda q: {"size": q},
+        encode_config=lambda c: {"width": c},
+        decode_config=lambda d: d["width"],
+        validate_query=lambda q, d: None,
+        validate_config=lambda q, c, d: None,
+        default_config=lambda q, d: 1,
+        knobs=(Knob(name="width", values=None),),
+        parameters=lambda q, d: ParameterSpace(
+            knobs=(Knob(name="width", values=(1, 3) if "max-q" in d.product_name.lower() else (1, 2)),)
+        ),
+    )
+    branch_plan = Plan(
+        contract=branching_contract,
+        query=32,
+        _compile_jobs=lambda c, d: (CompileJob.create("example:branch", c),),
+        _memory_requirements=lambda c, d: MemoryRequirements(),
+        _materialize=lambda s, d: s.config,
+    )
+    branch_req = branch_plan.request(name="branch_op", prepare_call=lambda s: None, benchmark_call=lambda s: None)
+    assert materialization_key(SimpleNamespace(device=workstation), [branch_req]) != materialization_key(
+        SimpleNamespace(device=maxq), [branch_req]
+    )
+
+
+def _gloo_mixed_branding_sharding_worker(rank, store_path, mode, queue):
+    from contextlib import nullcontext
+    from datetime import timedelta
+    import torch.distributed as dist
+    from ignition.preparation import tuning as tuning_mod
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    orig_props = torch.cuda.get_device_properties
+    orig_dev = torch.cuda.device
+    orig_empty = torch.cuda.empty_cache
+    orig_host_empty = torch.accelerator.memory.empty_host_cache
+    orig_release = tuning_mod.release_unused
+    orig_limits = tuning_mod.tuning_limits
+    orig_power = tuning_mod._nvml_enforced_power_limit_mw
+    try:
+        props_by_rank = {
+            0: SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition", is_integrated=False, major=12, minor=0),
+            1: SimpleNamespace(name="NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition", is_integrated=False, major=12, minor=0),
+        }
+        torch.cuda.get_device_properties = lambda ordinal: props_by_rank[rank]
+        torch.cuda.device = lambda ordinal: nullcontext()
+        torch.cuda.empty_cache = lambda: None
+        torch.accelerator.memory.empty_host_cache = lambda: None
+        tuning_mod.release_unused = lambda: None
+        tuning_mod.tuning_limits = lambda *a, **kw: (1, 1 << 20)
+        tuning_mod._nvml_enforced_power_limit_mw = lambda uuid: (
+            (600_000 if rank == 0 else 300_000) if mode == "mismatch_tdp" else 250_000
+        )
+
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        shard_calls = []
+        modes_seen = []
+
+        def fake_prepare(sess, job, *, progress=None, autotune=None, selected_configs=None):
+            modes_seen.append(("coordinator.prepare", tuple(r.name for r in job)))
+            for r in job:
+                _set_plan_config(r.plan, 1)
+            return SimpleNamespace(
+                coverage={}, cache_hits=0, benchmarked_candidates=0, restored_candidates=0,
+                rejected_candidates=0, elapsed_seconds=0.0, parent_cute_compilations=0,
+                parent_triton_compilations=0, close=lambda: None,
+            )
+
+        coordinator.prepare = fake_prepare
+        coordinator.reconcile_selections = lambda reqs: (
+            ({shared_req.plan: 1}, True)
+            if mode == "unsharded_asymmetric_jobs"
+            else ({}, False)
+        )
+        coordinator.agree_selections = lambda selections: None
+
+        sm_count = (
+            188
+            if (mode not in ("mismatch_sm", "unsharded_subgroup", "unsharded_asymmetric_jobs") or rank == 0)
+            else 170
+        )
+        product = props_by_rank[rank].name
+        device = DetectedDevice(
+            rank,
+            DeviceIdentity("nvidia", (12, 0), sm_count, product),
+            uuid=f"GPU-{rank}",
+            max_shared_memory_per_block=101376,
+            max_shared_memory_per_multiprocessor=101376,
+            physical_sm_count=sm_count,
+            l2_cache_size=134_217_728,
+        )
+        shared_req = request("shared_proj", 32)
+        reqs = [shared_req]
+        if mode == "partial" and rank == 0:
+            extra = request("rank0_only", 64)
+            reqs.append(extra)
+        if mode == "unsharded_subgroup" and rank == 0:
+            from dataclasses import replace as dc_replace
+            sub = dc_replace(request("subgroup_ar", 16), collective=SimpleNamespace(ranks=(0,)))
+            reqs.append(sub)
+        if mode == "unsharded_asymmetric_jobs" and rank == 0:
+            from dataclasses import replace as dc_replace
+            for idx in range(97):
+                reqs.append(
+                    dc_replace(request(f"sub_coll_{idx}", 16), collective=SimpleNamespace(ranks=(0,)))
+                )
+
+        session = object.__new__(RecordedPreparationSession)
+        session._require_collecting = lambda: None
+        session._recorded_requests = {r.name: r for r in reqs}
+        session.is_cancelled = lambda: False
+        session.tuning_replica = None
+        session._replica_coordinator = None
+        session._sharded = False
+        session.autotune = True
+        session._coordinator = coordinator
+        session.device = device
+        session._scratch_limit = 1 << 30
+        session.configure_tuning_shard = lambda r, rs: shard_calls.append((r, tuple(rs)))
+        session._reserve_scratch = lambda items: {}
+        session.requested_compile_workers = None
+        session.compile_workers = 1
+        session.configure_compile_workers = lambda count: None
+        session.headroom_bytes = 0
+        session.race_budget = None
+        session.lock_gpu_clocks = False
+        session._scratch_arena = None
+        session._finalizers = []
+        session.synchronize = lambda: None
+        session._workload_schema = 1
+        session.namespace = SimpleNamespace(to_dict=lambda: {})
+        session.autotune_effort = "default"
+        session.native_dense_activations = False
+        session._benchmark_resources = {}
+        session._benchmark_restorers = {}
+        session._restore_benchmark_resources = lambda: None
+        session._search_limits = {}
+
+        def fake_local_prepare(reqs_inner, *, progress, autotune):
+            modes_seen.append(("local", tuple(r.name for r in reqs_inner)))
+            for r in reqs_inner:
+                _set_plan_config(r.plan, 1)
+            return SimpleNamespace(
+                coverage={}, cache_hits=0, benchmarked_candidates=0, restored_candidates=0,
+                rejected_candidates=0, elapsed_seconds=0.0, parent_cute_compilations=0,
+                parent_triton_compilations=0, close=lambda: None,
+            )
+
+        session._prepare_job = fake_local_prepare
+        if mode == "unsharded_asymmetric_jobs":
+            orig_jobs = session._jobs
+            session._jobs = lambda items, *, split=False: orig_jobs(items, split=True)
+
+        session.tune()
+        queue.put((rank, ("ok", session._sharded, shard_calls, modes_seen)))
+    except BaseException as exc:
+        queue.put((rank, ("err", repr(exc))))
+        raise
+    finally:
+        torch.cuda.get_device_properties = orig_props
+        torch.cuda.device = orig_dev
+        torch.cuda.empty_cache = orig_empty
+        torch.accelerator.memory.empty_host_cache = orig_host_empty
+        tuning_mod.release_unused = orig_release
+        tuning_mod.tuning_limits = orig_limits
+        tuning_mod._nvml_enforced_power_limit_mw = orig_power
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["full", "partial", "mismatch_sm", "mismatch_tdp", "unsharded_subgroup", "unsharded_asymmetric_jobs"],
+)
+def test_mixed_branding_same_silicon_sharding_over_gloo(tmp_path, mode):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = tmp_path / f"gloo_branding_{mode}"
+    procs = [
+        ctx.Process(target=_gloo_mixed_branding_sharding_worker, args=(rank, str(store), mode, queue))
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+    assert [proc.exitcode for proc in procs] == [0, 0]
+    results = dict(queue.get(timeout=5) for _ in range(2))
+    for rank in range(2):
+        status, sharded, shard_calls, modes_seen = results[rank]
+        assert status == "ok"
+        if mode == "full":
+            assert sharded is True
+            assert shard_calls == [(rank, (0, 1))]
+        elif mode == "partial":
+            assert sharded is False
+            assert (rank, (0, 1)) in shard_calls
+            assert ("coordinator.prepare", ("shared_proj",)) in modes_seen
+        elif mode in ("unsharded_subgroup", "unsharded_asymmetric_jobs"):
+            # Rank 1 lacks the subgroup collective(s) (and has fewer split jobs)
+            # yet still enters coordinator.prepare for every job (both main pass
+            # and changed=True reconcile pass) to relay peers without deadlocking.
+            assert sharded is False
+            assert shard_calls == []
+            coord_calls = [names for tag, names in modes_seen if tag == "coordinator.prepare"]
+            assert len(coord_calls) == (4 if mode == "unsharded_asymmetric_jobs" else 1)
+        else:
+            assert sharded is False
+            assert shard_calls == []
+            assert ("local", ("shared_proj",)) in modes_seen
+
+
+def _gloo_tuning_clocks_worker(rank, store_path, fail_rank1, queue):
+    from contextlib import contextmanager
+    from datetime import timedelta
+    import torch.distributed as dist
+    from ignition.preparation import clocks as clocks_mod
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    orig_max = clocks_mod.max_graphics_clock_mhz
+    orig_lock = clocks_mod.locked_gpu_clocks
+    try:
+        locked_targets = []
+
+        def fake_max(uuid):
+            if fail_rank1 and rank == 1:
+                raise RuntimeError("nvml query failed")
+            return 2617 if rank == 0 else 2350
+
+        @contextmanager
+        def fake_lock(uuid, *, clock_mhz=None):
+            locked_targets.append((uuid, clock_mhz))
+            yield
+
+        clocks_mod.max_graphics_clock_mhz = fake_max
+        clocks_mod.locked_gpu_clocks = fake_lock
+
+        session = object.__new__(RecordedPreparationSession)
+        session.lock_gpu_clocks = True
+        session.autotune = True
+        session._replica_coordinator = None
+        session._coordinator = CollectivePreparation(dist.group.WORLD)
+        session.device = SimpleNamespace(uuid=f"GPU-{rank}")
+
+        with session._tuning_clocks():
+            pass
+        queue.put((rank, ("ok", locked_targets)))
+    except BaseException as exc:
+        queue.put((rank, ("err", type(exc).__name__, str(exc))))
+    finally:
+        clocks_mod.max_graphics_clock_mhz = orig_max
+        clocks_mod.locked_gpu_clocks = orig_lock
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("fail_rank1", [False, True])
+def test_tuning_clocks_coordinates_common_minimum_and_propagates_failure(tmp_path, fail_rank1):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = tmp_path / f"gloo_clocks_{fail_rank1}"
+    procs = [
+        ctx.Process(target=_gloo_tuning_clocks_worker, args=(rank, str(store), fail_rank1, queue))
+        for rank in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+    assert [proc.exitcode for proc in procs] == [0, 0]
+    results = dict(queue.get(timeout=5) for _ in range(2))
+    if not fail_rank1:
+        assert results[0] == ("ok", [("GPU-0", 2350)])
+        assert results[1] == ("ok", [("GPU-1", 2350)])
+    else:
+        assert results[0][0] == "err" and results[0][1] == "PreparationError"
+        assert results[1][0] == "err" and results[1][1] == "RuntimeError"

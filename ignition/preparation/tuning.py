@@ -13,6 +13,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from functools import wraps
 from threading import get_ident
+from typing import NamedTuple
 
 import torch
 from b12x.preparation import (
@@ -49,6 +50,88 @@ def _local_tuning_catalog(requests):
     return tuple((r.name, portable_declaration(r.plan), r.dependencies,
                   None if r.collective is None else r.collective.ranks)
                  for r in requests if r.name in needed)
+
+
+def _nvml_enforced_power_limit_mw(uuid: str | None) -> int | None:
+    """Return NVML enforced power limit in milliwatts, or None when unavailable."""
+    if not uuid:
+        return None
+    try:
+        from cuda.bindings import nvml
+
+        nvml.init_v2()
+    except Exception:  # noqa: BLE001 - CPU/test environments may lack NVML.
+        return None
+    try:
+        handle = nvml.device_get_handle_by_uuid(uuid)
+        limit = int(nvml.device_get_enforced_power_limit(handle))
+        return limit if limit > 0 else None
+    except Exception:  # noqa: BLE001 - Integrated GPUs and some drivers omit power limits.
+        return None
+    finally:
+        try:
+            nvml.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class _TuningHardwareKey(NamedTuple):
+    """Hardware-geometry and power-envelope identity for cross-rank tuning parity."""
+
+    silicon: tuple[object, ...]
+    power: tuple[str, object]
+
+
+def _tuning_hardware_key(
+    device,
+    *,
+    is_integrated: bool | None = None,
+    power_limit_mw: int | None = None,
+    query_power_limit: bool = True,
+) -> _TuningHardwareKey | None:
+    """Identify a tuning device by silicon geometry and power envelope rather than display branding.
+
+    Matches identical silicon across OEM/form-factor display names (for example
+    RTX PRO 6000 Blackwell Workstation Edition and Max-Q Workstation Edition)
+    when their enforced power limits match, while separating devices that differ
+    in vendor, compute capability, effective or physical SM count, shared-memory
+    limits, L2 cache size, integrated memory topology, or enforced TDP cap (which
+    would bias cross-rank latency comparisons).
+    """
+    identity = getattr(device, "identity", None)
+    if identity is None:
+        return None
+    physical_sm_count = getattr(device, "physical_sm_count", None)
+    if physical_sm_count is None:
+        physical_sm_count = identity.sm_count
+    if is_integrated is None:
+        ordinal = getattr(device, "ordinal", None)
+        if ordinal is not None:
+            is_integrated = bool(
+                getattr(torch.cuda.get_device_properties(ordinal), "is_integrated", False)
+            )
+    if power_limit_mw is None and query_power_limit:
+        power_limit_mw = _nvml_enforced_power_limit_mw(getattr(device, "uuid", None))
+    # Fail closed across differing product names when NVML power limit is unavailable
+    # (for example, restricted containers or drivers omitting enforced power limits).
+    power_or_product = (
+        ("power_mw", power_limit_mw)
+        if power_limit_mw is not None
+        else ("product", identity.product_name)
+    )
+    return _TuningHardwareKey(
+        silicon=(
+            identity.vendor,
+            identity.compute_capability,
+            identity.sm_count,
+            physical_sm_count,
+            getattr(device, "max_shared_memory_per_block", None),
+            getattr(device, "max_shared_memory_per_multiprocessor", None),
+            getattr(device, "l2_cache_size", None),
+            None if is_integrated is None else bool(is_integrated),
+        ),
+        power=power_or_product,
+    )
 
 
 def _prepare_compiler_toolchain():
@@ -252,12 +335,33 @@ class RecordedPreparationSession(PreparationSession):
             yield
             return
         from ignition.errors import PreparationError
-        from .clocks import locked_gpu_clocks
+        from .clocks import locked_gpu_clocks, max_graphics_clock_mhz
+
+        target_clock = None
+        if self._replica_coordinator is not None or self._coordinator is not None:
+            local_max = None
+            query_error = None
+            try:
+                local_max = max_graphics_clock_mhz(self.device.uuid)
+            except Exception as error:
+                query_error = error
+            if self._replica_coordinator is not None:
+                clocks = self._replica_coordinator.gather(local_max)
+            else:
+                import torch.distributed as dist
+
+                clocks = [None] * len(self._coordinator.ranks)
+                dist.all_gather_object(clocks, local_max, group=self._coordinator.group)
+            if query_error is not None:
+                raise query_error
+            if any(clock is None for clock in clocks):
+                raise PreparationError("GPU clock locking failed on another preparation rank")
+            target_clock = min(clocks)
 
         with ExitStack() as stack:
             failure = None
             try:
-                stack.enter_context(locked_gpu_clocks(self.device.uuid))
+                stack.enter_context(locked_gpu_clocks(self.device.uuid, clock_mhz=target_clock))
             except Exception as error:
                 failure = error
             ready = failure is None
@@ -476,22 +580,37 @@ class RecordedPreparationSession(PreparationSession):
             partial_shards = False
             shard_rank = None
             shard_ranks = None
+            hardware_key = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
 
                 if self._coordinator is not None and self._coordinator.spans_hosts:
                     raise ValueError("local tuning replicas cannot replace multi-host sharding")
+                hardware_key = _tuning_hardware_key(self.device, query_power_limit=self.autotune)
                 ranks = (0,) if self._coordinator is None else self._coordinator.ranks
                 rank = 0 if self._coordinator is None else ranks.index(dist.get_rank())
                 self._replica_coordinator = ReplicaPreparation(self.tuning_replica, rank, ranks=ranks)
                 reports = self._replica_coordinator.gather(
-                    (self.device.identity, _local_tuning_catalog(requests))
+                    (hardware_key, _local_tuning_catalog(requests))
                 )
                 identities = [item[0] for item in reports]
-                corresponding = identities[rank::self.tuning_replica.tensor_parallel]
-                if any(identity != corresponding[0] for identity in corresponding[1:]):
-                    raise ValueError("corresponding tuning GPUs must have identical hardware geometry")
+                if any(identity is None for identity in identities):
+                    raise ValueError("tuning replicas require a detected GPU hardware geometry")
+                for pos in range(self.tuning_replica.tensor_parallel):
+                    corresponding = identities[pos::self.tuning_replica.tensor_parallel]
+                    ref = corresponding[0]
+                    ref_silicon = ref.silicon if isinstance(ref, _TuningHardwareKey) else ref
+                    ref_power = ref.power if isinstance(ref, _TuningHardwareKey) else None
+                    for identity in corresponding[1:]:
+                        silicon = identity.silicon if isinstance(identity, _TuningHardwareKey) else identity
+                        power = identity.power if isinstance(identity, _TuningHardwareKey) else None
+                        if silicon != ref_silicon:
+                            raise ValueError("corresponding tuning GPUs must have identical hardware geometry")
+                        if self.autotune and power != ref_power:
+                            raise ValueError(
+                                "corresponding tuning GPUs must have identical enforced power limits"
+                            )
                 if self.autotune:
                     share_across_ranks = (
                         self.tuning_replica.tensor_parallel > 1
@@ -509,9 +628,14 @@ class RecordedPreparationSession(PreparationSession):
             elif self.autotune and self._coordinator is not None:
                 import torch.distributed as dist
 
-                # Candidate shards must cover the same local races on every rank.
-                self._sharded = self._coordinator.same_on_every_rank(
-                    (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                hardware_key = _tuning_hardware_key(self.device)
+                # Candidate shards must cover the same local races on identical silicon and TDP.
+                self._sharded = (
+                    self._coordinator.same_on_every_rank(
+                        (hardware_key, _local_tuning_catalog(requests))
+                    )
+                    and hardware_key is not None
+                )
                 # Seed every host with rank zero's cached selections before tuning,
                 # whether the catalog is fully sharded or partially sharded, so
                 # independent host caches cannot diverge on warm retries.
@@ -525,13 +649,10 @@ class RecordedPreparationSession(PreparationSession):
                     partial_shards = True
             scratch_arena = self._reserve_scratch(requests)
             if partial_shards:
-                device = self.device
-                partial_shards = self._coordinator.same_on_every_rank((
-                    getattr(device, "identity", None),
-                    getattr(device, "max_shared_memory_per_block", None),
-                    getattr(device, "max_shared_memory_per_multiprocessor", None),
-                    self.scratch_limit,
-                )) and getattr(device, "identity", None) is not None
+                partial_shards = (
+                    self._coordinator.same_on_every_rank((hardware_key, self.scratch_limit))
+                    and hardware_key is not None
+                )
             release_unused()
             # Compiler pools share the memory and CPUs of ranks on this host only.
             pools = 1 if self._coordinator is None else self._coordinator.local_ranks
@@ -556,10 +677,32 @@ class RecordedPreparationSession(PreparationSession):
                 same = self._coordinator.same_on_every_rank(split_jobs)
                 split_jobs = split_jobs or not same
             jobs = self._jobs(requests) if split_jobs == local_split else self._jobs(requests, split=split_jobs)
+            if self._coordinator is not None and self._replica_coordinator is None:
+                max_jobs = max(self._coordinator.gather_tuning_metadata(lambda: len(jobs)))
+                if len(jobs) < max_jobs:
+                    jobs = (*jobs, *( () for _ in range(max_jobs - len(jobs)) ))
             with self._tuning_clocks():
                 for index, job in enumerate(jobs, 1):
-                    batches = self._mixed_tuning_batches(job) if partial_shards else ((job, "ordinary"),)
+                    if partial_shards:
+                        batches = self._mixed_tuning_batches(job)
+                    elif (
+                        self._coordinator is not None
+                        and self._replica_coordinator is None
+                        and not self._sharded
+                    ):
+                        local_has_collectives = any(
+                            request.collective is not None for request in job
+                        )
+                        same_collectives = self._coordinator.same_on_every_rank(
+                            local_has_collectives
+                        )
+                        any_collectives = local_has_collectives or not same_collectives
+                        batches = ((job, "collective" if any_collectives else "ordinary"),)
+                    else:
+                        batches = ((job, "ordinary"),)
                     for batch, coordination in batches:
+                        if not batch and coordination == "ordinary" and not self._sharded:
+                            continue
                         # A completed b12x job stops its live display.
                         with ExitStack() as display_stack:
                             update = progress

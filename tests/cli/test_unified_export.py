@@ -1327,6 +1327,117 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
         )
     assert spawned_labels == []
 
+    # Same silicon (identical capability, integrated flag, and CUDA cores) with different
+    # OEM product names (Workstation vs Max-Q) is admitted by tuning_devices(); differing
+    # CUDA core counts are still rejected up front.
+    from dataclasses import dataclass as dc_dataclass
+    from ignition.cli.preparation import tuning_devices as cli_tuning_devices
+
+    @dc_dataclass(frozen=True)
+    class _DummyPlan:
+        world_size: int
+        gpus: tuple
+        compile_workers: int | None
+        fixed_bytes: int
+        headroom_bytes: int
+        reserve_bytes: int
+        minimum_pages: int
+        costs: object
+        tuning_gpus: tuple = ()
+        autotune_effort: str = "default"
+
+    base8 = _fake_sm120_host(8)
+    mixed_oem_gpus = (
+        replace(
+            base8.gpus[0],
+            name="NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+            cuda_cores=24064,
+            power_limit_mw=250_000,
+        ),
+        *(
+            replace(
+                g,
+                name="NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+                cuda_cores=24064,
+                power_limit_mw=250_000,
+            )
+            for g in base8.gpus[1:]
+        ),
+    )
+    mixed_oem_host = replace(base8, gpus=mixed_oem_gpus)
+    dummy_plan = _DummyPlan(
+        world_size=2,
+        gpus=mixed_oem_gpus[:2],
+        compile_workers=None,
+        fixed_bytes=0,
+        headroom_bytes=0,
+        reserve_bytes=0,
+        minimum_pages=0,
+        costs=SimpleNamespace(page_bytes=0),
+    )
+    admitted = cli_tuning_devices(dummy_plan, mixed_oem_host, "0,1,2,3")
+    assert tuple(g.index for g in admitted.tuning_gpus) == (0, 1, 2, 3)
+
+    # Uncapped mixed-TDP (600 W vs 300 W) fails fast at CLI admission during autotuning,
+    # but is permitted when autotune_effort == "off".
+    mixed_tdp_gpus = (
+        replace(mixed_oem_gpus[0], power_limit_mw=600_000),
+        *(replace(g, power_limit_mw=300_000) for g in mixed_oem_gpus[1:]),
+    )
+    mixed_tdp_host = replace(base8, gpus=mixed_tdp_gpus)
+    mixed_tdp_plan = replace(dummy_plan, gpus=mixed_tdp_gpus[:2])
+    with pytest.raises(UsageError, match="identical enforced power limits"):
+        cli_tuning_devices(mixed_tdp_plan, mixed_tdp_host, "0,1,2,3")
+    admitted_off = cli_tuning_devices(
+        replace(mixed_tdp_plan, autotune_effort="off"), mixed_tdp_host, "0,1,2,3"
+    )
+    assert tuple(g.index for g in admitted_off.tuning_gpus) == (0, 1, 2, 3)
+
+    # Missing power_limit_mw across different product names also fails closed when autotuning.
+    unknown_tdp_gpus = tuple(replace(g, power_limit_mw=None) for g in mixed_oem_gpus)
+    with pytest.raises(UsageError, match="identical enforced power limits"):
+        cli_tuning_devices(
+            replace(dummy_plan, gpus=unknown_tdp_gpus[:2]),
+            replace(base8, gpus=unknown_tdp_gpus),
+            "0,1,2,3",
+        )
+
+    # Identical product-name GPUs with mismatched enforced power limits fail fast at CLI
+    # admission during autotuning, are admitted with --autotune-effort off, and remain
+    # admitted when both omit power_limit_mw (e.g., iGPUs or restricted containers).
+    same_name_mixed_tdp = (
+        replace(mixed_oem_gpus[0], power_limit_mw=600_000),
+        replace(mixed_oem_gpus[0], index=1, uuid="GPU-1", power_limit_mw=600_000),
+        replace(mixed_oem_gpus[0], index=2, uuid="GPU-2", power_limit_mw=300_000),
+        replace(mixed_oem_gpus[0], index=3, uuid="GPU-3", power_limit_mw=600_000),
+    )
+    same_name_host = replace(base8, gpus=same_name_mixed_tdp)
+    same_name_plan = replace(dummy_plan, gpus=same_name_mixed_tdp[:2])
+    with pytest.raises(UsageError, match="identical enforced power limits"):
+        cli_tuning_devices(same_name_plan, same_name_host, "0,1,2,3")
+    admitted_same_off = cli_tuning_devices(
+        replace(same_name_plan, autotune_effort="off"), same_name_host, "0,1,2,3"
+    )
+    assert tuple(g.index for g in admitted_same_off.tuning_gpus) == (0, 1, 2, 3)
+    same_name_unknown_tdp = tuple(replace(g, power_limit_mw=None) for g in same_name_mixed_tdp)
+    admitted_same_none = cli_tuning_devices(
+        replace(dummy_plan, gpus=same_name_unknown_tdp[:2]),
+        replace(base8, gpus=same_name_unknown_tdp),
+        "0,1,2,3",
+    )
+    assert tuple(g.index for g in admitted_same_none.tuning_gpus) == (0, 1, 2, 3)
+
+    diff_cores_host = replace(
+        mixed_oem_host,
+        gpus=(
+            *mixed_oem_gpus[:2],
+            replace(mixed_oem_gpus[2], name="NVIDIA GeForce RTX 5090", cuda_cores=21760),
+            *mixed_oem_gpus[3:],
+        ),
+    )
+    with pytest.raises(UsageError, match="match its corresponding serving GPU"):
+        cli_tuning_devices(dummy_plan, diff_cores_host, "0,1,2,3")
+
 
 def test_export_unified_single_tp_leaves_tuning_gpus_unchanged(tmp_path, monkeypatch):
     from dataclasses import dataclass, replace

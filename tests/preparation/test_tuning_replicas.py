@@ -1221,3 +1221,225 @@ def test_agree_selections_subgroup_scopes_and_cooperative_failure_over_gloo(tmp_
     assert [p.exitcode for p in procs] == [0] * 4
     results = dict(queue.get(timeout=5) for _ in range(4))
     assert results == {0: "ok", 1: "ok", 2: "ok", 3: "ok"}
+
+
+def test_recorded_session_tune_with_mixed_branding_same_silicon_replicas_shares_across_ranks(monkeypatch):
+    from ignition.preparation.tuning import _tuning_hardware_key
+
+    req = _request("prefill4096.layer0.attention", 32)
+    catalog = _local_tuning_catalog((req,))
+    workstation = DetectedDevice(
+        0,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    maxq = DetectedDevice(
+        1,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda ordinal: SimpleNamespace(name=workstation.identity.product_name if ordinal == 0 else maxq.identity.product_name, is_integrated=False, major=12, minor=0),
+    )
+    from ignition.preparation import tuning as tuning_mod
+
+    monkeypatch.setattr(tuning_mod, "_nvml_enforced_power_limit_mw", lambda uuid: 250_000)
+    wk_key = _tuning_hardware_key(workstation)
+    mq_key = _tuning_hardware_key(maxq)
+    assert wk_key == mq_key
+
+    events, shard_calls, holder = [], [], []
+    session = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_key, catalog), (mq_key, catalog), (mq_key, catalog), (mq_key, catalog)],
+        reconcile_return=({}, False),
+        events=events,
+        shard_calls=shard_calls,
+        replica_holder=holder,
+    )
+    session.device = workstation
+    session.tune()
+    assert holder[0].share_across_ranks is True
+    assert shard_calls == [(0, (0, 1, 2, 3))]
+
+    # Differing SM count on a corresponding replica GPU must still raise.
+    diff_key = _tuning_hardware_key(DEVICE_B)
+    session_bad = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_key, catalog), (mq_key, catalog), (diff_key, catalog), (mq_key, catalog)],
+        reconcile_return=({}, False),
+        events=[],
+        shard_calls=[],
+        replica_holder=[],
+    )
+    session_bad.device = workstation
+    with pytest.raises(ValueError, match="identical hardware geometry"):
+        session_bad.tune()
+
+    # Differing enforced power limit on identical silicon raises when autotune=True,
+    # but is allowed when autotune=False (no timed races).
+    wk_600 = _tuning_hardware_key(workstation, power_limit_mw=600_000)
+    mq_300 = _tuning_hardware_key(maxq, power_limit_mw=300_000)
+    session_tdp = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_600, catalog), (mq_300, catalog), (mq_300, catalog), (mq_300, catalog)],
+        reconcile_return=({}, False),
+        events=[],
+        shard_calls=[],
+        replica_holder=[],
+    )
+    session_tdp.device = workstation
+    with pytest.raises(ValueError, match="identical enforced power limits"):
+        session_tdp.tune()
+
+    session_tdp_off = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_600, catalog), (mq_300, catalog), (mq_300, catalog), (mq_300, catalog)],
+        reconcile_return=({}, False),
+        events=[],
+        shard_calls=[],
+        replica_holder=[],
+    )
+    session_tdp_off.device = workstation
+    session_tdp_off.autotune = False
+    session_tdp_off.tune()
+
+
+def _gloo_replica_mismatch_worker(replica, rank, store_path, failure_mode, queue):
+    from contextlib import nullcontext
+    from ignition.preparation import tuning as tuning_mod
+
+    orig_props = torch.cuda.get_device_properties
+    orig_dev = torch.cuda.device
+    orig_empty = torch.cuda.empty_cache
+    orig_host_empty = torch.accelerator.memory.empty_host_cache
+    orig_release = tuning_mod.release_unused
+    orig_limits = tuning_mod.tuning_limits
+    orig_workers = tuning_mod.cpu_workers
+    orig_power = tuning_mod._nvml_enforced_power_limit_mw
+    try:
+        torch.cuda.get_device_properties = lambda ordinal: SimpleNamespace(
+            name="RTX PRO 6000", is_integrated=False, major=12, minor=0
+        )
+        torch.cuda.device = lambda ordinal: nullcontext()
+        torch.cuda.empty_cache = lambda: None
+        torch.accelerator.memory.empty_host_cache = lambda: None
+        tuning_mod.release_unused = lambda: None
+        tuning_mod.tuning_limits = lambda *a, **kw: (1, 1 << 20)
+        tuning_mod.cpu_workers = lambda *a, **kw: 1
+        tuning_mod._nvml_enforced_power_limit_mw = lambda uuid: 250_000
+
+        req = _request("prefill4096.layer0.attention", 32)
+        if failure_mode == "none_key" and replica == 1 and rank == 0:
+            device = DetectedDevice(0, None)
+        elif failure_mode == "mismatch_pos0" and replica == 1 and rank == 0:
+            device = DEVICE_B
+        else:
+            device = DEVICE_A
+
+        class _MinimalCoord:
+            ranks = (0, 1)
+            local_ranks = 2
+            spans_hosts = False
+
+        import torch.distributed as dist
+
+        orig_get_rank = dist.get_rank
+        dist.get_rank = lambda: rank
+        try:
+            session = object.__new__(RecordedPreparationSession)
+            session._require_collecting = lambda: None
+            session._recorded_requests = {req.name: req}
+            session.is_cancelled = lambda: False
+            session.tuning_replica = TuningReplica(store_path, replica, replicas=2, tensor_parallel=2)
+            session._replica_coordinator = None
+            session._sharded = False
+            session.autotune = True
+            session._coordinator = _MinimalCoord()
+            session.device = device
+            session._scratch_limit = None
+            session.configure_tuning_shard = lambda r, rs: None
+            session._reserve_scratch = lambda items: {}
+            session.requested_compile_workers = None
+            session.compile_workers = 1
+            session.configure_compile_workers = lambda count: None
+            session.headroom_bytes = 0
+            session.race_budget = None
+            session.lock_gpu_clocks = False
+            session._scratch_arena = None
+            session._finalizers = []
+            session.synchronize = lambda: None
+            session._workload_schema = 1
+            session.namespace = SimpleNamespace(to_dict=lambda: {})
+            session.autotune_effort = "default"
+            session.native_dense_activations = False
+            session._benchmark_resources = {}
+            session._benchmark_restorers = {}
+            session._restore_benchmark_resources = lambda: None
+            session._search_limits = {}
+            session.close = lambda: None
+
+            try:
+                session.tune()
+                queue.put((replica * 2 + rank, ("unexpected_ok", "")))
+            except ValueError as err:
+                queue.put((replica * 2 + rank, ("value_error", str(err))))
+        finally:
+            dist.get_rank = orig_get_rank
+    except BaseException as exc:
+        queue.put((replica * 2 + rank, ("err", repr(exc))))
+        raise
+    finally:
+        torch.cuda.get_device_properties = orig_props
+        torch.cuda.device = orig_dev
+        torch.cuda.empty_cache = orig_empty
+        torch.accelerator.memory.empty_host_cache = orig_host_empty
+        tuning_mod.release_unused = orig_release
+        tuning_mod.tuning_limits = orig_limits
+        tuning_mod.cpu_workers = orig_workers
+        tuning_mod._nvml_enforced_power_limit_mw = orig_power
+
+
+@pytest.mark.parametrize("failure_mode,expected_match", [
+    ("mismatch_pos0", "identical hardware geometry"),
+    ("none_key", "detected GPU hardware geometry"),
+])
+def test_replica_hardware_mismatch_fails_cooperatively_on_all_processes(tmp_path, failure_mode, expected_match):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = str(tmp_path / f"replica_fail_{failure_mode}")
+    procs = [
+        ctx.Process(target=_gloo_replica_mismatch_worker, args=(replica, rank, store, failure_mode, queue))
+        for replica in range(2)
+        for rank in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+    assert [p.exitcode for p in procs] == [0, 0, 0, 0]
+    results = dict(queue.get(timeout=5) for _ in range(4))
+    for idx in range(4):
+        kind, msg = results[idx]
+        assert kind == "value_error", (idx, kind, msg)
+        assert expected_match in msg

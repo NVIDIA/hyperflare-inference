@@ -74,3 +74,30 @@ def test_reset_failure_preserves_tuning_failure(commands, monkeypatch):
             raise ValueError("bad candidate")
     assert isinstance(failure.value.exceptions[0], ValueError)
     assert isinstance(failure.value.exceptions[1], PreparationError)
+
+
+def test_max_graphics_clock_and_clamped_target(commands, monkeypatch):
+    from cuda.bindings import nvml
+
+    assert clocks.max_graphics_clock_mhz("GPU-selected") == 2500
+
+    with clocks.locked_gpu_clocks("GPU-selected", clock_mhz=2350):
+        pass
+    assert commands[:2] == [
+        ["sudo", "-n", "/usr/bin/nvidia-smi", "--id", "GPU-selected", "--lock-gpu-clocks=2350,2350"],
+        ["sudo", "-n", "/usr/bin/nvidia-smi", "--id", "GPU-selected", "--reset-gpu-clocks"],
+    ]
+
+    # Target higher than local maximum clamps to local maximum.
+    commands.clear()
+    with clocks.locked_gpu_clocks("GPU-selected", clock_mhz=3100):
+        pass
+    assert commands[0][-1] == "--lock-gpu-clocks=2500,2500"
+
+    with pytest.raises(PreparationError, match="must be positive"):
+        with clocks.locked_gpu_clocks("GPU-selected", clock_mhz=0):
+            pass
+
+    monkeypatch.setattr(nvml, "device_get_max_clock_info", lambda handle, kind: 0)
+    with pytest.raises(PreparationError, match="must be positive"):
+        clocks.max_graphics_clock_mhz("GPU-selected")

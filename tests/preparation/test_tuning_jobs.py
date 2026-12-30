@@ -147,6 +147,9 @@ def test_tune_synchronizes_job_splitting_and_reuses_jobs_on_reconcile(
                 return same_across_ranks
             return True
 
+        def gather_tuning_metadata(self, compute):
+            return [compute()] * len(self.ranks)
+
         def prepare(self, session, job, *, progress=None, autotune=None, selected_configs=None):
             bucket = reconcile_jobs if selected_configs is not None else prepare_jobs
             bucket.append([item.name for item in job])
@@ -171,6 +174,7 @@ def test_tune_synchronizes_job_splitting_and_reuses_jobs_on_reconcile(
     session.autotune = True
     session._coordinator = _FakeCoordinator()
     session.device = SimpleNamespace(ordinal=0, identity=None)
+    session._scratch_limit = None
     session.configure_tuning_shard = lambda rank, ranks: None
     session._reserve_scratch = lambda items: {}
     session.requested_compile_workers = None
@@ -251,13 +255,17 @@ def test_tune_synchronizes_job_splitting_across_tuning_replicas(
     reqs = [make_req(f"r{i}") for i in range(4)]
     prepared_jobs = []
 
+    from b12x.preparation import DetectedDevice, DeviceIdentity
+
+    gb10_device = DetectedDevice(0, DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"))
+
     class _FakeReplicaPreparation:
         def __init__(self, role, r, *, ranks, share_across_ranks=False):
             self.role = role
 
         def gather(self, value):
             if isinstance(value, tuple):
-                return [("id-0", ())] * 2
+                return [value] * 2
             return list(gathered_splits)
 
         def prepare(self, session, job, *, progress=None, autotune=None):
@@ -278,7 +286,8 @@ def test_tune_synchronizes_job_splitting_across_tuning_replicas(
     session._replica_coordinator = None
     session.autotune = False
     session._coordinator = None
-    session.device = SimpleNamespace(ordinal=0, identity="id-0")
+    session.device = gb10_device
+    session._scratch_limit = None
     session.configure_tuning_shard = lambda rank, ranks: None
     session._reserve_scratch = lambda items: {}
     session.requested_compile_workers = None
@@ -374,6 +383,7 @@ def _gloo_mixed_tier_worker(rank, store_path, queue):
             session.autotune = True
             session._coordinator = coordinator
             session.device = SimpleNamespace(ordinal=0, identity=None)
+            session._scratch_limit = None
             session.configure_tuning_shard = lambda r, ranks: None
             session._reserve_scratch = lambda items: {}
             session.requested_compile_workers = None
