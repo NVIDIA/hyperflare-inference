@@ -32,7 +32,8 @@ pub struct LoadOptions {
     /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM.
     pub kv_cache_extend: super::KvCacheExtend,
     pub memory_limit: Option<super::MemoryLimit>,
-    /// Set by automatic deployment selection for a shared-memory workstation.
+    /// Callers should leave this at `Default::default()`. The runtime selects the
+    /// shared-memory budget and the loader reads it from the authorized core.
     pub shared_ceiling: super::policy::SharedMemoryCeiling,
     /// Optional per-device budget for runtime-sized `Capacity::DEVICE_POOL` allocations.
     pub pool_vram_limit: Option<super::PoolMemoryLimit>,

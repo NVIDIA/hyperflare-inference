@@ -759,7 +759,8 @@ impl DeploymentCapabilities {
         }
     }
 
-    /// Auxiliary embedding tables are tiered independently of weight residency.
+    /// Mapped host weights and external extents count as weight offload even without
+    /// a device pool or async transfers. Auxiliary embedding placement is independent.
     pub fn offloads_weights(&self) -> bool {
         self.has_device_pool
             || self.has_async_transfers
@@ -974,15 +975,10 @@ impl DeploymentCapabilities {
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
             },
         )?;
-        let auto_budget = options.embedding_table_storage.is_none().then(|| {
-            if prefer_row_cache {
-                staging_bytes
-                    .saturating_add(prefetch_queue_bytes)
-                    .saturating_add(super::policy::DEFAULT_UNIFIED_EMBEDDING_CACHE_CAP)
-            } else {
-                0
-            }
-        });
+        // For preferred fits the default disk plan charges resident scales separately
+        // from the row cache. Minimum fits give automatic tiering no discretionary bytes.
+        let auto_budget =
+            (options.embedding_table_storage.is_none() && !prefer_row_cache).then_some(0);
         super::memory::plan_engram_host_memory_with_budget(
             self.engram.has_tables,
             self.engram.has_scale_planes,
@@ -3882,7 +3878,9 @@ mod tests {
             cap.architecture = [12, 1];
             cap.ranks[0].kv_planes[0].unit_bytes = 4 * MIB;
             cap.engram.has_tables = true;
+            cap.engram.has_scale_planes = true;
             cap.engram.shared_weight_bytes = 10 * GIB;
+            cap.engram.shared_scale_bytes = GIB;
             cap.engram.shared_staging_bytes = 9 * MIB;
         }
         // The 64 GiB budget covers fixed weights and 8 GiB of KV, but the automatic
@@ -3908,7 +3906,13 @@ mod tests {
         assert_eq!(choose(&selection), (0, None));
         selection.options.kv_cache_limit = KvCacheLimit::Tokens(NonZeroU64::new(131_072).unwrap());
         assert_eq!(choose(&selection), (0, Some(65)));
+        // Resident scales and the automatic row cache each need 1 GiB.
+        // At 65 GiB only one fits alongside the requested KV and startup costs.
+        selection.options.embedding_table_resident_scales = Some(true);
+        assert_eq!(choose(&selection), (0, Some(70)));
         selection.options.embedding_table_cache_bytes = Some(0);
+        assert_eq!(choose(&selection), (0, Some(65)));
+        selection.options.embedding_table_resident_scales = None;
         assert_eq!(choose(&selection), (0, None));
         selection.options.embedding_table_cache_bytes = None;
         selection.options.memory_limit = Some(MemoryLimit::Bytes(64 * GIB));
