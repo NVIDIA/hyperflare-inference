@@ -168,6 +168,9 @@ const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
 pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
 pub(super) const ADAPTER_CACHE_SALT_PREFIX: &str = "flare.adapter.prefix.v1:";
+const CACHE_RESET_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEVICE_PIN_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEVICE_PIN_WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_micros(250);
 
 /// Hashes the conditioning events and core parameters that go with a prompt's tokens.
 fn hash_prompt_inputs(prompt: &Prompt, hasher: &mut impl std::hash::Hasher) {
@@ -856,6 +859,9 @@ struct Incoming {
     host_lookup_outcome: Option<crate::offload::LookupOutcome>,
     pool_plan: Option<crate::scheduler::AdmissionPlan>,
     restore_wait: RestoreWait,
+    /// Deadline for deferring admission while an outbound store copy still holds
+    /// device-VRAM pages that a VRAM-fitting request could otherwise spill to host RAM.
+    device_pin_wait_deadline: Option<std::time::Instant>,
     /// Single-step vocabulary bitmask requested by `prompt.tml_guard` after a
     /// multi-token header/protocol violation. Consumed on the next generated token
     /// so the request immediately returns to unconstrained pipelined decoding.
@@ -908,6 +914,10 @@ enum AdmissionBlock {
     /// Waiting on a host-store inbound restore slot; wakes only on `StoreEvent::Fetched`,
     /// restore-wait deadline expiry, or pool-lookup completion.
     StoreInbound,
+    /// Waiting for outbound store copy-out or export pins to release device-VRAM pages before
+    /// falling back to host-RAM allocation at the deadline; wakes early whenever outbound pins
+    /// release, scheduler resources or free device pages advance, or a KV migration finishes.
+    DevicePinWait(AdmissionResources, usize),
     /// Waiting for an intra-batch shared-prompt leader to finish prompt preparation
     /// and publish its prompt-end checkpoint before admitting into `Restore`.
     GroupLeader(u64),
@@ -916,21 +926,28 @@ enum AdmissionBlock {
 }
 
 impl AdmissionBlock {
-    fn is_blocked(self, resources: AdmissionResources) -> bool {
+    fn is_blocked(self, resources: AdmissionResources, free_device_pages: usize) -> bool {
         match self {
             Self::Capacity(saved) => saved == resources,
+            Self::DevicePinWait(saved_resources, saved_free_device_pages) => {
+                saved_resources == resources && saved_free_device_pages == free_device_pages
+            }
             Self::StoreInbound | Self::GroupLeader(_) | Self::KvMigration => true,
         }
     }
 
     fn is_resource_pressure(self) -> bool {
-        matches!(self, Self::Capacity(_) | Self::StoreInbound | Self::KvMigration)
+        matches!(
+            self,
+            Self::Capacity(_) | Self::StoreInbound | Self::DevicePinWait(..) | Self::KvMigration
+        )
     }
 }
 
 enum AsyncKvMigrationStep {
     Proceed { moved: bool },
     Deferred { moved: bool },
+    WaitForPins { moved: bool },
 }
 
 enum InFlightKvMigration {
@@ -1163,6 +1180,17 @@ impl Incoming {
             if !self.is_group_follower() {
                 self.blocked = None;
             }
+        }
+    }
+
+    fn poll_device_pin_wait(&mut self, now: std::time::Instant) {
+        if matches!(self.blocked, Some(AdmissionBlock::DevicePinWait(..)))
+            && self
+                .device_pin_wait_deadline
+                .is_some_and(|deadline| now >= deadline)
+            && !self.is_group_follower()
+        {
+            self.blocked = None;
         }
     }
 
@@ -3481,6 +3509,7 @@ impl ModelRuntime {
                 host_lookup_outcome: None,
                 pool_plan: None,
                 restore_wait: RestoreWait::default(),
+                device_pin_wait_deadline: None,
                 one_shot_mask: None,
                 fanout_leader: None,
                 handoff_reply: Mutex::new(handoff_reply.take()),
@@ -3776,6 +3805,71 @@ impl PendingHandoffPut {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OutboundPinCounts {
+    /// Outbound store publications currently holding a GPU checkpoint pin.
+    pinned: usize,
+    /// Early `StoreEvent::SourceReleased` unpins awaiting their matching `StoreEvent::Stored`.
+    released: usize,
+}
+
+#[derive(Debug, Default)]
+struct OutboundPins(HashMap<crate::cache::CheckpointId, OutboundPinCounts>);
+
+impl OutboundPins {
+    fn record(&mut self, checkpoint: crate::cache::CheckpointId) {
+        self.0.entry(checkpoint).or_default().pinned += 1;
+    }
+
+    fn release_source(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {
+        let Some(entry) = self.0.get_mut(&checkpoint) else {
+            return false;
+        };
+        if entry.pinned == 0 {
+            return false;
+        }
+        entry.pinned -= 1;
+        entry.released += 1;
+        true
+    }
+
+    fn finish(&mut self, checkpoint: crate::cache::CheckpointId) -> bool {
+        let Some(entry) = self.0.get_mut(&checkpoint) else {
+            return true;
+        };
+        let needs_unpin = if entry.released > 0 {
+            entry.released -= 1;
+            false
+        } else {
+            entry.pinned = entry.pinned.saturating_sub(1);
+            true
+        };
+        if entry.pinned == 0 && entry.released == 0 {
+            self.0.remove(&checkpoint);
+        }
+        needs_unpin
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn has_active(&self) -> bool {
+        self.0.values().any(|counts| counts.pinned > 0)
+    }
+
+    fn active_pin_counts(&self) -> impl Iterator<Item = (crate::cache::CheckpointId, u64)> + '_ {
+        self.0
+            .iter()
+            .filter_map(|(&id, counts)| (counts.pinned > 0).then_some((id, counts.pinned as u64)))
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 struct Worker<'a> {
     config: &'a ModelConfig,
     frontend: &'a crate::frontend::Frontend,
@@ -3803,6 +3897,7 @@ struct Worker<'a> {
     quiescing_store_for_balloon: bool,
     pending_cache_capacity_sync: bool,
     next_balloon_resize_id: u64,
+    draining_for_cache_reset: bool,
     scheduler: RequestScheduler,
     omni: Option<OmniDiffusion>,
     admit_diffusion_next: bool,
@@ -3852,7 +3947,9 @@ struct Worker<'a> {
     async_grammar_covers_standard: bool,
     async_grammar_covers_scored: bool,
     store_outbound_in_flight: usize,
+    store_outbound_pins: OutboundPins,
     offload_background_urgent: bool,
+    device_pin_wait_timeout: std::time::Duration,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     graph_cost_cache: Option<cost_cache::Cache>,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -4009,6 +4106,7 @@ impl<'a> Worker<'a> {
             quiescing_store_for_balloon: false,
             pending_cache_capacity_sync: false,
             next_balloon_resize_id: 0,
+            draining_for_cache_reset: false,
             queue_capacity,
             store: None,
             offload_meta: None,
@@ -4044,7 +4142,9 @@ impl<'a> Worker<'a> {
             async_grammar_covers_standard: false,
             async_grammar_covers_scored: false,
             store_outbound_in_flight: 0,
+            store_outbound_pins: OutboundPins::default(),
             offload_background_urgent: false,
+            device_pin_wait_timeout: DEVICE_PIN_WAIT_TIMEOUT,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
             graph_cost_cache: None,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -4114,6 +4214,95 @@ impl<'a> Worker<'a> {
             self.offload_background_urgent = urgent;
             executor.set_offload_background_urgent(urgent);
         }
+    }
+
+    fn has_outbound_gpu_pins(&self) -> bool {
+        self.store_outbound_pins.has_active()
+            || !self.exports.is_empty()
+            || !self.active_handoff_puts.is_empty()
+    }
+
+    fn outbound_pinned_device_pages_excluding(
+        &self,
+        exclude_leaf: Option<crate::cache::CheckpointId>,
+    ) -> usize {
+        let direct_pins = self
+            .store_outbound_pins
+            .active_pin_counts()
+            .chain(self.exports.values().map(|&id| (id, 1u64)))
+            .chain(self.active_handoff_puts.keys().map(|&id| (id, 1u64)))
+            .chain(
+                self.pending_handoff_puts
+                    .iter()
+                    .map(|entry| (entry.checkpoint, 1u64)),
+            );
+        self.scheduler
+            .pinned_device_page_count_in_chains_excluding(direct_pins, exclude_leaf)
+    }
+
+    fn has_queued_or_active_requests(&self) -> bool {
+        !self.pending.is_empty()
+            || !self.parked.is_empty()
+            || self.active.iter().any(Option::is_some)
+            || self.scheduler.diffusion_active_count() > 0
+            || self.scheduler.diffusion_retiring_count() > 0
+            || self.omni.as_ref().is_some_and(|omni| {
+                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
+            })
+    }
+
+    fn has_active_work(&self) -> bool {
+        self.has_queued_or_active_requests() || self.preparing_image.is_some()
+    }
+
+    fn drain_outbound_pins_for_cache_reset<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        let mut result = Ok(());
+        if self.has_outbound_gpu_pins() || self.kv_migration.is_some() {
+            self.draining_for_cache_reset = true;
+            if executor.has_copy_gate() && !self.offload_background_urgent {
+                self.offload_background_urgent = true;
+                executor.set_offload_background_urgent(true);
+            }
+            let started = std::time::Instant::now();
+            loop {
+                let step_result = (|| -> Result<()> {
+                    while let Some(completion) = executor.poll()? {
+                        if self.scheduler.is_diffusion_submission(completion.fence) {
+                            self.complete_diffusion(completion)?;
+                        } else {
+                            let kind = executor.manifest().graphs[completion.graph_index].kind;
+                            self.complete(kind, completion)?;
+                        }
+                    }
+                    self.poll_kv_migration(executor)?;
+                    self.publish()?;
+                    self.service_store()?;
+                    Ok(())
+                })();
+                if let Err(error) = step_result {
+                    result = Err(error);
+                    break;
+                }
+                if (!self.has_outbound_gpu_pins() && self.kv_migration.is_none())
+                    || self.stop.load(Ordering::Acquire)
+                    || started.elapsed() >= timeout
+                {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+            self.draining_for_cache_reset = false;
+            self.update_offload_gate_urgency(executor);
+        }
+        self.deferred_stores.clear();
+        self.queue_retry_seq.clear();
+        self.deferred_copyouts.clear();
+        self.yield_capture_priority = false;
+        result
     }
 
     fn check_async_transfers(&self) -> Result<()> {
@@ -4584,8 +4773,9 @@ impl<'a> Worker<'a> {
             if changed_after_demotion_attempt {
                 self.proactive_demotion_exhausted = false;
             }
-            if defer_store {
-                progress |= self.service_store()?;
+            if defer_store && self.service_store()? {
+                progress = true;
+                self.proactive_demotion_exhausted = false;
             }
             if progress {
                 self.update_metrics();
@@ -4679,11 +4869,22 @@ impl<'a> Worker<'a> {
                     let _ = reply.send(Ok(crate::execution::CacheResetReport::default()));
                     return Ok(());
                 }
-                let result = self.scheduler.reset_prefix_cache();
-                self.flush_store_evictions();
-                self.update_metrics();
-                let _ = reply.send(result);
-                Ok(())
+                let result = self.handle_cache_reset(executor);
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                // Clear worker health BEFORE sending a fatal reply so HTTP handlers never
+                // observe stale healthy=true during unwind.
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result.map(|_| ())
+                } else {
+                    Ok(())
+                }
             }
             AdminCommand::EvictPrefixBranch {
                 histories,
@@ -4878,6 +5079,30 @@ impl<'a> Worker<'a> {
             self.draining_for_sleep = false;
         }
         result
+    }
+
+    fn handle_cache_reset<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<crate::execution::CacheResetReport> {
+        // Only discard pending outbound publications and drain outbound GPU pins or in-flight
+        // KV migrations when no requests are active, parked, queued, or preparing images, so
+        // live traffic is never frozen and active peer-copy frames cannot stall CopyEngineGate
+        // during cache reset.
+        if !self.has_active_work()
+            && self.pending_handoff_puts.is_empty()
+            && self.active_handoff_puts.is_empty()
+            && (self.store.is_some() || self.kv_migration.is_some())
+        {
+            if self.store.is_some() {
+                let _ = self.scheduler.take_publications();
+            }
+            self.drain_outbound_pins_for_cache_reset(executor, CACHE_RESET_DRAIN_TIMEOUT)?;
+        }
+        let report = self.scheduler.reset_prefix_cache()?;
+        self.flush_store_evictions();
+        self.update_metrics();
+        Ok(report)
     }
 
     fn handle_sleep_inner<E: RuntimeExecutor>(
@@ -6219,14 +6444,21 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn has_device_pin_waiter(&self) -> bool {
+        self.pending
+            .iter()
+            .chain(self.parked.iter().map(|(incoming, _)| incoming))
+            .any(|incoming| matches!(incoming.blocked, Some(AdmissionBlock::DevicePinWait(..))))
+    }
+
     fn idle_wait(&self) -> std::time::Duration {
         if self
             .store
             .as_ref()
-            .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            .is_some_and(|store| store.inbound_in_flight() > 0)
             || !self.active_handoff_puts.is_empty()
             || self.preparing_image.is_some()
-            || self.scheduler.stats().inbound_waiting > 0
+            || self.scheduler.has_inbound_waiting()
             || self.omni.as_ref().is_some_and(|omni| !omni.waiting.is_empty())
             || self.scheduler.diffusion_active_count() > 0
             || self.scheduler.diffusion_retiring_count() > 0
@@ -6256,6 +6488,8 @@ impl<'a> Worker<'a> {
                 .any(|(incoming, _)| incoming.awaits_pool(now))
         {
             std::time::Duration::from_micros(100)
+        } else if self.has_device_pin_waiter() {
+            DEVICE_PIN_WAIT_POLL_INTERVAL
         } else {
             std::time::Duration::from_millis(2)
         }
@@ -6264,6 +6498,8 @@ impl<'a> Worker<'a> {
     fn attach_store(&mut self, store: Option<Box<dyn flare_selene::HostStore>>) {
         self.store_pooled = store.as_ref().is_some_and(|store| store.pooled());
         self.store_in_flight = false;
+        self.store_outbound_in_flight = 0;
+        self.store_outbound_pins.clear();
         if store.is_some() {
             self.scheduler.enable_publications();
             self.scheduler.enable_evictions();
@@ -6338,15 +6574,7 @@ impl<'a> Worker<'a> {
         let Some(cache) = self.graph_cost_cache.as_ref() else {
             return;
         };
-        if !self.pending.is_empty()
-            || !self.parked.is_empty()
-            || self.active.iter().any(Option::is_some)
-            || self.omni.as_ref().is_some_and(|omni| {
-                !omni.waiting.is_empty() || omni.active.iter().any(Option::is_some)
-            })
-            || self.scheduler.diffusion_active_count() > 0
-            || self.scheduler.diffusion_retiring_count() > 0
-        {
+        if self.has_queued_or_active_requests() {
             self.idle_since = None;
             return;
         }
@@ -6853,7 +7081,12 @@ impl<'a> Worker<'a> {
     }
 
     fn clear_kv_migration_blocks(&mut self) {
-        self.clear_admission_blocks(|block| matches!(block, AdmissionBlock::KvMigration));
+        self.clear_admission_blocks(|block| {
+            matches!(
+                block,
+                AdmissionBlock::KvMigration | AdmissionBlock::DevicePinWait(..)
+            )
+        });
     }
 
     fn clear_admission_blocks(&mut self, clear: impl Fn(AdmissionBlock) -> bool) {
@@ -6985,6 +7218,7 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         spec: &RequestSpec,
         incoming: &Incoming,
+        allow_device_pin_wait: bool,
     ) -> Result<AsyncKvMigrationStep> {
         const PROMOTE_BATCH_PAGES: usize = 256;
         let mut moved_any = false;
@@ -7098,6 +7332,16 @@ impl<'a> Worker<'a> {
                         return Err(error);
                     }
                 }
+            }
+
+            if allow_device_pin_wait
+                && demand.tail_pages <= device_capacity
+                && !self
+                    .scheduler
+                    .unpinned_device_vram_covers_tail(demand.hit_checkpoint, demand.tail_pages)
+                && self.outbound_pinned_device_pages_excluding(demand.hit_checkpoint) > 0
+            {
+                return Ok(AsyncKvMigrationStep::WaitForPins { moved: moved_any });
             }
 
             if promote_possible && let Some(hit_leaf) = demand.hit_checkpoint {
@@ -7425,15 +7669,17 @@ impl<'a> Worker<'a> {
                 }
                 incoming.poll_pool_lookup();
                 incoming.poll_restore_wait(now);
+                incoming.poll_device_pin_wait(now);
             }
             let resources = AdmissionResources::snapshot(&self.scheduler);
+            let free_device_pages = self.scheduler.free_device_page_count();
             let now = std::time::Instant::now();
             let active_cohort = &self.active_cohort;
             let eligible = |incoming: &Incoming| {
                 &incoming.prompt.cohort == active_cohort
                     && !incoming
                         .blocked
-                        .is_some_and(|block| block.is_blocked(resources))
+                        .is_some_and(|block| block.is_blocked(resources, free_device_pages))
                     && !incoming.awaits_pool(now)
             };
             let parked = self
@@ -7517,6 +7763,11 @@ impl<'a> Worker<'a> {
             let grammar_mask_active = incoming.prompt.grammar.is_some() && !use_async_grammar;
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
+            let allow_device_pin_wait = (self.has_outbound_gpu_pins()
+                || !self.pending_handoff_puts.is_empty())
+                && incoming
+                    .device_pin_wait_deadline
+                    .is_none_or(|deadline| now < deadline);
             let mut moved_any = false;
             if allow_kv_migration
                 && let Some(exec) = executor
@@ -7528,6 +7779,7 @@ impl<'a> Worker<'a> {
                     exec,
                     &spec,
                     &incoming,
+                    allow_device_pin_wait,
                 )? {
                     AsyncKvMigrationStep::Proceed { moved } => {
                         moved_any |= moved;
@@ -7541,6 +7793,28 @@ impl<'a> Worker<'a> {
                     AsyncKvMigrationStep::Deferred { moved } => {
                         progress |= moved;
                         incoming.blocked = Some(AdmissionBlock::KvMigration);
+                        match parked {
+                            Some(parked) => self.parked.insert(position, (incoming, parked)),
+                            None => self.pending.insert(position, incoming),
+                        }
+                        continue;
+                    }
+                    AsyncKvMigrationStep::WaitForPins { moved } => {
+                        progress |= moved;
+                        let newly_blocked =
+                            !matches!(incoming.blocked, Some(AdmissionBlock::DevicePinWait(..)));
+                        incoming
+                            .device_pin_wait_deadline
+                            .get_or_insert_with(|| {
+                                std::time::Instant::now() + self.device_pin_wait_timeout
+                            });
+                        incoming.blocked = Some(AdmissionBlock::DevicePinWait(
+                            AdmissionResources::snapshot(&self.scheduler),
+                            self.scheduler.free_device_page_count(),
+                        ));
+                        if newly_blocked {
+                            progress = true;
+                        }
                         match parked {
                             Some(parked) => self.parked.insert(position, (incoming, parked)),
                             None => self.pending.insert(position, incoming),
@@ -7642,6 +7916,7 @@ impl<'a> Worker<'a> {
                 }
             };
             incoming.blocked = None;
+            incoming.device_pin_wait_deadline = None;
             if let Some(salt) = incoming.ephemeral_branch_salt.as_deref()
                 && let Some((_, history_slot)) = self.ephemeral_branches.get_mut(salt)
                 && history_slot.is_none()
@@ -7876,6 +8151,7 @@ impl<'a> Worker<'a> {
                 incoming.clear_pool_lookup();
             }
             incoming.restore_wait = RestoreWait::default();
+            incoming.device_pin_wait_deadline = None;
             incoming.notify_admission(Ok(()));
             self.active[slot] = Some(Active {
                 request: handle,
@@ -9326,6 +9602,7 @@ impl<'a> Worker<'a> {
         incoming.fanout_leader = None;
         incoming.clear_pool_lookup();
         incoming.restore_wait = RestoreWait::default();
+        incoming.device_pin_wait_deadline = None;
         self.begin_pool_lookups(std::slice::from_mut(&mut incoming));
         let generated_tokens = active.carried.generated_tokens + generated;
         // A KV-page preemption marks the parked request in the swapped subset.
@@ -9671,9 +9948,11 @@ impl<'a> Worker<'a> {
     fn service_store_progress(&mut self) -> Result<(bool, bool)> {
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
+        let had_device_pin_waiter = self.has_device_pin_waiter();
         let Some(store) = self.store.as_mut() else {
             return Ok((false, false));
         };
+        let store = store.as_mut();
         use flare_selene::{PublishedCheckpoint, StoreEvent, StoreOutcome, StoreReason};
         let mut events = Vec::new();
         store.poll(&mut events)?;
@@ -9708,6 +9987,12 @@ impl<'a> Worker<'a> {
         let mut prefix_availability_changed = false;
         for event in events {
             match event {
+                StoreEvent::SourceReleased { checkpoint } => {
+                    if self.store_outbound_pins.release_source(checkpoint) {
+                        self.scheduler.unpin_checkpoint(checkpoint)?;
+                        released = true;
+                    }
+                }
                 StoreEvent::Stored {
                     checkpoint,
                     key,
@@ -9736,12 +10021,16 @@ impl<'a> Worker<'a> {
                     }
                     self.metrics.host_retry_abandoned[5]
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
-                    self.scheduler.unpin_checkpoint(checkpoint)?;
-                    released = true;
+                    if self.store_outbound_pins.finish(checkpoint) {
+                        self.scheduler.unpin_checkpoint(checkpoint)?;
+                        released = true;
+                    }
                 }
                 StoreEvent::Deferred { checkpoint, reason } => {
-                    self.scheduler.unpin_checkpoint(checkpoint)?;
-                    released = true;
+                    if self.store_outbound_pins.finish(checkpoint) {
+                        self.scheduler.unpin_checkpoint(checkpoint)?;
+                        released = true;
+                    }
                     if let Some((_, existing)) = self
                         .deferred_stores
                         .iter_mut()
@@ -9923,15 +10212,17 @@ impl<'a> Worker<'a> {
                         .is_sleeping;
                     if self.draining_for_sleep
                         || self.refusing_exports_for_sleep
+                        || self.draining_for_cache_reset
                         || self.quiescing_store_for_balloon
                         || is_sleeping
+                        || had_device_pin_waiter
                     {
                         store.export_refused(export, flare_selene::ExportRefusal::Busy);
                     } else {
                         let next = next_admission(&self.scheduler, &self.parked, &self.pending);
                         serve_export(
                             &mut self.scheduler,
-                            store.as_mut(),
+                            store,
                             &mut self.exports,
                             next,
                             export,
@@ -9969,16 +10260,19 @@ impl<'a> Worker<'a> {
                 incoming.audio_slot_required = None;
             }
         }
-        if released || fetched {
+        if released || fetched || prefix_availability_changed {
             for incoming in self
                 .pending
                 .iter_mut()
                 .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
             {
                 let clear = match incoming.blocked {
-                    Some(AdmissionBlock::Capacity(_)) => released,
+                    Some(AdmissionBlock::Capacity(_)) => released || prefix_availability_changed,
+                    Some(AdmissionBlock::DevicePinWait(..)) => released,
                     Some(AdmissionBlock::StoreInbound) => fetched,
-                    Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => false,
+                    Some(AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration) | None => {
+                        false
+                    }
                 };
                 if clear {
                     incoming.blocked = None;
@@ -10030,13 +10324,18 @@ impl<'a> Worker<'a> {
         }
 
         let store_stats = store.stats();
+        let current_progress = store_stats.progress;
         self.store_outbound_in_flight = store_stats.outbound_in_flight;
-        if self.draining_for_sleep || self.quiescing_store_for_balloon {
-            // Sleep discards pending publications. Resizing the KV cache must preserve both the
-            // queues and the progress edge that makes deferred transfers retryable.
-            if self.draining_for_sleep {
+        if self.draining_for_sleep
+            || self.draining_for_cache_reset
+            || self.quiescing_store_for_balloon
+        {
+            // Sleep and cache reset discard pending publications. Resizing the KV cache must
+            // preserve both the queues and the progress edge that makes deferred transfers
+            // retryable.
+            if self.draining_for_sleep || self.draining_for_cache_reset {
                 let _ = self.scheduler.take_publications();
-                self.store_progress = store_stats.progress;
+                self.store_progress = current_progress;
             }
             self.store_in_flight =
                 store_stats.inbound_in_flight > 0 || store_stats.outbound_in_flight > 0;
@@ -10046,10 +10345,10 @@ impl<'a> Worker<'a> {
             }
             return Ok((progress, released));
         }
-        let retry = store_stats.progress != self.store_progress;
-        self.store_progress = store_stats.progress;
+        let retry = current_progress != self.store_progress;
         // Pump interactive disaggregated prefill handoff puts ahead of background
         // publications so they receive priority for Selene's open-put slots.
+        let mut handoff_unpinned = false;
         if !self.pending_handoff_puts.is_empty() {
             const HANDOFF_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
             let now = std::time::Instant::now();
@@ -10057,6 +10356,7 @@ impl<'a> Worker<'a> {
             while let Some(mut entry) = self.pending_handoff_puts.pop_front() {
                 if entry.cancelled.load(Ordering::Acquire) || entry.reply.is_closed() {
                     self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                    handoff_unpinned = true;
                     if entry.options.ephemeral {
                         let _ = self
                             .scheduler
@@ -10080,6 +10380,7 @@ impl<'a> Worker<'a> {
                 if entry.retry_reason.is_some() && !retry_on_progress && !backoff_due {
                     if entry.started.elapsed() >= HANDOFF_RETRY_TIMEOUT {
                         self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        handoff_unpinned = true;
                         self.metrics.handoff_prefill(false, entry.options.ephemeral);
                         let _ = entry.reply.send(Err(Error::admission(
                             AdmissionError::Unavailable,
@@ -10099,6 +10400,7 @@ impl<'a> Worker<'a> {
                 }
                 let Some(mut publication) = self.scheduler.publication(entry.checkpoint) else {
                     self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                    handoff_unpinned = true;
                     self.metrics.handoff_prefill(false, entry.options.ephemeral);
                     let _ = entry.reply.send(Err(Error::admission(
                         AdmissionError::Unavailable,
@@ -10135,6 +10437,7 @@ impl<'a> Worker<'a> {
                     }
                     Ok(StoreOutcome::Present) => {
                         self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        handoff_unpinned = true;
                         if !entry.options.ephemeral {
                             self.scheduler.mark_offered_publication(entry.checkpoint);
                         }
@@ -10165,6 +10468,7 @@ impl<'a> Worker<'a> {
                     Ok(StoreOutcome::Retry(reason)) => {
                         if entry.started.elapsed() >= HANDOFF_RETRY_TIMEOUT {
                             self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                            handoff_unpinned = true;
                             self.metrics.handoff_prefill(false, entry.options.ephemeral);
                             let _ = entry.reply.send(Err(Error::admission(
                                 AdmissionError::Unavailable,
@@ -10184,6 +10488,7 @@ impl<'a> Worker<'a> {
                     }
                     Ok(StoreOutcome::Oversize | StoreOutcome::Unprofitable) => {
                         self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        handoff_unpinned = true;
                         self.metrics.handoff_prefill(false, entry.options.ephemeral);
                         let _ = entry.reply.send(Err(Error::admission(
                             AdmissionError::Capacity,
@@ -10199,6 +10504,7 @@ impl<'a> Worker<'a> {
                     }
                     Err(error) => {
                         self.scheduler.unpin_checkpoint(entry.checkpoint)?;
+                        handoff_unpinned = true;
                         self.metrics.handoff_prefill(false, entry.options.ephemeral);
                         let _ = entry.reply.send(Err(Error::admission(
                             AdmissionError::Unavailable,
@@ -10223,9 +10529,49 @@ impl<'a> Worker<'a> {
         if self.scheduler.take_evictions_lost() {
             store.evictions_lost();
         }
+        if handoff_unpinned {
+            for incoming in self
+                .pending
+                .iter_mut()
+                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+            {
+                if matches!(
+                    incoming.blocked,
+                    Some(AdmissionBlock::Capacity(_) | AdmissionBlock::DevicePinWait(..))
+                ) {
+                    incoming.blocked = None;
+                }
+            }
+        }
+        if had_device_pin_waiter {
+            // Defer new outbound copy-outs while a VRAM-fitting request is waiting on
+            // outbound pins so newly released VRAM is not immediately re-pinned before
+            // `admit_waiting()` runs. Leave `self.store_progress` untouched so queued
+            // `deferred_stores` retain their retry edge on the next normal pass.
+            let publications = self.scheduler.take_publications();
+            if !publications.is_empty() {
+                self.copyout_resources = None;
+                let mut seen: HashSet<_> = self.deferred_copyouts.iter().copied().collect();
+                self.deferred_copyouts.extend(
+                    publications
+                        .into_iter()
+                        .map(|p| p.id)
+                        .filter(|id| seen.insert(*id)),
+                );
+            }
+            let store_stats = store.stats();
+            self.store_in_flight =
+                store_stats.inbound_in_flight > 0 || store_stats.outbound_in_flight > 0;
+            self.metrics.store(store_stats);
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+            return Ok((progress, released || handoff_unpinned));
+        }
+        self.store_progress = current_progress;
         let mut pending = Pending::new();
         let publications = self.scheduler.take_publications();
-        let reclaim_changed = released || !publications.is_empty();
+        let reclaim_changed = released || handoff_unpinned || !publications.is_empty();
         for publication in publications {
             pending.claim(publication, None, true);
         }
@@ -10509,6 +10855,7 @@ impl<'a> Worker<'a> {
                         // ordinary publication previously bumped into deferred_stores)
                         // so the latch can never stick true.
                         self.yield_capture_priority = promoted == Some(publication.id);
+                        self.store_outbound_pins.record(publication.id);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
@@ -10701,6 +11048,7 @@ impl<'a> Worker<'a> {
             incoming.clear_pool_lookup();
         }
         incoming.clear_pre_token_submission();
+        incoming.device_pin_wait_deadline = None;
         incoming.readmitted = true;
         // A request requeued before committing any token has not started output
         // yet, so its wait through the park and readmission is queue time. Once
@@ -10803,6 +11151,7 @@ fn next_admission(
     pending: &VecDeque<Incoming>,
 ) -> Option<crate::scheduler::NextAdmission> {
     let resources = AdmissionResources::snapshot(scheduler);
+    let free_device_pages = scheduler.free_device_page_count();
     parked
         .iter()
         .map(|(incoming, _)| incoming)
@@ -10810,7 +11159,7 @@ fn next_admission(
         .find(|incoming| {
             !incoming
                 .blocked
-                .is_some_and(|block| block.is_blocked(resources))
+                .is_some_and(|block| block.is_blocked(resources, free_device_pages))
         })
         .map(|incoming| crate::scheduler::NextAdmission {
             prompt_tokens: incoming.prompt.tokens.len(),
@@ -11497,9 +11846,9 @@ fn admit_with_host_store(
             }
             Err(error) => return Err(error),
         };
-        record_cost_samples(&cost_samples);
-        scheduler.record_host_lookup_tokens(host_lookup_tokens);
         let Some(ticket) = admitted.ticket else {
+            record_cost_samples(&cost_samples);
+            scheduler.record_host_lookup_tokens(host_lookup_tokens);
             return Ok(HostAdmission::Admitted(
                 admitted.handle,
                 Some(LookupOutcome::Admitted),
@@ -11520,20 +11869,27 @@ fn admit_with_host_store(
             // No event follows a rejected fetch; this request is the ticket's only
             // waiter, so retire it and admit the request again without the store.
             scheduler.finish_inbound(key, false)?;
-            return admit_with_checkpoint_accounting(
+            let handle = admit_with_checkpoint_accounting(
                 scheduler,
                 spec,
                 core_parameters,
                 cache_salt,
                 Some(admitted_accounting),
-            )
-            .map(|handle| HostAdmission::Admitted(handle, Some(LookupOutcome::EnqueueRejected)));
+            )?;
+            record_cost_samples(&cost_samples);
+            scheduler.record_host_lookup_tokens(host_lookup_tokens);
+            return Ok(HostAdmission::Admitted(
+                handle,
+                Some(LookupOutcome::EnqueueRejected),
+            ));
         }
         if fetched_from_local_host {
             inbound_host_stored_fetches.insert(key);
         } else {
             inbound_host_stored_fetches.remove(&key);
         }
+        record_cost_samples(&cost_samples);
+        scheduler.record_host_lookup_tokens(host_lookup_tokens);
         Ok(HostAdmission::Admitted(
             admitted.handle,
             Some(LookupOutcome::Admitted),
@@ -11962,6 +12318,7 @@ mod tests {
             host_lookup_outcome: None,
             pool_plan: None,
             restore_wait: RestoreWait::default(),
+            device_pin_wait_deadline: None,
             one_shot_mask: None,
             fanout_leader: None,
             handoff_reply: Mutex::new(None),
