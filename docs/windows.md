@@ -182,12 +182,13 @@ capacity before deployment selection. CPU-visible RAM bounds compiler and
 tuning workers.
 
 On RTX Spark (Windows integrated SM121, classified as `unified_shared`), the CLI
-and desktop start with half the combined capacity for the model, graphs, caches,
-and host allocations. If automatic single-host selection would offload weights,
-Flare tries resident deployments at 55% of initially free unified memory,
-then increases the ceiling by 5 percentage points at a time up to 80%.
-It keeps the first fit at the preferred KV target
-or retains the original offload plan. Both budgets cap automatic concurrency at
+and desktop use `GetPhysicallyInstalledSystemMemory` to compare CUDA-visible
+capacity with installed RAM before firmware reservations. The smaller the
+share visible to CUDA, the larger the fraction of initially free memory
+available for the model, graphs, caches, and host allocations. The fraction
+ranges from 50% to 80%. Automatic single-host selection tries larger budgets
+up to 80% if no deployment fits or if it can avoid weight offload at the
+preferred context. All automatic budgets cap concurrency at
 4 and cap `--kv-cache-limit auto` at one full context
 plus up to 32,768 tokens per additional slot. Use
 `flare run CORE --memory-limit greedy` or select **Greedy (keep reserves)** in

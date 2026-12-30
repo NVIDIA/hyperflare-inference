@@ -19,7 +19,7 @@ use crate::{
     engram::Storage,
     execution::roce_fabric::Shape,
     runtime_core::{
-        KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit,
+        DeviceCapability, KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit,
         memory::{DEFAULT_KV_TARGET, MemorySnapshot, limited_budget},
     },
 };
@@ -236,26 +236,57 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
-/// Automatic shared-workstation budget selected before CUDA context creation.
-/// Only a resident deployment that avoids weight offload may exceed half of total DRAM.
+/// Automatic shared-workstation budget, applied to free memory before context creation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SharedMemoryCeiling {
+    /// CUDA-visible and installed capacity determine the initial fraction independently of load.
+    capacity: Option<(u64, u64)>,
+    /// A successful retry fixes the fraction for placement and loading.
     pub(super) free_percent: Option<u8>,
 }
 
 impl SharedMemoryCeiling {
-    pub(super) fn resident_trials() -> impl Iterator<Item = Self> {
-        (55..=80).step_by(5).map(|percent| Self {
-            free_percent: Some(percent),
-        })
+    /// Resolve automatic sizing from the target host, preserving any successful retry.
+    pub fn for_devices(self, devices: &[DeviceCapability]) -> Self {
+        if self.free_percent.is_some() {
+            return self;
+        }
+        let capacity = devices
+            .iter()
+            .filter(|d| d.memory_class == DeviceMemoryClass::UnifiedShared)
+            .filter_map(|d| Some((d.memory.total, d.installed_ram_bytes?)))
+            .filter(|&(cuda, installed)| cuda > 0 && installed > 0)
+            .reduce(|(c, s), (cuda, installed)| (c.min(cuda), s.min(installed)));
+        Self { capacity, ..self }
     }
 
-    fn occupied(self, memory: MemorySnapshot) -> u64 {
-        let Some(percent) = self.free_percent else {
-            return memory.total / 2;
+    pub(super) fn trials(self) -> impl Iterator<Item = Self> {
+        let initial = self.occupied(100);
+        (55..=80)
+            .step_by(5)
+            .filter(move |&p| u64::from(p) > initial)
+            .map(|percent| Self {
+                free_percent: Some(percent),
+                ..Default::default()
+            })
+    }
+
+    fn occupied(self, free: u64) -> u64 {
+        let free = u128::from(free);
+        if let Some(percent) = self.free_percent {
+            return (free * u128::from(percent) / 100) as u64;
+        }
+        let Some((cuda, installed)) = self.capacity else {
+            return (free / 2) as u64;
         };
-        let free = memory.free.min(memory.total);
-        (u128::from(free) * u128::from(percent) / 100) as u64
+        // Keep half the CUDA-visible share of installed RAM free for other work.
+        // Round the reserve up so the occupied ceiling never rounds past the target.
+        let reserve = (free * u128::from(cuda.min(installed))).div_ceil(2 * u128::from(installed));
+        (free - reserve).min(free * 80 / 100) as u64
+    }
+
+    pub(super) fn percent(self) -> f64 {
+        self.occupied(1_000_000) as f64 / 10_000.0
     }
 }
 
@@ -291,7 +322,7 @@ impl ServingMemoryBudget {
         let numeric = limit.and_then(MemoryLimit::numeric);
         let occupied = match (limit, numeric) {
             (None, _) if memory_class == DeviceMemoryClass::UnifiedShared => {
-                Some(shared_ceiling.occupied(memory))
+                Some(shared_ceiling.occupied(memory.free.min(memory.total)))
             }
             (_, Some(limit)) => limit.occupied_bytes(memory.total),
             _ => None,
@@ -1767,10 +1798,10 @@ mod tests {
                     };
                     let auto = resolve(None);
                     assert_eq!(auto.shared_unified_ceiling(), shared);
-                    assert_eq!(auto.occupied, shared.then_some(total / 2));
+                    assert_eq!(auto.occupied, shared.then_some(device.free_bytes / 2));
                     assert_eq!(
                         auto.bound(total - GIB),
-                        if shared { total / 2 } else { total - GIB }
+                        if shared { device.free_bytes / 2 } else { total - GIB }
                     );
                     assert_eq!(auto.bound(10 * GIB), 10 * GIB);
                     let greedy = resolve(Some(MemoryLimit::Greedy));
@@ -1851,7 +1882,7 @@ mod tests {
                 total: 14 * GIB,
             }
         );
-        assert_eq!(budget.occupied, Some(7 * GIB));
+        assert_eq!(budget.occupied, Some(6 * GIB));
         assert!(
             ServingMemoryBudget::for_unified_host(
                 None,
@@ -1869,11 +1900,46 @@ mod tests {
     }
 
     #[test]
+    fn desktop_budget_scales_with_visibility_and_charges_initial_free_memory_once() {
+        let shared = DeviceMemoryClass::UnifiedShared;
+        for (installed, total, free, expected, next) in [
+            (32, 16, 16, 12 * GIB, Some(80)),
+            (32, 17, 17, 17 * GIB * 47 / 64, Some(75)),
+            (32, 22, 22, 22 * GIB * 21 / 32, Some(70)),
+            (128, 102, 102, 102 * GIB * 77 / 128, Some(65)),
+            (128, 102, 80, 80 * GIB * 77 / 128, Some(65)),
+            (128, 128, 80, 40 * GIB, Some(55)),
+            (128, 132, 80, 40 * GIB, Some(55)),
+            (128, 32, 36, 32 * GIB * 4 / 5, None),
+            (0, 16, 12, 6 * GIB, Some(55)),
+        ] {
+            let memory = MemorySnapshot { free: free * GIB, total: total * GIB };
+            let device = DeviceCapability {
+                architecture: [12, 1],
+                memory_class: shared,
+                memory,
+                installed_ram_bytes: Some(installed * GIB),
+                multi_processor_count: None,
+            };
+            let ceiling = SharedMemoryCeiling::default().for_devices(&[device]);
+            let budget = |class, limit| {
+                ServingMemoryBudget::for_snapshot(limit, class, memory, ceiling).occupied
+            };
+            assert_eq!(budget(shared, None), Some(expected));
+            assert_eq!(ceiling.trials().next().and_then(|s| s.free_percent), next);
+            assert_eq!(budget(DeviceMemoryClass::Discrete, None), None);
+            assert_eq!(budget(DeviceMemoryClass::UnifiedDedicated, None), None);
+            assert_eq!(budget(shared, Some(MemoryLimit::Greedy)), None);
+            assert_eq!(budget(shared, Some(MemoryLimit::Fraction(0.5))), Some(memory.total / 2));
+        }
+    }
+
+    #[test]
     fn resident_budget_uses_initial_host_free_memory_and_preserves_reserves() {
         let initial = MemorySnapshot { free: 100 * GIB, total: 128 * GIB };
         let shared = DeviceMemoryClass::UnifiedShared;
         let other = MemorySnapshot { free: 108 * GIB, ..initial };
-        let trials = SharedMemoryCeiling::resident_trials();
+        let trials = SharedMemoryCeiling::default().trials();
         let mut caps = Vec::new();
         for step in trials {
             let resolve = |limit| {
@@ -2090,7 +2156,7 @@ mod tests {
             ..Default::default()
         };
         let mut resident = cand("resident", 1, [12, 1], true, 78);
-        resident.shared_ceiling = SharedMemoryCeiling { free_percent: Some(75) };
+        resident.shared_ceiling = SharedMemoryCeiling { free_percent: Some(75), ..Default::default() };
         let select = |devices, limit| {
             select_deployment_and_gpus(&topology, std::slice::from_ref(&resident), devices, None, None, limit)
         };
@@ -2643,7 +2709,7 @@ mod tests {
             ..request
         };
         let capped = plan_unified_memory(shared).unwrap();
-        assert_eq!(capped.budget_after_fixed, 34 * GIB);
+        assert_eq!(capped.budget_after_fixed, 32 * GIB);
         assert_eq!(capped.embedding.storage, Storage::Disk);
         let greedy = plan_unified_memory(UnifiedMemoryRequest {
             memory_limit: Some(MemoryLimit::Greedy),

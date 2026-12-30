@@ -1491,7 +1491,7 @@ impl NativeResources {
     pub unsafe fn load(authorized: AuthorizedCore, ordinal: i32) -> Result<Self> {
         authorized.require_loadable()?;
         let (archive, mut index) = match authorized.kind {
-            protection::AuthorizedKind::Legacy { archive, index } => (archive, index),
+            protection::AuthorizedKind::Legacy { archive, index, .. } => (archive, index),
             protection::AuthorizedKind::Payload(payload) => {
                 if payload.rank_count() != 1 {
                     return Err(invalid(

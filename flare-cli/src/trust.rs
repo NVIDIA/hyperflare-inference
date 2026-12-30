@@ -952,6 +952,7 @@ mod tests {
                 free: 112 << 30,
                 total: 128 << 30,
             },
+            installed_ram_bytes: None,
             multi_processor_count: Some(48),
         };
 

@@ -53,6 +53,9 @@ pub struct DeviceCapability {
     #[serde(default)]
     pub memory_class: DeviceMemoryClass,
     pub memory: MemorySnapshot,
+    /// Physical RAM before firmware reservations, used only for shared desktop sizing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_ram_bytes: Option<u64>,
     /// Multiprocessor count when queried through the CUDA driver; `None` on the pre-context NVML
     /// fast path where NVML does not expose SM count without initializing CUDA.
     #[serde(default)]
@@ -174,6 +177,7 @@ impl NativeResources {
                 "cuDeviceTotalMem_v2",
                 (driver.device_total_memory)(&mut total, device),
             )?;
+            let memory_class = probe_device_memory_class(integrated != 0, [major, minor]);
             let free = if integrated == 0 {
                 let mut pci = [0; 32];
                 driver.check(
@@ -221,10 +225,23 @@ impl NativeResources {
                         .min(super::memory::commit_available()?)
                 }
             };
-            let is_integrated = integrated != 0;
+            #[cfg(windows)]
+            let installed_ram_bytes = if memory_class == DeviceMemoryClass::UnifiedShared {
+                use windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
+                let mut kib = 0;
+                (GetPhysicallyInstalledSystemMemory(&mut kib) != 0)
+                    .then_some(kib)
+                    .and_then(|size| size.checked_mul(1024))
+            } else {
+                None
+            };
             Ok(DeviceCapability {
                 architecture: [major, minor],
-                memory_class: probe_device_memory_class(is_integrated, [major, minor]),
+                memory_class,
+                #[cfg(windows)]
+                installed_ram_bytes,
+                #[cfg(not(windows))]
+                installed_ram_bytes: None,
                 memory: MemorySnapshot {
                     free,
                     total: total as u64,
@@ -416,6 +433,7 @@ fn nvml_device_capability(
             free: memory.free.min(memory.total),
             total: memory.total,
         },
+        installed_ram_bytes: None,
         multi_processor_count: None,
     };
     Some((identity, capability))

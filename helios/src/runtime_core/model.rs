@@ -512,7 +512,7 @@ pub fn rank_ranges(
     rank: usize,
 ) -> Result<Vec<super::archive::CoreFile>> {
     let (archive, index) = match &core.kind {
-        AuthorizedKind::Legacy { archive, index } => (archive, index),
+        AuthorizedKind::Legacy { archive, index, .. } => (archive, index),
         AuthorizedKind::Payload(payload) => return payload.rank_ranges(rank),
     };
     if index.cluster.is_none() {
@@ -675,7 +675,7 @@ impl LoadCatalog {
         }
         let phase = progress.phase("Prepare model", None);
         let (mut descriptor, mut legacy_bundles, mut ready_cores, files) = match authorized.kind {
-            AuthorizedKind::Legacy { archive, index } => {
+            AuthorizedKind::Legacy { archive, index, .. } => {
                 let (descriptor, bundles) = super::protection::LoadedModelDescriptor::from_legacy(index);
                 (descriptor, Some(bundles), None, FilesRef::Legacy(archive))
             }
@@ -1493,7 +1493,6 @@ impl NativeModel {
         let core_envelope_digest = *core_envelope_digest;
         let prepared_active = *prepared_active;
         let files = &*files;
-        let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         let mut embedding_table_shared =
             options.embedding_table_share_directory.is_some() && !engram.is_empty();
         if !embedding_table_shared && options.embedding_table_share_from_config {
@@ -1591,6 +1590,7 @@ impl NativeModel {
                 }) =>
                 {
                     let caps = NativeResources::visible_device_capabilities(devices)?;
+                    options.shared_ceiling = options.shared_ceiling.for_devices(&caps);
                     caps.iter()
                         .any(|cap| {
                             cap.memory_class == super::policy::DeviceMemoryClass::UnifiedShared
@@ -1646,7 +1646,7 @@ impl NativeModel {
             phase.finish(
                 cores
                     .iter()
-                    .zip(device_labels)
+                    .zip(options.device_labels.as_deref().unwrap_or(devices))
                     .map(|(core, device)| {
                         format!(
                             "GPU {device} · SM{}{}",

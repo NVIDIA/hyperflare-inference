@@ -158,7 +158,7 @@ impl ServingProfile<'_> {
         }
         cap.check_requested_capabilities(options).map_err(invalid)?;
         let options = &LoadOptions {
-            shared_ceiling: self.shared_ceiling,
+            shared_ceiling: self.shared_ceiling.for_devices(devices),
             ..options.clone()
         };
         let (active, mut budgets) = cap.estimate_budgets(devices, host, options)?;

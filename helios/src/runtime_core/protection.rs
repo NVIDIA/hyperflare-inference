@@ -217,6 +217,7 @@ impl ExecutableEncoding {
 pub struct LegacyVerified {
     pub(super) archive: Archive,
     pub(super) index: wire::ModelIndex,
+    shared_ceiling: super::policy::SharedMemoryCeiling,
     publisher: Publisher,
     official_source: String,
 }
@@ -228,7 +229,7 @@ pub struct AuthorizedCore {
 impl AuthorizedCore {
     pub fn shared_ceiling(&self) -> super::policy::SharedMemoryCeiling {
         match &self.kind {
-            AuthorizedKind::Legacy { .. } => Default::default(),
+            AuthorizedKind::Legacy { shared_ceiling, .. } => *shared_ceiling,
             AuthorizedKind::Payload(core) => core.shared_ceiling,
         }
     }
@@ -324,6 +325,7 @@ pub(super) enum AuthorizedKind {
     Legacy {
         archive: Archive,
         index: wire::ModelIndex,
+        shared_ceiling: super::policy::SharedMemoryCeiling,
     },
     Payload(PayloadAuthorizedCore),
 }
@@ -851,6 +853,7 @@ impl LegacyVerified {
         Ok(Self {
             archive,
             index,
+            shared_ceiling: Default::default(),
             publisher,
             official_source,
         })
@@ -895,6 +898,7 @@ impl LegacyVerified {
             kind: AuthorizedKind::Legacy {
                 archive: self.archive,
                 index: self.index,
+                shared_ceiling: self.shared_ceiling,
             },
             loadable,
         })
@@ -971,7 +975,7 @@ impl VerifiedCore {
         };
         Ok(super::plan::ServingProfile {
             shared_ceiling: match self {
-                Self::Legacy(_) => Default::default(),
+                Self::Legacy(core) => core.shared_ceiling,
                 Self::Payload(core) => core.shared_ceiling,
             },
             candidates: match self {
@@ -1150,7 +1154,9 @@ impl VerifiedCore {
     ) -> Result<(Self, Option<super::SelectedDeployment>)> {
         match crate::runtime_core::NativeResources::core_format(path)? {
             crate::runtime_core::CoreFormat::Legacy => {
-                Ok((Self::Legacy(LegacyVerified::open(path, publishers, rank)?), None))
+                let mut core = LegacyVerified::open(path, publishers, rank)?;
+                core.shared_ceiling = core.shared_ceiling.for_devices(&selection.devices);
+                Ok((Self::Legacy(core), None))
             }
             crate::runtime_core::CoreFormat::Payload => {
                 let rank_u32 = rank

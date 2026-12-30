@@ -4137,6 +4137,7 @@ mod download_root_workflow_tests {
                 free: 31 << 30,
                 total: 32 << 30,
             },
+            installed_ram_bytes: None,
             multi_processor_count: Some(170),
         };
         let mut probed = Vec::new();

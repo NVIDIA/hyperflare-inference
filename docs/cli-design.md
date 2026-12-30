@@ -482,9 +482,9 @@ classes outside the serving policy engine:
   to `memory`.
 - `unified_shared`: unified-DRAM workstations shared with an interactive
   desktop (Windows integrated SM121, such as RTX Spark). When `--memory-limit`
-  is omitted, automatic serving starts with a combined GPU and host budget
-  of 50% of CUDA-visible total memory. Single-host deployment selection can
-  raise this ceiling to avoid weight offload. Available unified DRAM after
+  is omitted, the combined GPU and host budget uses 50% to 80% of initially
+  free unified memory, depending on the share of installed RAM visible to
+  CUDA. Available unified DRAM after
   reserves and obtainable Windows commit bound every budget. Flare caps
   automatic concurrency at `min(max_active, 4)` and resolves
   `--kv-cache-limit auto` to `shared`
@@ -545,15 +545,21 @@ retry. Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 On RTX Spark workstations running Windows (`unified_shared`, integrated SM121),
-Flare first tries 50% of CUDA-visible total memory across all integrated ranks
-on the host. If automatic single-host selection would offload weights, Flare
-tries resident deployments at 55%, 60%, 65%, 70%, 75%, and 80% of the unified
-memory free before CUDA context creation. It stops at the first budget that
-fits the preferred KV target without a single-request retry. When none fits,
-the offload deployment keeps its original ceiling.
-For example, with 128 GiB total and 100 GiB free, a resident plan requiring
-69 GiB fits at 70 GiB. Auxiliary embedding tables can still use disk.
-Pinning a deployment with `--deployment` skips the comparison.
+the initial fraction is `clamp(1 - CUDA_total / (2 × installed_RAM), 0.50, 0.80)`.
+If Windows cannot report installed RAM, Flare uses 50%. Flare applies the
+fraction once to free unified memory before CUDA context creation, across
+all integrated ranks on the host. With 32 GiB installed and 16 GiB visible
+to CUDA, the fraction is 75%. With 12 GiB free, that gives Flare 9 GiB.
+
+Automatic single-host selection compares deployments using the next higher
+multiple of five percentage points and then five-point steps through 80%.
+If the initial choice offloads weights, Flare keeps that plan unless a
+resident deployment meets the preferred KV target without a single-request
+retry. If nothing fits initially, Flare tries both resident and offload
+deployments. It keeps the first usable budget for each deployment while
+looking for a multi-request fit at the preferred context. A resident plan
+meeting that target ends the search. Pinning a deployment with
+`--deployment` skips the comparison.
 
 `--memory-limit greedy` uses available memory after the usual reserves without
 the shared-workstation ceiling and promotes automatic concurrency and KV

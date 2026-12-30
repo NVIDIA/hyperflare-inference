@@ -4947,11 +4947,10 @@ impl NativeModel {
             gib(&available),
         );
         if policy.shared_unified_ceiling() {
-            if let Some(percent) = options.shared_ceiling.free_percent {
-                summary.push_str(&format!(" · shared unified limit {percent}% of initially free memory"));
-            } else {
-                summary.push_str(" · shared unified limit 50% of GPU memory");
-            }
+            summary.push_str(&format!(
+                " · shared unified limit {:.2}% of initially free memory",
+                options.shared_ceiling.percent()
+            ));
         } else if options.memory_limit == Some(MemoryLimit::Greedy) {
             summary.push_str(" · greedy");
         }
