@@ -298,7 +298,12 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   fairness; `interactive` uses `balanced` coefficients with a `50 ms`
   first-token wait target (`ttft_target_ms = 50`). Internal scheduler utility,
   TTFT, and prefill-merge coefficients live in code and
-  `scripts/scheduling_sim/` rather than CLI flags. `[server]
+  `scripts/scheduling_sim/` rather than CLI flags. `--cuda-stream-priority
+  normal|high|low` (`[server] cuda_stream_priority`, default `normal`) sets the
+  CUDA stream priority hint passed to `cuStreamCreateWithPriority` for the
+  executor's `model` and `copy` streams (`normal` keeps default
+  `cuStreamCreate`); background offload and KV-migration copy streams remain at
+  the lowest driver priority. `[server]
   scheduler_checkpoint_extra_work_fraction` (default `0.05`, finite `[0,1]`)
   remains accepted in `config.toml` for backward compatibility, and
   `--no-scheduler-cost-cache` stays hidden for profiling runs.
@@ -828,7 +833,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `cuda_stream_priority` (`normal`, `high`, `low`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

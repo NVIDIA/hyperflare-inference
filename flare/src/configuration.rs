@@ -1,5 +1,6 @@
 //! Typed host configuration independent of frontend argument parsing.
 use flare_helios::{
+    StreamPriority,
     engram::Storage,
     execution::{IdleSleepLevel, parse_sleep_on_idle, roce_fabric},
     offload::{
@@ -45,6 +46,7 @@ pub struct Server {
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
     pub scheduler_policy: Option<String>,
+    pub cuda_stream_priority: Option<String>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<String>,
@@ -433,6 +435,17 @@ impl Configuration {
         }
     }
 
+    pub fn cuda_stream_priority(&self) -> Result<Option<StreamPriority>, Failure> {
+        let Some(raw) = nonempty(self.server.cuda_stream_priority.as_deref()) else {
+            return Ok(None);
+        };
+        let normalized = raw.trim();
+        normalized
+            .parse::<StreamPriority>()
+            .map(Some)
+            .map_err(|error| format!("server.cuda_stream_priority: {error}").into())
+    }
+
     pub fn memory_limit(&self) -> Result<Option<MemoryLimit>, Failure> {
         let reserve = self.memory.reserve.as_deref();
         let limit = nonempty(self.memory.limit.as_deref());
@@ -766,6 +779,25 @@ embedding_table_storage = "disk"
         assert_eq!(
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
+        );
+        let prio_cfg =
+            Configuration::parse("[server]\ncuda_stream_priority = \" high \"\n").unwrap();
+        assert_eq!(
+            prio_cfg.cuda_stream_priority().unwrap(),
+            Some(StreamPriority::High)
+        );
+        assert!(
+            Configuration::parse("[server]\ncuda_stream_priority = \"HIGH\"\n")
+                .unwrap()
+                .cuda_stream_priority()
+                .is_err()
+        );
+        assert_eq!(
+            Configuration::parse("[server]\ncuda_stream_priority = \"\"\n")
+                .unwrap()
+                .cuda_stream_priority()
+                .unwrap(),
+            None
         );
     }
 }

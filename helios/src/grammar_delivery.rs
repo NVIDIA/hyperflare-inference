@@ -4346,6 +4346,7 @@ mod cuda_tests {
             peer_copy_graphs: vec![],
             video_outputs: vec![],
             audio_output_graphs: vec![],
+            stream_priority: Default::default(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
         };
@@ -4802,6 +4803,7 @@ mod cuda_tests {
                 peer_copy_graphs: vec![],
                 video_outputs: vec![],
                 audio_output_graphs: vec![],
+                stream_priority: Default::default(),
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
             };

@@ -811,6 +811,62 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
     })
 }
 
+/// Execution priority hint for CUDA streams created via `cuStreamCreateWithPriority`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StreamPriority {
+    /// Default CUDA stream priority (`cuStreamCreate` with no explicit priority).
+    #[default]
+    Normal,
+    /// Greatest priority reported by `cuCtxGetStreamPriorityRange`.
+    High,
+    /// Least priority reported by `cuCtxGetStreamPriorityRange`.
+    Low,
+}
+
+impl StreamPriority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::High => "high",
+            Self::Low => "low",
+        }
+    }
+}
+
+impl std::fmt::Display for StreamPriority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for StreamPriority {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw {
+            "normal" => Ok(Self::Normal),
+            "high" => Ok(Self::High),
+            "low" => Ok(Self::Low),
+            _ => Err(format!(
+                "invalid stream priority {raw:?}: expected normal, high, or low"
+            )),
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn resolve_cuda_stream_priority(
+    priority: StreamPriority,
+    least: i32,
+    greatest: i32,
+) -> Option<i32> {
+    match priority {
+        StreamPriority::Normal => None,
+        StreamPriority::High => Some(greatest),
+        StreamPriority::Low => Some(least),
+    }
+}
+
 pub(crate) struct Stream {
     driver: Arc<Driver>,
     context: usize,
@@ -949,19 +1005,32 @@ impl Stream {
         ))
     }
 
-    /// A stream at the lowest priority the context supports, for copies that
-    /// must yield to model work.
-    pub(crate) fn open_lowest_priority(context: usize, expected_device: i32) -> Result<Self> {
+    /// Open a non-blocking stream at the requested priority tier.
+    ///
+    /// `StreamPriority::Normal` delegates to `Stream::open`, preserving default
+    /// `cuStreamCreate` behavior. `High` and `Low` query
+    /// `cuCtxGetStreamPriorityRange` and pass `greatest` or `least` to
+    /// `cuStreamCreateWithPriority`.
+    pub(crate) fn open_with_priority(
+        context: usize,
+        expected_device: i32,
+        priority: StreamPriority,
+    ) -> Result<Self> {
+        if priority == StreamPriority::Normal {
+            return Self::open(context, expected_device);
+        }
         let driver = Self::bind(context, expected_device)?;
         let (mut least, mut greatest) = (0, 0);
         // SAFETY: The bound context is current and both outputs are valid pointers.
         driver.check("cuCtxGetStreamPriorityRange", unsafe {
             (driver.priority_range)(&mut least, &mut greatest)
         })?;
+        let raw_priority = resolve_cuda_stream_priority(priority, least, greatest)
+            .expect("normal priority handled before range query");
         let mut handle = std::ptr::null_mut();
-        // SAFETY: As above; `least` is within the range the driver reported.
+        // SAFETY: As above; `raw_priority` is within the range the driver reported.
         driver.check("cuStreamCreateWithPriority", unsafe {
-            (driver.stream_create_priority)(&mut handle, STREAM_NON_BLOCKING, least)
+            (driver.stream_create_priority)(&mut handle, STREAM_NON_BLOCKING, raw_priority)
         })?;
         let is_green_ctx = Self::query_is_green_ctx(&driver, handle);
         Ok(Self {
@@ -971,6 +1040,12 @@ impl Stream {
             handle: handle as usize,
             is_green_ctx,
         })
+    }
+
+    /// A stream at the lowest priority the context supports, for copies that
+    /// must yield to model work.
+    pub(crate) fn open_lowest_priority(context: usize, expected_device: i32) -> Result<Self> {
+        Self::open_with_priority(context, expected_device, StreamPriority::Low)
     }
 
     /// Issue one batched copy of `destinations[i] <- sources[i]` for `sizes[i]`
@@ -2608,4 +2683,38 @@ mod tests {
 #[cfg(any(windows, test))]
 pub(crate) fn is_single_engine_wddm_attributes(tcc_driver: i32, async_engine_count: i32) -> bool {
     tcc_driver == 0 && async_engine_count == 1
+}
+
+#[cfg(test)]
+mod stream_priority_tests {
+    use super::*;
+
+    #[test]
+    fn stream_priority_parses_and_formats_case_sensitively() {
+        for (raw, expected) in [
+            ("normal", StreamPriority::Normal),
+            ("high", StreamPriority::High),
+            ("low", StreamPriority::Low),
+        ] {
+            assert_eq!(raw.parse::<StreamPriority>().unwrap(), expected);
+            assert_eq!(expected.as_str(), raw);
+            assert_eq!(expected.to_string(), raw);
+        }
+        assert_eq!(StreamPriority::default(), StreamPriority::Normal);
+        for invalid in ["", "HIGH", "Normal", "max", " highest", "-1"] {
+            assert!(
+                invalid.parse::<StreamPriority>().is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_cuda_stream_priority_maps_driver_range() {
+        assert_eq!(resolve_cuda_stream_priority(StreamPriority::Normal, 0, -5), None);
+        assert_eq!(resolve_cuda_stream_priority(StreamPriority::High, 0, -5), Some(-5));
+        assert_eq!(resolve_cuda_stream_priority(StreamPriority::Low, 0, -5), Some(0));
+        assert_eq!(resolve_cuda_stream_priority(StreamPriority::High, 0, 0), Some(0));
+        assert_eq!(resolve_cuda_stream_priority(StreamPriority::Low, 0, 0), Some(0));
+    }
 }

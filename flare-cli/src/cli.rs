@@ -13,6 +13,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, builder::PossibleValuesParser, builder::TypedValueParser};
 use flare_helios::{
+    StreamPriority,
     engram::Storage,
     offload::{
         KvCompression, PoolOptions, PrefixCacheOffload, parse_drain_on_shutdown, parse_max_age,
@@ -1727,6 +1728,11 @@ pub struct CoreOptions {
     #[arg(long, value_name = "N", help_heading = "Serving options")]
     pub max_concurrency: Option<NonZeroUsize>,
 
+    /// CUDA stream priority hint for execution (`model` and `copy`) streams: normal, high, or low
+    /// [default: server.cuda_stream_priority, else normal].
+    #[arg(long, value_name = "PRIORITY", help_heading = "Serving options")]
+    pub cuda_stream_priority: Option<StreamPriority>,
+
     /// Storage for auxiliary embedding tables (PLE/Engram): auto, disk, or ram
     /// [default: model/default configuration, else auto].
     /// `disk` promotes complete tables to RAM in ascending layer order while they fit inside
@@ -2285,6 +2291,7 @@ impl ServingOptions {
             },
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
+            stream_priority: self.cuda_stream_priority.unwrap_or_default(),
         }
     }
 }
@@ -2775,6 +2782,38 @@ mod tests {
         assert_eq!(options.mtp_max_verification_token_budget, None);
         assert_eq!(options.adaptive_verification, None);
         assert_eq!(options.prefix_cache, PrefixCacheOffload::default());
+        assert_eq!(options.stream_priority, StreamPriority::Normal);
+    }
+
+    #[test]
+    fn cuda_stream_priority_is_explicit_and_validated() {
+        for (raw, expected) in [
+            ("normal", StreamPriority::Normal),
+            ("high", StreamPriority::High),
+            ("low", StreamPriority::Low),
+        ] {
+            let args = run(&[
+                "flare",
+                "run",
+                "model.safetensors",
+                "--cuda-stream-priority",
+                raw,
+            ]);
+            assert_eq!(args.load_options().stream_priority, expected);
+        }
+        for invalid in ["HIGH", "urgent", "0", ""] {
+            assert!(
+                Cli::try_parse_from([
+                    "flare",
+                    "run",
+                    "model.safetensors",
+                    "--cuda-stream-priority",
+                    invalid,
+                ])
+                .is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
     }
 
     #[test]
