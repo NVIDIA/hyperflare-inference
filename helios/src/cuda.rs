@@ -916,12 +916,21 @@ impl Stream {
         Ok(integrated != 0)
     }
 
+    /// Report whether pinned D2H copies on this stream require a trailing
+    /// non-posted H2D readback to drain posted PCIe Relaxed Ordering writes
+    /// before stream completion becomes visible to the CPU or peer devices.
+    /// Integrated GPUs, non-Linux hosts, and Linux hosts without PCIe Relaxed
+    /// Ordering active return `Ok(false)`.
+    pub(crate) fn needs_d2h_tail_fence(&self) -> Result<bool> {
+        Ok(detect_pcie_relaxed_ordering_d2h_fence() && !self.is_integrated(self.device)?)
+    }
+
     /// Allocate the 64-byte device-side PCIe Relaxed Ordering D2H tail-fence
     /// scratch buffer when running on a discrete Linux GPU with PCIe Relaxed
     /// Ordering enabled. Returns `Ok(None)` on integrated GPUs, non-Linux
     /// platforms, or Linux hosts without PCIe Relaxed Ordering active.
     pub(crate) fn alloc_d2h_tail_fence(&self) -> Result<Option<DeviceBuffer>> {
-        if detect_pcie_relaxed_ordering_d2h_fence() && !self.is_integrated(self.device)? {
+        if self.needs_d2h_tail_fence()? {
             Ok(Some(self.alloc_device(D2H_TAIL_FENCE_BYTES)?))
         } else {
             Ok(None)
@@ -975,10 +984,12 @@ impl Stream {
 
     /// Issue one batched copy of `destinations[i] <- sources[i]` for `sizes[i]`
     /// bytes each, in stream order on both sides. Every address is a device
-    /// address, including the device alias of registered host memory. CPU
-    /// addresses of registrations are not necessarily GPU-accessible. The batch
-    /// carries at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`]; larger batches and
-    /// empty entries are rejected. An empty batch issues nothing.
+    /// address, including the device alias of registered host memory
+    /// (`cuMemHostGetDevicePointer`) and CUDA VMM `HOST_NUMA`/`HOST` virtual
+    /// addresses granted device access via `cuMemSetAccess`. Raw CPU addresses
+    /// of registrations are not necessarily GPU-accessible. The batch carries
+    /// at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`]; larger batches and empty
+    /// entries are rejected. An empty batch issues nothing.
     ///
     /// # Safety
     /// Every range stays valid and, for host sources, unchanged until the

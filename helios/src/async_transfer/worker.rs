@@ -487,6 +487,15 @@ enum EventCompletionAction {
     None,
     HostOnly(u32, u64),
     HostAndDevice(u32, u64),
+    /// Stage 1 of a discrete-Linux `RO=1` fenced D2H completed on `d2h_stream`; Stage 2 enqueues
+    /// the 64-byte H2D tail read and completion signal on `copy_stream` to preserve SM120's
+    /// single-H2D-stream invariant.
+    D2hTailFence {
+        tail_ptr: usize,
+        count: usize,
+        completion_slot: Option<u32>,
+        signal_value: u64,
+    },
 }
 
 impl EventCompletionAction {
@@ -502,6 +511,9 @@ impl EventCompletionAction {
 enum FaultedStreamKind {
     H2d,
     D2h,
+    /// Stage-2 D2H tail fence queued on `copy_stream`: poll `copy_stream` for hardware drain and
+    /// retire the reservation via `scheduler.complete_d2h`.
+    D2hFenceOnCopyStream,
 }
 
 struct BatchH2dOp {
@@ -513,6 +525,7 @@ struct BatchH2dOp {
 
 struct PendingDmaOp {
     op_id: OpId,
+    is_d2h: bool,
     completion_slot: Option<u32>,
     failed: bool,
     hardware_signaled: bool,
@@ -547,6 +560,10 @@ impl PendingEventDma {
             || self.extra.iter().any(|op| op.completion_slot == Some(slot))
     }
 
+    fn ops(&self) -> impl Iterator<Item = &PendingDmaOp> {
+        std::iter::once(&self.first).chain(self.extra.iter())
+    }
+
     fn into_ops(self) -> impl Iterator<Item = PendingDmaOp> {
         std::iter::once(self.first).chain(self.extra)
     }
@@ -572,6 +589,10 @@ struct WorkerStateInner {
     io_backend: Option<Box<dyn IoBackend>>,
     copy_stream: Handle,
     d2h_stream: Handle,
+    /// 64-byte device scratch target for trailing H2D reads after pinned
+    /// `Opcode::DevToHost` copies on discrete Linux GPUs with PCIe Relaxed
+    /// Ordering active (`0` when no fence is required).
+    d2h_tail_fence: u64,
     host_pool: PinnedHostRegion,
     bounce_pool: PinnedHostRegion,
     bounce_slot_bytes: u64,
@@ -691,6 +712,7 @@ impl AsyncTransferRuntime {
         let mut cuda = WorkerCudaOps::from_driver(&driver);
         let mut copy_stream = null_mut();
         let mut d2h_stream = null_mut();
+        let mut d2h_tail_fence = 0u64;
         let stream_result = unsafe {
             let mut prev = null_mut();
             let had_prev = (driver.context_get)(&mut prev) == 0;
@@ -732,9 +754,38 @@ impl AsyncTransferRuntime {
                                 query(copy_stream, &mut green) == 0 && green.is_null()
                             })
                         });
-                    make_stream(&mut d2h_stream, false)
+                    make_stream(&mut d2h_stream, false)?;
+                    if config.host_pool_bytes > 0
+                        && crate::cuda::detect_pcie_relaxed_ordering_d2h_fence()
+                    {
+                        // Matches `Stream::needs_d2h_tail_fence` (`cuda.rs`), skipping integrated
+                        // GPUs where host and device share coherent unified memory.
+                        let mut integrated = 0i32;
+                        driver.check(
+                            "cuDeviceGetAttribute(INTEGRATED)",
+                            (driver.device_attribute)(
+                                &mut integrated,
+                                crate::runtime_core::driver::CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                                device,
+                            ),
+                        )?;
+                        if integrated == 0 {
+                            driver.check(
+                                "cuMemAlloc_v2(d2h_tail_fence)",
+                                (driver.allocate)(
+                                    &mut d2h_tail_fence,
+                                    crate::cuda::D2H_TAIL_FENCE_BYTES,
+                                ),
+                            )?;
+                        }
+                    }
+                    Ok(())
                 });
             if res.is_err() {
+                if d2h_tail_fence != 0 {
+                    let _ = (driver.free)(d2h_tail_fence);
+                    d2h_tail_fence = 0;
+                }
                 for s in [&mut copy_stream, &mut d2h_stream] {
                     if !s.is_null() {
                         let _ = (driver.stream_destroy)(*s);
@@ -799,6 +850,7 @@ impl AsyncTransferRuntime {
                 io_backend: Some(io_backend),
                 copy_stream,
                 d2h_stream,
+                d2h_tail_fence,
                 host_pool,
                 bounce_pool,
                 bounce_slot_bytes,
@@ -953,6 +1005,7 @@ impl AsyncTransferRuntime {
             context: self.context as usize,
             copy_stream: inner.copy_stream as usize,
             d2h_stream: inner.d2h_stream as usize,
+            d2h_tail_fence: inner.d2h_tail_fence,
             host_pool_ptr: inner.host_pool.ptr as usize,
             host_pool_len: inner.host_pool.nbytes,
             bounce_pool_ptr: inner.bounce_pool.ptr as usize,
@@ -1175,6 +1228,10 @@ impl AsyncTransferRuntime {
                 let mut prev = null_mut();
                 let had_prev = (driver.context_get)(&mut prev) == 0;
                 if (driver.context_set)(self.context) == 0 {
+                    if inner.d2h_tail_fence != 0 {
+                        let _ = (driver.free)(inner.d2h_tail_fence);
+                        inner.d2h_tail_fence = 0;
+                    }
                     for s in [&mut inner.copy_stream, &mut inner.d2h_stream] {
                         if !s.is_null() {
                             let _ = (driver.stream_destroy)(*s);
@@ -1294,6 +1351,7 @@ struct WorkerThreadArgs {
     context: usize,
     copy_stream: usize,
     d2h_stream: usize,
+    d2h_tail_fence: u64,
     host_pool_ptr: usize,
     host_pool_len: usize,
     bounce_pool_ptr: usize,
@@ -1453,7 +1511,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let _ = args.ready_tx.send(Ok(()));
 
     let mut pending_dma_events: VecDeque<PendingEventDma> =
-        VecDeque::with_capacity(DEFAULT_MAX_TOTAL_DMA);
+        VecDeque::with_capacity(DEFAULT_MAX_TOTAL_DMA + DEFAULT_MAX_D2H);
     let mut pending_d2h_events: VecDeque<PendingEventDma> =
         VecDeque::with_capacity(DEFAULT_MAX_D2H);
     let mut untracked_faulted_dmas: Vec<UntrackedFaultedDma> = Vec::new();
@@ -1517,6 +1575,85 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
         };
 
+    // Wait on any in-flight `d2h_stream` event reusing `slot` and, if that event carries a
+    // Stage-1 `D2hTailFence`, immediately queue its 64-byte H2D tail read onto `copy_stream`
+    // before the follow-up H2D command writes a higher completion value to `slot`.
+    let wait_and_fence_d2h_on_slot =
+        |slot: u32, d2h_q: &VecDeque<PendingEventDma>| -> std::ffi::c_int {
+            for pending in d2h_q {
+                if !pending.has_completion_slot(slot) {
+                    continue;
+                }
+                let wait_status =
+                    unsafe { (cuda.stream_wait_event)(copy_stream, pending.event, 0) };
+                if wait_status != 0 {
+                    return wait_status;
+                }
+                for op in pending.ops() {
+                    if let EventCompletionAction::D2hTailFence {
+                        tail_ptr,
+                        count,
+                        completion_slot: Some(fence_slot),
+                        ..
+                    } = op.completion_action
+                        && fence_slot == slot
+                    {
+                        let fence_status = unsafe {
+                            (cuda.upload_async)(
+                                args.d2h_tail_fence,
+                                tail_ptr as *const std::ffi::c_void,
+                                count,
+                                copy_stream,
+                            )
+                        };
+                        if fence_status != 0 {
+                            return fence_status;
+                        }
+                    }
+                }
+            }
+            0
+        };
+
+    // Track slots that currently have a fenced `DevToHost` in Stage 1 (`d2h_stream`) or Stage 2
+    // (`copy_stream`), so non-fatal host-initiated completions (`DiskToHost`, `CancelEpoch`, or
+    // `!use_write_value64` mirrors) reusing the same slot are deferred until the 64-byte H2D tail
+    // fence completes on hardware. At most `DEFAULT_MAX_D2H` (2) entries are active at once.
+    let pending_d2h_fence_slots: std::cell::RefCell<Vec<u32>> =
+        std::cell::RefCell::new(Vec::with_capacity(DEFAULT_MAX_D2H));
+    let deferred_slot_signals: std::cell::RefCell<Vec<(u32, u64)>> =
+        std::cell::RefCell::new(Vec::new());
+    let track_d2h_fence_slot = |slot: Option<u32>| {
+        if let Some(slot) = slot {
+            pending_d2h_fence_slots.borrow_mut().push(slot);
+        }
+    };
+    let release_d2h_fence_slot = |slot: Option<u32>| -> Option<u32> {
+        let slot = slot?;
+        let mut active = pending_d2h_fence_slots.borrow_mut();
+        if let Some(pos) = active.iter().position(|&s| s == slot) {
+            active.swap_remove(pos);
+        }
+        (!active.contains(&slot)).then_some(slot)
+    };
+    let defer_slot_signal = |slot: u32, value: u64| {
+        let mut deferred = deferred_slot_signals.borrow_mut();
+        if let Some((_, existing)) = deferred.iter_mut().find(|(s, _)| *s == slot) {
+            if value > *existing {
+                *existing = value;
+            }
+        } else {
+            deferred.push((slot, value));
+        }
+    };
+    let take_deferred_slot_signal = |slot: u32| -> Option<u64> {
+        let mut deferred = deferred_slot_signals.borrow_mut();
+        deferred
+            .iter()
+            .position(|(s, _)| *s == slot)
+            .map(|pos| deferred.swap_remove(pos).1)
+    };
+
     // Track the highest completion value already queued per slot across all CUDA streams so
     // priority preemption (for example, a Demand transfer jumping ahead of a queued Prefetch
     // transfer reusing the same slot) cannot regress `device_completions[slot]` backwards.
@@ -1559,6 +1696,14 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     let has_fatal_error = || latched_fatal_error().is_some();
 
     let signal_completion_slot = |slot: u32, value: u64, d2h_q: &VecDeque<PendingEventDma>| -> bool {
+        // Defer non-fatal host-initiated completions (`DiskToHost`, `CancelEpoch`, or deferred
+        // mirrors) reusing a slot with an in-flight fenced `DevToHost` until Stage 2's 64-byte H2D
+        // tail read completes on `copy_stream`. Fatal error sentinels (`>= COMPLETION_ERROR_BIT`)
+        // are never deferred.
+        if value < COMPLETION_ERROR_BIT && pending_d2h_fence_slots.borrow().contains(&slot) {
+            defer_slot_signal(slot, value);
+            return true;
+        }
         // Serialize host-initiated completions (`DiskToHost`, `CancelEpoch`, errors) on
         // `copy_stream`, waiting on any in-flight `d2h_stream` op using `slot`.
         if args.config.device_completions_base != 0 {
@@ -1681,6 +1826,86 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
         }
     };
+
+    let enqueue_d2h_tail_fence =
+        |op_id: OpId,
+         tail_ptr: usize,
+         count: usize,
+         completion_slot: Option<u32>,
+         signal_value: u64|
+         -> PendingDmaOp {
+            // Preserve the SM120 single-H2D-stream invariant (`prepare`) by queueing the 64-byte
+            // non-posted H2D tail read and its trailing completion write on `copy_stream` after
+            // `d2h_stream`'s download event retires.
+            let mut completion_action = EventCompletionAction::None;
+            let mut hardware_signaled = false;
+            let mut signal_status = unsafe {
+                (cuda.upload_async)(
+                    args.d2h_tail_fence,
+                    tail_ptr as *const std::ffi::c_void,
+                    count,
+                    copy_stream,
+                )
+            };
+            if signal_status == 0
+                && let Some(slot) = completion_slot
+                && should_write_stream_comp(slot, signal_value)
+            {
+                if args.use_write_value64 {
+                    let writes_device_word = args.config.device_completions_base != 0;
+                    let target_addr = if writes_device_word {
+                        args.config.device_completions_base + u64::from(slot) * 8
+                    } else {
+                        host_comp_gpu_base
+                            .checked_add(u64::from(slot) * 8)
+                            .filter(|_| host_comp_gpu_base != 0)
+                            .unwrap_or(0)
+                    };
+                    if target_addr != 0 {
+                        let write_fn = cuda.stream_write_value64.unwrap();
+                        signal_status = unsafe {
+                            write_fn(
+                                copy_stream,
+                                target_addr,
+                                signal_value,
+                                CU_STREAM_WRITE_VALUE_DEFAULT,
+                            )
+                        };
+                        if signal_status == 0 {
+                            record_stream_comp(slot, signal_value);
+                            hardware_signaled = true;
+                            if writes_device_word {
+                                completion_action =
+                                    EventCompletionAction::HostOnly(slot, signal_value);
+                            }
+                        }
+                    } else {
+                        completion_action =
+                            EventCompletionAction::HostAndDevice(slot, signal_value);
+                    }
+                } else {
+                    completion_action = EventCompletionAction::HostAndDevice(slot, signal_value);
+                }
+            }
+            if signal_status != 0 {
+                record_fatal_error(ErrorCode::CudaFailure);
+                if let Some(slot) = completion_slot {
+                    update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                }
+            }
+            PendingDmaOp {
+                op_id,
+                is_d2h: true,
+                completion_slot,
+                failed: signal_status != 0,
+                hardware_signaled,
+                completion_action: if signal_status == 0 {
+                    completion_action
+                } else {
+                    EventCompletionAction::None
+                },
+            }
+        };
 
     // Preserve monotonic command counters across pause()/start() restarts instead of regressing
     // ControlHeader telemetry back to zero when a fresh TransferScheduler is instantiated.
@@ -1827,24 +2052,64 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                             EventCompletionAction::HostAndDevice(slot, val) => {
                                 signal_completion_slot(slot, val, &pending_d2h_events)
                             }
+                            EventCompletionAction::D2hTailFence { .. } => {
+                                unreachable!("Stage-2 D2H tail fences never nest on copy_stream")
+                            }
                         };
-                        if let Some(notice) = scheduler.complete_dma(op.op_id, signaled_ok) {
+                        let notice = if op.is_d2h {
+                            scheduler.complete_d2h(op.op_id, signaled_ok)
+                        } else {
+                            scheduler.complete_dma(op.op_id, signaled_ok)
+                        };
+                        if let Some(notice) = notice {
                             publish_notice(notice, !signaled_ok, &pending_d2h_events);
                         }
-                    } else if let Some(notice) = scheduler.complete_dma(op.op_id, false) {
-                        publish_notice(notice, true, &pending_d2h_events);
+                        if op.is_d2h
+                            && let Some(released_slot) = release_d2h_fence_slot(op.completion_slot)
+                            && !has_fatal_error()
+                            && let Some(deferred_val) = take_deferred_slot_signal(released_slot)
+                        {
+                            let _ = signal_completion_slot(
+                                released_slot,
+                                deferred_val,
+                                &pending_d2h_events,
+                            );
+                        }
+                    } else {
+                        let notice = if op.is_d2h {
+                            scheduler.complete_d2h(op.op_id, false)
+                        } else {
+                            scheduler.complete_dma(op.op_id, false)
+                        };
+                        if op.is_d2h {
+                            let _ = release_d2h_fence_slot(op.completion_slot);
+                        }
+                        if let Some(notice) = notice {
+                            publish_notice(notice, true, &pending_d2h_events);
+                        }
                     }
                 }
             } else {
                 leaked_events.push(done.event);
                 for op in done.into_ops() {
-                    if let Some(notice) = scheduler.mark_dma_faulted(op.op_id, op.hardware_signaled)
-                    {
+                    let (notice, kind) = if op.is_d2h {
+                        let _ = release_d2h_fence_slot(op.completion_slot);
+                        (
+                            scheduler.mark_d2h_faulted(op.op_id, op.hardware_signaled),
+                            FaultedStreamKind::D2hFenceOnCopyStream,
+                        )
+                    } else {
+                        (
+                            scheduler.mark_dma_faulted(op.op_id, op.hardware_signaled),
+                            FaultedStreamKind::H2d,
+                        )
+                    };
+                    if let Some(notice) = notice {
                         publish_notice(notice, !op.hardware_signaled, &pending_d2h_events);
                     }
                     untracked_faulted_dmas.push(UntrackedFaultedDma {
                         op_id: op.op_id,
-                        kind: FaultedStreamKind::H2d,
+                        kind,
                         pending_notice: None,
                         hardware_signaled: op.hardware_signaled,
                         host_mirror_on_drain: op
@@ -1870,26 +2135,88 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 free_events.push(done.event);
                 for op in done.into_ops() {
                     if !op.failed && !has_fatal_error() {
-                        let signaled_ok = match op.completion_action {
-                            EventCompletionAction::None => true,
-                            EventCompletionAction::HostOnly(slot, val) => {
-                                update_host_comp(slot, val);
-                                true
+                        match op.completion_action {
+                            EventCompletionAction::D2hTailFence {
+                                tail_ptr,
+                                count,
+                                completion_slot,
+                                signal_value,
+                            } => {
+                                let fence_ev = free_events
+                                    .pop()
+                                    .expect("event reserved for in-flight D2H tail fence");
+                                let fence_op = enqueue_d2h_tail_fence(
+                                    op.op_id,
+                                    tail_ptr,
+                                    count,
+                                    completion_slot,
+                                    signal_value,
+                                );
+                                let rec_status =
+                                    unsafe { (cuda.event_record)(fence_ev, copy_stream) };
+                                if rec_status == 0 {
+                                    pending_dma_events
+                                        .push_back(PendingEventDma::single(fence_ev, fence_op));
+                                } else {
+                                    free_events.push(fence_ev);
+                                    let _ = release_d2h_fence_slot(fence_op.completion_slot);
+                                    record_fatal_error(ErrorCode::CudaFailure);
+                                    let host_mirror_on_drain = fence_op
+                                        .completion_action
+                                        .host_mirror_on_drain(fence_op.hardware_signaled);
+                                    let pending_notice = scheduler.mark_d2h_faulted(
+                                        fence_op.op_id,
+                                        fence_op.hardware_signaled,
+                                    );
+                                    untracked_faulted_dmas.push(UntrackedFaultedDma {
+                                        op_id: fence_op.op_id,
+                                        kind: FaultedStreamKind::D2hFenceOnCopyStream,
+                                        pending_notice,
+                                        hardware_signaled: fence_op.hardware_signaled,
+                                        host_mirror_on_drain,
+                                    });
+                                }
+                                if has_fatal_error() {
+                                    break;
+                                }
                             }
-                            EventCompletionAction::HostAndDevice(slot, val) => {
-                                signal_completion_slot(slot, val, &pending_d2h_events)
+                            action => {
+                                let signaled_ok = match action {
+                                    EventCompletionAction::None => true,
+                                    EventCompletionAction::HostOnly(slot, val) => {
+                                        update_host_comp(slot, val);
+                                        true
+                                    }
+                                    EventCompletionAction::HostAndDevice(slot, val) => {
+                                        signal_completion_slot(slot, val, &pending_d2h_events)
+                                    }
+                                    EventCompletionAction::D2hTailFence { .. } => unreachable!(),
+                                };
+                                if let Some(notice) =
+                                    scheduler.complete_d2h(op.op_id, signaled_ok)
+                                {
+                                    publish_notice(notice, !signaled_ok, &pending_d2h_events);
+                                }
                             }
-                        };
-                        if let Some(notice) = scheduler.complete_d2h(op.op_id, signaled_ok) {
-                            publish_notice(notice, !signaled_ok, &pending_d2h_events);
                         }
-                    } else if let Some(notice) = scheduler.complete_d2h(op.op_id, false) {
-                        publish_notice(notice, true, &pending_d2h_events);
+                    } else {
+                        if matches!(op.completion_action, EventCompletionAction::D2hTailFence { .. }) {
+                            let _ = release_d2h_fence_slot(op.completion_slot);
+                        }
+                        if let Some(notice) = scheduler.complete_d2h(op.op_id, false) {
+                            publish_notice(notice, true, &pending_d2h_events);
+                        }
                     }
+                }
+                if has_fatal_error() {
+                    break;
                 }
             } else {
                 leaked_events.push(done.event);
                 for op in done.into_ops() {
+                    if matches!(op.completion_action, EventCompletionAction::D2hTailFence { .. }) {
+                        let _ = release_d2h_fence_slot(op.completion_slot);
+                    }
                     if let Some(notice) = scheduler.mark_d2h_faulted(op.op_id, op.hardware_signaled)
                     {
                         publish_notice(notice, !op.hardware_signaled, &pending_d2h_events);
@@ -1910,7 +2237,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let mut still_pending: Vec<UntrackedFaultedDma> = Vec::new();
             for mut item in untracked_faulted_dmas.drain(..) {
                 let target_stream = match item.kind {
-                    FaultedStreamKind::H2d => copy_stream,
+                    FaultedStreamKind::H2d | FaultedStreamKind::D2hFenceOnCopyStream => copy_stream,
                     FaultedStreamKind::D2h => d2h_stream,
                 };
                 let stream_status = unsafe { (cuda.stream_query)(target_stream) };
@@ -1920,7 +2247,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                         FaultedStreamKind::H2d => {
                             let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
                         }
-                        FaultedStreamKind::D2h => {
+                        FaultedStreamKind::D2h | FaultedStreamKind::D2hFenceOnCopyStream => {
                             let _ = scheduler.complete_d2h(item.op_id, item.hardware_signaled);
                         }
                     }
@@ -1953,9 +2280,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
 
         // 5. Submit highest-priority eligible H2D DMAs onto `copy_stream`, batching ready
         //    same-priority transfers via `cuMemcpyBatchAsync_v2` with single-copy fallback.
-        let has_faulted_h2d = untracked_faulted_dmas
-            .iter()
-            .any(|f| f.kind == FaultedStreamKind::H2d);
+        let has_faulted_h2d = untracked_faulted_dmas.iter().any(|f| {
+            matches!(
+                f.kind,
+                FaultedStreamKind::H2d | FaultedStreamKind::D2hFenceOnCopyStream
+            )
+        });
         let resolve_h2d = |dma: InflightDma| {
             let (host, gpu, offset) = match dma.bounce_slot {
                 Some(slot) => (
@@ -1984,42 +2314,44 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let mut hardware_signaled = false;
             if let Some(slot) = dma.completion_slot {
                 if should_write_stream_comp(slot, dma.signal_value) {
-                    wait_other_stream_on_slot(copy_stream, slot, &pending_d2h_events);
-                    if args.use_write_value64 {
-                        let writes_device_word = args.config.device_completions_base != 0;
-                        let target_addr = if writes_device_word {
-                            args.config.device_completions_base + u64::from(slot) * 8
-                        } else {
-                            host_comp_gpu_base
-                                .checked_add(u64::from(slot) * 8)
-                                .filter(|_| host_comp_gpu_base != 0)
-                                .unwrap_or(0)
-                        };
-                        if target_addr != 0 {
-                            let write_fn = cuda.stream_write_value64.unwrap();
-                            signal_status = unsafe {
-                                write_fn(
-                                    copy_stream,
-                                    target_addr,
-                                    dma.signal_value,
-                                    CU_STREAM_WRITE_VALUE_DEFAULT,
-                                )
+                    signal_status = wait_and_fence_d2h_on_slot(slot, &pending_d2h_events);
+                    if signal_status == 0 {
+                        if args.use_write_value64 {
+                            let writes_device_word = args.config.device_completions_base != 0;
+                            let target_addr = if writes_device_word {
+                                args.config.device_completions_base + u64::from(slot) * 8
+                            } else {
+                                host_comp_gpu_base
+                                    .checked_add(u64::from(slot) * 8)
+                                    .filter(|_| host_comp_gpu_base != 0)
+                                    .unwrap_or(0)
                             };
-                            if signal_status == 0 {
-                                record_stream_comp(slot, dma.signal_value);
-                                hardware_signaled = true;
-                                if writes_device_word {
-                                    completion_action =
-                                        EventCompletionAction::HostOnly(slot, dma.signal_value);
+                            if target_addr != 0 {
+                                let write_fn = cuda.stream_write_value64.unwrap();
+                                signal_status = unsafe {
+                                    write_fn(
+                                        copy_stream,
+                                        target_addr,
+                                        dma.signal_value,
+                                        CU_STREAM_WRITE_VALUE_DEFAULT,
+                                    )
+                                };
+                                if signal_status == 0 {
+                                    record_stream_comp(slot, dma.signal_value);
+                                    hardware_signaled = true;
+                                    if writes_device_word {
+                                        completion_action =
+                                            EventCompletionAction::HostOnly(slot, dma.signal_value);
+                                    }
                                 }
+                            } else {
+                                completion_action =
+                                    EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                             }
                         } else {
                             completion_action =
                                 EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                         }
-                    } else {
-                        completion_action =
-                            EventCompletionAction::HostAndDevice(slot, dma.signal_value);
                     }
                 }
             }
@@ -2031,6 +2363,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
             PendingDmaOp {
                 op_id: dma.op_id,
+                is_d2h: false,
                 completion_slot: dma.completion_slot,
                 failed: signal_status != 0,
                 hardware_signaled,
@@ -2073,6 +2406,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                         if has_fatal_error() {
                             PendingDmaOp {
                                 op_id: op.dma.op_id,
+                                is_d2h: false,
                                 completion_slot: op.dma.completion_slot,
                                 completion_action: EventCompletionAction::None,
                                 failed: true,
@@ -2164,6 +2498,29 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let ev = free_events.pop().unwrap();
             let dst_ptr = (args.host_pool_ptr + d2h.host_offset as usize) as *mut std::ffi::c_void;
             let src_addr = args.config.device_pool_base + d2h.device_offset;
+            let tail_fence_span = if args.d2h_tail_fence != 0 {
+                match crate::cuda::d2h_tail_fence_span(
+                    dst_ptr as u64,
+                    d2h.nbytes as usize,
+                    args.d2h_tail_fence,
+                ) {
+                    Ok(span) => span,
+                    Err(_) => {
+                        free_events.push(ev);
+                        record_fatal_error(ErrorCode::CudaFailure);
+                        if let Some(slot) = d2h.completion_slot {
+                            update_host_comp(
+                                slot,
+                                completion_error_sentinel(ErrorCode::CudaFailure),
+                            );
+                        }
+                        let _ = scheduler.complete_d2h(d2h.op_id, false);
+                        break;
+                    }
+                }
+            } else {
+                None
+            };
             let copy_status = unsafe {
                 (cuda.download_async)(dst_ptr, src_addr, d2h.nbytes as usize, d2h_stream)
             };
@@ -2178,7 +2535,18 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let mut completion_action = EventCompletionAction::None;
             let mut signal_status = 0;
             let mut hardware_signaled = false;
-            if let Some(slot) = d2h.completion_slot {
+            if let Some((tail, count)) = tail_fence_span {
+                // Under discrete-Linux PCIe Relaxed Ordering (`RO=1`), keep `d2h_stream` strictly
+                // `cuMemcpyDtoHAsync_v2` + `cuEventRecord` (preserving SM120's single-H2D-stream
+                // invariant); Stage 2 queues the 64-byte H2D tail read and completion write onto
+                // `copy_stream` once this event retires.
+                completion_action = EventCompletionAction::D2hTailFence {
+                    tail_ptr: tail as usize,
+                    count,
+                    completion_slot: d2h.completion_slot,
+                    signal_value: d2h.signal_value,
+                };
+            } else if let Some(slot) = d2h.completion_slot {
                 if should_write_stream_comp(slot, d2h.signal_value) {
                     wait_other_stream_on_slot(d2h_stream, slot, &pending_dma_events);
                     if args.use_write_value64 {
@@ -2228,10 +2596,16 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
             let rec_status = unsafe { (cuda.event_record)(ev, d2h_stream) };
             if rec_status == 0 {
+                if signal_status == 0
+                    && matches!(completion_action, EventCompletionAction::D2hTailFence { .. })
+                {
+                    track_d2h_fence_slot(d2h.completion_slot);
+                }
                 pending_d2h_events.push_back(PendingEventDma::single(
                     ev,
                     PendingDmaOp {
                         op_id: d2h.op_id,
+                        is_d2h: true,
                         completion_slot: d2h.completion_slot,
                         failed: signal_status != 0,
                         hardware_signaled,
@@ -2334,7 +2708,8 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             idle_spins = idle_spins.saturating_add(1);
             let has_inflight = scheduler.inflight_io_count() > 0
                 || scheduler.inflight_dma_count() > 0
-                || scheduler.inflight_d2h_count() > 0;
+                || scheduler.inflight_d2h_count() > 0
+                || !deferred_slot_signals.borrow().is_empty();
             // Active-spin during serving bursts so per-layer demand doorbells avoid OS sleep
             // latency, then back off cleanly when idle between requests.
             if has_inflight || last_active.elapsed() < ACTIVE_SPIN_WINDOW {
@@ -2429,6 +2804,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     if stream_drained {
         let empty_d2h: VecDeque<PendingEventDma> = VecDeque::new();
         let mut enqueued_copy_stream_work = false;
+        let mut deferred_d2h_fences: Vec<(OpId, Option<u32>, EventCompletionAction)> = Vec::new();
         while let Some(done) = pending_dma_events.pop_front() {
             free_events.push(done.event);
             for op in done.into_ops() {
@@ -2450,13 +2826,37 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                                 }
                                 signaled
                             }
+                            EventCompletionAction::D2hTailFence { .. } => {
+                                unreachable!("Stage-2 D2H tail fences never nest on copy_stream")
+                            }
                         };
-                        if let Some(notice) = scheduler.complete_dma(op.op_id, signaled_ok) {
+                        let notice = if op.is_d2h {
+                            scheduler.complete_d2h(op.op_id, signaled_ok)
+                        } else {
+                            scheduler.complete_dma(op.op_id, signaled_ok)
+                        };
+                        if op.is_d2h {
+                            let _ = release_d2h_fence_slot(op.completion_slot);
+                        }
+                        if let Some(notice) = notice {
                             publish_notice(notice, !signaled_ok, &empty_d2h);
                         }
-                    } else if let Some(notice) = scheduler.complete_dma(op.op_id, false) {
-                        publish_notice(notice, true, &empty_d2h);
+                    } else {
+                        let notice = if op.is_d2h {
+                            scheduler.complete_d2h(op.op_id, false)
+                        } else {
+                            scheduler.complete_dma(op.op_id, false)
+                        };
+                        if op.is_d2h {
+                            let _ = release_d2h_fence_slot(op.completion_slot);
+                        }
+                        if let Some(notice) = notice {
+                            publish_notice(notice, true, &empty_d2h);
+                        }
                     }
+                } else if op.is_d2h {
+                    let _ = release_d2h_fence_slot(op.completion_slot);
+                    let _ = scheduler.complete_d2h(op.op_id, !op.failed);
                 } else {
                     let _ = scheduler.complete_dma(op.op_id, !op.failed);
                 }
@@ -2467,25 +2867,64 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             for op in done.into_ops() {
                 if latched_fatal_error().is_none() {
                     if !op.failed {
-                        let signaled_ok = match op.completion_action {
-                            EventCompletionAction::None => true,
-                            EventCompletionAction::HostOnly(slot, val) => {
-                                update_host_comp(slot, val);
-                                true
-                            }
-                            EventCompletionAction::HostAndDevice(slot, val) => {
-                                let signaled = signal_completion_slot(slot, val, &empty_d2h);
-                                if signaled
-                                    && (args.config.device_completions_base != 0
-                                        || host_comp_gpu_base != 0)
-                                {
-                                    enqueued_copy_stream_work = true;
+                        match op.completion_action {
+                            EventCompletionAction::D2hTailFence {
+                                tail_ptr,
+                                count,
+                                completion_slot,
+                                signal_value,
+                            } => {
+                                let fence_op = enqueue_d2h_tail_fence(
+                                    op.op_id,
+                                    tail_ptr,
+                                    count,
+                                    completion_slot,
+                                    signal_value,
+                                );
+                                // Always re-drain `copy_stream`: `upload_async` may already be
+                                // in flight even if a subsequent `stream_write_value64` failed.
+                                enqueued_copy_stream_work = true;
+                                if !fence_op.failed {
+                                    deferred_d2h_fences.push((
+                                        fence_op.op_id,
+                                        fence_op.completion_slot,
+                                        fence_op.completion_action,
+                                    ));
+                                } else {
+                                    let _ = release_d2h_fence_slot(fence_op.completion_slot);
+                                    if let Some(notice) =
+                                        scheduler.complete_d2h(fence_op.op_id, false)
+                                    {
+                                        publish_notice(notice, true, &empty_d2h);
+                                    }
                                 }
-                                signaled
                             }
-                        };
-                        if let Some(notice) = scheduler.complete_d2h(op.op_id, signaled_ok) {
-                            publish_notice(notice, !signaled_ok, &empty_d2h);
+                            action => {
+                                let signaled_ok = match action {
+                                    EventCompletionAction::None => true,
+                                    EventCompletionAction::HostOnly(slot, val) => {
+                                        update_host_comp(slot, val);
+                                        true
+                                    }
+                                    EventCompletionAction::HostAndDevice(slot, val) => {
+                                        let signaled =
+                                            signal_completion_slot(slot, val, &empty_d2h);
+                                        if signaled
+                                            && (args.config.device_completions_base != 0
+                                                || host_comp_gpu_base != 0)
+                                        {
+                                            enqueued_copy_stream_work = true;
+                                        }
+                                        signaled
+                                    }
+                                    EventCompletionAction::D2hTailFence { .. } => unreachable!(),
+                                };
+                                if let Some(notice) =
+                                    scheduler.complete_d2h(op.op_id, signaled_ok)
+                                {
+                                    publish_notice(notice, !signaled_ok, &empty_d2h);
+                                }
+                            }
                         }
                     } else if let Some(notice) = scheduler.complete_d2h(op.op_id, false) {
                         publish_notice(notice, true, &empty_d2h);
@@ -2502,6 +2941,61 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         if enqueued_copy_stream_work {
             stream_drained = drain_streams();
         }
+        if stream_drained
+            && (!deferred_d2h_fences.is_empty() || !deferred_slot_signals.borrow().is_empty())
+        {
+            let mut post_fence_copy_work = false;
+            for (op_id, completion_slot, action) in deferred_d2h_fences.drain(..) {
+                let _ = release_d2h_fence_slot(completion_slot);
+                if latched_fatal_error().is_none() {
+                    let signaled_ok = match action {
+                        EventCompletionAction::None => true,
+                        EventCompletionAction::HostOnly(slot, val) => {
+                            update_host_comp(slot, val);
+                            true
+                        }
+                        EventCompletionAction::HostAndDevice(slot, val) => {
+                            let signaled = signal_completion_slot(slot, val, &empty_d2h);
+                            if signaled
+                                && (args.config.device_completions_base != 0
+                                    || host_comp_gpu_base != 0)
+                            {
+                                post_fence_copy_work = true;
+                            }
+                            signaled
+                        }
+                        EventCompletionAction::D2hTailFence { .. } => unreachable!(),
+                    };
+                    if let Some(notice) = scheduler.complete_d2h(op_id, signaled_ok) {
+                        publish_notice(notice, !signaled_ok, &empty_d2h);
+                    }
+                } else {
+                    let _ = scheduler.complete_d2h(op_id, false);
+                }
+            }
+            // All Stage-2 tail fences have now drained on `copy_stream`; release any remaining
+            // fence markers and flush colliding non-fatal host-initiated slot completions.
+            pending_d2h_fence_slots.borrow_mut().clear();
+            let remaining_deferred: Vec<(u32, u64)> =
+                deferred_slot_signals.borrow_mut().drain(..).collect();
+            if latched_fatal_error().is_none() {
+                for (slot, val) in remaining_deferred {
+                    let signaled = signal_completion_slot(slot, val, &empty_d2h);
+                    if signaled
+                        && (args.config.device_completions_base != 0 || host_comp_gpu_base != 0)
+                    {
+                        post_fence_copy_work = true;
+                    }
+                }
+            }
+            if let Some(code) = latched_fatal_error() {
+                post_fence_copy_work |=
+                    broadcast_fatal_sentinel(code, &empty_d2h, &mut fatal_sentinel_broadcast);
+            }
+            if post_fence_copy_work {
+                stream_drained = drain_streams();
+            }
+        }
         for item in untracked_faulted_dmas.drain(..) {
             if item.hardware_signaled {
                 if let Some((slot, val)) = item.host_mirror_on_drain {
@@ -2512,7 +3006,7 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 FaultedStreamKind::H2d => {
                     let _ = scheduler.complete_dma(item.op_id, item.hardware_signaled);
                 }
-                FaultedStreamKind::D2h => {
+                FaultedStreamKind::D2h | FaultedStreamKind::D2hFenceOnCopyStream => {
                     let _ = scheduler.complete_d2h(item.op_id, item.hardware_signaled);
                 }
             }
@@ -3928,6 +4422,7 @@ mod unit_tests {
             single_upload_calls: AtomicUsize,
             event_record_calls: AtomicUsize,
             write_value64_calls: AtomicUsize,
+            op_log: Mutex<Vec<&'static str>>,
         }
 
         impl FakeCudaState {
@@ -3945,6 +4440,7 @@ mod unit_tests {
                     single_upload_calls: AtomicUsize::new(0),
                     event_record_calls: AtomicUsize::new(0),
                     write_value64_calls: AtomicUsize::new(0),
+                    op_log: Mutex::new(Vec::new()),
                 })
             }
         }
@@ -3966,6 +4462,7 @@ mod unit_tests {
         unsafe extern "C" fn fake_event_record(ev: Handle, stream: Handle) -> c_int {
             if !stream.is_null() {
                 let state = unsafe { &*(stream as *const FakeCudaState) };
+                state.op_log.lock().unwrap().push("event_record");
                 let call = state.event_record_calls.fetch_add(1, Ordering::AcqRel) + 1;
                 let fail_on = state.fail_event_record_on_call.load(Ordering::Acquire);
                 if fail_on != 0 && call == fail_on {
@@ -4024,8 +4521,10 @@ mod unit_tests {
                 let call = state.single_upload_calls.fetch_add(1, Ordering::AcqRel) + 1;
                 let fail_on = state.fail_upload_on_call.load(Ordering::Acquire);
                 if fail_on != 0 && call == fail_on {
+                    state.op_log.lock().unwrap().push("upload_err");
                     return 1;
                 }
+                state.op_log.lock().unwrap().push("upload");
             }
             unsafe {
                 std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, nbytes);
@@ -4070,8 +4569,12 @@ mod unit_tests {
             dst: *mut c_void,
             src: u64,
             nbytes: usize,
-            _stream: Handle,
+            stream: Handle,
         ) -> c_int {
+            if !stream.is_null() {
+                let state = unsafe { &*(stream as *const FakeCudaState) };
+                state.op_log.lock().unwrap().push("download");
+            }
             unsafe {
                 std::ptr::copy_nonoverlapping(src as *const u8, dst.cast::<u8>(), nbytes);
             }
@@ -4085,6 +4588,7 @@ mod unit_tests {
         ) -> c_int {
             let state = unsafe { &*(stream as *const FakeCudaState) };
             let call = if (value & crate::async_transfer::ring::COMPLETION_ERROR_BIT) == 0 {
+                state.op_log.lock().unwrap().push("write_value64");
                 state.write_value64_calls.fetch_add(1, Ordering::AcqRel) + 1
             } else {
                 0
@@ -4303,6 +4807,7 @@ mod unit_tests {
                     context: 1,
                     copy_stream: stream_ptr,
                     d2h_stream: stream_ptr,
+                    d2h_tail_fence: 0,
                     host_pool_ptr: self.host_pool.as_ptr() as usize,
                     host_pool_len: self.host_pool.len(),
                     bounce_pool_ptr: self.bounce_pool.as_ptr() as usize,
@@ -4367,6 +4872,7 @@ mod unit_tests {
                         io_backend: Some(io_backend),
                         copy_stream: stream_ptr,
                         d2h_stream: stream_ptr,
+                        d2h_tail_fence: 0,
                         host_pool: PinnedHostRegion {
                             ptr: self.host_pool.as_ptr() as *mut u8,
                             nbytes: self.host_pool.len(),
@@ -4994,6 +5500,7 @@ mod unit_tests {
                     context: 1,
                     copy_stream: stream_ptr,
                     d2h_stream: stream_ptr,
+                    d2h_tail_fence: 0,
                     host_pool_ptr: rig.host_pool.as_ptr() as usize,
                     host_pool_len: rig.host_pool.len(),
                     bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
@@ -5102,6 +5609,7 @@ mod unit_tests {
                 context: 1,
                 copy_stream: stream_ptr,
                 d2h_stream: stream_ptr,
+                d2h_tail_fence: 0,
                 host_pool_ptr: rig.host_pool.as_ptr() as usize,
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
@@ -5190,6 +5698,7 @@ mod unit_tests {
                 context: 1,
                 copy_stream: stream_ptr,
                 d2h_stream: stream_ptr,
+                d2h_tail_fence: 0,
                 host_pool_ptr: rig.host_pool.as_ptr() as usize,
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
@@ -5284,6 +5793,7 @@ mod unit_tests {
                     context: 1,
                     copy_stream: stream_ptr,
                     d2h_stream: stream_ptr,
+                    d2h_tail_fence: 0,
                     host_pool_ptr: rig.host_pool.as_ptr() as usize,
                     host_pool_len: rig.host_pool.len(),
                     bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
@@ -5365,6 +5875,7 @@ mod unit_tests {
                 context: 1,
                 copy_stream: stream_ptr,
                 d2h_stream: stream_ptr,
+                d2h_tail_fence: 0,
                 host_pool_ptr: rig.host_pool.as_ptr() as usize,
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
@@ -5482,6 +5993,7 @@ mod unit_tests {
                 context: 1,
                 copy_stream: stream_ptr,
                 d2h_stream: stream_ptr,
+                d2h_tail_fence: 0,
                 host_pool_ptr: rig.host_pool.as_ptr() as usize,
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
@@ -5518,6 +6030,791 @@ mod unit_tests {
                 6
             );
             assert_eq!(rig.cuda_state.event_record_calls.load(Ordering::Acquire), 6);
+        }
+
+        struct TaggedStream {
+            state: *const FakeCudaState,
+            label: &'static str,
+            hold_events: AtomicBool,
+            events_recorded: AtomicUsize,
+            waited_stream: AtomicUsize,
+        }
+
+        impl TaggedStream {
+            fn new(state: &FakeCudaState, label: &'static str, hold_events: bool) -> Box<Self> {
+                Box::new(Self {
+                    state: state as *const FakeCudaState,
+                    label,
+                    hold_events: AtomicBool::new(hold_events),
+                    events_recorded: AtomicUsize::new(0),
+                    waited_stream: AtomicUsize::new(0),
+                })
+            }
+        }
+
+        fn tagged_cuda_ops() -> WorkerCudaOps {
+            unsafe extern "C" fn tagged_event_record(ev: Handle, stream: Handle) -> c_int {
+                let ts = unsafe { &*(stream as *const TaggedStream) };
+                let state = unsafe { &*ts.state };
+                let label = if ts.label == "copy" {
+                    "copy:event_record"
+                } else {
+                    "d2h:event_record"
+                };
+                state.op_log.lock().unwrap().push(label);
+                ts.events_recorded.fetch_add(1, Ordering::AcqRel);
+                let call = state.event_record_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                let fail_on = state.fail_event_record_on_call.load(Ordering::Acquire);
+                if fail_on != 0 && call == fail_on {
+                    return 1;
+                }
+                let ev = unsafe { &*(ev as *const FakeEvent) };
+                ev.state.store(stream as usize, Ordering::Release);
+                0
+            }
+            unsafe extern "C" fn tagged_stream_wait_event(
+                stream: Handle,
+                ev: Handle,
+                _flags: c_uint,
+            ) -> c_int {
+                let ts = unsafe { &*(stream as *const TaggedStream) };
+                let state = unsafe { &*ts.state };
+                let label = if ts.label == "copy" {
+                    "copy:wait_event"
+                } else {
+                    "d2h:wait_event"
+                };
+                state.op_log.lock().unwrap().push(label);
+                let ev = unsafe { &*(ev as *const FakeEvent) };
+                ts.waited_stream
+                    .store(ev.state.load(Ordering::Acquire), Ordering::Release);
+                0
+            }
+            unsafe extern "C" fn tagged_event_query(ev: Handle) -> c_int {
+                let ev = unsafe { &*(ev as *const FakeEvent) };
+                let ptr = ev.state.load(Ordering::Acquire) as *const TaggedStream;
+                if !ptr.is_null() {
+                    let ts = unsafe { &*ptr };
+                    let state = unsafe { &*ts.state };
+                    if ts.hold_events.load(Ordering::Acquire)
+                        || state.hold_events.load(Ordering::Acquire)
+                    {
+                        return CUDA_ERROR_NOT_READY;
+                    }
+                    let waited = ts.waited_stream.load(Ordering::Acquire) as *const TaggedStream;
+                    if !waited.is_null() && unsafe { &*waited }.hold_events.load(Ordering::Acquire)
+                    {
+                        return CUDA_ERROR_NOT_READY;
+                    }
+                }
+                0
+            }
+            unsafe extern "C" fn tagged_stream_query(stream: Handle) -> c_int {
+                let ts = unsafe { &*(stream as *const TaggedStream) };
+                let state = unsafe { &*ts.state };
+                state.stream_queries.fetch_add(1, Ordering::AcqRel);
+                0
+            }
+            unsafe extern "C" fn tagged_upload_async(
+                dst: u64,
+                src: *const c_void,
+                nbytes: usize,
+                stream: Handle,
+            ) -> c_int {
+                let ts = unsafe { &*(stream as *const TaggedStream) };
+                let state = unsafe { &*ts.state };
+                let call = state.single_upload_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                let fail_on = state.fail_upload_on_call.load(Ordering::Acquire);
+                if fail_on != 0 && call == fail_on {
+                    let label = if ts.label == "copy" {
+                        "copy:upload_err"
+                    } else {
+                        "d2h:upload_err"
+                    };
+                    state.op_log.lock().unwrap().push(label);
+                    return 1;
+                }
+                let label = if ts.label == "copy" {
+                    "copy:upload"
+                } else {
+                    "d2h:upload"
+                };
+                state.op_log.lock().unwrap().push(label);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, nbytes);
+                }
+                0
+            }
+            unsafe extern "C" fn tagged_download_async(
+                dst: *mut c_void,
+                src: u64,
+                nbytes: usize,
+                stream: Handle,
+            ) -> c_int {
+                let ts = unsafe { &*(stream as *const TaggedStream) };
+                let state = unsafe { &*ts.state };
+                let label = if ts.label == "copy" {
+                    "copy:download"
+                } else {
+                    "d2h:download"
+                };
+                state.op_log.lock().unwrap().push(label);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src as *const u8, dst.cast::<u8>(), nbytes);
+                }
+                0
+            }
+            unsafe extern "C" fn tagged_write_value64(
+                stream: Handle,
+                addr: u64,
+                value: u64,
+                _flags: c_uint,
+            ) -> c_int {
+                let ts = unsafe { &*(stream as *const TaggedStream) };
+                let state = unsafe { &*ts.state };
+                let call = if (value & crate::async_transfer::ring::COMPLETION_ERROR_BIT) == 0 {
+                    let label = if ts.label == "copy" {
+                        "copy:write_value64"
+                    } else {
+                        "d2h:write_value64"
+                    };
+                    state.op_log.lock().unwrap().push(label);
+                    state.write_value64_calls.fetch_add(1, Ordering::AcqRel) + 1
+                } else {
+                    0
+                };
+                let fail_on = state.fail_write_value64_on_call.load(Ordering::Acquire);
+                if state.fail_write_value64.load(Ordering::Acquire)
+                    || (call != 0 && fail_on != 0 && call == fail_on)
+                {
+                    return 1;
+                }
+                unsafe {
+                    let word = &*(addr as *const AtomicU64);
+                    word.store(value, Ordering::Release);
+                }
+                0
+            }
+            WorkerCudaOps {
+                context_set: fake_ctx_set,
+                event_create: fake_event_create,
+                event_record: tagged_event_record,
+                event_query: tagged_event_query,
+                event_destroy: fake_event_destroy,
+                host_device: fake_host_device,
+                stream_wait_event: tagged_stream_wait_event,
+                stream_query: tagged_stream_query,
+                upload_async: tagged_upload_async,
+                download_async: tagged_download_async,
+                stream_write_value64: Some(tagged_write_value64),
+                memcpy_batch: None,
+            }
+        }
+
+        #[test]
+        fn dev_to_host_fences_on_copy_stream_after_d2h_stream_event_completes() {
+            for enable_fence in [false, true] {
+                let mut rig = TestRig::new(16, 4);
+                let pattern: Vec<u8> = (0..4096usize).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+                rig.dev_pool[0..4096].copy_from_slice(&pattern);
+                rig.host_pool[4096..8192].fill(0);
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::DevToHost as u32,
+                    priority: Priority::Warm as u32,
+                    extent_id: 0,
+                    completion_slot: 1,
+                    host_offset: 4096,
+                    device_offset: 0,
+                    nbytes: 4096,
+                    epoch: 1,
+                    signal_value: 701,
+                    _reserved: 0,
+                });
+
+                let mut fence_buf = [0u8; crate::cuda::D2H_TAIL_FENCE_BYTES];
+                let d2h_tail_fence = if enable_fence {
+                    fence_buf.as_mut_ptr() as u64
+                } else {
+                    0
+                };
+                let copy_stream = TaggedStream::new(&rig.cuda_state, "copy", false);
+                let d2h_stream = TaggedStream::new(&rig.cuda_state, "d2h", enable_fence);
+                let copy_ptr = (&*copy_stream as *const TaggedStream) as usize;
+                let d2h_ptr = (&*d2h_stream as *const TaggedStream) as usize;
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let cfg = ChannelConfig {
+                    name: "d2h-tail-fence".into(),
+                    rank: 0,
+                    device_pool_base: rig.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: rig.dev_pool.len() as u64,
+                    host_pool_bytes: rig.host_pool.len() as u64,
+                    control_address: rig.control_addr(),
+                    control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                        .unwrap() as usize,
+                    device_completions_base: rig.dev_comp.as_ptr() as u64,
+                    completion_slots: rig.completion_slots,
+                    ring_capacity: rig.ring_capacity,
+                    alignment: 4096,
+                    extents: vec![ExtentEntry {
+                        file_index: 0,
+                        offset: 0,
+                        nbytes: 4096,
+                    }],
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: tagged_cuda_ops(),
+                    driver: None,
+                    context: 1,
+                    copy_stream: copy_ptr,
+                    d2h_stream: d2h_ptr,
+                    d2h_tail_fence,
+                    host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                    host_pool_len: rig.host_pool.len(),
+                    bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: rig.bounce_pool.len(),
+                    bounce_slot_bytes: 4096,
+                    bounce_slots: 2,
+                    use_write_value64: true,
+                    drain_mode: rig.drain_mode.clone(),
+                    atomic_state: rig.atomic_state.clone(),
+                    fatal_error: rig.fatal_error.clone(),
+                    io_backend: Box::new(ScriptedIoBackend::new()),
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+
+                if enable_fence {
+                    let stage1_deadline = Instant::now() + Duration::from_secs(2);
+                    while d2h_stream.events_recorded.load(Ordering::Acquire) < 1
+                        && Instant::now() < stage1_deadline
+                    {
+                        thread::sleep(Duration::from_micros(50));
+                    }
+                    // While `d2h_stream`'s event is still in flight, neither `copy_stream` tail
+                    // fence nor any completion signal may have fired.
+                    assert_eq!(rig.dev_comp(1), 0);
+                    assert_eq!(rig.host_comp(1), 0);
+                    assert_eq!(
+                        rig.cuda_state.op_log.lock().unwrap().clone(),
+                        vec!["d2h:download", "d2h:event_record"]
+                    );
+                    d2h_stream.hold_events.store(false, Ordering::Release);
+                }
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rig.host_comp(1) < 701 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+                let exit = handle.join().unwrap();
+                assert!(matches!(exit, WorkerExit::Drained(true, _)));
+                assert_eq!(rig.dev_comp(1), 701);
+                assert_eq!(rig.host_comp(1), 701);
+                assert_eq!(&rig.host_pool[4096..8192], pattern.as_slice());
+
+                let log = rig.cuda_state.op_log.lock().unwrap().clone();
+                if enable_fence {
+                    assert_eq!(
+                        log,
+                        vec![
+                            "d2h:download",
+                            "d2h:event_record",
+                            "copy:upload",
+                            "copy:write_value64",
+                            "copy:event_record",
+                        ],
+                        "fenced D2H must keep d2h_stream free of H2D/write_value64 and run the tail fence on copy_stream after Stage 1 retires"
+                    );
+                    assert_eq!(
+                        &fence_buf[..],
+                        &pattern[4096 - crate::cuda::D2H_TAIL_FENCE_BYTES..],
+                        "D2H tail fence must read the trailing 64 bytes of the downloaded range"
+                    );
+                } else {
+                    assert_eq!(
+                        log,
+                        vec!["d2h:download", "d2h:write_value64", "d2h:event_record"],
+                        "disabled D2H tail fence must stay on d2h_stream with no upload_async"
+                    );
+                    assert!(fence_buf.iter().all(|&b| b == 0));
+                }
+            }
+        }
+
+        #[test]
+        fn dev_to_host_copy_stream_tail_fence_failure_latches_fatal_error_without_signaling_success() {
+            let mut rig = TestRig::new(16, 4);
+            rig.cuda_state
+                .fail_upload_on_call
+                .store(1, Ordering::Release);
+            rig.dev_pool[0..4096].fill(0xab);
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DevToHost as u32,
+                priority: Priority::Warm as u32,
+                extent_id: 0,
+                completion_slot: 2,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 802,
+                _reserved: 0,
+            });
+            let mut fence_buf = [0u8; crate::cuda::D2H_TAIL_FENCE_BYTES];
+            let copy_stream = TaggedStream::new(&rig.cuda_state, "copy", false);
+            let d2h_stream = TaggedStream::new(&rig.cuda_state, "d2h", false);
+            let copy_ptr = (&*copy_stream as *const TaggedStream) as usize;
+            let d2h_ptr = (&*d2h_stream as *const TaggedStream) as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "d2h-tail-fence-fail".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: tagged_cuda_ops(),
+                driver: None,
+                context: 1,
+                copy_stream: copy_ptr,
+                d2h_stream: d2h_ptr,
+                d2h_tail_fence: fence_buf.as_mut_ptr() as u64,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                bounce_slot_bytes: 4096,
+                bounce_slots: 2,
+                use_write_value64: true,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+            let exit = handle.join().unwrap();
+            assert!(
+                matches!(exit, WorkerExit::Drained(true, _)),
+                "streams must drain cleanly after Stage-2 copy_stream tail-fence error"
+            );
+            assert_eq!(
+                rig.fatal_error.load(Ordering::Acquire),
+                ErrorCode::CudaFailure as u32
+            );
+            assert_ne!(
+                rig.host_comp(2) & crate::async_transfer::ring::COMPLETION_ERROR_BIT,
+                0
+            );
+            assert_ne!(
+                rig.dev_comp(2) & crate::async_transfer::ring::COMPLETION_ERROR_BIT,
+                0
+            );
+            let log = rig.cuda_state.op_log.lock().unwrap().clone();
+            assert_eq!(
+                log,
+                vec![
+                    "d2h:download",
+                    "d2h:event_record",
+                    "copy:upload_err",
+                    "copy:event_record",
+                ],
+                "failed copy_stream tail fence must skip success stream_write_value64 and still record drain event"
+            );
+        }
+
+        #[test]
+        fn dev_to_host_pause_drain_executes_copy_stream_tail_fence_before_completion() {
+            let mut rig = TestRig::new(16, 4);
+            let pattern: Vec<u8> = (0..4096usize).map(|i| ((i * 23 + 11) & 0xff) as u8).collect();
+            rig.dev_pool[0..4096].copy_from_slice(&pattern);
+            rig.host_pool[0..4096].fill(0);
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DevToHost as u32,
+                priority: Priority::Warm as u32,
+                extent_id: 0,
+                completion_slot: 3,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 903,
+                _reserved: 0,
+            });
+            let mut fence_buf = [0u8; crate::cuda::D2H_TAIL_FENCE_BYTES];
+            // Hold `d2h_stream`'s event so Stage 1 is still pending in `pending_d2h_events`
+            // when `DRAIN_PAUSE` fires.
+            let copy_stream = TaggedStream::new(&rig.cuda_state, "copy", false);
+            let d2h_stream = TaggedStream::new(&rig.cuda_state, "d2h", true);
+            let copy_ptr = (&*copy_stream as *const TaggedStream) as usize;
+            let d2h_ptr = (&*d2h_stream as *const TaggedStream) as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "d2h-tail-fence-pause".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: tagged_cuda_ops(),
+                driver: None,
+                context: 1,
+                copy_stream: copy_ptr,
+                d2h_stream: d2h_ptr,
+                d2h_tail_fence: fence_buf.as_mut_ptr() as u64,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                bounce_slot_bytes: 4096,
+                bounce_slots: 2,
+                use_write_value64: true,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while d2h_stream.events_recorded.load(Ordering::Acquire) < 1
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(rig.host_comp(3), 0);
+            assert_eq!(rig.dev_comp(3), 0);
+
+            rig.drain_mode.store(DRAIN_PAUSE, Ordering::Release);
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(rig.fatal_error.load(Ordering::Acquire), ErrorCode::Ok as u32);
+            assert_eq!(rig.dev_comp(3), 903);
+            assert_eq!(rig.host_comp(3), 903);
+            assert_eq!(&rig.host_pool[0..4096], pattern.as_slice());
+            assert_eq!(
+                &fence_buf[..],
+                &pattern[4096 - crate::cuda::D2H_TAIL_FENCE_BYTES..],
+                "pause drain must execute the Stage-2 copy_stream tail fence before completing"
+            );
+            assert_eq!(
+                rig.cuda_state.op_log.lock().unwrap().clone(),
+                vec![
+                    "d2h:download",
+                    "d2h:event_record",
+                    "copy:upload",
+                    "copy:write_value64",
+                ]
+            );
+            // Initial drain queried both streams once (2 queries), then Stage-2 fence enqueued on
+            // `copy_stream` triggered a second `drain_streams()` pass (>= 4 queries total).
+            assert!(rig.cuda_state.stream_queries.load(Ordering::Acquire) >= 4);
+        }
+
+        #[test]
+        fn dev_to_host_slot_reuse_orders_h2d_and_cancel_behind_copy_stream_tail_fence() {
+            // 1. Stage-1 held fenced `DevToHost(slot=1, V1=701)` followed by `HostToDev(slot=1,
+            //    V2=702)`: `copy_stream` must wait on `ev1` and enqueue the 64-byte H2D tail read
+            //    BEFORE writing `V2=702`, and `host_comp(1)` must stay 0 while `ev1` is held.
+            {
+                let mut rig = TestRig::new(16, 4);
+                let d2h_pattern: Vec<u8> =
+                    (0..4096usize).map(|i| ((i * 29 + 3) & 0xff) as u8).collect();
+                rig.dev_pool[0..4096].copy_from_slice(&d2h_pattern);
+                rig.host_pool[4096..8192].fill(0);
+                rig.host_pool[8192..12288].fill(0x5c);
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::DevToHost as u32,
+                    priority: Priority::Warm as u32,
+                    extent_id: 0,
+                    completion_slot: 1,
+                    host_offset: 4096,
+                    device_offset: 0,
+                    nbytes: 4096,
+                    epoch: 1,
+                    signal_value: 701,
+                    _reserved: 0,
+                });
+
+                let mut fence_buf = [0u8; crate::cuda::D2H_TAIL_FENCE_BYTES];
+                let copy_stream = TaggedStream::new(&rig.cuda_state, "copy", false);
+                let d2h_stream = TaggedStream::new(&rig.cuda_state, "d2h", true);
+                let copy_ptr = (&*copy_stream as *const TaggedStream) as usize;
+                let d2h_ptr = (&*d2h_stream as *const TaggedStream) as usize;
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let cfg = ChannelConfig {
+                    name: "d2h-slot-reuse-h2d".into(),
+                    rank: 0,
+                    device_pool_base: rig.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: rig.dev_pool.len() as u64,
+                    host_pool_bytes: rig.host_pool.len() as u64,
+                    control_address: rig.control_addr(),
+                    control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                        .unwrap() as usize,
+                    device_completions_base: rig.dev_comp.as_ptr() as u64,
+                    completion_slots: rig.completion_slots,
+                    ring_capacity: rig.ring_capacity,
+                    alignment: 4096,
+                    extents: vec![ExtentEntry {
+                        file_index: 0,
+                        offset: 0,
+                        nbytes: 4096,
+                    }],
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: tagged_cuda_ops(),
+                    driver: None,
+                    context: 1,
+                    copy_stream: copy_ptr,
+                    d2h_stream: d2h_ptr,
+                    d2h_tail_fence: fence_buf.as_mut_ptr() as u64,
+                    host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                    host_pool_len: rig.host_pool.len(),
+                    bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: rig.bounce_pool.len(),
+                    bounce_slot_bytes: 4096,
+                    bounce_slots: 2,
+                    use_write_value64: true,
+                    drain_mode: rig.drain_mode.clone(),
+                    atomic_state: rig.atomic_state.clone(),
+                    fatal_error: rig.fatal_error.clone(),
+                    io_backend: Box::new(ScriptedIoBackend::new()),
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while d2h_stream.events_recorded.load(Ordering::Acquire) < 1
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                assert_eq!(rig.dev_comp(1), 0);
+                assert_eq!(rig.host_comp(1), 0);
+
+                // Push follow-up `HostToDev` reusing slot 1 with V2 = 702 > V1 = 701 while Stage 1
+                // on `d2h_stream` is still held.
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::HostToDev as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 1,
+                    host_offset: 8192,
+                    device_offset: 4096,
+                    nbytes: 4096,
+                    epoch: 1,
+                    signal_value: 702,
+                    _reserved: 0,
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while copy_stream.events_recorded.load(Ordering::Acquire) < 1
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                // `copy_stream` must have queued `wait_event` + 64-byte tail `upload` BEFORE
+                // `write_value64`, and `host_comp(1)` must remain 0 while `d2h_stream` holds `ev1`.
+                let mid_log = rig.cuda_state.op_log.lock().unwrap().clone();
+                assert_eq!(
+                    mid_log,
+                    vec![
+                        "d2h:download",
+                        "d2h:event_record",
+                        "copy:upload",       // HostToDev payload
+                        "copy:wait_event",   // wait on Stage-1 ev1
+                        "copy:upload",       // 64-byte D2H tail fence
+                        "copy:write_value64",// V2 = 702 strictly after tail fence
+                        "copy:event_record",
+                    ]
+                );
+                assert_eq!(rig.host_comp(1), 0);
+                assert_eq!(
+                    &fence_buf[..],
+                    &d2h_pattern[4096 - crate::cuda::D2H_TAIL_FENCE_BYTES..]
+                );
+
+                d2h_stream.hold_events.store(false, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rig.host_comp(1) < 702 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+                let exit = handle.join().unwrap();
+                assert!(matches!(exit, WorkerExit::Drained(true, _)));
+                assert_eq!(rig.dev_comp(1), 702);
+                assert_eq!(rig.host_comp(1), 702);
+                assert!(rig.dev_pool[4096..8192].iter().all(|&b| b == 0x5c));
+            }
+
+            // 2. Stage-1 held fenced `DevToHost(slot=1, V1=801)` followed by host-initiated
+            //    `CancelEpoch(slot=1, V2=802)`: neither `dev_comp(1)` nor `host_comp(1)` may
+            //    advance while Stage 1 is held; once Stage 1 retires, Stage 2's 64-byte `copy:upload`
+            //    and `V1=801` execute on `copy_stream` BEFORE deferred `V2=802` is published.
+            {
+                let mut rig = TestRig::new(16, 4);
+                let d2h_pattern: Vec<u8> =
+                    (0..4096usize).map(|i| ((i * 37 + 9) & 0xff) as u8).collect();
+                rig.dev_pool[0..4096].copy_from_slice(&d2h_pattern);
+                rig.host_pool[0..4096].fill(0);
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::DevToHost as u32,
+                    priority: Priority::Warm as u32,
+                    extent_id: 0,
+                    completion_slot: 1,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: 4096,
+                    epoch: 1,
+                    signal_value: 801,
+                    _reserved: 0,
+                });
+
+                let mut fence_buf = [0u8; crate::cuda::D2H_TAIL_FENCE_BYTES];
+                let copy_stream = TaggedStream::new(&rig.cuda_state, "copy", false);
+                let d2h_stream = TaggedStream::new(&rig.cuda_state, "d2h", true);
+                let copy_ptr = (&*copy_stream as *const TaggedStream) as usize;
+                let d2h_ptr = (&*d2h_stream as *const TaggedStream) as usize;
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let cfg = ChannelConfig {
+                    name: "d2h-slot-reuse-cancel".into(),
+                    rank: 0,
+                    device_pool_base: rig.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: rig.dev_pool.len() as u64,
+                    host_pool_bytes: rig.host_pool.len() as u64,
+                    control_address: rig.control_addr(),
+                    control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                        .unwrap() as usize,
+                    device_completions_base: rig.dev_comp.as_ptr() as u64,
+                    completion_slots: rig.completion_slots,
+                    ring_capacity: rig.ring_capacity,
+                    alignment: 4096,
+                    extents: vec![ExtentEntry {
+                        file_index: 0,
+                        offset: 0,
+                        nbytes: 4096,
+                    }],
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: tagged_cuda_ops(),
+                    driver: None,
+                    context: 1,
+                    copy_stream: copy_ptr,
+                    d2h_stream: d2h_ptr,
+                    d2h_tail_fence: fence_buf.as_mut_ptr() as u64,
+                    host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                    host_pool_len: rig.host_pool.len(),
+                    bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: rig.bounce_pool.len(),
+                    bounce_slot_bytes: 4096,
+                    bounce_slots: 2,
+                    use_write_value64: true,
+                    drain_mode: rig.drain_mode.clone(),
+                    atomic_state: rig.atomic_state.clone(),
+                    fatal_error: rig.fatal_error.clone(),
+                    io_backend: Box::new(ScriptedIoBackend::new()),
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while d2h_stream.events_recorded.load(Ordering::Acquire) < 1
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_micros(50));
+                }
+
+                // Submit `CancelEpoch` reusing slot 1 with V2 = 802 while Stage 1 is still held.
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::CancelEpoch as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 1,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: 0,
+                    epoch: 2,
+                    signal_value: 802,
+                    _reserved: 0,
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rig.header().cmd_head.load(Ordering::Acquire) < 2
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                // Neither GPU nor host may observe V2=802 ahead of Stage 2's 64-byte tail fence.
+                assert_eq!(rig.dev_comp(1), 0);
+                assert_eq!(rig.host_comp(1), 0);
+                assert_eq!(
+                    rig.cuda_state.op_log.lock().unwrap().clone(),
+                    vec!["d2h:download", "d2h:event_record"]
+                );
+
+                // Release Stage 1: Stage 2 runs `copy:upload` + `V1=801` + `copy:event_record`,
+                // then retires and flushes deferred `V2=802`.
+                d2h_stream.hold_events.store(false, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rig.host_comp(1) < 802 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_micros(50));
+                }
+                rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+                let exit = handle.join().unwrap();
+                assert!(matches!(exit, WorkerExit::Drained(true, _)));
+                assert_eq!(rig.dev_comp(1), 802);
+                assert_eq!(rig.host_comp(1), 802);
+                assert_eq!(
+                    &fence_buf[..],
+                    &d2h_pattern[4096 - crate::cuda::D2H_TAIL_FENCE_BYTES..]
+                );
+                assert_eq!(
+                    rig.cuda_state.op_log.lock().unwrap().clone(),
+                    vec![
+                        "d2h:download",
+                        "d2h:event_record",
+                        "copy:upload",
+                        "copy:write_value64",
+                        "copy:event_record",
+                        "copy:write_value64",
+                    ]
+                );
+            }
         }
     }
 }

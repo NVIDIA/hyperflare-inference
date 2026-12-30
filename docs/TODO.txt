@@ -491,19 +491,16 @@
     groups. Close when multi-Decode routing and Orbit group supervision are
     implemented and tested.
 
-[ ] Audit remaining pinned-host D2H transfers in
-    `helios/src/async_transfer/worker.rs` (`Opcode::DevToHost` into pinned
-    `host_pool`) and `helios/src/execution/kv_migration.rs` (Device-to-host-VMM
-    demotion) for discrete-Linux PCIe Relaxed Ordering (`RO=1`) D2H tail
-    fencing, consolidate `/proc/driver/nvidia/params` PCIe Relaxed Ordering
-    parsing between `helios/src/cuda.rs` and `flare-cli/src/doctor.rs` into one
-    shared parser after `#1215` and `#1436` land, and qualify the
-    discrete-Linux `RO=1` D2H tail fences in `helios/src/offload/transfer.rs`,
-    `helios/src/offload/transfer/gpu_codec.rs`, and
-    `helios/src/runtime_core/sleep.rs` on discrete Linux hardware with
-    `EnablePCIERelaxedOrderingMode=1`. Close when the remaining D2H paths are
-    audited or fenced, the params parser lives in a single shared module, and
-    the discrete-Linux `RO=1` paths are hardware-qualified.
+[ ] Consolidate `/proc/driver/nvidia/params` PCIe Relaxed Ordering parsing
+    between `helios/src/cuda.rs` and `flare-cli/src/doctor.rs` into one shared
+    parser after `#1215` and `#1436` land, and qualify the discrete-Linux
+    `RO=1` D2H tail fences in `helios/src/offload/transfer.rs`,
+    `helios/src/offload/transfer/gpu_codec.rs`,
+    `helios/src/runtime_core/sleep.rs`, `helios/src/execution/kv_migration.rs`,
+    and `helios/src/async_transfer/worker.rs` (`Opcode::DevToHost`) on discrete
+    Linux hardware with `EnablePCIERelaxedOrderingMode=1`. Close when the
+    params parser lives in a single shared module and those discrete-Linux
+    `RO=1` paths are hardware-qualified.
 
 [ ] Qualify export-time fat-cubin linking (docs/core-format-design.md) across
     full-model SM120 TP1 export and `flare run` serving under CAPMERC parity
