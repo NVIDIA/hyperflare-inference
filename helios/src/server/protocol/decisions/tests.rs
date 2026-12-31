@@ -943,8 +943,44 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     let token_seg_fe = load_fe("token_seg.jinja", template_src, 1);
     assert!(token_seg_fe.probe_decision_template().is_err());
 
+    // Templates that fail on `noul`/`score` option shapes or non-string JSON object `decision_state`
+    // are rejected at startup by `probe_decision_template()`.
+    let choice_only_fe = load_fe(
+        "choice_only.jinja",
+        r#"{% if decision_question.type == 'choice' %}{{ decision_state }}:{{ decision_question.options[0].description ~ '' }}{% endif %}"#,
+        0,
+    );
+    assert!(choice_only_fe.probe_decision_template().is_err());
+    let string_state_only_fe = load_fe(
+        "string_state_only.jinja",
+        r#"{% if decision_state is string %}{{ decision_state }}:{{ decision_question | tojson }}{% endif %}"#,
+        0,
+    );
+    assert!(string_state_only_fe.probe_decision_template().is_err());
+
     let frontend = load_fe("chat_template.jinja", template_src, 0);
     frontend.probe_decision_template().unwrap();
+
+    // `render_decision_questions` invokes `on_question` per question and aborts immediately on the
+    // first admission failure without rendering subsequent questions in the batch.
+    let mut callback_calls = 0usize;
+    let early_abort = frontend.render_decision_questions(
+        &json!({"k": "v"}),
+        &[
+            json!({"name": "q0", "type": "noul", "instructions": "a", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
+            json!({"name": "q1", "type": "noul", "instructions": "b", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
+            json!({"name": "q2", "type": "noul", "instructions": "c", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
+        ],
+        |_tokens| {
+            callback_calls += 1;
+            Err(crate::Error::admission(
+                crate::AdmissionError::Context,
+                "exceeded max_item_tokens on question 0",
+            ))
+        },
+    );
+    assert!(early_abort.is_err());
+    assert_eq!(callback_calls, 1);
 
     // score_dim = 4 lets us test both multi-option scoring (2..=4 options) and clean HTTP 400
     // rejection when a question requests 5 > score_dim options.
@@ -1008,7 +1044,7 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
         chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
         prefill_pool: std::sync::OnceLock::new(),
     });
-    let app = router(state, &[], 32 << 20);
+    let app = router(state.clone(), &[], 32 << 20);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let serving = tokio::spawn(async move {
@@ -1064,6 +1100,23 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     assert_eq!(
         info["data"][0]["model_info"]["supported_endpoints"],
         json!(["/v1/systemone", "/v1/decisions"])
+    );
+    let (st_show, show) = http_json(
+        addr,
+        "POST",
+        "/api/show",
+        &[],
+        Some(json!({"model": config.model_id})),
+    )
+    .await;
+    assert_eq!(st_show, 200, "{show}");
+    assert!(
+        show["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "decisions"),
+        "expected Ollama capabilities to advertise decisions: {show}"
     );
     let (st_rerank, _) = http_json(
         addr,
@@ -1271,6 +1324,220 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     )
     .await;
     assert_eq!(st_img, 400);
+
+    let (st_over_item_cap, _) = http_json(
+        addr,
+        "POST",
+        "/v1/decisions",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "input": "a ".repeat(140),
+            "questions": [
+                {"type": "predicate", "name": "q0", "instructions": "first"},
+                {"type": "predicate", "name": "q1", "instructions": "second"},
+                {"type": "predicate", "name": "q2", "instructions": "third"},
+                {"type": "predicate", "name": "q3", "instructions": "fourth"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_over_item_cap, 400);
+
+    // 3b. Multi-question request where every individual question fits `max_item_tokens` (`128`)
+    // but cumulative tokens exceed `max_total_tokens` (`100`) fails closed during streaming
+    // preparation without rendering remaining questions or launching the executor.
+    {
+        launches.lock().unwrap().clear();
+        let (_, parsed_qs) = adapter::parse(json!({
+            "model": config.model_id,
+            "input": "a ".repeat(20),
+            "questions": [
+                {"type": "predicate", "name": "q0", "instructions": "first"},
+                {"type": "predicate", "name": "q1", "instructions": "second"},
+                {"type": "predicate", "name": "q2", "instructions": "third"},
+                {"type": "predicate", "name": "q3", "instructions": "fourth"}
+            ]
+        }))
+        .unwrap();
+        let over_total_err = match super::prepare_encode_questions_with_total_cap(
+            &state,
+            runtime.clone(),
+            4,
+            &json!("a ".repeat(20)),
+            &parsed_qs,
+            &Map::new(),
+            100,
+        ) {
+            Ok(_) => panic!("expected total token cap rejection"),
+            Err(err) => err,
+        };
+        assert!(
+            over_total_err
+                .to_string()
+                .contains("total decision tokens exceed maximum of 100 per request"),
+            "unexpected error: {over_total_err}"
+        );
+        assert!(launches.lock().unwrap().is_empty());
+    }
+
+    // 3c. Stateless ENCODE decision cores with `score_dim = 256` accept >128-way `choice`
+    // questions (such as 151-way CLINC150+OOS or 255-way POP909 on Jev Decision Index) up to
+    // `score_dim`, and reject `score_dim + 1` with HTTP 400 mentioning `options per choice`.
+    {
+        let mut wide_codes: Vec<String> = Vec::with_capacity(256);
+        for a in b'A'..=b'Z' {
+            wide_codes.push((a as char).to_string());
+        }
+        for a in b'A'..=b'Z' {
+            for b in b'A'..=b'Z' {
+                if wide_codes.len() == 256 {
+                    break;
+                }
+                wide_codes.push(format!("{}{}", a as char, b as char));
+            }
+            if wide_codes.len() == 256 {
+                break;
+            }
+        }
+        let codes_json = serde_json::to_string(&wide_codes).unwrap();
+        let wide_tpl = format!(
+            "{{% if decision_question is defined %}}{{% set codes = {codes_json} %}}{{{{ bos_token }}}}{{{{ decision_state | tojson }}}}{{{{ sep_control }}}}{{{{ decision_question.instructions | tojson }}}}[{{% for opt in decision_question.options %}}{{{{ codes[loop.index0] }}}}:{{{{ opt.value | tojson }}}}{{% endfor %}}]{{{{ eos_token }}}}{{{{ mask_token }}}}{{% endif %}}"
+        );
+        let wide_fe = load_fe("chat_template_256.jinja", &wide_tpl, 0);
+        wide_fe.probe_decision_template().unwrap();
+
+        let (mut wide_config, wide_manifest) = encode_fixture(
+            &[(1, 2048, 2048)],
+            OutputKind::ScoreF32,
+            256,
+            true,
+            None,
+        );
+        wide_config.contract.input_vocabulary = 128;
+        let wide_caps = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&wide_config.contract, &wide_manifest)
+                .unwrap(),
+        );
+        let (wide_exec, _, _, _) =
+            FakeEncodeExecutor::new(wide_manifest.clone(), OutputKind::ScoreF32, 256);
+        let wide_runtime = Arc::new(
+            EncodeRuntime::start_with_executor(&wide_manifest, wide_config.clone(), 16, move || {
+                Ok(wide_exec)
+            })
+            .unwrap(),
+        );
+        let wide_state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Encode(wide_runtime.clone()),
+            capabilities: wide_caps,
+            frontend: Arc::new(wide_fe),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::new(crate::server::websocket::WebSocketLimits::for_http_connections(
+                64,
+            )),
+            max_body_bytes: 32 << 20,
+            frontend_capacity: 2,
+            ingress_capacity: 16,
+            run: 13,
+            ids: std::sync::atomic::AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: vec![],
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::try_default().unwrap()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: vec![],
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: wide_config.model_id.clone(),
+            started: std::time::Instant::now(),
+            generated: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            accepting: std::sync::Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: std::sync::Mutex::new(None),
+            chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let wide_app = router(wide_state, &[], 32 << 20);
+        let wide_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wide_addr = wide_listener.local_addr().unwrap();
+        let wide_serving = tokio::spawn(async move {
+            let _ = axum::serve(wide_listener, wide_app).await;
+        });
+
+        let mut criteria_200 = Map::new();
+        for i in 0..200 {
+            criteria_200.insert(format!("intent_{i}"), Value::Null);
+        }
+        let (st_200, res_200) = http_json(
+            wide_addr,
+            "POST",
+            "/v1/systemone",
+            &[],
+            Some(json!({
+                "model": wide_config.model_id,
+                "state": "transfer funds",
+                "questions": {
+                    "intent": {
+                        "type": "choice",
+                        "criteria": criteria_200
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_200, 200, "{res_200}");
+        assert_eq!(
+            res_200["answers"]["intent"]["probabilities"]
+                .as_object()
+                .unwrap()
+                .len(),
+            200
+        );
+
+        let mut criteria_257 = Map::new();
+        for i in 0..257 {
+            criteria_257.insert(format!("intent_{i}"), Value::Null);
+        }
+        let (st_257, err_257) = http_json(
+            wide_addr,
+            "POST",
+            "/v1/systemone",
+            &[],
+            Some(json!({
+                "model": wide_config.model_id,
+                "state": "transfer funds",
+                "questions": {
+                    "intent": {
+                        "type": "choice",
+                        "criteria": criteria_257
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_257, 400, "{err_257}");
+        assert!(
+            err_257["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("options per choice"),
+            "unexpected error body: {err_257}"
+        );
+        wide_serving.abort();
+        let _ = wide_runtime.close();
+    }
 
     emit_nan.store(true, std::sync::atomic::Ordering::Release);
     let (st_nan, _) = http_json(

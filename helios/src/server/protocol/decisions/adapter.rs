@@ -67,7 +67,15 @@ struct TextPart {
     text: String,
 }
 
+#[cfg(test)]
 pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
+    parse_with_limit(body, super::MAX_TEXT_CHOICE_OPTIONS)
+}
+
+pub(super) fn parse_with_limit(
+    body: Value,
+    max_choice_options: usize,
+) -> Result<(Value, Vec<Question>)> {
     if body["questions"].as_array().is_some_and(|questions| {
         questions
             .iter()
@@ -143,8 +151,11 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                 instructions,
                 choices,
             } => {
-                if !(2..=128).contains(&choices.len()) {
-                    return Err("choice requires 2 through 128 choices".into());
+                if !(2..=max_choice_options).contains(&choices.len()) {
+                    return Err(format!(
+                        "choice requires 2 through {max_choice_options} choices"
+                    )
+                    .into());
                 }
                 for (index, choice) in choices.iter().enumerate() {
                     if !matches!(choice.value, Value::String(_) | Value::Bool(_))

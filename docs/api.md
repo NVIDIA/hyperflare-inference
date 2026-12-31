@@ -1612,7 +1612,9 @@ service with 4 slots and 4,096-token prefill chunk).
 
 `POST /v1/systemone` implements the
 [TypeSafe System One schema](https://api.typesafe.ai/openapi.json) for `noul`,
-`choice` (1–128 criteria), and `score` (1–10 nonnull levels) across 1–64 named
+`choice` (`1–128` criteria on autoregressive text cores; `1–min(S, 1024)`
+criteria on stateless `ENCODE` decision cores), and `score` (`1–10` nonnull
+levels) across `1–64` named
 questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
@@ -1650,9 +1652,11 @@ audio/video, and custom question types are unsupported.
 
 `POST /v1/decisions` adapts the shared System One scorer to the text-only vLLM
 Decisions protocol (`model`, text `input` or user text/`input_text` messages,
-nullable `safety_identifier` `<= 128` chars, 1–64 ordered `questions`:
-`predicate`, `choice` with 2–128 distinct string/boolean values, `score` with
-2–10 labeled levels; optional non-null `name`; 400 on unknown fields, images,
+nullable `safety_identifier` `<= 128` chars, `1–64` ordered `questions`:
+`predicate`, `choice` with `2–128` distinct string/boolean values on
+autoregressive text cores or `2–min(S, 1024)` on stateless `ENCODE` decision
+cores, `score` with
+`2–10` labeled levels; optional non-null `name`; 400 on unknown fields, images,
 non-user roles, or multipart). On autoregressive text cores (`logprob_token_ids`),
 Choice/Score `confidence` is the winning label's full-vocabulary probability
 (uncalibrated) and `usage` sums logical prompt and generated read tokens

@@ -82,8 +82,19 @@ fn description(value: &Value) -> bool {
     )
 }
 
+const MAX_TEXT_CHOICE_OPTIONS: usize = 128;
+const MAX_ENCODE_CHOICE_OPTIONS: usize = 1024;
+
+#[cfg(test)]
 fn parse_systemone(
     body: Value,
+) -> std::result::Result<(SystemOne, Vec<Question>), (StatusCode, Value)> {
+    parse_systemone_with_limit(body, MAX_TEXT_CHOICE_OPTIONS)
+}
+
+fn parse_systemone_with_limit(
+    body: Value,
+    max_choice_options: usize,
 ) -> std::result::Result<(SystemOne, Vec<Question>), (StatusCode, Value)> {
     let body: SystemOne =
         serde_json::from_value(body).map_err(|error| schema_error(json!(["body"]), error))?;
@@ -132,8 +143,19 @@ fn parse_systemone(
             Some("choice") => {
                 let criteria = criteria
                     .as_object()
-                    .filter(|map| (1..=128).contains(&map.len()))
-                    .ok_or_else(|| invalid("choice requires 1 through 128 named criteria"))?;
+                    .filter(|map| (1..=max_choice_options).contains(&map.len()))
+                    .ok_or_else(|| {
+                        if max_choice_options == MAX_TEXT_CHOICE_OPTIONS {
+                            invalid("choice requires 1 through 128 named criteria")
+                        } else {
+                            schema_error(
+                                json!(["body", "questions", name]),
+                                format!(
+                                    "choice requires 1 through {max_choice_options} options per choice"
+                                ),
+                            )
+                        }
+                    })?;
                 (
                     QuestionKind::Choice,
                     criteria
@@ -189,7 +211,7 @@ pub(in crate::server) async fn generate(
     let encode_target = state
         .capabilities
         .score_dim
-        .filter(|&dim| state.capabilities.serves_encode_decisions() && dim >= 2)
+        .filter(|_| state.capabilities.serves_encode_decisions())
         .and_then(|dim| state.runtime.encode_runtime().cloned().map(|rt| (rt, dim)));
     if encode_target.is_none() && let Err(error) = state.text_runtime() {
         return failure(error);
@@ -237,16 +259,22 @@ pub(in crate::server) async fn generate(
         let _permit = permit;
         let _ingress = preparation_ingress;
         let response_questions = body["questions"].clone();
+        let max_choice_options = if encode_target.is_some() {
+            MAX_ENCODE_CHOICE_OPTIONS
+        } else {
+            MAX_TEXT_CHOICE_OPTIONS
+        };
         let (input, questions, assets) = if decisions {
-            let (input, questions) = adapter::parse(body).map_err(|error| {
-                (
-                    StatusCode::BAD_REQUEST,
-                    protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
-                )
-            })?;
+            let (input, questions) =
+                adapter::parse_with_limit(body, max_choice_options).map_err(|error| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
+                    )
+                })?;
             (input, questions, Map::new())
         } else {
-            let (parsed, questions) = parse_systemone(body)?;
+            let (parsed, questions) = parse_systemone_with_limit(body, max_choice_options)?;
             let assets = image_assets(
                 &parsed.assets,
                 parts,
@@ -1020,6 +1048,26 @@ fn prepare_encode_questions(
     questions: &[Question],
     assets: &Map<String, Value>,
 ) -> Result<PreparedDecisionWork> {
+    prepare_encode_questions_with_total_cap(
+        state,
+        encode_runtime,
+        score_dim,
+        input,
+        questions,
+        assets,
+        crate::server::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST,
+    )
+}
+
+fn prepare_encode_questions_with_total_cap(
+    state: &HttpState,
+    encode_runtime: Arc<crate::server::encode_runtime::EncodeRuntime>,
+    score_dim: usize,
+    input: &Value,
+    questions: &[Question],
+    assets: &Map<String, Value>,
+    max_total_tokens: usize,
+) -> Result<PreparedDecisionWork> {
     if !assets.is_empty() {
         return Err(Error::admission(
             AdmissionError::Feature,
@@ -1042,7 +1090,7 @@ fn prepare_encode_questions(
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!(
-                    "question option count {count} exceeds this decision core's {score_dim}-option readout capacity"
+                    "question option count {count} exceeds {score_dim} options per choice supported by this decision core"
                 ),
             ));
         }
@@ -1055,58 +1103,55 @@ fn prepare_encode_questions(
         option_counts.push(count);
     }
 
-    let rendered_batches = state
-        .frontend
-        .render_decision_questions(input, &question_contexts)?;
-    let mut items = Vec::with_capacity(rendered_batches.len());
+    let mut items = Vec::with_capacity(question_contexts.len());
     let mut total_tokens = 0usize;
-    for tokens in rendered_batches {
-        if tokens.is_empty() {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "rendered decision prompt produced zero tokens",
-            ));
-        }
-        if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "rendered decision prompt token exceeds model input vocabulary",
-            ));
-        }
-        if !rejected_tokens.is_empty() && tokens.iter().any(|t| rejected_tokens.contains(t)) {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
-                "rendered decision prompt contains a token outside the prepared frontend contract",
-            ));
-        }
-        if tokens.len() > max_item_tokens {
-            return Err(Error::admission(
-                AdmissionError::Context,
-                format!(
-                    "decision question token count {} exceeds prepared encode capacity of {max_item_tokens}",
-                    tokens.len()
-                ),
-            ));
-        }
-        total_tokens = total_tokens
-            .checked_add(tokens.len())
-            .filter(|&sum| {
-                sum <= crate::server::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
-            })
-            .ok_or_else(|| {
-                Error::admission(
+    state
+        .frontend
+        .render_decision_questions(input, &question_contexts, |tokens| {
+            if tokens.is_empty() {
+                return Err(Error::admission(
                     AdmissionError::Invalid,
+                    "rendered decision prompt produced zero tokens",
+                ));
+            }
+            if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "rendered decision prompt token exceeds model input vocabulary",
+                ));
+            }
+            if !rejected_tokens.is_empty() && tokens.iter().any(|t| rejected_tokens.contains(t)) {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "rendered decision prompt contains a token outside the prepared frontend contract",
+                ));
+            }
+            if tokens.len() > max_item_tokens {
+                return Err(Error::admission(
+                    AdmissionError::Context,
                     format!(
-                        "total decision tokens exceed maximum of {} per request",
-                        crate::server::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+                        "decision question token count {} exceeds maximum context length of {max_item_tokens}",
+                        tokens.len()
                     ),
-                )
-            })?;
-        items.push(crate::server::encode_runtime::EncodeItem {
-            tokens,
-            shared_prefix_len: 0,
-        });
-    }
+                ));
+            }
+            total_tokens = total_tokens
+                .checked_add(tokens.len())
+                .filter(|&sum| sum <= max_total_tokens)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "total decision tokens exceed maximum of {max_total_tokens} per request"
+                        ),
+                    )
+                })?;
+            items.push(crate::server::encode_runtime::EncodeItem {
+                tokens,
+                shared_prefix_len: 0,
+            });
+            Ok(())
+        })?;
 
     if encode_runtime.catalog().any_binds_shared_prefix() && items.len() > 1 {
         let min_len = items.iter().map(|item| item.tokens.len()).min().unwrap_or(0);

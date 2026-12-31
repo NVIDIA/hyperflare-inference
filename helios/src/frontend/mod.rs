@@ -2619,9 +2619,39 @@ impl Frontend {
         Ok(out_ids)
     }
 
+    #[cfg(feature = "server")]
+    fn decision_template_setup(
+        &self,
+    ) -> Option<(&jinja::CompiledTemplate, Vec<&str>, Map<String, Json>)> {
+        if self.prompt_encoder != PromptEncoder::Jinja
+            || !matches!(self.template_encoding, TemplateEncoding::Text)
+        {
+            return None;
+        }
+        let template = self.template.as_ref()?;
+        let default_names: Vec<_> = self
+            .defaults
+            .keys()
+            .filter(|name| {
+                !matches!(
+                    name.as_str(),
+                    "messages" | "decision_state" | "decision_question"
+                )
+            })
+            .map(String::as_str)
+            .collect();
+        let mut context = self.defaults.clone();
+        context.insert(
+            "messages".into(),
+            serde_json::json!([{"role": "user", "content": ""}]),
+        );
+        Some((template, default_names, context))
+    }
+
     /// Verifies at HTTP server startup that this frontend carries a `TemplateEncoding::Text`
     /// Jinja `chat_template` that produces non-empty prompts sensitive to both `decision_state`
-    /// and `decision_question`.
+    /// (string and JSON object) and `decision_question` across all three question kinds
+    /// (`choice`, `noul`, and `score`).
     #[cfg(feature = "server")]
     pub fn probe_decision_template(&self) -> Result<()> {
         if self.prompt_encoder != PromptEncoder::Jinja {
@@ -2636,43 +2666,43 @@ impl Frontend {
                 "multi-option SCORE_F32 encode decision core requires TemplateEncoding::TEMPLATE_TEXT",
             ));
         }
-        let template = self.template.as_ref().ok_or_else(|| {
-            Error::execution(
+        let Some((template, default_names, mut context)) = self.decision_template_setup() else {
+            return Err(Error::execution(
                 crate::ExecutionError::Manifest,
                 "multi-option SCORE_F32 encode decision core requires a Jinja chat_template asset",
-            )
-        })?;
-        let default_names: Vec<_> = self
-            .defaults
-            .keys()
-            .filter(|name| !matches!(name.as_str(), "messages" | "decision_state" | "decision_question"))
-            .map(String::as_str)
-            .collect();
-        let q_a = serde_json::json!({
-            "name": "probe_a",
+            ));
+        };
+        let q_choice = serde_json::json!({
+            "name": "probe_choice",
             "type": "choice",
-            "instructions": "__flare_decision_probe_q_a__",
+            "instructions": "__flare_decision_probe_choice__",
             "options": [
                 {"value": "opt_a", "description": "desc_a"},
-                {"value": "opt_b", "description": "desc_b"}
+                {"value": true, "description": null}
             ]
         });
-        let q_b = serde_json::json!({
-            "name": "probe_b",
-            "type": "choice",
-            "instructions": "__flare_decision_probe_q_b__",
+        let q_noul = serde_json::json!({
+            "name": "probe_noul",
+            "type": "noul",
+            "instructions": "__flare_decision_probe_noul__",
             "options": [
-                {"value": "opt_c", "description": "desc_c"},
-                {"value": "opt_d", "description": "desc_d"}
+                {"value": false, "description": null},
+                {"value": true, "description": null}
             ]
         });
-        let mut context = self.defaults.clone();
-        context.insert(
-            "messages".into(),
-            serde_json::json!([{"role": "user", "content": ""}]),
-        );
-        let render_probe = |ctx: &mut Map<String, Json>, state_str: &str, q: &Json| -> Result<String> {
-            ctx.insert("decision_state".into(), Json::from(state_str));
+        let q_score = serde_json::json!({
+            "name": "probe_score",
+            "type": "score",
+            "instructions": "__flare_decision_probe_score__",
+            "options": [
+                {"value": 0, "description": "low"},
+                {"value": 1, "description": {"label": "high", "description": "critical"}}
+            ]
+        });
+        let state_a = Json::from("__flare_decision_probe_state_a__");
+        let state_b = serde_json::json!({"probe_key": "__flare_decision_probe_state_obj__"});
+        let render_probe = |ctx: &mut Map<String, Json>, state_val: &Json, q: &Json| -> Result<String> {
+            ctx.insert("decision_state".into(), state_val.clone());
             ctx.insert("decision_question".into(), q.clone());
             let out = template
                 .render_with_defaults(ctx, &[], &default_names)
@@ -2684,10 +2714,18 @@ impl Frontend {
                 })?;
             Ok(out.text)
         };
-        let base = render_probe(&mut context, "__flare_decision_probe_state_a__", &q_a)?;
-        let diff_q = render_probe(&mut context, "__flare_decision_probe_state_a__", &q_b)?;
-        let diff_s = render_probe(&mut context, "__flare_decision_probe_state_b__", &q_a)?;
-        if base.is_empty() || diff_q.is_empty() || diff_s.is_empty() || base == diff_q || base == diff_s {
+        let base = render_probe(&mut context, &state_a, &q_choice)?;
+        let noul_out = render_probe(&mut context, &state_a, &q_noul)?;
+        let score_out = render_probe(&mut context, &state_a, &q_score)?;
+        let obj_state_out = render_probe(&mut context, &state_b, &q_choice)?;
+        if base.is_empty()
+            || noul_out.is_empty()
+            || score_out.is_empty()
+            || obj_state_out.is_empty()
+            || base == noul_out
+            || base == score_out
+            || base == obj_state_out
+        {
             return Err(Error::execution(
                 crate::ExecutionError::Manifest,
                 "multi-option SCORE_F32 encode decision chat_template must render non-empty text sensitive to both decision_state and decision_question",
@@ -2697,42 +2735,24 @@ impl Frontend {
     }
 
     /// Renders a batch of structured decision questions sharing `decision_state` through the
-    /// core's compiled Jinja template. Trusted tokenizer and recipe `defaults` retain control-token
-    /// semantics while every string interpolated from `decision_state` or `decision_question`
-    /// tokenizes strictly through the ordinary tokenizer.
+    /// core's compiled Jinja template, invoking `on_question` after each question so admission
+    /// limits fail fast without rendering remaining questions. Trusted tokenizer and recipe
+    /// `defaults` retain control-token semantics while every string interpolated from
+    /// `decision_state` or `decision_question` tokenizes strictly through the ordinary tokenizer.
     #[cfg(feature = "server")]
     pub fn render_decision_questions(
         &self,
         decision_state: &Json,
         questions: &[Json],
-    ) -> Result<Vec<Vec<u32>>> {
-        if self.prompt_encoder != PromptEncoder::Jinja
-            || !matches!(self.template_encoding, TemplateEncoding::Text)
-        {
+        mut on_question: impl FnMut(Vec<u32>) -> Result<()>,
+    ) -> Result<()> {
+        let Some((template, default_names, mut context)) = self.decision_template_setup() else {
             return Err(Error::admission(
                 crate::AdmissionError::Feature,
                 "decision prompt template is not configured on this model core",
             ));
-        }
-        let template = self.template.as_ref().ok_or_else(|| {
-            Error::admission(
-                crate::AdmissionError::Feature,
-                "decision prompt template is not configured on this model core",
-            )
-        })?;
-        let default_names: Vec<_> = self
-            .defaults
-            .keys()
-            .filter(|name| !matches!(name.as_str(), "messages" | "decision_state" | "decision_question"))
-            .map(String::as_str)
-            .collect();
-        let mut context = self.defaults.clone();
-        context.insert(
-            "messages".into(),
-            serde_json::json!([{"role": "user", "content": ""}]),
-        );
+        };
         context.insert("decision_state".into(), decision_state.clone());
-        let mut results = Vec::with_capacity(questions.len());
         for question in questions {
             context.insert("decision_question".into(), question.clone());
             let rendered = template
@@ -2754,7 +2774,7 @@ impl Frontend {
             let (ids, offsets) =
                 encode_with_budget(&self.tokenizer, &text, false, &self.encode_threads)?;
             if ordinary.is_empty() {
-                results.push(ids);
+                on_question(ids)?;
                 continue;
             }
             let mut out_ids = Vec::with_capacity(ids.len());
@@ -2771,9 +2791,9 @@ impl Frontend {
                 None,
                 None,
             )?;
-            results.push(out_ids);
+            on_question(out_ids)?;
         }
-        Ok(results)
+        Ok(())
     }
 
     pub fn render_chat(
