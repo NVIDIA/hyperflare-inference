@@ -104,6 +104,12 @@ pub(super) fn grammar_err(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Grammar, message.into())
 }
 
+pub(crate) fn auto_tool_budget_error(error: &Error) -> bool {
+    let message = error.to_string();
+    message.contains("strict schema expansion limit")
+        || message.contains("composed strict tool grammar exceeds")
+}
+
 pub(crate) fn valid_wire_ident(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 256
@@ -3295,9 +3301,10 @@ impl GrammarCompiler {
                 "{} {call_id_part}{args_tok} ws {payload_ref}",
                 serde_json::to_string(&tool.name).unwrap()
             );
-            rules.push_str(&format!("tool_{index}: {call_open} {body}\n"));
+            rules.push_str(&format!("tool_body_{index}: {body}\n"));
+            rules.push_str(&format!("tool_{index}: {call_open} tool_body_{index}\n"));
             if reasoning.is_some() {
-                rules.push_str(&format!("tool_tail_{index}: {body}\n"));
+                rules.push_str(&format!("tool_tail_{index}: tool_body_{index}\n"));
                 tool_tail_rules.push(format!("tool_tail_{index}"));
             }
             tool_rules.push(format!("tool_{index}"));
@@ -3336,11 +3343,12 @@ impl GrammarCompiler {
             og.name = Some("delimited_other_name".into());
             subgrammars.push(og);
             let body = format!("@delimited_other_name {call_id_part}{args_tok} ws @free_payload");
+            rules.push_str(&format!("tool_undeclared_body: {body}\n"));
             rules.push_str(&format!(
-                "tool_undeclared: {call_open} {body}\n"
+                "tool_undeclared: {call_open} tool_undeclared_body\n"
             ));
             if reasoning.is_some() {
-                rules.push_str(&format!("tool_undeclared_tail: {body}\n"));
+                rules.push_str("tool_undeclared_tail: tool_undeclared_body\n");
                 tool_tail_rules.push("tool_undeclared_tail".into());
             }
             tool_rules.push("tool_undeclared".into());

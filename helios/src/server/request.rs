@@ -705,7 +705,11 @@ fn prepare_inference_inner(
         );
         match compiled {
             Ok(grammar) => Some(grammar),
-            Err(_) if auto_only => compile_answer_constraint()?,
+            Err(error)
+                if auto_only && crate::grammar::strict::auto_tool_budget_error(&error) =>
+            {
+                compile_answer_constraint()?
+            }
             Err(error) => return Err(error),
         }
     } else {
