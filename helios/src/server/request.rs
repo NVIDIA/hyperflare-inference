@@ -621,6 +621,10 @@ fn prepare_inference_inner(
                         })
                 })
         });
+    let auto_only = auto_delimited_args
+        && !has_active_strict_tool
+        && !has_compilable_custom_grammar
+        && !constrain_choice;
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
         if has_active_strict_tool
             || has_compilable_custom_grammar
@@ -658,6 +662,22 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
+    let compile_answer_constraint = || -> Result<Option<crate::grammar::RequestGrammar>> {
+        match &opts.constraint {
+            Some(Constraint::JsonObject) => Ok(Some(compiler.compile_json_schema_in(
+                &serde_json::json!({"type":"object"}),
+                envelope.as_ref(),
+            )?)),
+            Some(Constraint::Json(schema)) => Ok(Some(compiler.compile_json_schema_in(
+                schema,
+                envelope.as_ref(),
+            )?)),
+            Some(Constraint::Lark(source)) => {
+                Ok(Some(compiler.compile_lark_in(source, envelope.as_ref())?))
+            }
+            None => Ok(None),
+        }
+    };
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
@@ -673,7 +693,7 @@ fn prepare_inference_inner(
             require_call,
             single_call: !request.parallel_tool_calls,
         };
-        Some(compiler.compile_presented_strict_tools(
+        let compiled = compiler.compile_presented_strict_tools(
             answer_constraint,
             envelope.as_ref(),
             &plan,
@@ -682,21 +702,14 @@ fn prepare_inference_inner(
             } else {
                 output.as_mut().map(|o| &mut o.content)
             },
-        )?)
-    } else {
-        match &opts.constraint {
-            Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
-                &serde_json::json!({"type":"object"}),
-                envelope.as_ref(),
-            )?),
-            Some(Constraint::Json(schema)) => {
-                Some(compiler.compile_json_schema_in(schema, envelope.as_ref())?)
-            }
-            Some(Constraint::Lark(source)) => {
-                Some(compiler.compile_lark_in(source, envelope.as_ref())?)
-            }
-            None => None,
+        );
+        match compiled {
+            Ok(grammar) => Some(grammar),
+            Err(_) if auto_only => compile_answer_constraint()?,
+            Err(error) => return Err(error),
         }
+    } else {
+        compile_answer_constraint()?
     };
     let mut message_boundaries = rendered.message_boundaries.clone();
     let media_conditioned_ends: Vec<usize> = {

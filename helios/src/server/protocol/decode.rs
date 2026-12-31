@@ -5102,6 +5102,37 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
+    fn delimited_args_auto_budget_overflow_falls_back_to_unconstrained() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let tools: Vec<Value> = (0..1500)
+            .map(|index| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": format!("tool_{index}_{}", "x".repeat(190))
+                    }
+                })
+            })
+            .collect();
+        let request = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Use a tool."}],
+                "tool_choice": "auto",
+                "tools": tools
+            }),
+            false,
+        )
+        .unwrap()
+        .request;
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
     fn delimited_args_auto_keeps_standalone_custom_lark_post_validated() {
         let (frontend, compiler, config) = delimited_args_renderer();
         let request = decode(
