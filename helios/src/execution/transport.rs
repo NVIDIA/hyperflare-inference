@@ -1510,6 +1510,8 @@ struct Resources {
     grammar_delivery: Option<crate::grammar_delivery::Transfers>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
+    #[cfg(target_os = "linux")]
+    integrated: bool,
     park_mode: ParkMode,
 }
 
@@ -1823,6 +1825,8 @@ impl GraphExecutor {
                 grammar_delivery,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
+                #[cfg(target_os = "linux")]
+                integrated: is_integrated,
                 park_mode,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
@@ -2072,6 +2076,21 @@ impl GraphExecutor {
                 )
             })?;
             control.start()?;
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.integrated)
+        {
+            // Compaction that tries to migrate this process's pages slows work on a GPU that
+            // shares host memory. Startup tuning has already created the serving mappings.
+            if let Err(error) = flare_eos::lock_memory_against_compaction() {
+                eprintln!(
+                    "warning: vm.compact_unevictable_allowed is 0 but host memory could not be \
+                     locked against compaction: {error}; raise RLIMIT_MEMLOCK"
+                );
+            }
         }
         self.startup_ready = true;
         Ok(())

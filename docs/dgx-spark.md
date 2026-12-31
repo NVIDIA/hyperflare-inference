@@ -70,6 +70,32 @@ flare run local-inference-lab/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-FLARE \
 See [runtime memory limits](cli-design.md#runtime-memory-limits) for other
 options.
 
+## Reduce stalls from memory compaction
+
+Linux sometimes moves memory pages to create larger free blocks. While it tries
+to move pages that belong to Flare, GPU work can slow down, most visibly when
+reading a prompt. To let Flare exclude its memory, turn off compaction of locked
+pages before starting it, on every Spark that serves the model:
+
+```sh
+echo 'vm.compact_unevictable_allowed = 0' | sudo tee /etc/sysctl.d/90-flare.conf
+sudo sysctl -p /etc/sysctl.d/90-flare.conf
+```
+
+Flare then locks its memory at the end of startup. The locked-memory limit must
+allow it: `ulimit -l` should print `unlimited`, and a Docker container needs
+`--ulimit memlock=-1:-1`. If the limit is too low, Flare prints a warning and
+serves without this lock. A model that places fixed storage in host memory needs
+locked memory regardless of this setting, and fails to load if the limit is too
+low. To check a running server, read its locked size:
+
+```sh
+grep VmLck /proc/$(pgrep -o -x flare)/status
+```
+
+The setting applies to the whole machine. Locked pages cannot be swapped out or
+moved, so other programs may find fewer large free blocks while Flare runs.
+
 ## Send a request
 
 Once the server is ready, run these commands in another terminal:
