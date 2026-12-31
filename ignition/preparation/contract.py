@@ -166,6 +166,10 @@ _ENCODE_GRAPH_OPS = frozenset({
     p.ENCODE,
     "ENCODE",
 })
+_VISION_GRAPH_OPS = frozenset({
+    p.VISION,
+    "VISION",
+})
 _DIFFUSION_GRAPH_OPS = frozenset({
     p.DIFFUSION_ENCODE,
     p.DIFFUSION_DENOISE,
@@ -320,6 +324,8 @@ def encode_inputs(*, core_parameters=(), core_parameter_indexing=p.SUBMISSION_RO
         b("positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
         b("prefill_positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
         b("shared_prefix_length", p.SHARED_PREFIX_LENGTH, p.SCALAR),
+        b("vision_feature_slots", p.IMAGE_FEATURE_SLOT, p.SUBMISSION_ROW, padding=-1),
+        b("vision_feature_slot", p.IMAGE_FEATURE_SLOT, p.SCALAR, padding=-1),
     ]
     result = {v["buffer"]: v for v in values}
     if isinstance(core_parameters, dict):
@@ -349,6 +355,7 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
                     embedding_tables=(), outputs=None, buffers=None):
     """Bind semantic uploads and outputs to the captured catalog; omitted transfers retain device bytes."""
     result = []
+    is_encode_core = continuation is None and any(s.kind == "encode" for s in signatures.values())
     for name, signature in signatures.items():
         kind = signature.kind
         selected = dict(inputs[kind])
@@ -372,7 +379,6 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             )
         else:
             graph_outputs = []
-        is_encode_core = continuation is None and any(s.kind == "encode" for s in signatures.values())
         state_rows = (
             0
             if kind == "encode" or (kind == "vision" and is_encode_core)
@@ -712,6 +718,54 @@ def is_disabled_audio_input(audio_input) -> bool:
     return type(supports) is bool and not supports
 
 
+def validate_vision_capacity(vision) -> dict:
+    """Validate and normalize a `VisionCapacity` mapping (disabled or enabled)."""
+    if is_disabled_vision(vision):
+        return disabled_vision()
+    if not isinstance(vision, Mapping):
+        raise ValueError("vision must be a mapping")
+    unknown = set(vision.keys()) - _VISION_KEYS
+    if unknown:
+        raise ValueError(f"vision contains unknown fields: {sorted(unknown)}")
+    feature_slots = vision.get("feature_slots", 0)
+    features_per_request = vision.get("features_per_request", 0)
+    max_images = vision.get("max_images", 0)
+    patches_per_feature = vision.get("patches_per_feature", 0)
+    patch_features = vision.get("patch_features", 0)
+    patch_capacities = vision.get("patch_capacities")
+    for label, value in (
+        ("feature_slots", feature_slots),
+        ("features_per_request", features_per_request),
+        ("max_images", max_images),
+        ("patches_per_feature", patches_per_feature),
+    ):
+        if not _is_int(value) or int(value) <= 0:
+            raise ValueError(f"enabled vision requires positive integer {label}")
+    if not _is_int(patch_features) or int(patch_features) < 0 or int(patch_features) % 3 != 0:
+        raise ValueError("enabled vision requires non-negative patch_features divisible by 3")
+    if not isinstance(patch_capacities, (list, tuple)) or len(patch_capacities) == 0:
+        raise ValueError("enabled vision requires non-empty patch_capacities")
+    ppf = int(patches_per_feature)
+    caps = []
+    prev = 0
+    for cap in patch_capacities:
+        if not _is_int(cap) or int(cap) <= 0 or int(cap) % ppf != 0:
+            raise ValueError("vision patch_capacities must be positive multiples of patches_per_feature")
+        cap_int = int(cap)
+        if cap_int <= prev:
+            raise ValueError("vision patch_capacities must be strictly increasing")
+        caps.append(cap_int)
+        prev = cap_int
+    return {
+        "feature_slots": int(feature_slots),
+        "features_per_request": int(features_per_request),
+        "max_images": int(max_images),
+        "patches_per_feature": ppf,
+        "patch_capacities": caps,
+        "patch_features": int(patch_features),
+    }
+
+
 def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, page_tokens=0, page_tables=(), graphs,
                    frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
     """Build a version-3 `ModelContract` dict.
@@ -723,6 +777,7 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
     has_text = any(graph.get("kind") in _TEXT_FORWARD_GRAPH_OPS for graph in graphs)
     has_diffusion = any(graph.get("kind") in _DIFFUSION_GRAPH_OPS for graph in graphs)
     has_encode = any(graph.get("kind") in _ENCODE_GRAPH_OPS for graph in graphs)
+    has_vision_graph = any(graph.get("kind") in _VISION_GRAPH_OPS for graph in graphs)
     if has_encode and (has_text or has_diffusion):
         raise ValueError("stateless encode graphs cannot be mixed with text or diffusion graphs")
     if (iteration_bounds is not None) != has_diffusion:
@@ -737,17 +792,24 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
             raise ValueError("diffusion model_contract requires positive input_vocabulary")
         if page_tokens == 0 and page_tables:
             raise ValueError("page_tables requires positive page_tokens")
+    normalized_vision = None
     if has_encode:
         if vocabulary != 0 or page_tokens != 0 or page_tables or regions or codec_layout is not None:
             raise ValueError("encode model_contract requires vocabulary == 0 and zero-KV cache contract")
         if not is_disabled_audio_input(audio_input):
             raise ValueError("encode model_contract cannot enable audio_input")
+        normalized_vision = validate_vision_capacity(vision)
+        vision_enabled = normalized_vision["max_images"] > 0
+        if vision_enabled != has_vision_graph:
+            if vision_enabled:
+                raise ValueError("encode model_contract with enabled vision requires at least one VISION graph")
+            raise ValueError("encode model_contract with VISION graphs requires enabled vision capabilities")
         if not resolved_input_vocabulary:
             raise ValueError("encode model_contract requires positive input_vocabulary")
     if resolved_input_vocabulary < vocabulary:
         raise ValueError("input_vocabulary must be at least vocabulary")
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,
-        vision={**disabled_vision(), **(vision or {})},
+        vision=normalized_vision if normalized_vision is not None else {**disabled_vision(), **(vision or {})},
         cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
                    **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
     if core_parameters:

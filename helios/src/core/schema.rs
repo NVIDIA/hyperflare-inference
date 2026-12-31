@@ -450,6 +450,7 @@ pub fn validate_contract_mode(
     let mut has_diffusion = false;
     let mut has_text = false;
     let mut has_encode = false;
+    let mut has_vision_with_outputs = false;
     let mut has_non_encode = false;
     for graph in &model.graphs {
         let op = GraphOperation::try_from(graph.kind).ok();
@@ -459,6 +460,9 @@ pub fn validate_contract_mode(
             has_encode = true;
         } else if !is_vision_graph {
             has_non_encode = true;
+        }
+        if is_vision_graph && !graph.outputs.is_empty() {
+            has_vision_with_outputs = true;
         }
         match op {
             Some(
@@ -497,6 +501,11 @@ pub fn validate_contract_mode(
     if has_encode && has_non_encode {
         return Err(invalid(
             "stateless encode graphs cannot be mixed with other graph operations",
+        ));
+    }
+    if has_encode && has_vision_with_outputs {
+        return Err(invalid(
+            "vision graphs in an encode core cannot declare outputs",
         ));
     }
     Ok(match (has_text, has_diffusion, has_encode) {

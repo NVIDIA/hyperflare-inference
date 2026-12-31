@@ -76,6 +76,58 @@ fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> 
     {
         return Err("stateless encode core must declare only encode and vision graphs".into());
     }
+    let has_vision = manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Vision);
+    if has_vision != config.contract.vision.enabled() {
+        return Err("encode core vision graphs and enabled vision capabilities must agree".into());
+    }
+    if has_vision {
+        if matches!(
+            config.contract.frontend.image_layout,
+            Some(
+                crate::model::contract::ImageLayoutKind::Deepseek
+                    | crate::model::contract::ImageLayoutKind::DeepseekRowMajor
+                    | crate::model::contract::ImageLayoutKind::Qwen
+                    | crate::model::contract::ImageLayoutKind::Glm
+            )
+        ) {
+            return Err("encode core does not support 3D-position or vocabulary-coupled image layouts".into());
+        }
+        for graph in &manifest.graphs {
+            if graph.kind == GraphKind::Vision {
+                let semantics = config.contract.graph(&graph.name)?;
+                if !semantics.outputs.is_empty() {
+                    return Err("vision graphs in an encode core must declare no outputs".into());
+                }
+                if graph.batch_capacity != 1
+                    || !config.contract.vision.patch_capacities.contains(&graph.token_capacity)
+                {
+                    return Err("encode vision graph shape does not match declared patch_capacities".into());
+                }
+                select_shape_with_drafts(
+                    config,
+                    manifest,
+                    graph.kind,
+                    graph.batch_capacity,
+                    graph.token_capacity,
+                    graph.prefill_capacity,
+                    graph.packed_token_capacity,
+                    graph.draft_tokens,
+                    graph.sampling_mode,
+                )?;
+            }
+        }
+        for &tokens in &config.contract.vision.patch_capacities {
+            select(
+                config,
+                manifest,
+                GraphKind::Vision,
+                1,
+                tokens,
+                0,
+                SamplingMode::General,
+            )?;
+        }
+    }
     let mut seen_buckets = std::collections::HashSet::new();
     for graph in &manifest.graphs {
         let key = (

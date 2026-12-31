@@ -12,9 +12,8 @@ from typing import Any
 
 from . import runtime_core_pb2 as pb
 from .contract import (
-    disabled_vision,
     is_disabled_audio_input,
-    is_disabled_vision,
+    validate_vision_capacity,
 )
 
 DEFAULT_ENCODE_MAX_BODY_BYTES = 32 << 20
@@ -145,10 +144,19 @@ def encode_server_config(
         raise ValueError(
             f"encode max_body_bytes must be a positive integer up to {_MAX_BODY_BYTES}"
         )
-    vision_cfg = model_contract.get("vision")
+    vision_cfg = validate_vision_capacity(model_contract.get("vision"))
+    has_vision_graph = any(graph.get("kind") in _VISION_GRAPH_OPS for graph in graphs)
+    if (vision_cfg["max_images"] > 0) != has_vision_graph:
+        if vision_cfg["max_images"] > 0:
+            raise ValueError(
+                "encode server_config with enabled vision requires at least one VISION graph"
+            )
+        raise ValueError(
+            "encode server_config with VISION graphs requires enabled vision capabilities"
+        )
     normalized_contract = {
         **model_contract,
-        "vision": disabled_vision() if is_disabled_vision(vision_cfg) else vision_cfg,
+        "vision": vision_cfg,
     }
     config: dict[str, Any] = {
         "model_id": model_id,

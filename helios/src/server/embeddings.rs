@@ -43,6 +43,7 @@ enum EncodingFormat {
 pub(super) enum MultimodalPart {
     Text(String),
     ImageUrl(String),
+    Tokens(Vec<u32>),
 }
 
 #[derive(Clone, Debug)]
@@ -61,16 +62,25 @@ impl MultimodalItem {
 fn extract_image_url(value: &Value) -> Result<String> {
     match value {
         Value::String(url) => Ok(url.clone()),
-        Value::Object(map) => map
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                Error::admission(
-                    AdmissionError::Invalid,
-                    "image_url object must contain a string 'url' field",
-                )
-            }),
+        Value::Object(map) => {
+            for key in map.keys() {
+                if key != "url" {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("unsupported field '{key}' in image_url object"),
+                    ));
+                }
+            }
+            map.get("url")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        "image_url object must contain a string 'url' field",
+                    )
+                })
+        }
         _ => Err(Error::admission(
             AdmissionError::Invalid,
             "image_url must be a string or an object containing a string 'url' field",
@@ -104,6 +114,14 @@ fn parse_content_parts(items: &[Value]) -> Result<Vec<MultimodalPart>> {
             })?;
         match kind {
             "text" | "input_text" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "type" | "text") {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("unsupported field '{key}' in text content part"),
+                        ));
+                    }
+                }
                 let text = obj
                     .get("text")
                     .and_then(Value::as_str)
@@ -116,16 +134,30 @@ fn parse_content_parts(items: &[Value]) -> Result<Vec<MultimodalPart>> {
                 parts.push(MultimodalPart::Text(text.to_owned()));
             }
             "image_url" | "input_image" | "image" => {
+                let mut source_count = 0usize;
+                for key in obj.keys() {
+                    match key.as_str() {
+                        "type" => {}
+                        "image_url" | "image" | "url" => source_count += 1,
+                        other => {
+                            return Err(Error::admission(
+                                AdmissionError::Invalid,
+                                format!("unsupported field '{other}' in image content part"),
+                            ));
+                        }
+                    }
+                }
+                if source_count != 1 {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "image content part must specify exactly one of 'image_url', 'image', or 'url'",
+                    ));
+                }
                 let raw = obj
                     .get("image_url")
                     .or_else(|| obj.get("image"))
                     .or_else(|| obj.get("url"))
-                    .ok_or_else(|| {
-                        Error::admission(
-                            AdmissionError::Invalid,
-                            "image content part must contain 'image_url', 'image', or 'url'",
-                        )
-                    })?;
+                    .unwrap();
                 parts.push(MultimodalPart::ImageUrl(extract_image_url(raw)?));
             }
             other => {
@@ -140,6 +172,17 @@ fn parse_content_parts(items: &[Value]) -> Result<Vec<MultimodalPart>> {
 }
 
 pub(super) fn parse_multimodal_item(value: &Value) -> Result<MultimodalItem> {
+    parse_multimodal_item_inner(value, false)
+}
+
+pub(super) fn parse_rerank_document_item(value: &Value) -> Result<MultimodalItem> {
+    parse_multimodal_item_inner(value, true)
+}
+
+fn parse_multimodal_item_inner(
+    value: &Value,
+    allow_extra_metadata: bool,
+) -> Result<MultimodalItem> {
     match value {
         Value::String(s) => Ok(MultimodalItem {
             parts: vec![MultimodalPart::Text(s.clone())],
@@ -148,7 +191,28 @@ pub(super) fn parse_multimodal_item(value: &Value) -> Result<MultimodalItem> {
             parts: parse_content_parts(items)?,
         }),
         Value::Object(map) => {
+            if !allow_extra_metadata {
+                for key in map.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "content" | "text" | "image_url" | "image" | "images"
+                    ) {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("unsupported field '{key}' in multimodal item object"),
+                        ));
+                    }
+                }
+            }
             if let Some(content) = map.get("content") {
+                if map.keys().any(|k| {
+                    matches!(k.as_str(), "text" | "image_url" | "image" | "images")
+                }) {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "'content' cannot be combined with 'text', 'image_url', 'image', or 'images'",
+                    ));
+                }
                 return match content {
                     Value::String(s) => Ok(MultimodalItem {
                         parts: vec![MultimodalPart::Text(s.clone())],
@@ -163,23 +227,49 @@ pub(super) fn parse_multimodal_item(value: &Value) -> Result<MultimodalItem> {
                 };
             }
             let mut parts = Vec::new();
-            if let Some(text) = map.get("text").and_then(Value::as_str)
-                && !text.is_empty()
-            {
+            let mut saw_field = false;
+            if let Some(raw_text) = map.get("text") {
+                let text = raw_text.as_str().ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        "'text' field in multimodal item must be a string",
+                    )
+                })?;
+                saw_field = true;
                 parts.push(MultimodalPart::Text(text.to_owned()));
             }
+            if map.contains_key("image_url") && map.contains_key("image") {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "multimodal item cannot specify both 'image_url' and 'image'",
+                ));
+            }
             if let Some(raw_img) = map.get("image_url").or_else(|| map.get("image")) {
+                saw_field = true;
                 parts.push(MultimodalPart::ImageUrl(extract_image_url(raw_img)?));
             }
-            if let Some(images) = map.get("images").and_then(Value::as_array) {
+            if let Some(raw_images) = map.get("images") {
+                let images = raw_images.as_array().ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        "'images' field in multimodal item must be an array",
+                    )
+                })?;
+                if images.is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "'images' array must not be empty",
+                    ));
+                }
+                saw_field = true;
                 for raw_img in images {
                     parts.push(MultimodalPart::ImageUrl(extract_image_url(raw_img)?));
                 }
             }
-            if parts.is_empty() {
+            if !saw_field {
                 return Err(Error::admission(
                     AdmissionError::Invalid,
-                    "multimodal item object must contain 'content', 'text', 'image_url', or 'image'",
+                    "multimodal item object must contain 'content', 'text', 'image_url', 'image', or 'images'",
                 ));
             }
             Ok(MultimodalItem { parts })
@@ -197,6 +287,25 @@ pub(super) fn encode_multimodal_parts(
     prefix: &[u32],
     suffix: &[u32],
 ) -> Result<(Vec<u32>, Option<Arc<crate::frontend::images::ProcessedImages>>)> {
+    let config = state.runtime.config();
+    let input_vocab = config.contract.input_vocabulary;
+    let rejected_tokens = &config.contract.frontend.rejected_tokens;
+    let validate_tokens = |tokens: &[u32]| -> Result<()> {
+        if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "input token exceeds model input vocabulary",
+            ));
+        }
+        if !rejected_tokens.is_empty() && tokens.iter().any(|t| rejected_tokens.contains(t)) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "input contains a token outside the prepared frontend contract",
+            ));
+        }
+        Ok(())
+    };
+
     let mut image_urls = Vec::new();
     for part in parts {
         if let MultimodalPart::ImageUrl(url) = part {
@@ -207,13 +316,18 @@ pub(super) fn encode_multimodal_parts(
         let mut tokens = Vec::with_capacity(prefix.len() + suffix.len());
         tokens.extend_from_slice(prefix);
         for part in parts {
-            if let MultimodalPart::Text(text) = part
-                && !text.is_empty()
-            {
-                tokens.extend_from_slice(&state.frontend.encode_ordinary_fast(text)?);
+            match part {
+                MultimodalPart::Text(text) if !text.is_empty() => {
+                    tokens.extend_from_slice(&state.frontend.encode_ordinary_fast(text)?);
+                }
+                MultimodalPart::Tokens(toks) => {
+                    tokens.extend_from_slice(toks);
+                }
+                MultimodalPart::Text(_) | MultimodalPart::ImageUrl(_) => {}
             }
         }
         tokens.extend_from_slice(suffix);
+        validate_tokens(&tokens)?;
         return Ok((tokens, None));
     }
 
@@ -223,7 +337,9 @@ pub(super) fn encode_multimodal_parts(
             "prepared model does not support image inputs",
         )
     })?;
-    let config = state.runtime.config();
+    processor
+        .check_batch(image_urls.len(), 0)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
     let image_token_id = config
         .contract
         .frontend
@@ -244,6 +360,19 @@ pub(super) fn encode_multimodal_parts(
     let processed = processor
         .process(&rgb_images)
         .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    let total_features = processed.geometry.iter().try_fold(0usize, |acc, g| {
+        acc.checked_add(g.tokens)
+            .filter(|&sum| sum <= config.contract.vision.features_per_request)
+    });
+    if total_features.is_none() {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!(
+                "cumulative image features exceed prepared features_per_request of {}",
+                config.contract.vision.features_per_request
+            ),
+        ));
+    }
 
     let mut raw_tokens = Vec::with_capacity(prefix.len() + suffix.len() + image_urls.len());
     raw_tokens.extend_from_slice(prefix);
@@ -251,6 +380,9 @@ pub(super) fn encode_multimodal_parts(
         match part {
             MultimodalPart::Text(text) if !text.is_empty() => {
                 raw_tokens.extend_from_slice(&state.frontend.encode_ordinary_fast(text)?);
+            }
+            MultimodalPart::Tokens(toks) => {
+                raw_tokens.extend_from_slice(toks);
             }
             MultimodalPart::Text(_) => {}
             MultimodalPart::ImageUrl(_) => {
@@ -276,6 +408,7 @@ pub(super) fn encode_multimodal_parts(
         rgb_images,
     )
     .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    validate_tokens(&prepared.tokens)?;
     Ok((prepared.tokens, Some(Arc::new(processed))))
 }
 
@@ -388,7 +521,7 @@ fn decode_input(value: &Value) -> Result<EmbeddingInput> {
                 }
                 Value::Object(first_obj) => {
                     if first_obj.contains_key("type") {
-                        // Single multimodal item passed as an array of content parts.
+                        // Single multimodal item passed as an array of content parts; every element must be a typed part.
                         return Ok(EmbeddingInput::Multimodal(vec![parse_multimodal_item(value)?]));
                     }
                     if items.len() > super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST {
@@ -402,6 +535,12 @@ fn decode_input(value: &Value) -> Result<EmbeddingInput> {
                     }
                     let mut out = Vec::with_capacity(items.len());
                     for entry in items {
+                        if entry.as_object().is_some_and(|o| o.contains_key("type")) {
+                            return Err(Error::admission(
+                                AdmissionError::Invalid,
+                                "cannot mix typed content parts and multimodal item objects in input array",
+                            ));
+                        }
                         out.push(parse_multimodal_item(entry)?);
                     }
                     Ok(EmbeddingInput::Multimodal(out))
@@ -740,9 +879,22 @@ pub(super) async fn create(
                 let _permit = frontend_permit;
                 let mut toks = Vec::with_capacity(mm_items.len());
                 let mut imgs = Vec::with_capacity(mm_items.len());
+                let mut total_tokens = 0usize;
                 for item in &mm_items {
                     let (t, img) =
                         encode_multimodal_parts(&state_for_mm, &item.parts, &prefix, &suffix)?;
+                    total_tokens = total_tokens
+                        .checked_add(t.len())
+                        .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+                        .ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Invalid,
+                                format!(
+                                    "total materialized embedding tokens exceed maximum of {} per request",
+                                    super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+                                ),
+                            )
+                        })?;
                     toks.push(t);
                     imgs.push(img);
                 }
@@ -1239,5 +1391,136 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multimodal_item_parsing_accepts_empty_text_and_rejects_malformed_fields() {
+        // Explicit empty text object is accepted.
+        let empty = parse_multimodal_item(&json!({"text": ""})).unwrap();
+        assert_eq!(empty.parts.len(), 1);
+        assert!(!empty.has_images());
+
+        // Rerank document objects preserve extra metadata keys while validating known keys.
+        let doc_with_meta =
+            parse_rerank_document_item(&json!({"text": "hello", "meta": 1})).unwrap();
+        assert_eq!(doc_with_meta.parts.len(), 1);
+        assert!(parse_rerank_document_item(&json!({"text": 123, "meta": 1})).is_err());
+
+        // Strict multimodal item parsing rejects unknown fields, mistyped fields, and conflicts.
+        for bad in [
+            json!({"text": "hi", "extra": 1}),
+            json!({"text": 123}),
+            json!({"text": "hi", "images": "not-an-array"}),
+            json!({"content": "hi", "text": "also"}),
+            json!([{"type": "text", "text": "hi", "extra": true}]),
+            json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA==", "detail": "high"}}]),
+        ] {
+            assert!(
+                parse_multimodal_item(&bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn embeddings_route_enforces_rejected_tokens_on_multimodal_text_items() {
+        let frontend = Arc::new(raw_text_frontend());
+        let blocked_tok = frontend.encode_ordinary_fast("blocked").unwrap()[0];
+        let enc_fe = EncodeFrontendContract {
+            single_prefix_tokens: vec![0],
+            single_suffix_tokens: vec![2],
+            pair_prefix_tokens: vec![0],
+            pair_query_prefix_tokens: vec![],
+            pair_doc_prefix_tokens: vec![2, 2],
+            pair_suffix_tokens: vec![2],
+            default_instruction: String::new(),
+            allow_pretokenized: false,
+        };
+        let (mut config, manifest) = encode_fixture(
+            &[(1, 16, 16), (4, 32, 64)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            Some(enc_fe),
+        );
+        config.contract.frontend.rejected_tokens = vec![blocked_tok];
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime = Arc::new(
+            EncodeRuntime::start_with_executor(&manifest, config.clone(), 16, move || Ok(exec))
+                .unwrap(),
+        );
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Encode(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::new(crate::server::websocket::WebSocketLimits::for_http_connections(
+                64,
+            )),
+            max_body_bytes: 32 << 20,
+            frontend_capacity: 2,
+            ingress_capacity: 16,
+            run: 11,
+            ids: std::sync::atomic::AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: vec![],
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::try_default().unwrap()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: vec![],
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: config.model_id.clone(),
+            started: std::time::Instant::now(),
+            generated: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            accepting: std::sync::Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: std::sync::Mutex::new(None),
+            chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let app = router(state, &[], 32 << 20);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, _, _) = http_json(
+            addr,
+            "POST",
+            "/v1/embeddings",
+            Some(json!({ "input": [{"type": "text", "text": "blocked"}] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, _, _) = http_json(
+            addr,
+            "POST",
+            "/v1/embeddings",
+            Some(json!({ "input": [{"type": "text", "text": "ok"}] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        serving.abort();
+        runtime.close();
     }
 }

@@ -115,7 +115,7 @@ fn decode_request(state: &HttpState, root: &Value) -> Result<DecodedRerankReques
                 });
             }
             Value::Object(_) | Value::Array(_) => {
-                let item = super::embeddings::parse_multimodal_item(doc)?;
+                let item = super::embeddings::parse_rerank_document_item(doc)?;
                 documents.push(RerankDocument {
                     item,
                     wire_value: doc.clone(),
@@ -381,7 +381,7 @@ pub(super) async fn create(
                 return Ok((items, Vec::new()));
             }
 
-            // Multimodal path: combine query parts + doc parts per pair and expand image spans.
+            // Multimodal path: combine query parts + verbatim pair_doc_prefix_tokens + doc parts.
             let instruct_tokens = if effective_instruction.is_empty() {
                 Vec::new()
             } else {
@@ -398,10 +398,22 @@ pub(super) async fn create(
             prefix_tokens.extend_from_slice(&instruct_tokens);
             prefix_tokens.extend_from_slice(&encode_frontend.pair_query_prefix_tokens);
 
-            let doc_sep_text = state_for_tok
-                .frontend
-                .decode(&encode_frontend.pair_doc_prefix_tokens, false)
-                .unwrap_or_default();
+            // Preserve shared_prefix_len when the query has no images.
+            let shared_prefix_len = if !query.has_images() {
+                let mut q_len = prefix_tokens.len();
+                for part in &query.parts {
+                    match part {
+                        super::embeddings::MultimodalPart::Text(s) if !s.is_empty() => {
+                            q_len += state_for_tok.frontend.encode_ordinary_fast(s)?.len();
+                        }
+                        super::embeddings::MultimodalPart::Tokens(toks) => q_len += toks.len(),
+                        _ => {}
+                    }
+                }
+                q_len + encode_frontend.pair_doc_prefix_tokens.len()
+            } else {
+                0
+            };
 
             let mut items = Vec::with_capacity(doc_items.len());
             let mut item_images = Vec::with_capacity(doc_items.len());
@@ -409,8 +421,10 @@ pub(super) async fn create(
             for doc in &doc_items {
                 let mut combined = Vec::with_capacity(query.parts.len() + doc.parts.len() + 1);
                 combined.extend(query.parts.iter().cloned());
-                if !doc_sep_text.is_empty() {
-                    combined.push(super::embeddings::MultimodalPart::Text(doc_sep_text.clone()));
+                if !encode_frontend.pair_doc_prefix_tokens.is_empty() {
+                    combined.push(super::embeddings::MultimodalPart::Tokens(
+                        encode_frontend.pair_doc_prefix_tokens.clone(),
+                    ));
                 }
                 combined.extend(doc.parts.iter().cloned());
                 let (tokens, processed) = super::embeddings::encode_multimodal_parts(
@@ -434,7 +448,7 @@ pub(super) async fn create(
                     })?;
                 items.push(EncodeItem {
                     tokens,
-                    shared_prefix_len: 0,
+                    shared_prefix_len,
                 });
                 item_images.push(processed);
             }
@@ -870,6 +884,16 @@ mod tests {
             "POST",
             "/v1/rerank",
             Some(json!({ "query": "ok", "documents": ["fine"] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // Explicit empty-text document object is accepted.
+        let (status, _) = http_json(
+            addr,
+            "POST",
+            "/v1/rerank",
+            Some(json!({ "query": "ok", "documents": [{"text": ""}] }).to_string()),
         )
         .await;
         assert_eq!(status, 200);

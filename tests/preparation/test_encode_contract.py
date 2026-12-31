@@ -472,3 +472,132 @@ def test_encode_server_config_validates_every_graph_outputs_and_modalities():
                 frontend={},
                 assets={},
             )
+
+
+def test_encode_contract_and_server_config_with_vision_graphs():
+    sigs = {
+        "vision_p64": execution.GraphSignature(
+            kind="vision",
+            batch_capacity=1,
+            token_capacity=64,
+            inputs=("vision_slot", "vision_generation", "vision_feature_slot", "pixel_values"),
+        ),
+        "encode_b2_t128_p256": execution.GraphSignature(
+            kind="encode",
+            batch_capacity=2,
+            token_capacity=128,
+            packed_token_capacity=256,
+            inputs=(
+                "row_slot_ids",
+                "row_generations",
+                "live_rows",
+                "query_lengths",
+                "token_ids",
+                "positions",
+                "vision_feature_slots",
+            ),
+            output_bindings=(execution.OutputReadback("emb_out"),),
+        ),
+    }
+    inputs = {
+        "vision": contract.vision_inputs(
+            ("vision_slot", "vision_generation", "vision_feature_slot", "pixel_values")
+        ),
+        "encode": contract.encode_inputs(),
+    }
+    outputs = {
+        "encode_b2_t128_p256": [
+            contract.output_binding("emb_out", pb.EMBEDDING_F32, default_variant=True),
+        ]
+    }
+    graphs = contract.graph_contracts(sigs, inputs, continuation=None, outputs=outputs)
+    assert len(graphs) == 2
+    by_name = {g["graph"]: g for g in graphs}
+    assert by_name["vision_p64"]["state_rows_per_request"] == 0
+    assert by_name["vision_p64"]["outputs"] == []
+    assert by_name["encode_b2_t128_p256"]["state_rows_per_request"] == 0
+    assert any(
+        b["source"] == pb.IMAGE_FEATURE_SLOT and b["indexing"] == pb.SUBMISSION_ROW
+        for b in by_name["encode_b2_t128_p256"]["inputs"]
+    )
+
+    valid_vision = dict(
+        feature_slots=2,
+        features_per_request=32,
+        max_images=2,
+        patches_per_feature=4,
+        patch_capacities=[64],
+        patch_features=588,
+    )
+    mc = contract.model_contract(
+        vocabulary=0,
+        input_vocabulary=1000,
+        page_tokens=0,
+        vision=valid_vision,
+        graphs=graphs,
+        frontend=contract.encode_frontend(),
+    )
+    assert mc["vision"] == valid_vision
+    cfg = encode_server_config(
+        model_id="m-mm",
+        identity="0" * 64,
+        model_contract=mc,
+        max_sequence_tokens=128,
+        frontend={},
+        assets={},
+    )
+    assert cfg["model_contract"]["vision"] == valid_vision
+
+    # VISION graph with disabled vision is rejected in both model_contract and encode_server_config.
+    with pytest.raises(ValueError, match="vision"):
+        contract.model_contract(
+            vocabulary=0,
+            input_vocabulary=1000,
+            page_tokens=0,
+            vision=None,
+            graphs=graphs,
+            frontend=contract.encode_frontend(),
+        )
+    with pytest.raises(ValueError, match="vision"):
+        encode_server_config(
+            model_id="m-mm",
+            identity="0" * 64,
+            model_contract={**mc, "vision": contract.disabled_vision()},
+            max_sequence_tokens=128,
+            frontend={},
+            assets={},
+        )
+
+    # VISION graph with outputs is rejected in encode_server_config.
+    bad_graphs = [
+        {**by_name["vision_p64"], "outputs": [contract.output_binding("emb_out", pb.EMBEDDING_F32)]},
+        by_name["encode_b2_t128_p256"],
+    ]
+    with pytest.raises(ValueError, match="vision graphs in an encode core must declare no outputs"):
+        encode_server_config(
+            model_id="m-mm",
+            identity="0" * 64,
+            model_contract={**mc, "graphs": bad_graphs},
+            max_sequence_tokens=128,
+            frontend={},
+            assets={},
+        )
+
+    # Malformed enabled vision is rejected even when a VISION graph is present.
+    for bad_vision in (
+        {**valid_vision, "feature_slots": 0},
+        {**valid_vision, "patch_capacities": []},
+        {**valid_vision, "patch_capacities": [65]},
+        {**valid_vision, "patch_capacities": [64, 64]},
+        {**valid_vision, "patch_features": 589},
+        {**valid_vision, "unknown": 1},
+    ):
+        with pytest.raises(ValueError, match="vision"):
+            contract.model_contract(
+                vocabulary=0,
+                input_vocabulary=1000,
+                page_tokens=0,
+                vision=bad_vision,
+                graphs=graphs,
+                frontend=contract.encode_frontend(),
+            )
