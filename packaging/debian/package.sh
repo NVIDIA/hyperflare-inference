@@ -123,7 +123,7 @@ Installed-Size: $installed_size
 Depends: $depends
 Section: utils
 Priority: optional
-Homepage: https://github.com/NVIDIA/spark-local-inference
+Homepage: https://github.com/NVIDIA/hyperflare-inference
 Description: native inference server for prepared Flare model packages
  Runs prepared CUDA graphs on supported NVIDIA GPUs. Includes the Flare
  command, the host agent, and Orbit multi-host management. ARM64 builds
@@ -133,7 +133,7 @@ Description: native inference server for prepared Flare model packages
 EOF
 (cd "$stage" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 find "$stage" -exec touch --no-dereference -d "@$SOURCE_DATE_EPOCH" '{}' +
-deb_path="$output_dir/flare-inference_${PACKAGE_VERSION}_${arch}.deb"
+deb_path="$output_dir/flare-linux-${arch}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$stage" "$deb_path"
 
 # Verify that the emitted package contains the binary, docs, third-party notices,
