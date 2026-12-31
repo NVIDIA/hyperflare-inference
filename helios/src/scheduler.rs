@@ -1022,7 +1022,19 @@ impl Ticket {
 
 #[cfg(test)]
 thread_local! {
+    // Test-only count of `publication` calls that built a page chain.
     pub(crate) static PUBLICATION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A checkpoint's identity and offered ancestry: everything
+/// [`RequestScheduler::publication`] derives without walking its KV page chain.
+/// Worker passes that re-defer most retried publications only need this.
+#[cfg(feature = "server")]
+pub(crate) struct PublicationAncestry {
+    pub(crate) id: CheckpointId,
+    pub(crate) key: PrefixKey,
+    /// Offered ancestors, nearest first.
+    pub(crate) ancestors: Vec<PrefixKey>,
 }
 
 pub struct RequestScheduler {
@@ -1089,6 +1101,12 @@ pub struct RequestScheduler {
     /// checkpoint prefix set, keeping `active_request_kv_pages` O(1) across decode steps.
     prefix_topology_epoch: u64,
     cached_shared_pages: std::cell::Cell<(u64, usize)>,
+    /// Test-only count of `publication_ancestry` calls.
+    #[cfg(all(test, feature = "server"))]
+    publication_ancestry_builds: std::cell::Cell<u64>,
+    /// Test-only switch that makes the next `publication_from_ancestry` fail.
+    #[cfg(all(test, feature = "server"))]
+    fail_publication_from_ancestry: std::cell::Cell<bool>,
     retired: Vec<RetiredRequest>,
     pending_image_releases: Vec<(usize, Fence)>,
     submissions: BTreeMap<Fence, Submission>,
@@ -1224,6 +1242,10 @@ impl RequestScheduler {
             ),
             prefix_topology_epoch: 0,
             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+            #[cfg(all(test, feature = "server"))]
+            publication_ancestry_builds: std::cell::Cell::new(0),
+            #[cfg(all(test, feature = "server"))]
+            fail_publication_from_ancestry: std::cell::Cell::new(false),
             retired: Vec::new(),
             pending_image_releases: Vec::new(),
             submissions: BTreeMap::new(),
@@ -4983,12 +5005,39 @@ impl RequestScheduler {
 
     pub(crate) fn publication(&self, id: CheckpointId) -> Option<PublishedCheckpoint> {
         let checkpoint = self.cache.checkpoint(id).ok()?;
-        #[cfg(test)]
-        PUBLICATION_BUILDS.set(PUBLICATION_BUILDS.get() + 1);
-        let ancestors =
+        let mut ancestors =
             self.offered_ancestors(checkpoint.parent(), checkpoint.prefix().consumed_tokens)?;
+        self.build_publication(id, checkpoint, &mut ancestors)
+    }
+
+    /// Finish a publication from an ancestry recorded by `publication_ancestry`,
+    /// walking only the checkpoint's KV page chain. The ancestry vector moves
+    /// into the returned publication only after the page chain resolves.
+    #[cfg(feature = "server")]
+    pub(crate) fn publication_from_ancestry(
+        &self,
+        ancestry: &mut PublicationAncestry,
+    ) -> Option<PublishedCheckpoint> {
+        #[cfg(all(test, feature = "server"))]
+        if self.fail_publication_from_ancestry.replace(false) {
+            return None;
+        }
+        let checkpoint = self.cache.checkpoint(ancestry.id).ok()?;
+        self.build_publication(ancestry.id, checkpoint, &mut ancestry.ancestors)
+    }
+
+    fn build_publication(
+        &self,
+        id: CheckpointId,
+        checkpoint: &crate::cache::Checkpoint,
+        ancestors: &mut Vec<PrefixKey>,
+    ) -> Option<PublishedCheckpoint> {
         let parent = ancestors.first().copied();
         let page_tokens = self.capabilities.page_tokens as u64;
+        let chain_pages = self.cache.page_chain(id).ok()?;
+        let ancestors = std::mem::take(ancestors);
+        #[cfg(test)]
+        PUBLICATION_BUILDS.set(PUBLICATION_BUILDS.get() + 1);
         Some(PublishedCheckpoint {
             capture_role: match checkpoint.retention_rank().role {
                 RetentionRole::Endpoint => flare_selene::CaptureRole::Endpoint,
@@ -4999,12 +5048,45 @@ impl RequestScheduler {
             key: checkpoint.prefix(),
             ancestors,
             bucket: checkpoint.bucket(),
-            chain_pages: self.cache.page_chain(id).ok()?,
+            chain_pages,
             tail_pages: (checkpoint.prefix().consumed_tokens / page_tokens
                 - parent.map_or(0, |key| key.consumed_tokens / page_tokens))
                 as usize,
             slot: self.snapshot_slot(checkpoint.snapshot()),
             prefill_saved_ns: 0,
+        })
+    }
+
+    /// How often `publication_ancestry` was asked for a checkpoint since the
+    /// scheduler was built. Worker tests use it to prove progress ticks claim a
+    /// bounded number of deferred entries.
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn publication_ancestry_builds(&self) -> u64 {
+        self.publication_ancestry_builds.get()
+    }
+
+    /// Make the next `publication_from_ancestry` return `None` for Worker tests
+    /// that exercise defensive publication-loss handling.
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn fail_next_publication_from_ancestry(&self) {
+        self.fail_publication_from_ancestry.set(true);
+    }
+
+    /// A checkpoint's prefix key and offered ancestors: everything `publication`
+    /// needs except its KV page chain.
+    #[cfg(feature = "server")]
+    pub(crate) fn publication_ancestry(&self, id: CheckpointId) -> Option<PublicationAncestry> {
+        #[cfg(all(test, feature = "server"))]
+        self.publication_ancestry_builds
+            .set(self.publication_ancestry_builds.get().wrapping_add(1));
+        let checkpoint = self.cache.checkpoint(id).ok()?;
+        Some(PublicationAncestry {
+            id,
+            key: checkpoint.prefix(),
+            ancestors: self.offered_ancestors(
+                checkpoint.parent(),
+                checkpoint.prefix().consumed_tokens,
+            )?,
         })
     }
 

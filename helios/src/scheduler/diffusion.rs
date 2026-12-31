@@ -1064,6 +1064,10 @@ impl RequestScheduler {
             visited_checkpoints_scratch: std::cell::RefCell::new(std::collections::HashSet::new()),
             prefix_topology_epoch: 0,
             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
+            #[cfg(all(test, feature = "server"))]
+            publication_ancestry_builds: std::cell::Cell::new(0),
+            #[cfg(all(test, feature = "server"))]
+            fail_publication_from_ancestry: std::cell::Cell::new(false),
             retired: Vec::new(),
             pending_image_releases: Vec::new(),
             submissions: BTreeMap::new(),

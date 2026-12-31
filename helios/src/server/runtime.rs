@@ -3644,6 +3644,13 @@ struct PendingHandoffPut {
 const HANDOFF_RETRY_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(20);
 const HANDOFF_RETRY_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Deferred host-store checkpoints reconsidered per worker pass after store
+/// progress. One progress edge is a completion or capacity release, so retrying
+/// the whole deferred set on every edge makes a saturated store's retry cost
+/// O(deferred entries x KV page chain). The remaining entries stay blocked by
+/// their prefix keys (an O(1) lookup) and rotate through later passes.
+const DEFERRED_RETRY_BUDGET: usize = 16;
+
 impl PendingHandoffPut {
     fn schedule_retry(&mut self, reason: flare_selene::StoreReason, now: std::time::Instant) {
         self.retry_reason = Some(reason);
@@ -3652,6 +3659,123 @@ impl PendingHandoffPut {
             .retry_backoff
             .saturating_mul(2)
             .min(HANDOFF_RETRY_MAX_BACKOFF);
+    }
+}
+
+/// Deferred host-store entries carried through one `service_store` pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredKind {
+    Store(flare_selene::StoreReason),
+    Copyout,
+}
+
+struct DeferredEntry {
+    id: crate::cache::CheckpointId,
+    key: flare_selene::PrefixKey,
+    kind: DeferredKind,
+    parent: Option<crate::cache::CheckpointId>,
+}
+
+#[derive(Clone, Copy)]
+struct QueueLineage {
+    tokens: u64,
+    seq: u64,
+    order: usize,
+}
+
+/// Maps and vectors reused by every non-quiet `service_store` pass, so a
+/// saturated store's multi-turn sweep keeps its capacities instead of
+/// allocating and freeing them again on each worker turn.
+#[derive(Default)]
+struct DeferredBuffers {
+    entries: Vec<DeferredEntry>,
+    /// Current deferred disposition of each carried entry: `None` while
+    /// claimed into `pending` or after it left the deferred set.
+    state: Vec<Option<DeferredKind>>,
+    at: HashMap<crate::cache::CheckpointId, usize>,
+    /// Parent checkpoint -> carried children whose nearest deferred or pending
+    /// ancestor is that parent; built lazily on the first same-pass cascade.
+    blocked_children: HashMap<crate::cache::CheckpointId, Vec<usize>>,
+    /// Scratch list of children promoted for one leaving parent.
+    children: Vec<usize>,
+    /// Scratch ancestor path reused by frontier and blocker walks.
+    path: Vec<crate::cache::CheckpointId>,
+    /// Scratch entry-index path reused by Queue lineage root walks.
+    index_path: Vec<usize>,
+    /// Blocked prefix key -> (deferred disposition, checked edge of the
+    /// blocking ancestor). Propagating the ancestor's checked edge keeps a
+    /// fresh or reoffered descendant retryable when a backlog pass later
+    /// examines that ancestor.
+    blocked_ancestors: HashMap<
+        flare_selene::PrefixKey,
+        (Option<flare_selene::StoreReason>, u64),
+    >,
+    new_waiting: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
+    new_copyouts: Vec<crate::cache::CheckpointId>,
+    queue_lineages: HashMap<crate::cache::CheckpointId, QueueLineage>,
+    nearest_deferred: Vec<Option<usize>>,
+    nearest_memo: HashMap<crate::cache::CheckpointId, Option<usize>>,
+    neighbor_memo: HashMap<crate::cache::CheckpointId, Option<crate::cache::CheckpointId>>,
+    root_of: Vec<usize>,
+    candidates: Vec<usize>,
+    scored: Vec<(u64, usize)>,
+    active_copyout_ids: HashSet<crate::cache::CheckpointId>,
+    active_queue_retries: HashSet<crate::cache::CheckpointId>,
+    active: HashSet<crate::cache::CheckpointId>,
+    prev_deferred_copyouts: HashSet<crate::cache::CheckpointId>,
+    claimed: HashSet<crate::cache::CheckpointId>,
+}
+
+impl DeferredBuffers {
+    /// Discard the previous pass's contents while keeping every capacity. The
+    /// exhaustive binding makes a new buffer fail to compile until it is reset.
+    fn clear(&mut self) {
+        let Self {
+            entries,
+            state,
+            at,
+            blocked_children,
+            children,
+            path,
+            index_path,
+            blocked_ancestors,
+            new_waiting,
+            new_copyouts,
+            queue_lineages,
+            nearest_deferred,
+            nearest_memo,
+            neighbor_memo,
+            root_of,
+            candidates,
+            scored,
+            active_copyout_ids,
+            active_queue_retries,
+            active,
+            prev_deferred_copyouts,
+            claimed,
+        } = self;
+        entries.clear();
+        state.clear();
+        at.clear();
+        blocked_children.clear();
+        children.clear();
+        path.clear();
+        index_path.clear();
+        blocked_ancestors.clear();
+        new_waiting.clear();
+        new_copyouts.clear();
+        queue_lineages.clear();
+        nearest_deferred.clear();
+        nearest_memo.clear();
+        neighbor_memo.clear();
+        root_of.clear();
+        candidates.clear();
+        scored.clear();
+        active_copyout_ids.clear();
+        active_queue_retries.clear();
+        active.clear();
+        prev_deferred_copyouts.clear();
+        claimed.clear();
     }
 }
 
@@ -3704,6 +3828,26 @@ struct Worker<'a> {
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     queue_retry_seq: HashMap<crate::cache::CheckpointId, u64>,
     next_queue_retry_seq: u64,
+    /// Last pass epoch that considered each deferred checkpoint for retry, so
+    /// the bounded retry budget rotates fairly through a large deferred set.
+    deferred_retry_epoch: HashMap<crate::cache::CheckpointId, u64>,
+    next_deferred_retry_epoch: u64,
+    /// Last wakeup-edge sequence for which each deferred checkpoint was
+    /// examined. A fresh or reoffered descendant blocked behind a carried
+    /// ancestor stores that ancestor's checked edge instead of the current
+    /// pass's edge, so it stays retryable when a later backlog pass examines
+    /// the ancestor.
+    deferred_retry_checked: HashMap<crate::cache::CheckpointId, u64>,
+    /// Active wakeup-edge sequences for store progress and copyout retries.
+    deferred_store_edge: u64,
+    deferred_copyout_edge: u64,
+    next_deferred_edge: u64,
+    /// Frontier deferred entries remain owed for the active wakeup edge(s).
+    deferred_retry_backlog: bool,
+    /// Reusable maps and vectors for non-quiet deferred-store passes.
+    deferred_bufs: DeferredBuffers,
+    #[cfg(test)]
+    deferred_sweeps: u64,
     store_progress: u64,
     yield_capture_priority: bool,
     host_eviction_epoch: u64,
@@ -3895,6 +4039,16 @@ impl<'a> Worker<'a> {
             deferred_stores: Vec::new(),
             queue_retry_seq: HashMap::new(),
             next_queue_retry_seq: 0,
+            deferred_retry_epoch: HashMap::new(),
+            next_deferred_retry_epoch: 1,
+            deferred_retry_checked: HashMap::new(),
+            deferred_store_edge: 0,
+            deferred_copyout_edge: 0,
+            next_deferred_edge: 1,
+            deferred_retry_backlog: false,
+            deferred_bufs: DeferredBuffers::default(),
+            #[cfg(test)]
+            deferred_sweeps: 0,
             store_progress: 0,
             yield_capture_priority: false,
             host_eviction_epoch: 0,
@@ -5062,6 +5216,11 @@ impl<'a> Worker<'a> {
             self.deferred_stores.clear();
             self.queue_retry_seq.clear();
             self.deferred_copyouts.clear();
+            self.deferred_retry_epoch.clear();
+            self.deferred_retry_checked.clear();
+            self.deferred_store_edge = 0;
+            self.deferred_copyout_edge = 0;
+            self.deferred_retry_backlog = false;
             self.yield_capture_priority = false;
             loop {
                 let _ = self.service_store()?;
@@ -5089,6 +5248,11 @@ impl<'a> Worker<'a> {
             self.deferred_stores.clear();
             self.queue_retry_seq.clear();
             self.deferred_copyouts.clear();
+            self.deferred_retry_epoch.clear();
+            self.deferred_retry_checked.clear();
+            self.deferred_store_edge = 0;
+            self.deferred_copyout_edge = 0;
+            self.deferred_retry_backlog = false;
             self.yield_capture_priority = false;
             if warm_index == Some(true) {
                 let store = self.store.as_ref().unwrap();
@@ -9349,6 +9513,19 @@ impl<'a> Worker<'a> {
                     } else {
                         self.deferred_stores.push((checkpoint, reason));
                     }
+                    self.deferred_retry_checked.insert(
+                        checkpoint,
+                        self.next_deferred_edge.wrapping_sub(1),
+                    );
+                    if reason == StoreReason::Queue {
+                        self.queue_retry_seq.entry(checkpoint).or_insert_with(|| {
+                            self.next_queue_retry_seq =
+                                self.next_queue_retry_seq.wrapping_add(1);
+                            self.next_queue_retry_seq
+                        });
+                    } else if !self.deferred_copyouts.contains(&checkpoint) {
+                        self.queue_retry_seq.remove(&checkpoint);
+                    }
                 }
                 StoreEvent::HandoffStored {
                     checkpoint, result, ..
@@ -9582,15 +9759,69 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        enum PendingPayload {
+            Deferred(crate::scheduler::PublicationAncestry),
+            Fresh(PublishedCheckpoint),
+        }
+
+        impl PendingPayload {
+            fn id(&self) -> crate::cache::CheckpointId {
+                match self {
+                    Self::Deferred(ancestry) => ancestry.id,
+                    Self::Fresh(publication) => publication.id,
+                }
+            }
+
+            fn key(&self) -> flare_selene::PrefixKey {
+                match self {
+                    Self::Deferred(ancestry) => ancestry.key,
+                    Self::Fresh(publication) => publication.key,
+                }
+            }
+
+            fn ancestors(&self) -> &[flare_selene::PrefixKey] {
+                match self {
+                    Self::Deferred(ancestry) => &ancestry.ancestors,
+                    Self::Fresh(publication) => &publication.ancestors,
+                }
+            }
+        }
+
         struct PendingStore {
-            publication: PublishedCheckpoint,
+            payload: PendingPayload,
             prior_retry: Option<StoreReason>,
             fresh: bool,
         }
+
+        impl PendingStore {
+            fn id(&self) -> crate::cache::CheckpointId {
+                self.payload.id()
+            }
+
+            fn key(&self) -> flare_selene::PrefixKey {
+                self.payload.key()
+            }
+
+            fn ancestors(&self) -> &[flare_selene::PrefixKey] {
+                self.payload.ancestors()
+            }
+
+            fn publication_ref(&self) -> Option<&PublishedCheckpoint> {
+                match &self.payload {
+                    PendingPayload::Fresh(publication) => Some(publication),
+                    PendingPayload::Deferred(_) => None,
+                }
+            }
+        }
+
         struct Pending {
             list: Vec<PendingStore>,
+            /// Pre-loop claim index. Processing starts by draining its keys
+            /// into the pass's claimed-id set because `insert_promoted` shifts
+            /// `list` indices without updating this map.
             at: HashMap<crate::cache::CheckpointId, usize>,
         }
+
         impl Pending {
             fn new() -> Self {
                 Self {
@@ -9599,30 +9830,480 @@ impl<'a> Worker<'a> {
                 }
             }
 
+            /// A GPU-ready checkpoint offered since the previous pass.
+            fn claim_fresh(&mut self, publication: PublishedCheckpoint) {
+                self.claim(PendingPayload::Fresh(publication), None, true);
+            }
+
+            /// A checkpoint whose earlier store attempt was deferred.
+            fn claim_retry(
+                &mut self,
+                ancestry: crate::scheduler::PublicationAncestry,
+                prior_retry: Option<StoreReason>,
+            ) {
+                self.claim(PendingPayload::Deferred(ancestry), prior_retry, false);
+            }
+
             fn claim(
                 &mut self,
-                publication: PublishedCheckpoint,
+                payload: PendingPayload,
                 prior_retry: Option<StoreReason>,
                 fresh: bool,
             ) {
-                match self.at.entry(publication.id) {
+                let id = payload.id();
+                match self.at.entry(id) {
                     Entry::Vacant(entry) => {
                         entry.insert(self.list.len());
                         self.list.push(PendingStore {
-                            publication,
+                            payload,
                             prior_retry,
                             fresh,
                         });
                     }
                     Entry::Occupied(entry) => {
                         let pending = &mut self.list[*entry.get()];
-                        pending.publication = publication;
+                        if matches!(&payload, PendingPayload::Fresh(_)) {
+                            pending.payload = payload;
+                        }
                         pending.fresh |= fresh;
                         if prior_retry.is_some() {
                             pending.prior_retry = prior_retry;
                         }
                     }
                 }
+            }
+
+            /// The entry's publication, walking its KV page chain on first use.
+            /// Deferred entries reuse the ancestry recorded when they were claimed.
+            fn publication(
+                &mut self,
+                idx: usize,
+                scheduler: &RequestScheduler,
+            ) -> Option<&mut PublishedCheckpoint> {
+                if self.list[idx].publication_ref().is_none() {
+                    let PendingPayload::Deferred(ancestry) = &mut self.list[idx].payload else {
+                        return None;
+                    };
+                    let built = scheduler.publication_from_ancestry(ancestry)?;
+                    self.list[idx].payload = PendingPayload::Fresh(built);
+                }
+                match &mut self.list[idx].payload {
+                    PendingPayload::Fresh(publication) => Some(publication),
+                    PendingPayload::Deferred(_) => None,
+                }
+            }
+
+            /// Insert a checkpoint promoted from the deferred set ahead of any
+            /// pending descendant while preserving order among unrelated
+            /// entries. Every sibling scans from the parent's position so a
+            /// descendant of an earlier sibling cannot move ahead of its parent.
+            fn insert_promoted(&mut self, parent_idx: usize, entry: PendingStore) {
+                let key = entry.key();
+                let position = ((parent_idx + 1)..self.list.len())
+                    .find(|&idx| self.list[idx].ancestors().contains(&key))
+                    .unwrap_or(self.list.len());
+                self.list.insert(position, entry);
+            }
+        }
+
+        /// One non-quiet pass over the deferred set. It borrows the worker's
+        /// reusable `DeferredBuffers` until the pass ends.
+        struct DeferredPass {
+            bufs: DeferredBuffers,
+            retry_epochs: HashMap<crate::cache::CheckpointId, u64>,
+            checked: HashMap<crate::cache::CheckpointId, u64>,
+            retry_epoch: u64,
+            current_edge: u64,
+            store_edge: u64,
+            copyout_edge: u64,
+            sweep: bool,
+            prioritize_queue_root: bool,
+            blockers_ready: bool,
+            claims: usize,
+            backlog: bool,
+            disk_write_backoff: bool,
+        }
+
+        impl DeferredPass {
+            fn edge_for(&self, kind: DeferredKind) -> u64 {
+                match kind {
+                    DeferredKind::Store(_) => self.store_edge,
+                    DeferredKind::Copyout => self.copyout_edge,
+                }
+            }
+
+            fn retryable(&self, id: crate::cache::CheckpointId, kind: DeferredKind) -> bool {
+                if self.edge_for(kind) <= self.checked.get(&id).copied().unwrap_or(0) {
+                    return false;
+                }
+                match kind {
+                    DeferredKind::Store(reason) => {
+                        !(matches!(reason, StoreReason::Budget | StoreReason::Queue)
+                            && self.disk_write_backoff)
+                    }
+                    DeferredKind::Copyout => true,
+                }
+            }
+
+            fn mark_retry(&mut self, idx: usize) {
+                let id = self.bufs.entries[idx].id;
+                self.retry_epochs.insert(id, self.retry_epoch);
+                self.checked.insert(id, self.current_edge);
+                self.claims += 1;
+            }
+
+            fn defer_store(
+                &mut self,
+                id: crate::cache::CheckpointId,
+                reason: StoreReason,
+                checked: u64,
+            ) {
+                match self.bufs.at.get(&id).copied() {
+                    Some(idx) => self.bufs.state[idx] = Some(DeferredKind::Store(reason)),
+                    None => {
+                        self.checked.insert(id, checked);
+                        self.bufs.new_waiting.push((id, reason));
+                    }
+                }
+            }
+
+            fn defer_copyout(&mut self, id: crate::cache::CheckpointId, checked: u64) {
+                match self.bufs.at.get(&id).copied() {
+                    Some(idx) => self.bufs.state[idx] = Some(DeferredKind::Copyout),
+                    None => {
+                        self.checked.insert(id, checked);
+                        self.bufs.new_copyouts.push(id);
+                    }
+                }
+            }
+
+            /// Choose up to [`DEFERRED_RETRY_BUDGET`] frontier entries owed for
+            /// the active wakeup edges, including the deepest Queue lineage root.
+            fn claim_frontier(
+                &mut self,
+                pending: &mut Pending,
+                scheduler: &RequestScheduler,
+                metrics: &super::metrics::Metrics,
+                queue_retry_seq: &HashMap<crate::cache::CheckpointId, u64>,
+            ) {
+                if !self.sweep {
+                    return;
+                }
+                self.bufs.nearest_deferred.clear();
+                self.bufs
+                    .nearest_deferred
+                    .resize(self.bufs.entries.len(), None);
+                self.bufs.nearest_memo.clear();
+                let mut path = std::mem::take(&mut self.bufs.path);
+                for idx in 0..self.bufs.entries.len() {
+                    if !self.prioritize_queue_root {
+                        let Some(kind) = self.bufs.state[idx] else {
+                            continue;
+                        };
+                        if !self.retryable(self.bufs.entries[idx].id, kind) {
+                            continue;
+                        }
+                    }
+                    let Some(parent) = self.bufs.entries[idx].parent else {
+                        continue;
+                    };
+                    let mut cursor = Some(parent);
+                    path.clear();
+                    let result = loop {
+                        let Some(ancestor) = cursor else {
+                            break None;
+                        };
+                        if let Some(&deferred_idx) = self.bufs.at.get(&ancestor) {
+                            break Some(deferred_idx);
+                        }
+                        if let Some(&known) = self.bufs.nearest_memo.get(&ancestor) {
+                            break known;
+                        }
+                        path.push(ancestor);
+                        cursor = scheduler
+                            .cache()
+                            .checkpoint(ancestor)
+                            .ok()
+                            .and_then(|checkpoint| checkpoint.parent());
+                    };
+                    for &node in &path {
+                        self.bufs.nearest_memo.insert(node, result);
+                    }
+                    self.bufs.nearest_deferred[idx] = result;
+                }
+                if self.prioritize_queue_root {
+                    self.bufs.root_of.clear();
+                    self.bufs
+                        .root_of
+                        .resize(self.bufs.entries.len(), usize::MAX);
+                    let mut index_path = std::mem::take(&mut self.bufs.index_path);
+                    for idx in 0..self.bufs.entries.len() {
+                        if self.bufs.root_of[idx] != usize::MAX {
+                            continue;
+                        }
+                        let mut cur = idx;
+                        index_path.clear();
+                        while self.bufs.root_of[cur] == usize::MAX {
+                            index_path.push(cur);
+                            match self.bufs.nearest_deferred[cur] {
+                                Some(parent) => cur = parent,
+                                None => break,
+                            }
+                        }
+                        let root = if self.bufs.root_of[cur] == usize::MAX {
+                            cur
+                        } else {
+                            self.bufs.root_of[cur]
+                        };
+                        for &node in &index_path {
+                            self.bufs.root_of[node] = root;
+                        }
+                    }
+                    for idx in 0..self.bufs.entries.len() {
+                        let DeferredKind::Store(StoreReason::Queue) = self.bufs.entries[idx].kind
+                        else {
+                            continue;
+                        };
+                        if self.disk_write_backoff {
+                            continue;
+                        }
+                        let root = self.bufs.root_of[idx];
+                        let id = self.bufs.entries[idx].id;
+                        let candidate = QueueLineage {
+                            tokens: self.bufs.entries[idx].key.consumed_tokens,
+                            seq: queue_retry_seq.get(&id).copied().unwrap_or(u64::MAX),
+                            order: idx,
+                        };
+                        let better = self
+                            .bufs
+                            .queue_lineages
+                            .get(&self.bufs.entries[root].id)
+                            .is_none_or(|best| {
+                                candidate.tokens > best.tokens
+                                    || (candidate.tokens == best.tokens
+                                        && (candidate.seq < best.seq
+                                            || (candidate.seq == best.seq
+                                                && candidate.order < best.order)))
+                            });
+                        if better {
+                            self.bufs
+                                .queue_lineages
+                                .insert(self.bufs.entries[root].id, candidate);
+                        }
+                    }
+                    self.bufs.index_path = index_path;
+                }
+                self.bufs.candidates.clear();
+                for idx in 0..self.bufs.entries.len() {
+                    let Some(kind) = self.bufs.state[idx] else {
+                        continue;
+                    };
+                    let id = self.bufs.entries[idx].id;
+                    if self.bufs.nearest_deferred[idx].is_none() && self.retryable(id, kind) {
+                        self.bufs.candidates.push(idx);
+                    }
+                }
+                let preferred_root = if self.prioritize_queue_root {
+                    self.bufs
+                        .candidates
+                        .iter()
+                        .copied()
+                        .filter_map(|idx| {
+                            let lineage =
+                                self.bufs.queue_lineages.get(&self.bufs.entries[idx].id)?;
+                            Some((idx, *lineage))
+                        })
+                        .max_by_key(|&(_, lineage)| {
+                            (
+                                lineage.tokens,
+                                std::cmp::Reverse(lineage.seq),
+                                std::cmp::Reverse(lineage.order),
+                            )
+                        })
+                        .map(|(idx, _)| idx)
+                } else {
+                    None
+                };
+                if self.bufs.candidates.len() > DEFERRED_RETRY_BUDGET {
+                    self.bufs.scored.clear();
+                    self.bufs
+                        .scored
+                        .extend(self.bufs.candidates.iter().map(|&idx| {
+                            (
+                                self.retry_epochs
+                                    .get(&self.bufs.entries[idx].id)
+                                    .copied()
+                                    .unwrap_or(0),
+                                idx,
+                            )
+                        }));
+                    self.bufs
+                        .scored
+                        .select_nth_unstable(DEFERRED_RETRY_BUDGET - 1);
+                    self.bufs.scored.truncate(DEFERRED_RETRY_BUDGET);
+                    self.bufs.scored.sort_unstable();
+                    self.bufs.candidates.clear();
+                    self.bufs
+                        .candidates
+                        .extend(self.bufs.scored.iter().map(|&(_, idx)| idx));
+                    if let Some(preferred) = preferred_root
+                        && !self.bufs.candidates.contains(&preferred)
+                        && let Some(last) = self.bufs.candidates.last_mut()
+                    {
+                        *last = preferred;
+                    }
+                    self.backlog = true;
+                }
+                let candidate_count = self.bufs.candidates.len();
+                for n in 0..candidate_count {
+                    let idx = self.bufs.candidates[n];
+                    let entry = &self.bufs.entries[idx];
+                    let Some(ancestry) = scheduler.publication_ancestry(entry.id) else {
+                        self.bufs.state[idx] = None;
+                        self.checked.insert(entry.id, self.current_edge);
+                        if let DeferredKind::Store(reason) = entry.kind {
+                            metrics.host_retry_abandoned[reason as usize]
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    };
+                    let kind = entry.kind;
+                    self.bufs.state[idx] = None;
+                    let prior_retry = match kind {
+                        DeferredKind::Store(reason) => Some(reason),
+                        DeferredKind::Copyout => None,
+                    };
+                    pending.claim_retry(ancestry, prior_retry);
+                    self.mark_retry(idx);
+                }
+                self.bufs.path = path;
+            }
+
+            /// Compute each carried entry's nearest deferred or pending ancestor
+            /// on demand so a non-deferred intermediate checkpoint does not hide
+            /// a descendant from same-pass cascade.
+            fn ensure_blockers(
+                &mut self,
+                claimed: &HashSet<crate::cache::CheckpointId>,
+                scheduler: &RequestScheduler,
+            ) {
+                if self.blockers_ready {
+                    return;
+                }
+                self.bufs.blocked_children.clear();
+                self.bufs.neighbor_memo.clear();
+                let mut path = std::mem::take(&mut self.bufs.path);
+                for idx in 0..self.bufs.entries.len() {
+                    let Some(kind) = self.bufs.state[idx] else {
+                        continue;
+                    };
+                    let id = self.bufs.entries[idx].id;
+                    if !self.retryable(id, kind) {
+                        continue;
+                    }
+                    let Some(parent) = self.bufs.entries[idx].parent else {
+                        continue;
+                    };
+                    let mut cursor = Some(parent);
+                    path.clear();
+                    let result = loop {
+                        let Some(ancestor) = cursor else {
+                            break None;
+                        };
+                        if self.bufs.at.contains_key(&ancestor)
+                            || claimed.contains(&ancestor)
+                        {
+                            break Some(ancestor);
+                        }
+                        if let Some(&known) = self.bufs.neighbor_memo.get(&ancestor) {
+                            break known;
+                        }
+                        path.push(ancestor);
+                        cursor = scheduler
+                            .cache()
+                            .checkpoint(ancestor)
+                            .ok()
+                            .and_then(|checkpoint| checkpoint.parent());
+                    };
+                    for &node in &path {
+                        self.bufs.neighbor_memo.insert(node, result);
+                    }
+                    if let Some(parent) = result {
+                        self.bufs
+                            .blocked_children
+                            .entry(parent)
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+                self.bufs.path = path;
+                self.blockers_ready = true;
+            }
+
+            /// Promote carried children of `parent_id` after the parent leaves
+            /// the deferred set, spending only the remaining pass budget.
+            /// Every sibling scans from the parent's index so descendants stay
+            /// behind their own parent.
+            fn promote_children(
+                &mut self,
+                parent_id: crate::cache::CheckpointId,
+                parent_idx: usize,
+                pending: &mut Pending,
+                claimed: &HashSet<crate::cache::CheckpointId>,
+                scheduler: &RequestScheduler,
+                metrics: &super::metrics::Metrics,
+            ) {
+                if self.claims >= DEFERRED_RETRY_BUDGET && self.backlog {
+                    return;
+                }
+                self.ensure_blockers(claimed, scheduler);
+                let mut children = std::mem::take(&mut self.bufs.children);
+                children.clear();
+                if let Some(blocked) = self.bufs.blocked_children.get(&parent_id) {
+                    children.extend_from_slice(blocked);
+                }
+                for &child_idx in &children {
+                    let Some(kind) = self.bufs.state[child_idx] else {
+                        continue;
+                    };
+                    let (id, key) = (
+                        self.bufs.entries[child_idx].id,
+                        self.bufs.entries[child_idx].key,
+                    );
+                    if !self.retryable(id, kind) {
+                        continue;
+                    }
+                    if self.claims >= DEFERRED_RETRY_BUDGET {
+                        self.backlog = true;
+                        break;
+                    }
+                    let Some(ancestry) = scheduler.publication_ancestry(id) else {
+                        self.bufs.state[child_idx] = None;
+                        self.checked.insert(id, self.current_edge);
+                        if let DeferredKind::Store(reason) = kind {
+                            metrics.host_retry_abandoned[reason as usize]
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    };
+                    let prior_retry = match kind {
+                        DeferredKind::Store(reason) => Some(reason),
+                        DeferredKind::Copyout => None,
+                    };
+                    self.bufs.state[child_idx] = None;
+                    self.bufs.blocked_ancestors.remove(&key);
+                    self.mark_retry(child_idx);
+                    pending.insert_promoted(
+                        parent_idx,
+                        PendingStore {
+                            payload: PendingPayload::Deferred(ancestry),
+                            prior_retry,
+                            fresh: false,
+                        },
+                    );
+                }
+                children.clear();
+                self.bufs.children = children;
             }
         }
 
@@ -9824,59 +10505,7 @@ impl<'a> Worker<'a> {
         let publications = self.scheduler.take_publications();
         let reclaim_changed = released || !publications.is_empty();
         for publication in publications {
-            pending.claim(publication, None, true);
-        }
-        // Track ancestors that remain deferred without reconsideration in this pass
-        // (when `retry == false` or `retry_copyouts == false`), plus ancestors deferred
-        // during the submission loop below, so a reoffered child never submits ahead
-        // of its deferred parent.
-        let mut blocked_ancestors: HashMap<flare_selene::PrefixKey, Option<StoreReason>> =
-            HashMap::new();
-        enum Disposition {
-            Claimed,
-            Waiting,
-            Unavailable,
-        }
-        let mut reconsider = |id, reason: Option<StoreReason>, retry| {
-            if let Some(&idx) = pending.at.get(&id) {
-                if reason.is_some() {
-                    pending.list[idx].prior_retry = reason;
-                }
-                return Disposition::Claimed;
-            }
-            if retry {
-                let Some(publication) = self.scheduler.publication(id) else {
-                    return Disposition::Unavailable;
-                };
-                pending.claim(publication, reason, false);
-                Disposition::Claimed
-            } else {
-                let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) else {
-                    return Disposition::Unavailable;
-                };
-                blocked_ancestors.insert(checkpoint.prefix(), reason);
-                Disposition::Waiting
-            }
-        };
-        let mut waiting = Vec::new();
-        let mut seen_waiting = HashSet::new();
-        for (id, reason) in self.deferred_stores.drain(..) {
-            // Rolling back a streamed write releases its pin, budget, and queue slot,
-            // not disk space. Hold Budget and Queue retries until backoff expires.
-            let disk_blocked = store_stats.disk_write_backoff
-                && matches!(reason, StoreReason::Budget | StoreReason::Queue);
-            match reconsider(id, Some(reason), retry && !disk_blocked) {
-                Disposition::Claimed => {}
-                Disposition::Waiting => {
-                    if seen_waiting.insert(id) {
-                        waiting.push((id, reason));
-                    }
-                }
-                Disposition::Unavailable => {
-                    self.metrics.host_retry_abandoned[reason as usize]
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
+            pending.claim_fresh(publication);
         }
         let resources = CopyoutResources::capture(
             &self.scheduler,
@@ -9884,18 +10513,179 @@ impl<'a> Worker<'a> {
             &self.parked,
             &self.pending,
         );
-        let retry_copyouts = retry || progress || self.copyout_resources != Some(resources);
+        let copyout_wakeup = retry || progress || self.copyout_resources != Some(resources);
         self.copyout_resources = Some(resources);
+        // `CopyoutResources` captures `scheduler.completed()`, which advances on
+        // every completed decode step. Only open a wakeup edge for a kind with
+        // deferred waiters so a quiet pass over deferred stores keeps its fast
+        // path when no deferred copyouts are waiting.
+        let retry_stores = retry && !self.deferred_stores.is_empty();
+        let retry_copyouts = copyout_wakeup && !self.deferred_copyouts.is_empty();
+        if retry_stores || retry_copyouts {
+            let edge = self.next_deferred_edge;
+            self.next_deferred_edge = self.next_deferred_edge.wrapping_add(1);
+            if retry_stores {
+                self.deferred_store_edge = edge;
+            }
+            if retry_copyouts {
+                self.deferred_copyout_edge = edge;
+            }
+        }
+        let current_edge = self.next_deferred_edge.wrapping_sub(1);
+        let sweep = retry_stores || retry_copyouts || self.deferred_retry_backlog;
+        #[cfg(test)]
+        if sweep {
+            self.deferred_sweeps += 1;
+        }
+        if !sweep && pending.list.is_empty() {
+            // Quiet pass with no fresh publications: prune evicted deferred ids
+            // without rebuilding the pass maps or touching live entries.
+            let stores_before = self.deferred_stores.len();
+            self.deferred_stores.retain(|(id, reason)| {
+                if self.scheduler.cache().checkpoint(*id).is_ok() {
+                    true
+                } else {
+                    self.metrics.host_retry_abandoned[*reason as usize]
+                        .fetch_add(1, Ordering::Relaxed);
+                    false
+                }
+            });
+            let stores_pruned = self.deferred_stores.len() != stores_before;
+            let copyouts_before = self.deferred_copyouts.len();
+            self.deferred_copyouts
+                .retain(|id| self.scheduler.cache().checkpoint(*id).is_ok());
+            let copyouts_pruned = self.deferred_copyouts.len() != copyouts_before;
+            if stores_pruned || copyouts_pruned {
+                let bufs = &mut self.deferred_bufs;
+                bufs.active_copyout_ids.clear();
+                bufs.active_copyout_ids
+                    .extend(self.deferred_copyouts.iter().copied());
+                bufs.active_queue_retries.clear();
+                bufs.active_queue_retries.extend(
+                    self.deferred_stores
+                        .iter()
+                        .filter(|(_, reason)| *reason == StoreReason::Queue)
+                        .map(|(id, _)| *id),
+                );
+                bufs.active.clear();
+                bufs.active
+                    .extend(self.deferred_stores.iter().map(|(id, _)| *id));
+                bufs.active.extend(self.deferred_copyouts.iter().copied());
+                self.queue_retry_seq.retain(|id, _| {
+                    bufs.active_queue_retries.contains(id) || bufs.active_copyout_ids.contains(id)
+                });
+                self.deferred_retry_epoch
+                    .retain(|id, _| bufs.active.contains(id));
+                self.deferred_retry_checked
+                    .retain(|id, _| bufs.active.contains(id));
+                bufs.active_copyout_ids.clear();
+                bufs.active_queue_retries.clear();
+                bufs.active.clear();
+            }
+            let stats = store.stats();
+            self.store_in_flight =
+                stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0;
+            self.metrics.store(stats);
+            for handle in requeued {
+                self.requeue(handle, false);
+            }
+            return Ok((progress, reclaim_changed));
+        }
         let deferred_copyouts = std::mem::take(&mut self.deferred_copyouts);
-        let prev_deferred_copyouts: HashSet<crate::cache::CheckpointId> =
-            deferred_copyouts.iter().copied().collect();
-        let mut seen_copyouts = HashSet::new();
-        for id in deferred_copyouts {
-            if !seen_waiting.contains(&id)
-                && let Disposition::Waiting = reconsider(id, None, retry_copyouts)
-                && seen_copyouts.insert(id)
-            {
-                self.deferred_copyouts.push(id);
+        let deferred_stores = std::mem::take(&mut self.deferred_stores);
+        let deferred_capacity = deferred_stores.len() + deferred_copyouts.len();
+        let has_fresh = pending.list.iter().any(|entry| entry.fresh);
+        let prioritize_queue_root = retry && !self.yield_capture_priority;
+        let mut bufs = std::mem::take(&mut self.deferred_bufs);
+        bufs.clear();
+        bufs.at.reserve(deferred_capacity);
+        if has_fresh {
+            bufs.blocked_ancestors.reserve(deferred_capacity);
+        }
+        bufs.prev_deferred_copyouts
+            .extend(deferred_copyouts.iter().copied());
+        let mut deferred_pass = DeferredPass {
+            bufs,
+            retry_epochs: std::mem::take(&mut self.deferred_retry_epoch),
+            checked: std::mem::take(&mut self.deferred_retry_checked),
+            retry_epoch: self.next_deferred_retry_epoch,
+            current_edge,
+            store_edge: self.deferred_store_edge,
+            copyout_edge: self.deferred_copyout_edge,
+            sweep,
+            prioritize_queue_root,
+            blockers_ready: false,
+            claims: 0,
+            backlog: false,
+            disk_write_backoff: store_stats.disk_write_backoff,
+        };
+        let bufs = &mut deferred_pass.bufs;
+        for &(id, reason) in &deferred_stores {
+            if let Some(&idx) = pending.at.get(&id) {
+                pending.list[idx].prior_retry = Some(reason);
+                continue;
+            }
+            let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) else {
+                self.metrics.host_retry_abandoned[reason as usize]
+                    .fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let kind = DeferredKind::Store(reason);
+            bufs.at.insert(id, bufs.entries.len());
+            bufs.entries.push(DeferredEntry {
+                id,
+                key: checkpoint.prefix(),
+                kind,
+                parent: checkpoint.parent(),
+            });
+            bufs.state.push(Some(kind));
+        }
+        for &id in &deferred_copyouts {
+            if pending.at.contains_key(&id) || bufs.at.contains_key(&id) {
+                continue;
+            }
+            let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) else {
+                continue;
+            };
+            let kind = DeferredKind::Copyout;
+            bufs.at.insert(id, bufs.entries.len());
+            bufs.entries.push(DeferredEntry {
+                id,
+                key: checkpoint.prefix(),
+                kind,
+                parent: checkpoint.parent(),
+            });
+            bufs.state.push(Some(kind));
+        }
+        deferred_pass.claim_frontier(
+            &mut pending,
+            &self.scheduler,
+            self.metrics,
+            &self.queue_retry_seq,
+        );
+        let mut claimed = std::mem::take(&mut deferred_pass.bufs.claimed);
+        claimed.clear();
+        claimed.extend(pending.at.drain().map(|(id, _)| id));
+        if has_fresh {
+            let bufs = &mut deferred_pass.bufs;
+            for idx in 0..bufs.entries.len() {
+                let Some(kind) = bufs.state[idx] else {
+                    continue;
+                };
+                let key = bufs.entries[idx].key;
+                let checked = deferred_pass
+                    .checked
+                    .get(&bufs.entries[idx].id)
+                    .copied()
+                    .unwrap_or(0);
+                match kind {
+                    DeferredKind::Store(reason) => {
+                        bufs.blocked_ancestors.insert(key, (Some(reason), checked));
+                    }
+                    DeferredKind::Copyout => {
+                        bufs.blocked_ancestors.insert(key, (None, checked));
+                    }
+                }
             }
         }
         // Enforce parent-before-child topological order across the entire pass
@@ -9906,7 +10696,7 @@ impl<'a> Worker<'a> {
             HashMap::with_capacity(pending.list.len());
         if pending.list.len() > 1 {
             for (i, p) in pending.list.iter().enumerate() {
-                key_to_idx.entry(p.publication.key).or_insert(i);
+                key_to_idx.entry(p.key()).or_insert(i);
             }
             fn visit_ancestors(
                 idx: usize,
@@ -9921,7 +10711,7 @@ impl<'a> Worker<'a> {
                 visited[idx] = true;
                 // `ancestors` is nearest-first (strictly decreasing consumed_tokens);
                 // reverse order visits rootmost pending ancestors first.
-                for anc_key in list[idx].publication.ancestors.iter().rev() {
+                for anc_key in list[idx].ancestors().iter().rev() {
                     if let Some(&anc_idx) = key_to_idx.get(anc_key) {
                         if anc_idx != idx {
                             visit_ancestors(anc_idx, list, key_to_idx, visited, order);
@@ -9944,7 +10734,7 @@ impl<'a> Worker<'a> {
                     .collect();
                 key_to_idx.clear();
                 for (i, p) in pending.list.iter().enumerate() {
-                    key_to_idx.entry(p.publication.key).or_insert(i);
+                    key_to_idx.entry(p.key()).or_insert(i);
                 }
             }
         }
@@ -9957,12 +10747,15 @@ impl<'a> Worker<'a> {
         // one unpromoted copy must queue before another retry can jump the line.
         // Reordering takes no checkpoint pin.
         let mut promoted = None;
-        if retry && !self.yield_capture_priority && pending.list.len() > 1 {
-            let resolve_root_ancestor = |mut idx: usize| {
+        if prioritize_queue_root && pending.list.len() > 1 {
+            fn resolve_root_ancestor(
+                mut idx: usize,
+                list: &[PendingStore],
+                key_to_idx: &HashMap<flare_selene::PrefixKey, usize>,
+            ) -> usize {
                 loop {
-                    let current = &pending.list[idx].publication;
-                    let parent = current
-                        .ancestors
+                    let parent = list[idx]
+                        .ancestors()
                         .iter()
                         .rev()
                         .find_map(|k| key_to_idx.get(k).copied().filter(|&j| j != idx));
@@ -9971,92 +10764,145 @@ impl<'a> Worker<'a> {
                         None => return idx,
                     }
                 }
-            };
+            }
+            // Only a target still gated by slabs needs its page chain for `can_retry_slabs`.
+            let mut slab_gated = Vec::new();
+            for (i, entry) in pending.list.iter().enumerate() {
+                let queue_candidate = entry.prior_retry == Some(StoreReason::Queue)
+                    || deferred_pass.bufs.queue_lineages.contains_key(&entry.id());
+                if queue_candidate {
+                    let target = resolve_root_ancestor(i, &pending.list, &key_to_idx);
+                    let candidate = &pending.list[target];
+                    if !candidate.fresh && candidate.prior_retry == Some(StoreReason::Slabs) {
+                        slab_gated.push(target);
+                    }
+                }
+            }
+            slab_gated.sort_unstable();
+            slab_gated.dedup();
+            for target in slab_gated {
+                pending.publication(target, &self.scheduler);
+            }
             let best = pending
                 .list
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.prior_retry == Some(StoreReason::Queue))
                 .filter_map(|(i, p)| {
-                    let target = resolve_root_ancestor(i);
+                    let lineage = deferred_pass.bufs.queue_lineages.get(&p.id());
+                    if p.prior_retry != Some(StoreReason::Queue) && lineage.is_none() {
+                        return None;
+                    }
+                    let target = resolve_root_ancestor(i, &pending.list, &key_to_idx);
                     let candidate = &pending.list[target];
                     let slabs_blocked = !candidate.fresh
                         && candidate.prior_retry == Some(StoreReason::Slabs)
-                        && !store.can_retry_slabs(&candidate.publication);
+                        && !candidate
+                            .publication_ref()
+                            .is_some_and(|publication| store.can_retry_slabs(publication));
                     if slabs_blocked {
                         return None;
                     }
                     let seq = self
                         .queue_retry_seq
-                        .get(&p.publication.id)
+                        .get(&p.id())
                         .copied()
                         .unwrap_or(u64::MAX);
+                    let (tokens, seq, order) = match lineage {
+                        Some(lineage) => (lineage.tokens, lineage.seq, lineage.order),
+                        None => (p.key().consumed_tokens, seq, i),
+                    };
                     Some((
                         target,
-                        p.publication.key.consumed_tokens,
+                        tokens,
                         std::cmp::Reverse(seq),
-                        std::cmp::Reverse(i),
+                        std::cmp::Reverse(order),
                     ))
                 })
-                .max_by_key(|&(_, tokens, rev_seq, rev_i)| (tokens, rev_seq, rev_i))
+                .max_by_key(|&(_, tokens, rev_seq, rev_order)| (tokens, rev_seq, rev_order))
                 .map(|(target, _, _, _)| target);
             if let Some(i) = best.filter(|&i| i != 0) {
                 pending.list[..=i].rotate_right(1);
-                promoted = Some(pending.list[0].publication.id);
+                promoted = Some(pending.list[0].id());
             }
         }
 
-        for PendingStore {
-            mut publication,
-            prior_retry,
-            fresh,
-        } in pending.list
-        {
-            if let Some(anc_block) = publication
-                .ancestors
+        // Entries are visited by index so `pending` can build an entry's
+        // publication in place and promoted deferred children can be inserted.
+        let mut idx = 0;
+        while idx < pending.list.len() {
+            let (id, key, ancestors, prior_retry, fresh) = {
+                let entry = &pending.list[idx];
+                (
+                    entry.id(),
+                    entry.key(),
+                    entry.ancestors(),
+                    entry.prior_retry,
+                    entry.fresh,
+                )
+            };
+            if let Some((anc_block, anc_checked)) = ancestors
                 .iter()
-                .find_map(|k| blocked_ancestors.get(k).copied())
+                .find_map(|k| deferred_pass.bufs.blocked_ancestors.get(k).copied())
             {
-                blocked_ancestors.insert(publication.key, anc_block);
+                deferred_pass
+                    .bufs
+                    .blocked_ancestors
+                    .insert(key, (anc_block, anc_checked));
                 match anc_block {
                     Some(anc_reason) => {
                         let reason = prior_retry.unwrap_or(anc_reason);
-                        if seen_waiting.insert(publication.id) {
-                            waiting.push((publication.id, reason));
-                        }
+                        deferred_pass.defer_store(id, reason, anc_checked);
                     }
-                    None => {
-                        if seen_copyouts.insert(publication.id) {
-                            self.deferred_copyouts.push(publication.id);
-                        }
-                    }
+                    None => deferred_pass.defer_copyout(id, anc_checked),
                 }
+                idx += 1;
                 continue;
             }
-            if !fresh
-                && prior_retry == Some(StoreReason::Slabs)
-                && !store.can_retry_slabs(&publication)
-            {
-                blocked_ancestors.insert(publication.key, Some(StoreReason::Slabs));
-                if seen_waiting.insert(publication.id) {
-                    waiting.push((publication.id, StoreReason::Slabs));
+            // A live checkpoint always publishes. If a parent-chain break makes a `None`
+            // arm reachable, a deferred store retry counts as abandoned under its reason;
+            // a deferred copyout has no store reason and is dropped like an evicted one.
+            if !fresh && prior_retry == Some(StoreReason::Slabs) {
+                let Some(publication) = pending.publication(idx, &self.scheduler) else {
+                    self.metrics.host_retry_abandoned[StoreReason::Slabs as usize]
+                        .fetch_add(1, Ordering::Relaxed);
+                    idx += 1;
+                    continue;
+                };
+                if !store.can_retry_slabs(publication) {
+                    deferred_pass.bufs.blocked_ancestors.insert(
+                        key,
+                        (Some(StoreReason::Slabs), deferred_pass.current_edge),
+                    );
+                    deferred_pass.defer_store(id, StoreReason::Slabs, deferred_pass.current_edge);
+                    idx += 1;
+                    continue;
                 }
-                continue;
             }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
-            if !self.scheduler.export_fits(publication.id, next) {
-                blocked_ancestors.insert(publication.key, None);
-                if !prev_deferred_copyouts.contains(&publication.id) {
+            if !self.scheduler.export_fits(id, next) {
+                deferred_pass
+                    .bufs
+                    .blocked_ancestors
+                    .insert(key, (None, deferred_pass.current_edge));
+                if !deferred_pass.bufs.prev_deferred_copyouts.contains(&id) {
                     self.metrics
                         .copyout_headroom_deferrals
                         .fetch_add(1, Ordering::Relaxed);
                     progress = true;
                 }
-                if seen_copyouts.insert(publication.id) {
-                    self.deferred_copyouts.push(publication.id);
-                }
+                deferred_pass.defer_copyout(id, deferred_pass.current_edge);
+                idx += 1;
                 continue;
             }
+            // The checkpoint outlives the pass, so an entry with ancestry always builds.
+            let Some(publication) = pending.publication(idx, &self.scheduler) else {
+                if let Some(reason) = prior_retry {
+                    self.metrics.host_retry_abandoned[reason as usize]
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                idx += 1;
+                continue;
+            };
             let c = publication.key.consumed_tokens;
             publication.prefill_saved_ns = estimated_prefill_saved_ns(
                 &self.scheduler,
@@ -10071,10 +10917,10 @@ impl<'a> Worker<'a> {
             for evicted in self.scheduler.compacted_ancestors(publication.id) {
                 store.compacted(evicted, publication.key);
             }
-            self.scheduler.pin_checkpoint(publication.id)?;
-            let outcome = store.store(&publication);
+            self.scheduler.pin_checkpoint(id)?;
+            let outcome = store.store(publication);
             if self.scheduler.submitted_reoffer(
-                publication.id,
+                id,
                 matches!(outcome, Ok(StoreOutcome::Retry(_))),
             ) {
                 self.metrics
@@ -10087,14 +10933,14 @@ impl<'a> Worker<'a> {
                 }
             }
             if !matches!(outcome, Ok(StoreOutcome::Queued)) {
-                self.scheduler.unpin_checkpoint(publication.id)?;
+                self.scheduler.unpin_checkpoint(id)?;
             }
             if let Err(error) = &outcome
                 && !super::dashboard::is_visible()
             {
                 eprintln!(
                     "HOST_CACHE_STORE_SUBMIT_ERROR checkpoint={} error={error}",
-                    publication.id.value()
+                    id.value()
                 );
             }
             if let Ok(outcome) = outcome {
@@ -10105,19 +10951,18 @@ impl<'a> Worker<'a> {
                         // any subsequent unpromoted queue clears it (including an
                         // ordinary publication previously bumped into deferred_stores)
                         // so the latch can never stick true.
-                        self.yield_capture_priority = promoted == Some(publication.id);
+                        self.yield_capture_priority = promoted == Some(id);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
                     StoreOutcome::Present => {
-                        if store.has_confirmed_host_copy(publication.key) != Some(false) {
-                            self.scheduler
-                                .set_checkpoint_host_stored(publication.id, true);
+                        if store.has_confirmed_host_copy(key) != Some(false) {
+                            self.scheduler.set_checkpoint_host_stored(id, true);
                         }
                         if self
                             .scheduler
                             .cache()
-                            .checkpoint(publication.id)
+                            .checkpoint(id)
                             .ok()
                             .and_then(|cp| cp.host_restore_ns())
                             .is_none()
@@ -10130,7 +10975,7 @@ impl<'a> Worker<'a> {
                                 0
                             };
                             self.scheduler.mark_checkpoint_host_resident(
-                                publication.id,
+                                id,
                                 Some(estimate_restore_ns(est_bytes)),
                             );
                         }
@@ -10140,13 +10985,15 @@ impl<'a> Worker<'a> {
                         progress = true;
                     }
                     StoreOutcome::Retry(reason) => {
-                        blocked_ancestors.insert(publication.key, Some(reason));
+                        deferred_pass.bufs.blocked_ancestors.insert(
+                            key,
+                            (Some(reason), deferred_pass.current_edge),
+                        );
                         if prior_retry != Some(reason) {
                             progress = true;
                         }
-                        if seen_waiting.insert(publication.id) {
-                            waiting.push((publication.id, reason));
-                        }
+                        deferred_pass.defer_store(id, reason, deferred_pass.current_edge);
+                        idx += 1;
                         continue;
                     }
                 }
@@ -10161,20 +11008,70 @@ impl<'a> Worker<'a> {
                 progress = true;
                 self.metrics.host_retry_abandoned[5].fetch_add(1, Ordering::Relaxed);
             }
+            // The parent left the deferred set; its deferred children may now
+            // proceed, spending unused retry budget so successful lineages cascade.
+            deferred_pass.promote_children(
+                id,
+                idx,
+                &mut pending,
+                &claimed,
+                &self.scheduler,
+                self.metrics,
+            );
+            idx += 1;
         }
-        let mut active_queue_retries = HashSet::new();
+        // Reuse the deferred input buffers for the carried queues so steady
+        // sweeps keep their capacity instead of allocating on every pass.
+        let mut waiting = deferred_stores;
+        waiting.clear();
+        let mut copyouts = deferred_copyouts;
+        copyouts.clear();
+        for (idx, entry) in deferred_pass.bufs.entries.iter().enumerate() {
+            match deferred_pass.bufs.state[idx] {
+                Some(DeferredKind::Store(reason)) => waiting.push((entry.id, reason)),
+                Some(DeferredKind::Copyout) => copyouts.push(entry.id),
+                None => {}
+            }
+        }
+        waiting.append(&mut deferred_pass.bufs.new_waiting);
+        copyouts.append(&mut deferred_pass.bufs.new_copyouts);
+        let bufs = &mut deferred_pass.bufs;
+        bufs.active_copyout_ids.clear();
+        bufs.active_copyout_ids.extend(copyouts.iter().copied());
+        bufs.active_queue_retries.clear();
         for &(id, reason) in &waiting {
             if reason == StoreReason::Queue {
-                active_queue_retries.insert(id);
+                bufs.active_queue_retries.insert(id);
                 self.queue_retry_seq.entry(id).or_insert_with(|| {
                     self.next_queue_retry_seq = self.next_queue_retry_seq.wrapping_add(1);
                     self.next_queue_retry_seq
                 });
             }
         }
-        self.queue_retry_seq
-            .retain(|id, _| active_queue_retries.contains(id) || seen_copyouts.contains(id));
+        self.queue_retry_seq.retain(|id, _| {
+            bufs.active_queue_retries.contains(id) || bufs.active_copyout_ids.contains(id)
+        });
+        bufs.active.clear();
+        bufs.active.extend(waiting.iter().map(|(id, _)| *id));
+        bufs.active.extend(copyouts.iter().copied());
+        let mut epochs = deferred_pass.retry_epochs;
+        epochs.retain(|id, _| bufs.active.contains(id));
+        let mut checked = deferred_pass.checked;
+        checked.retain(|id, _| bufs.active.contains(id));
+        self.deferred_retry_epoch = epochs;
+        self.deferred_retry_checked = checked;
+        if deferred_pass.claims > 0 {
+            self.next_deferred_retry_epoch = deferred_pass.retry_epoch.wrapping_add(1);
+        }
+        self.deferred_retry_backlog = deferred_pass.backlog;
+        if deferred_pass.backlog {
+            progress = true;
+        }
         self.deferred_stores = waiting;
+        self.deferred_copyouts = copyouts;
+        deferred_pass.bufs.claimed = claimed;
+        deferred_pass.bufs.clear();
+        self.deferred_bufs = deferred_pass.bufs;
         // Store gauges change without events, so they are refreshed every pass.
         let stats = store.stats();
         self.store_in_flight = stats.inbound_in_flight > 0 || stats.outbound_in_flight > 0;
