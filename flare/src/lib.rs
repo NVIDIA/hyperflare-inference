@@ -19,5 +19,5 @@ pub mod trust;
 pub mod windows;
 
 pub mod configuration;
-
 pub mod details;
+pub mod swap;

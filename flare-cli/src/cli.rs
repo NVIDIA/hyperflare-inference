@@ -107,6 +107,43 @@ pub enum Command {
         after_help = "Sizes accept binary K, M, G, and T suffixes (with optional B or iB).\nGlobal --config is not used; configure the cache server with CLI flags."
     )]
     Selene(SeleneArgs),
+    /// Serve a multi-model TOML catalogue with turn-based VMM sleep/wake GPU swapping.
+    Swap(SwapArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct SwapArgs {
+    /// Path to the multi-model swap catalogue TOML file.
+    #[arg(value_name = "CATALOGUE", required_unless_present = "simulate_builtin")]
+    pub catalogue: Option<PathBuf>,
+
+    /// Override `[listen] host` from the catalogue file.
+    #[arg(long, value_name = "HOST")]
+    pub host: Option<IpAddr>,
+
+    /// Override `[listen] port` from the catalogue file.
+    #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    pub port: Option<u16>,
+
+    /// Override `[listen] api_key_file` from the catalogue file.
+    #[arg(long, value_name = "PATH")]
+    pub api_key_file: Option<PathBuf>,
+
+    /// Path to the `flare` executable used to launch child `flare run` workers [default: current executable].
+    #[arg(long, value_name = "PATH")]
+    pub flare_bin: Option<PathBuf>,
+
+    /// Validate the catalogue TOML file and exit without binding a listener or launching workers.
+    #[arg(long)]
+    pub validate: bool,
+
+    /// Run a deterministic virtual-clock swap simulation (`busy`, `alternate`, `mixed`, `flood`, `broken`, or `all`).
+    #[arg(long, value_name = "SCENARIO", conflicts_with = "catalogue")]
+    pub simulate_builtin: Option<String>,
+
+    /// Format `--validate` or `--simulate-builtin` output as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

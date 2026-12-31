@@ -87,7 +87,13 @@ admission rules, counts every request that reaches it toward
   stateless encoder cores, plus text-model limits/sampling
   fields or image `resolutions`, `default_resolution`, `image_editing`, and
   `steps` (`helios/src/server/models.rs`). Generation requests always run on the
-  loaded model and echo its advertised `id`.
+  loaded model and echo its advertised `id`. When multiple cores are hosted
+  behind `flare swap <CATALOGUE.toml>`, the swap router aggregates `GET /v1/models`
+  and `GET /v1/models/{model}` across all catalogue models and listed alias
+  groups, exposes live turn/queue state at `GET /v1/scheduler` (and
+  `GET /api/scheduler`), and exports `flare_scheduler_*` and `flare_swap_*`
+  Prometheus series on `GET /metrics` while preserving per-request `timings`
+  payloads ([turn-based multi-model swapping](model-swap.md)).
 - **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with the serving
   key (`Authorization: Bearer KEY` and/or `x-api-key: KEY`; auth errors use
   OpenAI JSON; discovery errors use `{"error": "message"}`).
