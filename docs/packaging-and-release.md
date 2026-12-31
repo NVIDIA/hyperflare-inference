@@ -138,7 +138,7 @@ tests installation from the signed index on Ubuntu 24.04 `amd64`. It does not
 use release signing credentials.
 
 On tag pushes, only the serialized `publish-apt` job receives the production
-signing key. It skips publication unless both `secrets.APT_GPG_PRIVATE_KEY`
+signing key. It skips publication unless both `secrets.FLARE_APT_GPG_PRIVATE_KEY`
 and `vars.FLARE_APT_BRANCH` are set. It authenticates any existing APT index
 against the active key, merges its authenticated packages with the release
 packages, and verifies the signed result. Before pushing `apt/` to the configured

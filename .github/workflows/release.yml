@@ -789,7 +789,7 @@ jobs:
         env:
           APT_BRANCH: ${{ vars.FLARE_APT_BRANCH }}
           APT_VALID_DAYS: ${{ vars.FLARE_APT_VALID_DAYS }}
-          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.FLARE_APT_GPG_PRIVATE_KEY }}
           APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
           APT_GPG_KEY_ID: ${{ vars.FLARE_APT_GPG_KEY_ID }}
           VERSION: ${{ needs.version.outputs.version }}
@@ -797,7 +797,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if [[ -z "${APT_GPG_PRIVATE_KEY:-}" || -z "${APT_BRANCH:-}" ]]; then
-            echo "::notice::APT_GPG_PRIVATE_KEY and vars.FLARE_APT_BRANCH must both be configured; skipping signed APT repository publication."
+            echo "::notice::secrets.FLARE_APT_GPG_PRIVATE_KEY and vars.FLARE_APT_BRANCH must both be configured; skipping signed APT repository publication."
             exit 0
           fi
           apt_branch=$APT_BRANCH

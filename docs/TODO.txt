@@ -291,7 +291,7 @@
     index installation pass on the release runners.
 
 [ ] Provision `vars.FLARE_DEB_MAINTAINER`, `vars.FLARE_APT_BRANCH`,
-    `secrets.APT_GPG_PRIVATE_KEY`, and a hosting endpoint. Close when
+    `secrets.FLARE_APT_GPG_PRIVATE_KEY`, and a hosting endpoint. Close when
     `publish-apt` publishes a signed index for a release tag and clients can
     install that version. See packaging-and-release.md#debian-package.
 
