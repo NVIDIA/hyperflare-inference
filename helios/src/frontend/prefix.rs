@@ -9,6 +9,31 @@
 use serde_json::Value as Json;
 use std::ops::Range;
 
+/// Cached decoded audio payload, token span, and derived speech prefix-cache salt
+/// retained across chained turns after chat audio soft-token splicing.
+#[cfg(feature = "server")]
+#[derive(Clone, Debug)]
+pub(crate) struct CachedChatAudio {
+    pub source_url: String,
+    /// Post-audio-splice, pre-image-expansion audio soft-token span in `token_ids`.
+    pub token_span: Range<usize>,
+    pub audio: std::sync::Arc<crate::model::PreparedAudioInput>,
+    pub raw_cache_salt: Option<String>,
+    pub derived_cache_salt: String,
+}
+
+#[cfg(feature = "server")]
+impl CachedChatAudio {
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.source_url.len()
+            + self.raw_cache_salt.as_ref().map_or(0, String::len)
+            + self.derived_cache_salt.len()
+            + std::mem::size_of::<crate::model::PreparedAudioInput>()
+            + self.audio.planar.len() * std::mem::size_of::<f32>()
+    }
+}
+
 /// Cached rendered prompt prefix enabling delta-only tokenization on chained turns.
 #[derive(Clone, Debug)]
 pub struct RenderedPrefix {
@@ -34,6 +59,8 @@ pub(super) enum PrefixKind {
         /// Sorted `(byte_pos, Option<token_end>)` for every template mark in `text`.
         mark_ends: Vec<(usize, Option<usize>)>,
         has_images: bool,
+        #[cfg(feature = "server")]
+        prior_audio: Option<std::sync::Arc<CachedChatAudio>>,
     },
     JinjaSegments {
         text: String,
@@ -75,13 +102,22 @@ impl RenderedPrefix {
                 ordinary,
                 cuts,
                 mark_ends,
+                #[cfg(feature = "server")]
+                prior_audio,
                 ..
             } => {
+                #[cfg(feature = "server")]
+                let audio_bytes = prior_audio
+                    .as_ref()
+                    .map_or(0, |audio| audio.estimated_bytes());
+                #[cfg(not(feature = "server"))]
+                let audio_bytes = 0usize;
                 base + text.len()
                     + token_ids.len() * std::mem::size_of::<u32>()
                     + ordinary.len() * std::mem::size_of::<Range<usize>>()
                     + cuts.len() * std::mem::size_of::<TextCut>()
                     + mark_ends.len() * std::mem::size_of::<(usize, Option<usize>)>()
+                    + audio_bytes
             }
             PrefixKind::JinjaSegments {
                 text,
@@ -148,6 +184,82 @@ impl RenderedPrefix {
             | PrefixKind::Deepseek { mark_ends, .. } => mark_ends.last().and_then(|&(_, tok)| tok),
             PrefixKind::Tml { message_ends, .. } => message_ends.last().map(|&(_, tok, _, _)| tok),
         }
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn prior_chat_audio(&self) -> Option<&std::sync::Arc<CachedChatAudio>> {
+        match &self.kind {
+            PrefixKind::JinjaText { prior_audio, .. } => prior_audio.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn token_ids(&self) -> &[u32] {
+        match &self.kind {
+            PrefixKind::JinjaText { token_ids, .. }
+            | PrefixKind::JinjaSegments { token_ids, .. }
+            | PrefixKind::Deepseek { token_ids, .. }
+            | PrefixKind::Tml { token_ids, .. } => token_ids,
+        }
+    }
+
+    /// Updates this rendered prefix in place after `Frontend::splice_chat_audio` replaces
+    /// the placeholder byte span `byte_start..byte_end` (`token_at..token_at + placeholder_tokens`)
+    /// with `expanded_tokens` post-splice tokens, recording `audio` for incremental multi-turn reuse.
+    #[cfg(feature = "server")]
+    pub(crate) fn apply_chat_audio_splice(
+        &mut self,
+        splice: super::ChatAudioSplice,
+        post_splice_tokens: &[u32],
+        audio: std::sync::Arc<CachedChatAudio>,
+    ) {
+        let PrefixKind::JinjaText {
+            token_ids,
+            cuts,
+            mark_ends,
+            prior_audio,
+            ..
+        } = &mut self.kind
+        else {
+            return;
+        };
+        let at = splice.token_at;
+        let plen = splice.placeholder_tokens;
+        let elen = splice.expanded_tokens;
+        let b_start = splice.byte_start;
+        let b_end = splice.byte_end;
+
+        token_ids.clear();
+        token_ids.extend_from_slice(post_splice_tokens);
+
+        cuts.retain_mut(|cut| {
+            if cut.byte_end <= b_start && cut.token_end <= at {
+                true
+            } else if cut.byte_end >= b_end
+                && cut.last_token_span.0 >= b_end
+                && cut.token_end > at + plen
+            {
+                cut.token_end = (cut.token_end + elen) - plen;
+                true
+            } else {
+                false
+            }
+        });
+
+        for (byte, tok_opt) in mark_ends.iter_mut() {
+            if let Some(tok) = *tok_opt {
+                if *byte <= b_start && tok <= at {
+                    // Unchanged before the audio placeholder.
+                } else if *byte >= b_end && tok >= at + plen {
+                    *tok_opt = Some((tok + elen) - plen);
+                } else {
+                    *tok_opt = None;
+                }
+            }
+        }
+
+        *prior_audio = Some(audio);
     }
 
     /// Returns whether `next` extends this conversation with strictly more message

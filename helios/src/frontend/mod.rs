@@ -9,7 +9,23 @@
 mod deepseek;
 mod boundaries;
 mod prefix;
+#[cfg(feature = "server")]
+pub(crate) use prefix::CachedChatAudio;
 pub use prefix::RenderedPrefix;
+
+/// Coordinate edit returned by [`Frontend::splice_chat_audio`] after replacing a chat
+/// template's single audio placeholder with expanded audio soft tokens.
+#[cfg(feature = "server")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChatAudioSplice {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub token_at: usize,
+    pub placeholder_tokens: usize,
+    pub expanded_tokens: usize,
+    pub audio_span_start: usize,
+    pub audio_span_end: usize,
+}
 pub(crate) mod tml;
 mod templates;
 #[cfg(feature = "images")]
@@ -2287,8 +2303,8 @@ impl Frontend {
     /// the chat template's turn framing or `extra_turn_controls`) over the single
     /// template-emitted (non-ordinary) audio placeholder in `rendered`, re-tokenizing around the
     /// placeholder's UTF-8 byte boundaries so BPE merges across adjacent request text cannot fail
-    /// or corrupt neighboring tokens. Returns the pre-splice token coordinate edit
-    /// `(at, plen, elen)` applied to `rendered.token_ids`.
+    /// or corrupt neighboring tokens. Returns the byte and token coordinate edit applied to
+    /// `rendered.token_ids`.
     #[cfg(feature = "server")]
     pub fn splice_chat_audio(
         &self,
@@ -2298,7 +2314,7 @@ impl Frontend {
         pad_start: usize,
         pad_end: usize,
         extra_turn_controls: &[u32],
-    ) -> Result<(usize, usize, usize)> {
+    ) -> Result<ChatAudioSplice> {
         if !self.supports_chat_audio_template() {
             return Err(Error::admission(
                 crate::error::AdmissionError::Feature,
@@ -2493,6 +2509,9 @@ impl Frontend {
         let right_head = &right_ids[..right_ids.len() - lcs_tok];
         let elen = left_tail.len() + audio_span.len() + right_head.len();
 
+        let audio_span_start = at + left_tail.len();
+        let audio_span_end = audio_span_start + audio_span.len();
+
         let mut replacement = Vec::with_capacity(elen);
         replacement.extend_from_slice(left_tail);
         replacement.extend_from_slice(audio_span);
@@ -2511,7 +2530,15 @@ impl Frontend {
             .message_boundaries
             .retain(|&b| b > 0 && b < new_len);
         rendered.message_boundaries.dedup();
-        Ok((at, plen, elen))
+        Ok(ChatAudioSplice {
+            byte_start: b_start,
+            byte_end: b_end,
+            token_at: at,
+            placeholder_tokens: plen,
+            expanded_tokens: elen,
+            audio_span_start,
+            audio_span_end,
+        })
     }
 
     /// Renders the compiled transcription or translation prompt template attached to this
@@ -2887,6 +2914,8 @@ impl Frontend {
                         cuts: prev_cuts,
                         mark_ends: prev_marks,
                         has_images: prev_images,
+                        #[cfg(feature = "server")]
+                        prior_audio: prev_audio,
                     },
             }) = previous
             && (self.spelled_image_placeholder.is_none()
@@ -2904,6 +2933,8 @@ impl Frontend {
                     prev_ordinary,
                     prev_cuts,
                     prev_marks,
+                    #[cfg(feature = "server")]
+                    prev_audio.as_ref(),
                     build_prefix,
                 )?
             {
@@ -3042,6 +3073,8 @@ impl Frontend {
                         cuts: text_cuts,
                         mark_ends,
                         has_images: !image_sources.is_empty(),
+                        #[cfg(feature = "server")]
+                        prior_audio: None,
                     },
                 }
             }
@@ -3073,6 +3106,7 @@ impl Frontend {
         prev_ordinary: &[std::ops::Range<usize>],
         prev_cuts: &[prefix::TextCut],
         prev_marks: &[(usize, Option<usize>)],
+        #[cfg(feature = "server")] prev_audio: Option<&std::sync::Arc<prefix::CachedChatAudio>>,
         build_prefix: bool,
     ) -> Result<Option<(Vec<u32>, Vec<usize>, Option<RenderedPrefix>, usize)>> {
         let lcp = prefix::longest_common_prefix(text.as_bytes(), prev_text.as_bytes());
@@ -3197,6 +3231,10 @@ impl Frontend {
                         cuts,
                         mark_ends,
                         has_images: images > 0,
+                        #[cfg(feature = "server")]
+                        prior_audio: prev_audio
+                            .filter(|audio| cut.token_end >= audio.token_span.end)
+                            .cloned(),
                     },
                 }
             });

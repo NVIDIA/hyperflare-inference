@@ -399,6 +399,7 @@ impl PrefillService for PrefillGrpc {
                 spans,
                 language_index: req.language_index,
                 audio_reference: None,
+                audio_token_span: None,
             },
             conditioned_inputs,
             conditioning,

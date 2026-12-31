@@ -322,7 +322,7 @@ fn prepare_inference_inner(
             return Err("compaction_trigger requires a new assistant generation turn".into());
         }
     }
-    let (mut rendered, echo, prefix) = if let Some(raw) = raw {
+    let (mut rendered, echo, mut prefix, reused_prefix_tokens) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
             RawPrompt::Tokens(ids) => {
@@ -359,23 +359,35 @@ fn prepare_inference_inner(
             },
             echo,
             None,
+            0usize,
         )
     } else if capture_prefix || previous_prefix.is_some() {
-        let (rendered, next_prefix, _) =
+        let (rendered, next_prefix, reused) =
             frontend.render_chat_with_prefix(&normalized, &options, previous_prefix)?;
-        (rendered, String::new(), next_prefix)
+        (rendered, String::new(), next_prefix, reused)
     } else {
-        (frontend.render_chat(&normalized, &options)?, String::new(), None)
+        (
+            frontend.render_chat(&normalized, &options)?,
+            String::new(),
+            None,
+            0usize,
+        )
     };
-    let (chat_audio, audio_splice) =
-        if let super::inference::Input::Conversation(messages) = &request.input {
-            match expand_chat_audio(frontend, config, messages, &options, &mut rendered)? {
-                Some((audio, splice)) => (Some(audio), Some(splice)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
+    let chat_audio = if let super::inference::Input::Conversation(messages) = &request.input {
+        expand_chat_audio(
+            frontend,
+            config,
+            messages,
+            &options,
+            &mut rendered,
+            previous_prefix,
+            reused_prefix_tokens,
+            &opts.cache_salt,
+            &mut prefix,
+        )?
+    } else {
+        None
+    };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
     let output = if raw.is_some() {
         None
@@ -656,9 +668,20 @@ fn prepare_inference_inner(
         conditioning,
         conditioned_inputs,
     } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
-    if let Some(audio) = chat_audio {
-        crate::model::validate_audio_reference(config, &audio)?;
-        data.audio_reference = Some(audio);
+    let mut prederived_cache_salt = None;
+    if let Some(expanded) = chat_audio {
+        crate::model::validate_audio_reference(config, &expanded.audio)?;
+        let shift_before: usize = token_expansions
+            .iter()
+            .take_while(|&&(index, _)| index < expanded.pre_image_span.start)
+            .map(|&(_, count)| count)
+            .sum();
+        data.audio_token_span = Some(
+            (expanded.pre_image_span.start + shift_before)
+                ..(expanded.pre_image_span.end + shift_before),
+        );
+        data.audio_reference = Some((*expanded.audio).clone());
+        prederived_cache_salt = Some(expanded.derived_cache_salt);
     }
     let mut expansions = token_expansions.iter().peekable();
     let mut additional = 0;
@@ -670,6 +693,21 @@ fn prepare_inference_inner(
             expansions.next();
         }
         *boundary += additional;
+    }
+    if let Some(ref audio_span) = data.audio_token_span
+        && !request.checkpoint_hints.is_empty()
+        && let super::inference::Input::Conversation(messages) = &request.input
+        && messages.iter().enumerate().any(|(mi, msg)| {
+            msg.parts.iter().enumerate().any(|(pi, part)| {
+                matches!(part, super::inference::Part::Audio(_))
+                    && request.checkpoint_hints.contains(&(mi, pi + 1))
+            })
+        })
+        && audio_span.end < tokens.len()
+    {
+        message_boundaries.push(audio_span.end);
+        message_boundaries.sort_unstable();
+        message_boundaries.dedup();
     }
     if !rendered.image_checkpoint_hints.is_empty() {
         for &index in &rendered.image_checkpoint_hints {
@@ -813,14 +851,7 @@ fn prepare_inference_inner(
         let last_message_end = prefix
             .as_ref()
             .and_then(crate::frontend::RenderedPrefix::last_message_token_end)
-            .map(|mut original| {
-                if let Some((at, plen, elen)) = audio_splice {
-                    if original >= at + plen {
-                        original = (original + elen) - plen;
-                    } else if original > at {
-                        original = at + elen;
-                    }
-                }
+            .map(|original| {
                 original
                     + token_expansions
                         .iter()
@@ -875,7 +906,7 @@ fn prepare_inference_inner(
             defer_uneconomical_anchor: trailing_message_mutated,
             handoff_put: None,
             prefix_handoff: None,
-            prederived_cache_salt: None,
+            prederived_cache_salt,
         },
         output,
         rendered_prompt: rendered.text,
@@ -3010,7 +3041,7 @@ mod tests {
                 phase: None,
             },
         ];
-        validate_media_parts(&messages, Some(&processor)).unwrap();
+        validate_media_parts(&messages, Some(&processor), false).unwrap();
         let described = describe_images(&[video_url], Some(&processor), None).unwrap();
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
         assert_eq!(described.len(), 1);
@@ -4011,6 +4042,403 @@ mod tests {
             "boundaries not strictly increasing: {:?}",
             p_mid.prompt.message_boundaries
         );
+
+        // 8. `audio/vnd.wave` data URL parsing, Anthropic `type: "audio"` + `cache_control`
+        // checkpoint boundary placement, and multi-turn `RenderedPrefix` post-splice chaining
+        // (`Protocol::Responses` flat `input_audio`, preserved `flare-speech-v1:` salt, joint
+        // `image_url` + `input_audio` span shifting, instruction-change re-splicing, and
+        // multi-clip rejection across turns).
+        assert_eq!(
+            parse_audio_wav_data_url("data:audio/vnd.wave;base64,AA=="),
+            Some("AA==")
+        );
+
+        let anthropic_decoded = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Messages,
+            serde_json::json!({
+                "model": "omni-test",
+                "max_tokens": 16,
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "audio",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "audio/vnd.wave",
+                                "data": wav_1s
+                            },
+                            "cache_control": {"type": "ephemeral"}
+                        },
+                        {"type": "text", "text": "summarize"}
+                    ]
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        let anthropic_prep = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &anthropic_decoded.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let anthropic_count = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &anthropic_decoded.request,
+            0,
+            true,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            anthropic_prep.prompt.tokens,
+            anthropic_count.prompt.tokens
+        );
+        let anth_span = anthropic_prep
+            .prompt
+            .data
+            .audio_token_span
+            .clone()
+            .expect("audio_token_span");
+        assert_eq!(anthropic_prep.prompt.tokens[anth_span.start], audio_start_id);
+        assert_eq!(anthropic_prep.prompt.tokens[anth_span.end - 1], audio_end_id);
+        assert!(
+            anthropic_prep
+                .prompt
+                .message_boundaries
+                .contains(&anth_span.end),
+            "cache_control on Anthropic audio block must place checkpoint boundary at end of spliced audio span {:?}, got {:?}",
+            anth_span,
+            anthropic_prep.prompt.message_boundaries
+        );
+
+        // Multi-turn Responses chaining (`turn1` flat `input_audio` + `image_url` -> `turn2` text -> `turn3` text).
+        let resp_turn1_dec = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Responses,
+            serde_json::json!({
+                "model": "omni-test",
+                "store": true,
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": img_url.clone()},
+                        {"type": "input_audio", "data": wav_3s, "format": "wav"},
+                        {"type": "input_text", "text": "What sound is in this scene?"}
+                    ]
+                }]
+            }),
+            false,
+        )
+        .unwrap();
+        let turn1 = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_turn1_dec.request,
+            0,
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let turn1_prefix = turn1.prefix.as_ref().expect("captured Turn 1 RenderedPrefix");
+        // Stored `RenderedPrefix` carries post-audio-splice token IDs (30 `<|audio_pad|>` tokens)
+        // and accounts for the retained planar F32 audio payload in `estimated_bytes()`.
+        assert_eq!(
+            turn1_prefix
+                .token_ids()
+                .iter()
+                .filter(|&&id| id == audio_pad_id)
+                .count(),
+            30
+        );
+        assert!(turn1_prefix.estimated_bytes() >= 48_000 * std::mem::size_of::<f32>());
+        let turn1_salt = turn1
+            .prompt
+            .effective_cache_salt()
+            .expect("speech cache salt")
+            .into_owned();
+        assert!(turn1_salt.starts_with("flare-speech-v1:"));
+        let turn1_span = turn1
+            .prompt
+            .data
+            .audio_token_span
+            .clone()
+            .expect("shifted audio_token_span");
+        assert_eq!(turn1.prompt.tokens[turn1_span.start], audio_start_id);
+        assert_eq!(turn1.prompt.tokens[turn1_span.end - 1], audio_end_id);
+
+        let resp_turn2_dec = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Responses,
+            serde_json::json!({
+                "model": "omni-test",
+                "store": true,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": img_url.clone()},
+                            {"type": "input_audio", "data": wav_3s, "format": "wav"},
+                            {"type": "input_text", "text": "What sound is in this scene?"}
+                        ]
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "A piano melody."}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "What tempo is it?"}]
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let turn2_stateless = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_turn2_dec.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let turn2_chained = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_turn2_dec.request,
+            0,
+            false,
+            None,
+            Some(turn1_prefix),
+            true,
+        )
+        .unwrap();
+        assert_eq!(turn2_chained.prompt.tokens, turn2_stateless.prompt.tokens);
+        assert_eq!(
+            turn2_chained.prompt.message_boundaries,
+            turn2_stateless.prompt.message_boundaries
+        );
+        assert_eq!(
+            turn2_chained.prompt.data.audio_token_span,
+            Some(turn1_span.clone())
+        );
+        assert_eq!(
+            turn2_chained.prompt.effective_cache_salt().as_deref(),
+            Some(turn1_salt.as_str())
+        );
+        assert_eq!(
+            turn2_chained.prompt.data.audio_reference,
+            turn1.prompt.data.audio_reference
+        );
+
+        // Chaining Turn 3 from Turn 2's prefix continues preserving post-splice tokens and speech salt.
+        let resp_turn3_dec = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Responses,
+            serde_json::json!({
+                "model": "omni-test",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": img_url.clone()},
+                            {"type": "input_audio", "data": wav_3s, "format": "wav"},
+                            {"type": "input_text", "text": "What sound is in this scene?"}
+                        ]
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "A piano melody."}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "What tempo is it?"}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Allegro."}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "In one word?"}]
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let turn3_stateless = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_turn3_dec.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let turn3_chained = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_turn3_dec.request,
+            0,
+            false,
+            None,
+            turn2_chained.prefix.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(turn3_chained.prompt.tokens, turn3_stateless.prompt.tokens);
+        assert_eq!(
+            turn3_chained.prompt.effective_cache_salt().as_deref(),
+            Some(turn1_salt.as_str())
+        );
+
+        // Changing per-request `instructions` on Turn 2 invalidates the byte prefix before the
+        // audio turn and re-splices cleanly at the shifted offset.
+        let resp_turn2_instr_dec = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Responses,
+            serde_json::json!({
+                "model": "omni-test",
+                "instructions": "Respond concisely in French.",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": img_url.clone()},
+                            {"type": "input_audio", "data": wav_3s, "format": "wav"},
+                            {"type": "input_text", "text": "What sound is in this scene?"}
+                        ]
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "A piano melody."}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "What tempo is it?"}]
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let turn2_instr_stateless = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_turn2_instr_dec.request,
+            0,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let turn2_instr_chained = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_turn2_instr_dec.request,
+            0,
+            false,
+            None,
+            Some(turn1_prefix),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            turn2_instr_chained.prompt.tokens,
+            turn2_instr_stateless.prompt.tokens
+        );
+        assert_eq!(
+            turn2_instr_chained.prompt.data.audio_token_span,
+            turn2_instr_stateless.prompt.data.audio_token_span
+        );
+
+        // Submitting a second `input_audio` clip in a chained follow-up turn fails closed cleanly.
+        let resp_two_audio_dec = crate::server::protocol::decode(
+            crate::server::protocol::Protocol::Responses,
+            serde_json::json!({
+                "model": "omni-test",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_audio", "data": wav_1s, "format": "wav"}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "First clip."}]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_audio", "data": wav_1s, "format": "wav"}]
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let second_clip_err = prepare_validated_inference_with_prefix(
+            &frontend,
+            Some(&proc),
+            &compiler,
+            &config,
+            &resp_two_audio_dec.request,
+            0,
+            false,
+            None,
+            Some(turn1_prefix),
+            true,
+        );
+        assert!(matches!(
+            second_clip_err,
+            Err(Error::Admission(AdmissionError::Invalid(_)))
+        ));
     }
 }
 
@@ -4100,7 +4528,7 @@ fn map_video_admission_error(error: Error) -> Error {
     }
 }
 
-fn supports_chat_audio(config: &ModelConfig, frontend: &Frontend) -> bool {
+pub(super) fn supports_chat_audio(config: &ModelConfig, frontend: &Frontend) -> bool {
     use crate::model::contract::{GraphOperation, ValueSource};
     frontend.supports_chat_audio_template()
         && config.contract.audio_input.enabled()
@@ -4119,7 +4547,7 @@ fn supports_chat_audio(config: &ModelConfig, frontend: &Frontend) -> bool {
         })
 }
 
-fn validate_media_parts(
+pub(super) fn validate_media_parts(
     messages: &[super::inference::Message],
     processor: Option<&ImageProcessor>,
     chat_audio_supported: bool,
@@ -4192,36 +4620,91 @@ fn parse_audio_wav_data_url(url: &str) -> Option<&str> {
     let (mime, data) = parse_data_url(url)?;
     (mime.eq_ignore_ascii_case("audio/wav")
         || mime.eq_ignore_ascii_case("audio/x-wav")
-        || mime.eq_ignore_ascii_case("audio/wave"))
+        || mime.eq_ignore_ascii_case("audio/wave")
+        || mime.eq_ignore_ascii_case("audio/vnd.wave"))
     .then_some(data)
 }
 
+struct ExpandedChatAudio {
+    audio: std::sync::Arc<crate::model::PreparedAudioInput>,
+    pre_image_span: std::ops::Range<usize>,
+    derived_cache_salt: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn expand_chat_audio(
     frontend: &Frontend,
     config: &ModelConfig,
     messages: &[super::inference::Message],
     options: &serde_json::Map<String, Value>,
     rendered: &mut crate::frontend::RenderedPrompt,
-) -> Result<Option<(crate::model::PreparedAudioInput, (usize, usize, usize))>> {
-    let mut b64_clips = messages
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    reused_prefix_tokens: usize,
+    raw_cache_salt: &Option<String>,
+    next_prefix: &mut Option<crate::frontend::RenderedPrefix>,
+) -> Result<Option<ExpandedChatAudio>> {
+    let mut audio_urls = messages
         .iter()
         .flat_map(|msg| &msg.parts)
         .filter_map(|part| match part {
-            super::inference::Part::Audio(url) => parse_audio_wav_data_url(url),
+            super::inference::Part::Audio(url) => Some(url.as_str()),
             _ => None,
         });
-    let Some(b64) = b64_clips.next() else {
+    let Some(source_url) = audio_urls.next() else {
         return Ok(None);
     };
-    if b64_clips.next().is_some() {
+    if audio_urls.next().is_some() {
         return Err(Error::admission(
             AdmissionError::Invalid,
             "at most one input_audio clip is supported per request",
         ));
     }
-    let wav_bytes =
-        decode_bounded_base64(b64, 64 * 1024 * 1024, "audio", AdmissionError::Invalid)?;
-    let audio = super::audio::prepare_audio_wav_slice(&config.contract.audio_input, &wav_bytes)?;
+
+    let prior = previous_prefix
+        .and_then(crate::frontend::RenderedPrefix::prior_chat_audio)
+        .filter(|cached| cached.source_url == source_url);
+
+    // When `render_chat_with_prefix` reused a prefix boundary past the prior audio soft-token
+    // span, `rendered.token_ids` already contains the expanded soft tokens and `next_prefix`
+    // already carries post-splice token coordinates. Skip WAV decoding, resampling, template
+    // probing, and re-splicing while keeping `audio_reference` and the deterministic speech
+    // cache salt intact for both prefix-cache hits and prefix-cache misses.
+    if let Some(cached) = prior
+        && reused_prefix_tokens >= cached.token_span.end
+    {
+        let derived_cache_salt = if cached.raw_cache_salt == *raw_cache_salt {
+            cached.derived_cache_salt.clone()
+        } else {
+            super::runtime::compute_speech_cache_salt(
+                raw_cache_salt.as_deref(),
+                None,
+                Some(cached.audio.as_ref()),
+            )
+        };
+        return Ok(Some(ExpandedChatAudio {
+            audio: std::sync::Arc::clone(&cached.audio),
+            pre_image_span: cached.token_span.clone(),
+            derived_cache_salt,
+        }));
+    }
+
+    let audio = match prior {
+        Some(cached) => std::sync::Arc::clone(&cached.audio),
+        None => {
+            let b64 = parse_audio_wav_data_url(source_url).ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    "audio input requires a base64 WAV (data:audio/wav;base64,...) payload",
+                )
+            })?;
+            let wav_bytes =
+                decode_bounded_base64(b64, 64 * 1024 * 1024, "audio", AdmissionError::Invalid)?;
+            std::sync::Arc::new(super::audio::prepare_audio_wav_slice(
+                &config.contract.audio_input,
+                &wav_bytes,
+            )?)
+        }
+    };
 
     let render_for_samples = |samples: usize| -> Result<Vec<u32>> {
         let duration_ms = ((samples as u128).saturating_mul(1000)
@@ -4232,6 +4715,7 @@ fn expand_chat_audio(
         ctx.insert("audio_channels".into(), serde_json::json!(audio.channels));
         ctx.insert("audio_duration_ms".into(), serde_json::json!(duration_ms));
         ctx.insert("task".into(), serde_json::json!("transcribe"));
+        ctx.insert("timestamps".into(), serde_json::json!(false));
         ctx.insert("language".into(), Value::Null);
         ctx.insert("prompt".into(), Value::Null);
         frontend.render_transcription_prompt(
@@ -4243,6 +4727,7 @@ fn expand_chat_audio(
                 "audio_channels",
                 "audio_duration_ms",
                 "task",
+                "timestamps",
             ],
         )
     };
@@ -4332,7 +4817,27 @@ fn expand_chat_audio(
         pad_end,
         &extra_turn_controls,
     )?;
-    Ok(Some((audio, splice)))
+    let pre_image_span = splice.audio_span_start..splice.audio_span_end;
+    let derived_cache_salt = super::runtime::compute_speech_cache_salt(
+        raw_cache_salt.as_deref(),
+        None,
+        Some(audio.as_ref()),
+    );
+    if let Some(prefix) = next_prefix.as_mut() {
+        let cached = std::sync::Arc::new(crate::frontend::CachedChatAudio {
+            source_url: source_url.to_owned(),
+            token_span: pre_image_span.clone(),
+            audio: std::sync::Arc::clone(&audio),
+            raw_cache_salt: raw_cache_salt.clone(),
+            derived_cache_salt: derived_cache_salt.clone(),
+        });
+        prefix.apply_chat_audio_splice(splice, &rendered.token_ids, cached);
+    }
+    Ok(Some(ExpandedChatAudio {
+        audio,
+        pre_image_span,
+        derived_cache_salt,
+    }))
 }
 
 fn decode_bounded_base64(

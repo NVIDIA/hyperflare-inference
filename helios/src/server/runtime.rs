@@ -205,6 +205,67 @@ pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::C
     }
 }
 
+/// Computes the namespace-separated `flare-speech-v1:` SHA-256 prefix-cache salt
+/// over optional caller `cache_salt`, `language_index`, and normalized planar PCM F32 samples.
+pub(crate) fn compute_speech_cache_salt(
+    raw_cache_salt: Option<&str>,
+    language_index: Option<i32>,
+    audio_reference: Option<&crate::model::PreparedAudioInput>,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"flare.speech.prefix.v1\0");
+    match raw_cache_salt.filter(|s| !s.is_empty()) {
+        Some(salt) => {
+            hasher.update([1u8]);
+            hasher.update((salt.len() as u64).to_le_bytes());
+            hasher.update(salt.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    match language_index {
+        Some(lang) => {
+            hasher.update([1u8]);
+            hasher.update(lang.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+    match audio_reference {
+        Some(audio) => {
+            hasher.update([1u8]);
+            hasher.update(audio.sample_rate.to_le_bytes());
+            hasher.update([audio.channels]);
+            hasher.update((audio.samples_per_channel as u64).to_le_bytes());
+            hasher.update((audio.planar.len() as u64).to_le_bytes());
+            let mut chunk = [0u8; 4096];
+            for samples in audio.planar.chunks(chunk.len() / 4) {
+                let mut offset = 0usize;
+                for &sample in samples {
+                    let bits = if sample == 0.0 {
+                        0.0f32.to_bits()
+                    } else if sample.is_nan() {
+                        f32::NAN.to_bits()
+                    } else {
+                        sample.to_bits()
+                    };
+                    chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                    offset += 4;
+                }
+                hasher.update(&chunk[..offset]);
+            }
+        }
+        None => hasher.update([0u8]),
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
+    out.push_str(SPEECH_CACHE_SALT_PREFIX);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 impl Prompt {
     pub(crate) fn cache_salt(&self) -> Option<&str> {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
@@ -237,58 +298,11 @@ impl Prompt {
                 _ => None,
             };
         }
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(b"flare.speech.prefix.v1\0");
-        match self.cache_salt() {
-            Some(salt) => {
-                hasher.update([1u8]);
-                hasher.update((salt.len() as u64).to_le_bytes());
-                hasher.update(salt.as_bytes());
-            }
-            None => hasher.update([0u8]),
-        }
-        match self.data.language_index {
-            Some(lang) => {
-                hasher.update([1u8]);
-                hasher.update(lang.to_le_bytes());
-            }
-            None => hasher.update([0u8]),
-        }
-        match &self.data.audio_reference {
-            Some(audio) => {
-                hasher.update([1u8]);
-                hasher.update(audio.sample_rate.to_le_bytes());
-                hasher.update([audio.channels]);
-                hasher.update((audio.samples_per_channel as u64).to_le_bytes());
-                hasher.update((audio.planar.len() as u64).to_le_bytes());
-                let mut chunk = [0u8; 4096];
-                for samples in audio.planar.chunks(chunk.len() / 4) {
-                    let mut offset = 0usize;
-                    for &sample in samples {
-                        let bits = if sample == 0.0 {
-                            0.0f32.to_bits()
-                        } else if sample.is_nan() {
-                            f32::NAN.to_bits()
-                        } else {
-                            sample.to_bits()
-                        };
-                        chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
-                        offset += 4;
-                    }
-                    hasher.update(&chunk[..offset]);
-                }
-            }
-            None => hasher.update([0u8]),
-        }
-        let digest = hasher.finalize();
-        let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
-        out.push_str(SPEECH_CACHE_SALT_PREFIX);
-        for byte in digest {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "{byte:02x}");
-        }
-        Some(out)
+        Some(compute_speech_cache_salt(
+            self.cache_salt(),
+            self.data.language_index,
+            self.data.audio_reference.as_ref(),
+        ))
     }
 
     pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
@@ -783,6 +797,9 @@ struct Incoming {
     /// Snapshot-publication generation when the last admission attempt marked
     /// conditioned images that need an image slot.
     image_slot_required: Option<u64>,
+    /// Snapshot-publication generation when the last admission attempt marked
+    /// a prompt-spliced audio span that still requires an audio feature slot.
+    audio_slot_required: Option<u64>,
     /// Admitted once already, so the admission counter is not advanced again.
     readmitted: bool,
     prompt_score_end: usize,
@@ -1096,6 +1113,7 @@ impl Incoming {
         {
             self.pool_lookup_started = None;
             self.image_slot_required = None;
+            self.audio_slot_required = None;
             if !self.is_group_follower() {
                 self.blocked = None;
             }
@@ -3352,6 +3370,7 @@ impl ModelRuntime {
                 record: Default::default(),
                 host_lookup,
                 image_slot_required: None,
+                audio_slot_required: None,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -7153,9 +7172,10 @@ impl<'a> Worker<'a> {
                 self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
                 continue;
             }
-            if incoming.prompt.data.audio_reference.is_some()
-                && !self.scheduler.has_available_audio_slot()
-            {
+            let precheck_audio_slot = incoming.prompt.data.audio_reference.is_some()
+                && (incoming.prompt.data.audio_token_span.is_none()
+                    || incoming.audio_slot_required == Some(self.scheduler.snapshot_publications()));
+            if precheck_audio_slot && !self.scheduler.has_available_audio_slot() {
                 incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                 match parked {
                     Some(parked) => self.parked.insert(position, (incoming, parked)),
@@ -7359,7 +7379,20 @@ impl<'a> Worker<'a> {
                 incoming.fail(error);
                 continue;
             }
-            if incoming.prompt.data.audio_reference.is_some() {
+            let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
+            let needs_audio_encode = incoming.prompt.data.audio_reference.is_some()
+                && incoming
+                    .prompt
+                    .data
+                    .audio_token_span
+                    .as_ref()
+                    .is_none_or(|span| span.end > consumed);
+            incoming.audio_slot_required = if needs_audio_encode {
+                Some(self.scheduler.snapshot_publications())
+            } else {
+                None
+            };
+            if needs_audio_encode {
                 if let Err(error) = self.scheduler.assign_audio_input(handle) {
                     self.scheduler.cancel(handle)?;
                     if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
@@ -7375,7 +7408,6 @@ impl<'a> Worker<'a> {
                     continue;
                 }
             }
-            let consumed = self.scheduler.request(handle)?.consumed_tokens as usize;
             for image in incoming
                 .prompt
                 .conditioned_inputs
@@ -8920,6 +8952,7 @@ impl<'a> Worker<'a> {
         incoming.prompt.prefix_handoff = None;
         incoming.one_shot_mask = one_shot_mask;
         incoming.image_slot_required = None;
+        incoming.audio_slot_required = None;
         incoming.readmitted = true;
         // A request parked before committing any token has not started output
         // yet, so its wait through the park and readmission is queue time.
@@ -9564,6 +9597,7 @@ impl<'a> Worker<'a> {
                 .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
             {
                 incoming.image_slot_required = None;
+                incoming.audio_slot_required = None;
             }
         }
         if released || fetched {
@@ -10269,6 +10303,7 @@ impl<'a> Worker<'a> {
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
         incoming.image_slot_required = None;
+        incoming.audio_slot_required = None;
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
@@ -11546,6 +11581,7 @@ mod tests {
             record: Default::default(),
             host_lookup: true,
             image_slot_required: None,
+            audio_slot_required: None,
             readmitted: false,
             prompt_score_end: 0,
             prompt_scored: 0,

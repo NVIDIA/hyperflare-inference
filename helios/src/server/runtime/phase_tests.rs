@@ -293,6 +293,7 @@ impl Fixture {
                 record: Default::default(),
                 host_lookup: true,
                 image_slot_required: None,
+                audio_slot_required: None,
                 readmitted: false,
                 prompt_score_end: 0,
                 prompt_scored: 0,

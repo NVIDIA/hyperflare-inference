@@ -330,6 +330,8 @@ pub struct PromptData {
     pub spans: Vec<std::ops::Range<usize>>,
     pub language_index: Option<i32>,
     pub audio_reference: Option<PreparedAudioInput>,
+    #[cfg(feature = "server")]
+    pub audio_token_span: Option<std::ops::Range<usize>>,
 }
 
 impl PromptData {

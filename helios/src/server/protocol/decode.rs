@@ -123,15 +123,47 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
             "video_url" => Ok(Part::Video(field(&part["video_url"], "url")?.into())),
             "input_audio" => {
-                let ia = &part["input_audio"];
+                let ia = if present(part, "input_audio") {
+                    &part["input_audio"]
+                } else {
+                    part
+                };
                 let data = field(ia, "data")?;
                 let fmt = field(ia, "format")?.trim().to_ascii_lowercase();
-                if !matches!(fmt.as_str(), "wav" | "x-wav" | "wave" | "audio/wav") {
+                if !matches!(
+                    fmt.as_str(),
+                    "wav"
+                        | "x-wav"
+                        | "wave"
+                        | "audio/wav"
+                        | "audio/x-wav"
+                        | "audio/wave"
+                        | "audio/vnd.wave"
+                ) {
                     return Err(unsupported("input_audio format must be wav"));
                 }
                 Ok(Part::Audio(format!("data:audio/wav;base64,{data}")))
             }
             "audio_url" => Ok(Part::Audio(field(&part["audio_url"], "url")?.into())),
+            "audio" if protocol == Protocol::Messages => {
+                let source = &part["source"];
+                if field(source, "type")? != "base64" {
+                    return Err(unsupported("audio requires base64 WAV"));
+                }
+                let media = field(source, "media_type")?.trim().to_ascii_lowercase();
+                if !matches!(
+                    media.as_str(),
+                    "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave"
+                ) {
+                    return Err(unsupported(
+                        "audio requires WAV media_type (audio/wav, audio/x-wav, audio/wave, or audio/vnd.wave)",
+                    ));
+                }
+                Ok(Part::Audio(format!(
+                    "data:audio/wav;base64,{}",
+                    field(source, "data")?
+                )))
+            }
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {
@@ -326,7 +358,7 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
                     && present(block, "cache_control")
                     && matches!(
                         block["type"].as_str(),
-                        Some("text" | "image" | "tool_result")
+                        Some("text" | "image" | "tool_result" | "audio" | "input_audio" | "audio_url")
                     )
                 {
                     hints.push((messages.len(), parts.len()));
@@ -7167,5 +7199,182 @@ SOURCE: /[\s\S]+/
             renderer(PromptEncoder::Jinja, Some(opaque_tmpl), TemplateEncoding::Text);
         assert!(opaque_fe.renders_response_format_json_schema());
         assert!(!opaque_fe.generation_prompt_is_prefix_invariant(&gen_rf_opts));
+    }
+
+    #[test]
+    fn decode_input_audio_nested_flat_anthropic_audio_and_cache_control_hints() {
+        // 1. Nested and flat `input_audio` succeed across Chat, Responses (message + agent_message), and Messages.
+        for part in [
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}),
+            json!({"type": "input_audio", "data": "UklGRg==", "format": "WAV"}),
+            json!({"type": "input_audio", "data": "UklGRg==", "format": "audio/x-wav"}),
+            json!({"type": "input_audio", "data": "UklGRg==", "format": "audio/vnd.wave"}),
+        ] {
+            let chat = decode(
+                Protocol::Chat,
+                json!({"messages": [{"role": "user", "content": [part.clone()]}]}),
+                false,
+            )
+            .unwrap();
+            let Input::Conversation(chat_msgs) = &chat.request.input else {
+                panic!("expected conversation");
+            };
+            assert_eq!(
+                chat_msgs[0].parts,
+                vec![Part::Audio("data:audio/wav;base64,UklGRg==".into())]
+            );
+
+            let resp = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [
+                        {"type": "message", "role": "user", "content": [part.clone()]},
+                        {"type": "agent_message", "content": [part.clone()]}
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            let Input::Conversation(resp_msgs) = &resp.request.input else {
+                panic!("expected conversation");
+            };
+            assert_eq!(resp_msgs.len(), 2);
+            assert_eq!(
+                resp_msgs[0].parts,
+                vec![Part::Audio("data:audio/wav;base64,UklGRg==".into())]
+            );
+            assert_eq!(
+                resp_msgs[1].parts,
+                vec![Part::Audio("data:audio/wav;base64,UklGRg==".into())]
+            );
+        }
+
+        // Non-WAV formats on nested and flat `input_audio` fail closed with AdmissionError::Feature.
+        for bad_part in [
+            json!({"type": "input_audio", "input_audio": {"data": "AA==", "format": "mp3"}}),
+            json!({"type": "input_audio", "data": "AA==", "format": "pcm16"}),
+            json!({"type": "input_audio", "data": "AA==", "format": ""}),
+        ] {
+            let Err(err) = decode(
+                Protocol::Responses,
+                json!({"input": [{"type": "message", "role": "user", "content": [bad_part]}]}),
+                false,
+            ) else {
+                panic!("expected non-WAV input_audio error");
+            };
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected AdmissionError::Feature, got {err:?}"
+            );
+        }
+
+        // Missing data/format on flat `input_audio` returns an invalid-request error.
+        assert!(
+            decode(
+                Protocol::Responses,
+                json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_audio", "format": "wav"}]}]}),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            decode(
+                Protocol::Responses,
+                json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_audio", "data": "AA=="}]}]}),
+                false,
+            )
+            .is_err()
+        );
+
+        // 2. Native Anthropic `type: "audio"` blocks on `/v1/messages` (+ count_tokens) and `cache_control` hints.
+        for media_type in ["audio/wav", "audio/x-wav", "audio/wave", "AUDIO/VND.WAVE"] {
+            for count_only in [false, true] {
+                let decoded = decode(
+                    Protocol::Messages,
+                    json!({
+                        "max_tokens": 32,
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "audio",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type,
+                                        "data": "UklGRg=="
+                                    },
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                {
+                                    "type": "input_audio",
+                                    "data": "UklGRg==",
+                                    "format": "wav",
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                {
+                                    "type": "audio_url",
+                                    "audio_url": {"url": "data:audio/wav;base64,UklGRg=="},
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                {"type": "text", "text": "describe"}
+                            ]
+                        }]
+                    }),
+                    count_only,
+                )
+                .unwrap();
+                let Input::Conversation(msgs) = &decoded.request.input else {
+                    panic!("expected conversation");
+                };
+                assert_eq!(
+                    msgs[0].parts,
+                    vec![
+                        Part::Audio("data:audio/wav;base64,UklGRg==".into()),
+                        Part::Audio("data:audio/wav;base64,UklGRg==".into()),
+                        Part::Audio("data:audio/wav;base64,UklGRg==".into()),
+                        Part::Text("describe".into()),
+                    ]
+                );
+                assert_eq!(
+                    decoded.request.checkpoint_hints,
+                    vec![(0, 1), (0, 2), (0, 3)]
+                );
+            }
+        }
+
+        // Unsupported `source.type`, unsupported `media_type`, and Anthropic `audio` on Chat/Responses fail closed.
+        for bad_source in [
+            json!({"type": "url", "url": "https://example.com/a.wav"}),
+            json!({"type": "base64", "media_type": "audio/mpeg", "data": "AA=="}),
+            json!({"type": "base64", "media_type": "audio/ogg", "data": "AA=="}),
+        ] {
+            let Err(err) = decode(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": [{"type": "audio", "source": bad_source}]}]
+                }),
+                false,
+            ) else {
+                panic!("expected unsupported Anthropic audio source error");
+            };
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected AdmissionError::Feature, got {err:?}"
+            );
+        }
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "AA=="}}]
+                    }]
+                }),
+                false,
+            )
+            .is_err()
+        );
     }
 }
