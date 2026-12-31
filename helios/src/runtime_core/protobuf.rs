@@ -196,13 +196,13 @@ pub(super) fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> Result<(
 pub(super) fn frontend_settings_for(
     value: wire::FrontendSettings,
     zero_kv: bool,
-    dedicated_transcription: bool,
+    raw_text_text_mode: bool,
 ) -> Result<serde_json::Value> {
     let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
-    if !zero_kv && !dedicated_transcription && encoder == wire::PromptEncoder::PromptRawText {
+    if !zero_kv && !raw_text_text_mode && encoder == wire::PromptEncoder::PromptRawText {
         return Err(invalid(
-            "raw text prompt encoding is only supported for diffusion, encode, or dedicated audio transcription models",
+            "raw text prompt encoding is only supported for diffusion, encode, dedicated audio transcription, or speech-only models",
         ));
     }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
