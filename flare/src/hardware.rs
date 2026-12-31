@@ -860,6 +860,7 @@ mod tests {
             architecture,
             memory_class: probe_device_memory_class(integrated, architecture),
             memory: host_ram,
+            installed_ram_bytes: None,
             multi_processor_count: Some(8),
         };
         let gpu =
@@ -983,6 +984,7 @@ mod tests {
             architecture: [12, 1],
             memory_class: DeviceMemoryClass::UnifiedShared,
             memory: host_ram,
+            installed_ram_bytes: None,
             multi_processor_count: Some(48),
         };
         let preserved = build_visible_gpu_topology(
