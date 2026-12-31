@@ -3258,10 +3258,33 @@ impl GrammarCompiler {
         } else {
             ""
         };
-        let mut tool_rules = Vec::with_capacity(plan.tools.len());
+        let allow_undeclared_free = plan.allow_undeclared
+            && !plan.tools.is_empty()
+            && plan
+                .tools
+                .iter()
+                .all(|tool| matches!(tool.constraint, ToolConstraint::Free));
+        let mut tool_rules = Vec::with_capacity(if allow_undeclared_free {
+            1
+        } else {
+            plan.tools.len()
+        });
         let mut tool_tail_rules = Vec::with_capacity(plan.tools.len());
         let mut has_free_payload = false;
+        if allow_undeclared_free {
+            let free_schema = serde_json::json!({"type": "object"});
+            budget.value(&free_schema)?;
+            let mut payload = TopLevelGrammar::from_json_schema(free_schema)
+                .grammars
+                .remove(0);
+            payload.name = Some("free_payload".into());
+            subgrammars.push(payload);
+            has_free_payload = true;
+        }
         for (index, tool) in plan.tools.iter().enumerate() {
+            if allow_undeclared_free {
+                break;
+            }
             let schema = match tool.constraint {
                 ToolConstraint::Free => {
                     if !has_free_payload {
@@ -3321,36 +3344,38 @@ impl GrammarCompiler {
             }
             tool_rules.push(format!("tool_{index}"));
         }
-        let allow_undeclared_free = plan.allow_undeclared
-            && !plan.tools.is_empty()
-            && plan
-                .tools
-                .iter()
-                .all(|tool| matches!(tool.constraint, ToolConstraint::Free));
         if allow_undeclared_free {
-            let excluded: Vec<String> = plan
-                .tools
+            let markers = [
+                Some(delimited.call_open.as_str()),
+                Some(delimited.args_marker.as_str()),
+                delimited.call_id_marker.as_deref(),
+                delimited.reasoning_open.as_deref(),
+                delimited.reasoning_close.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|marker| !marker.is_empty())
+            .collect::<Vec<_>>();
+            let mut explicit = Vec::new();
+            for tool in &plan.tools {
+                if tool.name.chars().any(char::is_whitespace)
+                    || markers.contains(&tool.name.as_str())
+                {
+                    explicit.push(serde_json::to_string(&tool.name).unwrap());
+                }
+            }
+            let excluded = markers
                 .iter()
-                .map(|tool| serde_json::to_string(&tool.name).unwrap())
-                .chain(
-                    [
-                        Some(delimited.call_open.as_str()),
-                        Some(delimited.args_marker.as_str()),
-                        delimited.call_id_marker.as_deref(),
-                        delimited.reasoning_open.as_deref(),
-                        delimited.reasoning_close.as_deref(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .filter(|marker| !marker.is_empty())
-                    .map(|marker| serde_json::to_string(marker).unwrap()),
-                )
-                .collect();
+                .map(|marker| serde_json::to_string(marker).unwrap())
+                .collect::<Vec<_>>();
             debug_assert!(!excluded.is_empty());
-            let other = format!(
-                "OTHER: (/[^\\s]+/ & ~({}))\n",
-                excluded.join(" | ")
-            );
+            let base = format!("(/[^\\s]+/ & ~({}))", excluded.join(" | "));
+            let pattern = if explicit.is_empty() {
+                base
+            } else {
+                format!("({base} | {})", explicit.join(" | "))
+            };
+            let other = format!("OTHER: {pattern}\n");
             let mut og = GrammarWithLexer::from_lark(format!("{other}start: OTHER\n"));
             og.name = Some("delimited_other_name".into());
             subgrammars.push(og);

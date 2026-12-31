@@ -5102,7 +5102,7 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
-    fn delimited_args_auto_budget_overflow_falls_back_to_unconstrained() {
+    fn delimited_args_auto_large_declared_catalog_compiles_with_o1_rule() {
         let (frontend, compiler, config) = delimited_args_renderer();
         let tools: Vec<Value> = (0..1500)
             .map(|index| {
@@ -5129,7 +5129,7 @@ SOURCE: /[\s\S]+/
             &frontend, None, &compiler, &config, &request, 0, false,
         )
         .unwrap();
-        assert!(prepared.prompt.grammar.is_none());
+        assert!(prepared.prompt.grammar.is_some());
     }
 
     #[test]
@@ -5161,10 +5161,10 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
-    fn delimited_args_auto_parser_limit_overflow_falls_back_to_unconstrained() {
+    fn delimited_args_auto_large_free_catalog_compiles_with_o1_name_rule() {
         let (frontend, compiler, config) = delimited_args_renderer();
-        // 1000 non-strict tools with 60-character names stays under the raw
-        // MAX_GRAMMAR_BYTES Lark budget but exceeds llguidance's ParserLimits.
+        // 1000 non-strict tools with 60-character names exceeds the old O(N)
+        // rules + N-way complement lexer budget; the O(1) OTHER rule must compile.
         let tools: Vec<Value> = (0..1000)
             .map(|index| {
                 let mut name = format!("tool_{index:04}_");
@@ -5198,7 +5198,7 @@ SOURCE: /[\s\S]+/
             &frontend, None, &compiler, &config, &request, 0, false,
         )
         .unwrap();
-        assert!(prepared.prompt.grammar.is_none());
+        assert!(prepared.prompt.grammar.is_some());
     }
 
     #[test]
