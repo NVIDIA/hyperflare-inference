@@ -2768,7 +2768,7 @@ impl Frontend {
     pub fn render_decision_questions(
         &self,
         decision_state: &Json,
-        questions: &[Json],
+        questions: impl IntoIterator<Item = Json>,
         mut on_question: impl FnMut(Vec<u32>) -> Result<()>,
     ) -> Result<()> {
         let Some((template, default_names, mut context)) = self.decision_template_setup() else {
@@ -2779,7 +2779,7 @@ impl Frontend {
         };
         context.insert("decision_state".into(), decision_state.clone());
         for question in questions {
-            context.insert("decision_question".into(), question.clone());
+            context.insert("decision_question".into(), question);
             let rendered = template
                 .render_with_defaults(&context, &[], &default_names)
                 .map_err(|error| {

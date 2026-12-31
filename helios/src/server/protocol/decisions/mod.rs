@@ -127,7 +127,11 @@ fn parse_systemone_with_limit(
             Some("noul") => {
                 if !criteria.is_null()
                     && !criteria.as_object().is_some_and(|map| {
-                        map.len() == 2 && map.contains_key("false") && map.contains_key("true")
+                        map.is_empty()
+                            || (map.len() == 2
+                                && map.contains_key("false")
+                                && map.contains_key("true")
+                                && map.values().all(description))
                     })
                 {
                     return Err(invalid("noul criteria must define false and true"));
@@ -1112,7 +1116,7 @@ fn prepare_encode_questions_with_total_cap(
     let mut total_tokens = 0usize;
     state
         .frontend
-        .render_decision_questions(input, &question_contexts, |tokens| {
+        .render_decision_questions(input, question_contexts, |tokens| {
             if tokens.is_empty() {
                 return Err(Error::admission(
                     AdmissionError::Invalid,

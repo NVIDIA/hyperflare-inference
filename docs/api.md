@@ -1629,10 +1629,14 @@ unsupported cores). Two core classes serve this endpoint:
   request text strictly as ordinary tokens so `state`, `instructions`, and
   `criteria` cannot inject control tokens) and evaluated together in one batched
   stateless `ENCODE` forward pass (`output_tokens = 0`), applying softmax over
-  each question's leading option logits. These cores report `mode: "decisions"`
-  and `supported_endpoints: ["/v1/systemone", "/v1/decisions"]` on
-  `/v1/model/info`, `"decisions"` in Ollama `capabilities`, and
-  `"systemone,decisions"` in mDNS `protocols`.
+  each question's leading option logits. Dedicated decision cores report
+  `mode: "decisions"` and `supported_endpoints: ["/v1/systemone",
+  "/v1/decisions"]` on `/v1/model/info`, `"decisions"` in Ollama `capabilities`,
+  and `"systemone,decisions"` in mDNS `protocols` (dual `EMBEDDING_F32` +
+  multi-option `SCORE_F32` cores retain single-valued `mode: "embedding"` while
+  listing `/v1/embeddings`, `/v1/systemone`, and `/v1/decisions` in
+  `supported_endpoints` and `"embeddings,systemone,decisions"` in mDNS
+  `protocols`).
 - **Autoregressive text cores (`logprob_token_ids`):** Requires non-zero
   `logprob_token_id_capacity` (included on standard exported text cores by
   default; `--prompt-logprobs` is not required). Questions run sequentially

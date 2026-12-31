@@ -973,7 +973,7 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     let mut callback_calls = 0usize;
     let early_abort = frontend.render_decision_questions(
         &json!({"k": "v"}),
-        &[
+        [
             json!({"name": "q0", "type": "noul", "instructions": "a", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
             json!({"name": "q1", "type": "noul", "instructions": "b", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
             json!({"name": "q2", "type": "noul", "instructions": "c", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
@@ -1160,7 +1160,8 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
                 },
                 "urgent": {
                     "type": "noul",
-                    "instructions": "urgent"
+                    "instructions": "urgent",
+                    "criteria": {}
                 },
                 "severity": {
                     "type": "score",
