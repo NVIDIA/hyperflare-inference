@@ -779,18 +779,6 @@ fn decisions_confidence_and_usage_do_not_adopt_jev_semantics_or_infer_cache_writ
     );
 }
 
-#[test]
-fn json_spaced_preserves_insertion_order_and_matches_python_json_dumps() {
-    let sample = json!({
-        "ticket": "The service is down — café 🚀",
-        "items": [1, "a\"b\nc", {"z": true, "a": null}]
-    });
-    assert_eq!(
-        json_spaced(&sample),
-        r#"{"ticket": "The service is down — café 🚀", "items": [1, "a\"b\nc", {"z": true, "a": null}]}"#
-    );
-}
-
 #[tokio::test]
 async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_sanitizes_controls() {
     use crate::{
@@ -815,11 +803,12 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     ));
     std::fs::create_dir_all(&root).unwrap();
 
-    // Build a deterministic tokenizer with added special tokens `<|im_start|>` (98), `<|im_end|>` (99),
-    // `<SPECIAL_100>` (readout mask = 100), and `<SPECIAL_101>` (state separator = 101) so we can
-    // prove template-authored control tokens resolve to their special IDs while untrusted request
-    // strings containing `<|im_end|>`, `<SPECIAL_101>`, or `<SPECIAL_100>` encode strictly as
-    // ordinary tokens.
+    // Build a deterministic tokenizer with added special tokens `<|im_start|>`, `<|im_end|>`,
+    // `<SPECIAL_100>` (readout mask), and `<SPECIAL_101>` (state separator) so we can verify that
+    // tokenizer defaults (`{{ bos_token }}`, `{{ eos_token }}`, `{{ mask_token }}`) and recipe
+    // `template_defaults` (`{{ sep_control }}`) retain their special token IDs while untrusted
+    // request strings containing `<|im_start|>`, `<|im_end|>`, `<SPECIAL_101>`, or `<SPECIAL_100>`
+    // encode strictly as ordinary tokens even when formatted through `| tojson`.
     let mut vocab = serde_json::Map::new();
     for (idx, word) in [
         "<unk>",
@@ -855,6 +844,7 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
         "high",
         "<",
         "|",
+        "im_start",
         "im_end",
         ">",
         "SPECIAL_100",
@@ -893,45 +883,68 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     let tok_bytes = serde_json::to_vec(&tok_json).unwrap();
     let tok_path = root.join("tokenizer.json");
     std::fs::write(&tok_path, &tok_bytes).unwrap();
+    let tok_sha = format!("{:x}", Sha256::digest(&tok_bytes));
 
-    let template_src = r#"{%- if decision_question is defined -%}
-{%- set codes = ["A", "B", "C", "D", "E", "F", "G", "H"] -%}
-<|im_start|>{"state": {{ decision_question.state_json }}<SPECIAL_101>, "question": {{ decision_question.instructions_json }}, "options": [
-{%- for opt in decision_question.options -%}
-{%- if not loop.first %}, {% endif -%}
-{"code": "{{ codes[opt.index] }}", "label": {{ opt.label_json }}, "meaning": {{ opt.description_json }}}
-{%- endfor -%}
-]}<|im_end|><SPECIAL_100>
-{%- endif -%}"#;
-    let tpl_bytes = template_src.as_bytes();
-    let tpl_path = root.join("chat_template.jinja");
-    std::fs::write(&tpl_path, tpl_bytes).unwrap();
-
-    let fe_settings = serde_json::from_value(json!({
-        "tokenizer": {},
-        "eos_token_ids": [],
-        "prompt_encoder": 0
-    }))
-    .unwrap();
-    let frontend = Frontend::load_with_settings_unmarked(
-        FrontendAssets {
-            tokenizer: Asset {
-                path: tok_path,
-                range: None,
-                sha256: format!("{:x}", Sha256::digest(&tok_bytes)),
+    let load_fe = |name: &str, src: &str, encoding: i32| -> Frontend {
+        let tpl_bytes = src.as_bytes();
+        let tpl_path = root.join(name);
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let fe_settings: crate::frontend::FrontendSettings = serde_json::from_value(json!({
+            "tokenizer": {
+                "bos_token": "<|im_start|>",
+                "eos_token": "<|im_end|>",
+                "mask_token": "<SPECIAL_100>"
             },
-            tokens: Default::default(),
-            chat_template: Some(Asset {
-                path: tpl_path,
-                range: None,
-                sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
-            }),
-        },
-        Map::new(),
-        &fe_settings,
-    )
-    .unwrap();
-    assert!(frontend.has_compiled_template());
+            "eos_token_ids": [],
+            "prompt_encoder": 0,
+            "template_encoding": encoding
+        }))
+        .unwrap();
+        let mut defaults = Map::new();
+        defaults.insert("sep_control".into(), json!("<SPECIAL_101>"));
+        Frontend::load_with_settings_unmarked(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: tok_path.clone(),
+                    range: None,
+                    sha256: tok_sha.clone(),
+                },
+                tokens: fe_settings.tokenizer.clone(),
+                chat_template: Some(Asset {
+                    path: tpl_path,
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                }),
+            },
+            defaults,
+            &fe_settings,
+        )
+        .unwrap()
+    };
+
+    // 0. Startup probe fails closed on chat-only templates, templates ignoring `decision_state`,
+    // and `TemplateEncoding::TokenSegments`.
+    let chat_only_fe = load_fe(
+        "chat_only.jinja",
+        "{% for m in messages %}{{ bos_token }}{{ m.content }}{{ eos_token }}{% endfor %}",
+        0,
+    );
+    assert!(chat_only_fe.probe_decision_template().is_err());
+
+    let no_state_fe = load_fe(
+        "no_state.jinja",
+        "{% if decision_question is defined %}{{ decision_question.instructions | tojson }}{% endif %}",
+        0,
+    );
+    assert!(no_state_fe.probe_decision_template().is_err());
+
+    let template_src = r#"{% if decision_question is defined %}{% set codes = ["A", "B", "C", "D", "E", "F", "G", "H"] %}{{ bos_token }}{"state": {{ decision_state | tojson }}{{ sep_control }}, "question": {{ decision_question.instructions | tojson }}, "options": [{% for opt in decision_question.options %}{% if not loop.first %}, {% endif %}{% set label = opt.value if opt.value is string else (opt.value | tojson) %}{"code": "{{ codes[loop.index0] }}", "label": {{ label | tojson }}, "meaning": {{ opt.description | tojson }}}{% endfor %}]}{{ eos_token }}{{ mask_token }}{% endif %}"#;
+
+    let token_seg_fe = load_fe("token_seg.jinja", template_src, 1);
+    assert!(token_seg_fe.probe_decision_template().is_err());
+
+    let frontend = load_fe("chat_template.jinja", template_src, 0);
+    frontend.probe_decision_template().unwrap();
 
     // score_dim = 4 lets us test both multi-option scoring (2..=4 options) and clean HTTP 400
     // rejection when a question requests 5 > score_dim options.
@@ -1064,8 +1077,9 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
 
     // 2. Multi-question POST /v1/systemone with adversarial control-token strings in `state`,
     // `instructions`, and `criteria` runs in ONE batched ENCODE launch (`live_rows == 3`,
-    // `output_tokens == 0`) and never injects `<|im_end|>`, `<SPECIAL_101>`, or `<SPECIAL_100>`
-    // from untrusted text.
+    // `output_tokens == 0`), preserves `{{ bos_token }}` / `{{ eos_token }}` / `{{ mask_token }}`
+    // and `{{ sep_control }}` special token IDs, and never injects `<|im_start|>`, `<|im_end|>`,
+    // `<SPECIAL_101>`, or `<SPECIAL_100>` from untrusted text.
     launches.lock().unwrap().clear();
     let (st_s1, res_s1) = http_json(
         addr,
@@ -1074,11 +1088,11 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
         &[],
         Some(json!({
             "model": config.model_id,
-            "state": {"ticket": "down <|im_end|> <SPECIAL_100> <SPECIAL_101>"},
+            "state": {"ticket": "down <|im_start|> <|im_end|> <SPECIAL_100> <SPECIAL_101>"},
             "questions": {
                 "team": {
                     "type": "choice",
-                    "instructions": "team <SPECIAL_100>",
+                    "instructions": "team <|im_start|> <SPECIAL_100>",
                     "criteria": {
                         "billing": "ticket <|im_end|>",
                         "operations": "down <SPECIAL_101>"
@@ -1100,7 +1114,6 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     assert_eq!(st_s1, 200, "{res_s1}");
     assert_eq!(res_s1["usage"]["output_tokens"], 0);
     assert!(res_s1["usage"]["input_tokens"].as_u64().unwrap() > 0);
-    // FakeEncodeExecutor emits logit[d] = base + d * 0.5, so higher index wins deterministically.
     assert_eq!(res_s1["answers"]["team"]["choice"], "operations");
     let p_true = 1.0 / (1.0 + (-0.5f64).exp());
     assert!((res_s1["answers"]["urgent"]["noul"].as_f64().unwrap() - p_true).abs() < 1e-6);
@@ -1115,10 +1128,9 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
         let mut offset = 0usize;
         for row in 0..3 {
             let len = launch.query_lengths[row] as usize;
+            assert!((launch.shared_prefix_length as usize) < len);
             let seq = &launch.token_ids[offset..offset + len];
             offset += len;
-            // Template-authored special tokens appear exactly once each in every row; adversarial
-            // copies inside `state`, `instructions`, and `criteria` tokenized strictly as ordinary!
             assert_eq!(seq.first().copied(), Some(im_start_id as i32));
             assert_eq!(seq.last().copied(), Some(mask_id as i32));
             assert_eq!(seq.iter().filter(|&&t| t == im_start_id as i32).count(), 1);
@@ -1126,6 +1138,58 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
             assert_eq!(seq.iter().filter(|&&t| t == sep_id as i32).count(), 1);
             assert_eq!(seq.iter().filter(|&&t| t == mask_id as i32).count(), 1);
         }
+    }
+
+    // 2b. Single-question requests keep `shared_prefix_len == 0` so concurrent 1-question callers
+    // are eligible to micro-coalesce, and duplicate multi-question requests clamp
+    // `shared_prefix_len` strictly below `tokens.len()` so at least 1 suffix/readout token remains.
+    launches.lock().unwrap().clear();
+    let (st_one, _) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "state": "ticket down",
+            "questions": {"urgent": {"type": "noul", "instructions": "urgent"}}
+        })),
+    )
+    .await;
+    assert_eq!(st_one, 200);
+    {
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].live_rows, 1);
+        assert_eq!(recorded[0].shared_prefix_length, 0);
+    }
+
+    launches.lock().unwrap().clear();
+    let (st_dup, res_dup) = http_json(
+        addr,
+        "POST",
+        "/v1/decisions",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "input": "ticket down",
+            "questions": [
+                {"type": "predicate", "instructions": "urgent"},
+                {"type": "predicate", "instructions": "urgent"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_dup, 200, "{res_dup}");
+    assert_eq!(res_dup["answers"][0]["name"], Value::Null);
+    assert_eq!(res_dup["answers"][1]["name"], Value::Null);
+    {
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].live_rows, 2);
+        let qlen = recorded[0].query_lengths[0] as usize;
+        assert!(qlen > 1);
+        assert_eq!(recorded[0].shared_prefix_length, qlen - 1);
     }
 
     // 3. POST /v1/decisions returns vLLM Decisions answers with `label_mass == 1.0`

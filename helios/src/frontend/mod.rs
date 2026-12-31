@@ -2619,65 +2619,161 @@ impl Frontend {
         Ok(out_ids)
     }
 
-    /// True when this frontend carries a compiled Jinja prompt template.
+    /// Verifies at HTTP server startup that this frontend carries a `TemplateEncoding::Text`
+    /// Jinja `chat_template` that produces non-empty prompts sensitive to both `decision_state`
+    /// and `decision_question`.
     #[cfg(feature = "server")]
-    pub fn has_compiled_template(&self) -> bool {
-        self.prompt_encoder == PromptEncoder::Jinja && self.template.is_some()
+    pub fn probe_decision_template(&self) -> Result<()> {
+        if self.prompt_encoder != PromptEncoder::Jinja {
+            return Err(Error::execution(
+                crate::ExecutionError::Manifest,
+                "multi-option SCORE_F32 encode decision core requires PromptEncoder::PROMPT_JINJA",
+            ));
+        }
+        if !matches!(self.template_encoding, TemplateEncoding::Text) {
+            return Err(Error::execution(
+                crate::ExecutionError::Manifest,
+                "multi-option SCORE_F32 encode decision core requires TemplateEncoding::TEMPLATE_TEXT",
+            ));
+        }
+        let template = self.template.as_ref().ok_or_else(|| {
+            Error::execution(
+                crate::ExecutionError::Manifest,
+                "multi-option SCORE_F32 encode decision core requires a Jinja chat_template asset",
+            )
+        })?;
+        let default_names: Vec<_> = self
+            .defaults
+            .keys()
+            .filter(|name| !matches!(name.as_str(), "messages" | "decision_state" | "decision_question"))
+            .map(String::as_str)
+            .collect();
+        let q_a = serde_json::json!({
+            "name": "probe_a",
+            "type": "choice",
+            "instructions": "__flare_decision_probe_q_a__",
+            "options": [
+                {"value": "opt_a", "description": "desc_a"},
+                {"value": "opt_b", "description": "desc_b"}
+            ]
+        });
+        let q_b = serde_json::json!({
+            "name": "probe_b",
+            "type": "choice",
+            "instructions": "__flare_decision_probe_q_b__",
+            "options": [
+                {"value": "opt_c", "description": "desc_c"},
+                {"value": "opt_d", "description": "desc_d"}
+            ]
+        });
+        let mut context = self.defaults.clone();
+        context.insert(
+            "messages".into(),
+            serde_json::json!([{"role": "user", "content": ""}]),
+        );
+        let render_probe = |ctx: &mut Map<String, Json>, state_str: &str, q: &Json| -> Result<String> {
+            ctx.insert("decision_state".into(), Json::from(state_str));
+            ctx.insert("decision_question".into(), q.clone());
+            let out = template
+                .render_with_defaults(ctx, &[], &default_names)
+                .map_err(|error| {
+                    Error::execution(
+                        crate::ExecutionError::Manifest,
+                        format!("decision chat_template failed startup probe: {error}"),
+                    )
+                })?;
+            Ok(out.text)
+        };
+        let base = render_probe(&mut context, "__flare_decision_probe_state_a__", &q_a)?;
+        let diff_q = render_probe(&mut context, "__flare_decision_probe_state_a__", &q_b)?;
+        let diff_s = render_probe(&mut context, "__flare_decision_probe_state_b__", &q_a)?;
+        if base.is_empty() || diff_q.is_empty() || diff_s.is_empty() || base == diff_q || base == diff_s {
+            return Err(Error::execution(
+                crate::ExecutionError::Manifest,
+                "multi-option SCORE_F32 encode decision chat_template must render non-empty text sensitive to both decision_state and decision_question",
+            ));
+        }
+        Ok(())
     }
 
-    /// Renders one structured decision question through the core's compiled Jinja template while
-    /// keeping every field interpolated from `decision_question` encoded strictly with the
-    /// ordinary tokenizer so untrusted request text cannot inject control tokens.
+    /// Renders a batch of structured decision questions sharing `decision_state` through the
+    /// core's compiled Jinja template. Trusted tokenizer and recipe `defaults` retain control-token
+    /// semantics while every string interpolated from `decision_state` or `decision_question`
+    /// tokenizes strictly through the ordinary tokenizer.
     #[cfg(feature = "server")]
-    pub fn render_decision_question(&self, decision_question: Json) -> Result<Vec<u32>> {
+    pub fn render_decision_questions(
+        &self,
+        decision_state: &Json,
+        questions: &[Json],
+    ) -> Result<Vec<Vec<u32>>> {
+        if self.prompt_encoder != PromptEncoder::Jinja
+            || !matches!(self.template_encoding, TemplateEncoding::Text)
+        {
+            return Err(Error::admission(
+                crate::AdmissionError::Feature,
+                "decision prompt template is not configured on this model core",
+            ));
+        }
         let template = self.template.as_ref().ok_or_else(|| {
             Error::admission(
                 crate::AdmissionError::Feature,
                 "decision prompt template is not configured on this model core",
             )
         })?;
+        let default_names: Vec<_> = self
+            .defaults
+            .keys()
+            .filter(|name| !matches!(name.as_str(), "messages" | "decision_state" | "decision_question"))
+            .map(String::as_str)
+            .collect();
         let mut context = self.defaults.clone();
         context.insert(
             "messages".into(),
             serde_json::json!([{"role": "user", "content": ""}]),
         );
-        context.insert("decision_question".into(), decision_question);
-        let rendered = template
-            .render_with_defaults(&context, &[], &[])
-            .map_err(|error| {
-                Error::frontend(FrontendError::Template(Failure::caused_by(
-                    error.to_string(),
-                    error,
-                )))
-            })?;
-        if rendered.text.is_empty() {
-            return Err(Error::admission(
-                crate::AdmissionError::Feature,
-                "decision prompt template produced empty output",
-            ));
+        context.insert("decision_state".into(), decision_state.clone());
+        let mut results = Vec::with_capacity(questions.len());
+        for question in questions {
+            context.insert("decision_question".into(), question.clone());
+            let rendered = template
+                .render_with_defaults(&context, &[], &default_names)
+                .map_err(|error| {
+                    Error::frontend(FrontendError::Template(Failure::caused_by(
+                        error.to_string(),
+                        error,
+                    )))
+                })?;
+            if rendered.text.is_empty() {
+                return Err(Error::admission(
+                    crate::AdmissionError::Feature,
+                    "decision prompt template produced empty output",
+                ));
+            }
+            let text = rendered.text;
+            let ordinary = rendered.ordinary;
+            let (ids, offsets) =
+                encode_with_budget(&self.tokenizer, &text, false, &self.encode_threads)?;
+            if ordinary.is_empty() {
+                results.push(ids);
+                continue;
+            }
+            let mut out_ids = Vec::with_capacity(ids.len());
+            let mut out_offsets = Vec::with_capacity(offsets.len());
+            self.push_segment(
+                &text,
+                &ordinary,
+                &ids,
+                &offsets,
+                0,
+                true,
+                &mut out_ids,
+                &mut out_offsets,
+                None,
+                None,
+            )?;
+            results.push(out_ids);
         }
-        let text = rendered.text;
-        let ordinary = rendered.ordinary;
-        let (ids, offsets) =
-            encode_with_budget(&self.tokenizer, &text, false, &self.encode_threads)?;
-        if ordinary.is_empty() {
-            return Ok(ids);
-        }
-        let mut out_ids = Vec::with_capacity(ids.len());
-        let mut out_offsets = Vec::with_capacity(offsets.len());
-        self.push_segment(
-            &text,
-            &ordinary,
-            &ids,
-            &offsets,
-            0,
-            true,
-            &mut out_ids,
-            &mut out_offsets,
-            None,
-            None,
-        )?;
-        Ok(out_ids)
+        Ok(results)
     }
 
     pub fn render_chat(

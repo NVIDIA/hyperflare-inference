@@ -3843,14 +3843,21 @@ pub(crate) mod tests {
         let multi_caps =
             CoreCapabilities::from_contract(&multi_score_cfg.contract, &multi_score_manifest)
                 .unwrap();
-        let err = super::super::validate_encode_http_capabilities(true, &multi_caps, false)
-            .err()
-            .expect("raw-text multi-dim score-only encode core must be rejected by HTTP startup");
+        let err = super::super::validate_encode_http_capabilities(
+            true,
+            &multi_caps,
+            Err(Error::execution(
+                ExecutionError::Manifest,
+                "multi-option SCORE_F32 encode decision core requires PromptEncoder::PROMPT_JINJA",
+            )),
+        )
+        .err()
+        .expect("raw-text multi-dim score-only encode core must be rejected by HTTP startup");
         assert!(
-            err.to_string().contains("Jinja prompt template"),
+            err.to_string().contains("PROMPT_JINJA"),
             "{err}"
         );
-        assert!(super::super::validate_encode_http_capabilities(true, &multi_caps, true).is_ok());
+        assert!(super::super::validate_encode_http_capabilities(true, &multi_caps, Ok(())).is_ok());
 
         // Scalar score-only cores (score_dim == 1) remain servable over HTTP without a Jinja template.
         let (scalar_score_cfg, scalar_score_manifest) =
@@ -3859,7 +3866,12 @@ pub(crate) mod tests {
         let scalar_caps =
             CoreCapabilities::from_contract(&scalar_score_cfg.contract, &scalar_score_manifest)
                 .unwrap();
-        assert!(super::super::validate_encode_http_capabilities(true, &scalar_caps, false).is_ok());
+        assert!(super::super::validate_encode_http_capabilities(
+            true,
+            &scalar_caps,
+            Err(Error::execution(ExecutionError::Manifest, "unused")),
+        )
+        .is_ok());
 
         // 7. EncodeRuntime clamps runtime-advertised max_sequence_tokens to the surviving
         // prepared encode bucket capacity so /v1/models and /v1/model/info agree with submit().

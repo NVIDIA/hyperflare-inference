@@ -16,7 +16,7 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/responses` | Responses input items, optional `previous_response_id`, `store` (default `false`), and `instructions` | Ordered output items or named SSE events |
 | `GET /v1/responses/{id}` / `DELETE /v1/responses/{id}` | Stored response ID (`store: true`) | Stored `response` object or `response.deleted` confirmation |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
-| `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
+| `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob or stateless readout probabilities and scores |
 | `POST /v1/embeddings` | String, string array, or (when `allow_pretokenized` is enabled) token-ID array(s), optional `encoding_format` (`float` or `base64`), Matryoshka `dimensions`, `core_parameters` | OpenAI-compatible embedding list with float32 or base64 vectors and token usage |
 | `POST /v1/rerank` / `POST /rerank` | Query string, document strings or `{"text": ...}` objects, optional `top_n`, `return_documents` (default `true`), `instruct`, `core_parameters` | Relevance-sorted document scores with optional document echo and token usage |
 | `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
@@ -79,7 +79,7 @@ admission rules, counts every request that reaches it toward
   slashes supported on `{model}`; unknown names return HTTP 404
   `model_not_found`). `GET /v1/model/info` (also at `/model/info`) serves
   LiteLLM-compatible `mode` (`chat`, `image_generation`, `video_generation`,
-  `audio_speech`, `audio_transcription`, `embedding`, or `rerank`),
+  `audio_speech`, `audio_transcription`, `embedding`, `rerank`, or `decisions`),
   `supported_endpoints`, `supports_vision`, `max_input_tokens`, and prepared
   image size metadata derived from `CoreCapabilities`. The `flare` sub-object
   exposes `vocab_size`, `max_concurrency`, `core_parameters`,
@@ -97,7 +97,7 @@ admission rules, counts every request that reaches it toward
   unsupported media type), reporting contract-derived capabilities
   (`completion`, `vision`, `tools`, `thinking`, `image_generation`,
   `video_generation`, `audio_speech`, `audio_transcription`,
-  `audio_translation`, `embedding`, `rerank`),
+  `audio_translation`, `embedding`, `rerank`, `decisions`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
@@ -1620,16 +1620,17 @@ output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
 unsupported cores). Two core classes serve this endpoint:
 
 - **Stateless `ENCODE` decision cores (`SCORE_F32` `[B, S]`, `S >= 2` with
-  `PromptEncoder::PROMPT_JINJA`):** Each question (`1 <= options <= S`) is
-  rendered through the core's compiled Jinja `chat_template` (`decision_question`
-  context, encoding all interpolated request text strictly as ordinary tokens so
-  `state`, `instructions`, and `criteria` cannot inject control tokens) and
-  evaluated together in one batched stateless `ENCODE` forward pass
-  (`output_tokens = 0`), applying softmax over each question's leading option
-  logits. These cores report `mode: "decisions"` and
-  `supported_endpoints: ["/v1/systemone", "/v1/decisions"]` on `/v1/model/info`,
-  `"decisions"` in Ollama `capabilities`, and `"systemone,decisions"` in mDNS
-  `protocols`.
+  `PromptEncoder::PROMPT_JINJA` and `TemplateEncoding::TEMPLATE_TEXT`):** Each
+  question (`1 <= options <= S`) is rendered through the core's compiled Jinja
+  `chat_template` (`decision_state` and `decision_question` context, preserving
+  tokenizer/recipe `defaults` control tokens while encoding all interpolated
+  request text strictly as ordinary tokens so `state`, `instructions`, and
+  `criteria` cannot inject control tokens) and evaluated together in one batched
+  stateless `ENCODE` forward pass (`output_tokens = 0`), applying softmax over
+  each question's leading option logits. These cores report `mode: "decisions"`
+  and `supported_endpoints: ["/v1/systemone", "/v1/decisions"]` on
+  `/v1/model/info`, `"decisions"` in Ollama `capabilities`, and
+  `"systemone,decisions"` in mDNS `protocols`.
 - **Autoregressive text cores (`logprob_token_ids`):** Requires non-zero
   `logprob_token_id_capacity` (included on standard exported text cores by
   default; `--prompt-logprobs` is not required). Questions run sequentially

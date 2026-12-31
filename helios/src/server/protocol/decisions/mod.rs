@@ -49,6 +49,7 @@ struct Question {
 enum PreparedDecisionWork {
     Text(Vec<Prompt>),
     Encode {
+        encode_runtime: Arc<crate::server::encode_runtime::EncodeRuntime>,
         items: Vec<crate::server::encode_runtime::EncodeItem>,
         option_counts: Vec<usize>,
         core_parameters: crate::model::CoreParameters,
@@ -185,9 +186,12 @@ pub(in crate::server) async fn generate(
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
-    let use_encode =
-        state.capabilities.serves_encode_decisions() && state.runtime.encode_runtime().is_some();
-    if !use_encode && let Err(error) = state.text_runtime() {
+    let encode_target = state
+        .capabilities
+        .score_dim
+        .filter(|&dim| state.capabilities.serves_encode_decisions() && dim >= 2)
+        .and_then(|dim| state.runtime.encode_runtime().cloned().map(|rt| (rt, dim)));
+    if encode_target.is_none() && let Err(error) = state.text_runtime() {
         return failure(error);
     }
     let decisions = request.uri().path() == "/v1/decisions";
@@ -257,19 +261,25 @@ pub(in crate::server) async fn generate(
             })?;
             (parsed.state, questions, assets)
         };
-        let work = if use_encode {
-            prepare_encode_questions(&prepare_state, &input, &questions, &assets).map_err(
-                |error| {
-                    let error = match error {
-                        Error::Admission(_) => error,
-                        _ => error.admission_context(AdmissionError::Invalid),
-                    };
-                    (
-                        crate::server::status(&error),
-                        protocol::Protocol::Chat.failure(&error),
-                    )
-                },
-            )?
+        let work = if let Some((encode_runtime, score_dim)) = encode_target {
+            prepare_encode_questions(
+                &prepare_state,
+                encode_runtime,
+                score_dim,
+                &input,
+                &questions,
+                &assets,
+            )
+            .map_err(|error| {
+                let error = match error {
+                    Error::Admission(_) => error,
+                    _ => error.admission_context(AdmissionError::Invalid),
+                };
+                (
+                    crate::server::status(&error),
+                    protocol::Protocol::Chat.failure(&error),
+                )
+            })?
         } else {
             let mut prompts = prepare_questions(&prepare_state, &input, &questions, &assets)
                 .map_err(|error| {
@@ -305,10 +315,11 @@ pub(in crate::server) async fn generate(
     let scored = match work {
         PreparedDecisionWork::Text(prompts) => score(&state, prompts).await,
         PreparedDecisionWork::Encode {
+            encode_runtime,
             items,
             option_counts,
             core_parameters,
-        } => score_encode(&state, items, &option_counts, core_parameters).await,
+        } => score_encode(&encode_runtime, items, &option_counts, core_parameters).await,
     };
     match scored {
         Ok((scores, usage)) => {
@@ -1001,106 +1012,18 @@ fn probabilities(ids: &[u32], value: &crate::execution::TokenLogprobs) -> Result
     Ok((probabilities, maximum.exp() * sum))
 }
 
-/// Formats `value` as UTF-8 JSON with `(", ", ": ")` separators while preserving object insertion
-/// order, matching `json.dumps(value, ensure_ascii=False)` in reference Python decision pipelines.
-fn json_spaced(value: &Value) -> String {
-    fn write_into(out: &mut String, value: &Value) {
-        match value {
-            Value::Null => out.push_str("null"),
-            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Value::Number(n) => out.push_str(&n.to_string()),
-            Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap()),
-            Value::Array(items) => {
-                out.push('[');
-                for (idx, item) in items.iter().enumerate() {
-                    if idx > 0 {
-                        out.push_str(", ");
-                    }
-                    write_into(out, item);
-                }
-                out.push(']');
-            }
-            Value::Object(map) => {
-                out.push('{');
-                for (idx, (key, val)) in map.iter().enumerate() {
-                    if idx > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&serde_json::to_string(key).unwrap());
-                    out.push_str(": ");
-                    write_into(out, val);
-                }
-                out.push('}');
-            }
-        }
-    }
-    let mut out = String::new();
-    write_into(&mut out, value);
-    out
-}
-
-fn value_text(value: &Value) -> (String, String) {
-    let as_json = json_spaced(value);
-    let as_text = match value {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        _ => as_json.clone(),
-    };
-    (as_json, as_text)
-}
-
-fn option_label(value: &Value) -> String {
-    match value {
-        Value::String(s) => s.clone(),
-        Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
-        Value::Number(n) => n.to_string(),
-        _ => json_spaced(value),
-    }
-}
-
-fn score_level_text(description: &Value, fallback_text: &str) -> String {
-    if let Value::Object(map) = description
-        && map.len() == 2
-        && let (Some(Value::String(label)), Some(Value::String(desc))) =
-            (map.get("label"), map.get("description"))
-    {
-        return format!("{label}: {desc}");
-    }
-    fallback_text.to_owned()
-}
-
 fn prepare_encode_questions(
     state: &HttpState,
+    encode_runtime: Arc<crate::server::encode_runtime::EncodeRuntime>,
+    score_dim: usize,
     input: &Value,
     questions: &[Question],
     assets: &Map<String, Value>,
 ) -> Result<PreparedDecisionWork> {
-    let encode_runtime = state.runtime.encode_runtime().ok_or_else(|| {
-        Error::admission(
-            AdmissionError::Feature,
-            "decision scoring is not supported by this model core",
-        )
-    })?;
-    let score_dim = state
-        .capabilities
-        .score_dim
-        .filter(|&dim| dim >= 2)
-        .ok_or_else(|| {
-            Error::admission(
-                AdmissionError::Feature,
-                "decision scoring is not supported by this model core",
-            )
-        })?;
     if !assets.is_empty() {
         return Err(Error::admission(
             AdmissionError::Feature,
             "image assets require a vision model core",
-        ));
-    }
-    if !state.frontend.has_compiled_template() {
-        return Err(Error::admission(
-            AdmissionError::Feature,
-            "decision prompt template is not configured on this model core",
         ));
     }
 
@@ -1111,11 +1034,8 @@ fn prepare_encode_questions(
     let core_parameters =
         contract.resolve_core_parameters(&std::collections::BTreeMap::new())?;
 
-    let (state_json, state_text) = value_text(input);
-    let mut items = Vec::with_capacity(questions.len());
+    let mut question_contexts = Vec::with_capacity(questions.len());
     let mut option_counts = Vec::with_capacity(questions.len());
-    let mut total_tokens = 0usize;
-
     for question in questions {
         let count = question.options.len();
         if count == 0 || count > score_dim {
@@ -1126,44 +1046,21 @@ fn prepare_encode_questions(
                 ),
             ));
         }
-        let (instructions_json, instructions_text) = value_text(&question.instructions);
-        let mut rendered_options = Vec::with_capacity(count);
-        for (index, option) in question.options.iter().enumerate() {
-            let val = &option["value"];
-            let desc = &option["description"];
-            let label = option_label(val);
-            let label_json = json_spaced(&Value::String(label.clone()));
-            let (description_json, description_text) = value_text(desc);
-            let level_text = if question.kind == QuestionKind::Score {
-                score_level_text(desc, &description_text)
-            } else {
-                description_text.clone()
-            };
-            let level_text_json = json_spaced(&Value::String(level_text.clone()));
-            rendered_options.push(json!({
-                "index": index,
-                "value": val,
-                "label": label,
-                "label_json": label_json,
-                "description": desc,
-                "description_json": description_json,
-                "description_text": description_text,
-                "level_text": level_text,
-                "level_text_json": level_text_json,
-            }));
-        }
-        let decision_ctx = json!({
-            "name": question.name,
+        question_contexts.push(json!({
+            "name": &question.name,
             "type": question.kind.as_str(),
-            "state": input,
-            "state_json": state_json,
-            "state_text": state_text,
-            "instructions": question.instructions,
-            "instructions_json": instructions_json,
-            "instructions_text": instructions_text,
-            "options": rendered_options,
-        });
-        let tokens = state.frontend.render_decision_question(decision_ctx)?;
+            "instructions": &question.instructions,
+            "options": &question.options,
+        }));
+        option_counts.push(count);
+    }
+
+    let rendered_batches = state
+        .frontend
+        .render_decision_questions(input, &question_contexts)?;
+    let mut items = Vec::with_capacity(rendered_batches.len());
+    let mut total_tokens = 0usize;
+    for tokens in rendered_batches {
         if tokens.is_empty() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -1193,7 +1090,9 @@ fn prepare_encode_questions(
         }
         total_tokens = total_tokens
             .checked_add(tokens.len())
-            .filter(|&sum| sum <= crate::server::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+            .filter(|&sum| {
+                sum <= crate::server::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+            })
             .ok_or_else(|| {
                 Error::admission(
                     AdmissionError::Invalid,
@@ -1207,11 +1106,12 @@ fn prepare_encode_questions(
             tokens,
             shared_prefix_len: 0,
         });
-        option_counts.push(count);
     }
 
-    if encode_runtime.catalog().any_binds_shared_prefix() && !items.is_empty() {
-        let first = &items[0].tokens;
+    if encode_runtime.catalog().any_binds_shared_prefix() && items.len() > 1 {
+        let min_len = items.iter().map(|item| item.tokens.len()).min().unwrap_or(0);
+        let max_prefix = min_len.saturating_sub(1);
+        let first = &items[0].tokens[..max_prefix];
         let common = items[1..].iter().fold(first.len(), |acc, item| {
             first[..acc]
                 .iter()
@@ -1225,6 +1125,7 @@ fn prepare_encode_questions(
     }
 
     Ok(PreparedDecisionWork::Encode {
+        encode_runtime,
         items,
         option_counts,
         core_parameters,
@@ -1232,17 +1133,11 @@ fn prepare_encode_questions(
 }
 
 async fn score_encode(
-    state: &HttpState,
+    encode_runtime: &crate::server::encode_runtime::EncodeRuntime,
     items: Vec<crate::server::encode_runtime::EncodeItem>,
     option_counts: &[usize],
     core_parameters: crate::model::CoreParameters,
 ) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])> {
-    let encode_runtime = state.runtime.encode_runtime().ok_or_else(|| {
-        Error::admission(
-            AdmissionError::Feature,
-            "decision scoring is not supported by this model core",
-        )
-    })?;
     let input_tokens: u64 = items.iter().map(|item| item.tokens.len() as u64).sum();
     let ticket = encode_runtime.submit(crate::server::encode_runtime::EncodeRequest {
         items,
