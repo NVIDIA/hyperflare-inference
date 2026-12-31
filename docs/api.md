@@ -734,7 +734,7 @@ changes (`--no-advertise` or `[server] advertise = false` disables on
 | --- | --- |
 | `txtvers` / `path` / `tls` | `1` / `/` / `0` (plain HTTP) |
 | `auth` | `1` when API key is configured, else `0` |
-| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens,continuations-grpc` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, `audio-speech` for streaming speech cores, `embeddings` for `EMBEDDING_F32` encoder cores, `rerank` for scalar `SCORE_F32` encoder cores, or combinations for multimodal output cores |
+| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens,continuations-grpc` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, `audio-speech` for streaming speech cores, `embeddings` for `EMBEDDING_F32` encoder cores, `rerank` for scalar `SCORE_F32` encoder cores, `systemone,decisions` for multi-option `SCORE_F32` (`S >= 2`) encoder decision cores, or combinations for multimodal output cores |
 | `product` / `id` | `flare` / 16 lowercase hex digits (random 64-bit server-start ID, shared with request IDs like `chatcmpl-<id>-<n>`) |
 
 Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
@@ -1617,21 +1617,33 @@ questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Decision scoring requires explicit-ID generation logprobs:
-a core whose manifest declares `logprob_token_ids` (non-zero
-`logprob_token_id_capacity`). Standard exported text cores include
-`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
-adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
-HTTP 400.
-Questions run sequentially after a shared state message (reusing prefix) with
-thinking disabled where supported, an `Answer:` cue, and verified single-token
-labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
-`logprob_token_ids`. PNG/JPEG image assets require
-`TypeSafe-Danger-Zone-Images: true`, a vision core, and
-base64 or uncompressed `multipart/form-data` (`request` JSON part first,
-uniquely named image parts each referenced once; `part` takes precedence over
-`data_base64`; unused assets are rejected; compressed multipart returns
-415). Box, audio/video, and custom question types are unsupported.
+unsupported cores). Two core classes serve this endpoint:
+
+- **Stateless `ENCODE` decision cores (`SCORE_F32` `[B, S]`, `S >= 2` with
+  `PromptEncoder::PROMPT_JINJA`):** Each question (`1 <= options <= S`) is
+  rendered through the core's compiled Jinja `chat_template` (`decision_question`
+  context, encoding all interpolated request text strictly as ordinary tokens so
+  `state`, `instructions`, and `criteria` cannot inject control tokens) and
+  evaluated together in one batched stateless `ENCODE` forward pass
+  (`output_tokens = 0`), applying softmax over each question's leading option
+  logits. These cores report `mode: "decisions"` and
+  `supported_endpoints: ["/v1/systemone", "/v1/decisions"]` on `/v1/model/info`,
+  `"decisions"` in Ollama `capabilities`, and `"systemone,decisions"` in mDNS
+  `protocols`.
+- **Autoregressive text cores (`logprob_token_ids`):** Requires non-zero
+  `logprob_token_id_capacity` (included on standard exported text cores by
+  default; `--prompt-logprobs` is not required). Questions run sequentially
+  after a shared state message (reusing prefix) with thinking disabled where
+  supported, an `Answer:` cue, and verified single-token labels (`A`..`Z`,
+  `AA`..`ZZ`, no leading space) read via one-token `logprob_token_ids`
+  (`output_tokens = 1` per question).
+
+Cores declaring neither capability return HTTP 400. PNG/JPEG image assets
+require `TypeSafe-Danger-Zone-Images: true`, a vision core, and base64 or
+uncompressed `multipart/form-data` (`request` JSON part first, uniquely named
+image parts each referenced once; `part` takes precedence over `data_base64`;
+unused assets are rejected; compressed multipart returns 415). Box,
+audio/video, and custom question types are unsupported.
 
 ## Decisions
 
@@ -1640,17 +1652,16 @@ Decisions protocol (`model`, text `input` or user text/`input_text` messages,
 nullable `safety_identifier` `<= 128` chars, 1–64 ordered `questions`:
 `predicate`, `choice` with 2–128 distinct string/boolean values, `score` with
 2–10 labeled levels; optional non-null `name`; 400 on unknown fields, images,
-non-user roles, or multipart). Choice/Score `confidence` is the winning label's
-full-vocabulary probability (uncalibrated). Usage sums logical prompt and
-generated read tokens (`input_tokens_details.cached_tokens`,
-`output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
-text spelling control tokens tokenizes as ordinary text, and every label is
-verified against the rendered prompt suffix to encode as one additional
-non-special token. Decision scoring requires the same explicit-ID generation
-logprob capability as `POST /v1/systemone`: a core whose manifest declares
-`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
-exported text cores include by default. `--prompt-logprobs` is not required,
-and cores without `logprob_token_ids` return HTTP 400.
+non-user roles, or multipart). On autoregressive text cores (`logprob_token_ids`),
+Choice/Score `confidence` is the winning label's full-vocabulary probability
+(uncalibrated) and `usage` sums logical prompt and generated read tokens
+(`input_tokens_details.cached_tokens`, `output_tokens_details.reasoning_tokens:
+0`, `total_tokens`), with input/instruction text tokenized as ordinary text and
+every label verified to encode as one additional non-special token. On stateless
+`ENCODE` decision cores (`SCORE_F32` `[B, S]`, `S >= 2`), Choice/Score
+`confidence` is the winning option's normalized readout probability (`mass =
+1.0`) and `output_tokens` is `0`. Cores declaring neither capability return HTTP
+400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 

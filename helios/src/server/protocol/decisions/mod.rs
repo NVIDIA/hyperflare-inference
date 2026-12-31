@@ -21,10 +21,38 @@ use serde_json::{Map, Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::OwnedSemaphorePermit;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuestionKind {
+    Noul,
+    Choice,
+    Score,
+}
+
+impl QuestionKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Noul => "noul",
+            Self::Choice => "choice",
+            Self::Score => "score",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Question {
+    name: String,
+    kind: QuestionKind,
     instructions: Value,
     options: Vec<Value>,
+}
+
+enum PreparedDecisionWork {
+    Text(Vec<Prompt>),
+    Encode {
+        items: Vec<crate::server::encode_runtime::EncodeItem>,
+        option_counts: Vec<usize>,
+        core_parameters: crate::model::CoreParameters,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,7 +111,7 @@ fn parse_systemone(
             ));
         }
         let criteria = &value["criteria"];
-        let options = match value["type"].as_str() {
+        let (kind, options) = match value["type"].as_str() {
             Some("noul") => {
                 if !criteria.is_null()
                     && !criteria.as_object().is_some_and(|map| {
@@ -92,20 +120,26 @@ fn parse_systemone(
                 {
                     return Err(invalid("noul criteria must define false and true"));
                 }
-                ["false", "true"]
-                    .into_iter()
-                    .map(|name| json!({"value":name == "true","description":criteria[name]}))
-                    .collect()
+                (
+                    QuestionKind::Noul,
+                    ["false", "true"]
+                        .into_iter()
+                        .map(|name| json!({"value":name == "true","description":criteria[name]}))
+                        .collect(),
+                )
             }
             Some("choice") => {
                 let criteria = criteria
                     .as_object()
                     .filter(|map| (1..=128).contains(&map.len()))
                     .ok_or_else(|| invalid("choice requires 1 through 128 named criteria"))?;
-                criteria
-                    .iter()
-                    .map(|(name, value)| json!({"value":name,"description":value}))
-                    .collect()
+                (
+                    QuestionKind::Choice,
+                    criteria
+                        .iter()
+                        .map(|(name, value)| json!({"value":name,"description":value}))
+                        .collect(),
+                )
             }
             Some("score") => {
                 let criteria = criteria
@@ -115,15 +149,20 @@ fn parse_systemone(
                 if criteria.iter().any(Value::is_null) {
                     return Err(invalid("score levels cannot be null"));
                 }
-                criteria
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| json!({"value":index,"description":value}))
-                    .collect()
+                (
+                    QuestionKind::Score,
+                    criteria
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| json!({"value":index,"description":value}))
+                        .collect(),
+                )
             }
             _ => return Err(invalid("question type must be noul, choice or score")),
         };
         let question = Question {
+            name: name.clone(),
+            kind,
             instructions,
             options,
         };
@@ -146,7 +185,9 @@ pub(in crate::server) async fn generate(
     Extension(ingress): Extension<Arc<OwnedSemaphorePermit>>,
     request: Request,
 ) -> Response {
-    if let Err(error) = state.text_runtime() {
+    let use_encode =
+        state.capabilities.serves_encode_decisions() && state.runtime.encode_runtime().is_some();
+    if !use_encode && let Err(error) = state.text_runtime() {
         return failure(error);
     }
     let decisions = request.uri().path() == "/v1/decisions";
@@ -216,24 +257,40 @@ pub(in crate::server) async fn generate(
             })?;
             (parsed.state, questions, assets)
         };
-        let mut prompts =
-            prepare_questions(&prepare_state, &input, &questions, &assets).map_err(|error| {
-                let error = match error {
-                    Error::Admission(_) => error,
-                    _ => error.admission_context(AdmissionError::Invalid),
-                };
-                (
-                    crate::server::status(&error),
-                    protocol::Protocol::Chat.failure(&error),
-                )
-            })?;
-        for prompt in &mut prompts {
-            prompt.cache_write_policy = cache_write_policy;
-        }
-        Ok::<_, (StatusCode, Value)>((response_questions, prompts))
+        let work = if use_encode {
+            prepare_encode_questions(&prepare_state, &input, &questions, &assets).map_err(
+                |error| {
+                    let error = match error {
+                        Error::Admission(_) => error,
+                        _ => error.admission_context(AdmissionError::Invalid),
+                    };
+                    (
+                        crate::server::status(&error),
+                        protocol::Protocol::Chat.failure(&error),
+                    )
+                },
+            )?
+        } else {
+            let mut prompts = prepare_questions(&prepare_state, &input, &questions, &assets)
+                .map_err(|error| {
+                    let error = match error {
+                        Error::Admission(_) => error,
+                        _ => error.admission_context(AdmissionError::Invalid),
+                    };
+                    (
+                        crate::server::status(&error),
+                        protocol::Protocol::Chat.failure(&error),
+                    )
+                })?;
+            for prompt in &mut prompts {
+                prompt.cache_write_policy = cache_write_policy;
+            }
+            PreparedDecisionWork::Text(prompts)
+        };
+        Ok::<_, (StatusCode, Value)>((response_questions, work))
     })
     .await;
-    let (response_questions, prompts) = match prepared {
+    let (response_questions, work) = match prepared {
         Ok(Ok(value)) => value,
         Ok(Err((status, body))) => return (status, Json(body)).into_response(),
         Err(error) => {
@@ -245,7 +302,15 @@ pub(in crate::server) async fn generate(
         }
     };
     let _ingress = ingress;
-    match score(&state, prompts).await {
+    let scored = match work {
+        PreparedDecisionWork::Text(prompts) => score(&state, prompts).await,
+        PreparedDecisionWork::Encode {
+            items,
+            option_counts,
+            core_parameters,
+        } => score_encode(&state, items, &option_counts, core_parameters).await,
+    };
+    match scored {
         Ok((scores, usage)) => {
             let answers = if decisions {
                 Value::Array(
@@ -934,6 +999,306 @@ fn probabilities(ids: &[u32], value: &crate::execution::TokenLogprobs) -> Result
         *value /= sum;
     }
     Ok((probabilities, maximum.exp() * sum))
+}
+
+/// Formats `value` as UTF-8 JSON with `(", ", ": ")` separators while preserving object insertion
+/// order, matching `json.dumps(value, ensure_ascii=False)` in reference Python decision pipelines.
+fn json_spaced(value: &Value) -> String {
+    fn write_into(out: &mut String, value: &Value) {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => out.push_str(&n.to_string()),
+            Value::String(s) => out.push_str(&serde_json::to_string(s).unwrap()),
+            Value::Array(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    write_into(out, item);
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                out.push('{');
+                for (idx, (key, val)) in map.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(&serde_json::to_string(key).unwrap());
+                    out.push_str(": ");
+                    write_into(out, val);
+                }
+                out.push('}');
+            }
+        }
+    }
+    let mut out = String::new();
+    write_into(&mut out, value);
+    out
+}
+
+fn value_text(value: &Value) -> (String, String) {
+    let as_json = json_spaced(value);
+    let as_text = match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        _ => as_json.clone(),
+    };
+    (as_json, as_text)
+}
+
+fn option_label(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_owned(),
+        Value::Number(n) => n.to_string(),
+        _ => json_spaced(value),
+    }
+}
+
+fn score_level_text(description: &Value, fallback_text: &str) -> String {
+    if let Value::Object(map) = description
+        && map.len() == 2
+        && let (Some(Value::String(label)), Some(Value::String(desc))) =
+            (map.get("label"), map.get("description"))
+    {
+        return format!("{label}: {desc}");
+    }
+    fallback_text.to_owned()
+}
+
+fn prepare_encode_questions(
+    state: &HttpState,
+    input: &Value,
+    questions: &[Question],
+    assets: &Map<String, Value>,
+) -> Result<PreparedDecisionWork> {
+    let encode_runtime = state.runtime.encode_runtime().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "decision scoring is not supported by this model core",
+        )
+    })?;
+    let score_dim = state
+        .capabilities
+        .score_dim
+        .filter(|&dim| dim >= 2)
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "decision scoring is not supported by this model core",
+            )
+        })?;
+    if !assets.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "image assets require a vision model core",
+        ));
+    }
+    if !state.frontend.has_compiled_template() {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "decision prompt template is not configured on this model core",
+        ));
+    }
+
+    let contract = &encode_runtime.config().contract;
+    let input_vocab = contract.input_vocabulary;
+    let rejected_tokens = &contract.frontend.rejected_tokens;
+    let max_item_tokens = encode_runtime.catalog().max_item_tokens();
+    let core_parameters =
+        contract.resolve_core_parameters(&std::collections::BTreeMap::new())?;
+
+    let (state_json, state_text) = value_text(input);
+    let mut items = Vec::with_capacity(questions.len());
+    let mut option_counts = Vec::with_capacity(questions.len());
+    let mut total_tokens = 0usize;
+
+    for question in questions {
+        let count = question.options.len();
+        if count == 0 || count > score_dim {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "question option count {count} exceeds this decision core's {score_dim}-option readout capacity"
+                ),
+            ));
+        }
+        let (instructions_json, instructions_text) = value_text(&question.instructions);
+        let mut rendered_options = Vec::with_capacity(count);
+        for (index, option) in question.options.iter().enumerate() {
+            let val = &option["value"];
+            let desc = &option["description"];
+            let label = option_label(val);
+            let label_json = json_spaced(&Value::String(label.clone()));
+            let (description_json, description_text) = value_text(desc);
+            let level_text = if question.kind == QuestionKind::Score {
+                score_level_text(desc, &description_text)
+            } else {
+                description_text.clone()
+            };
+            let level_text_json = json_spaced(&Value::String(level_text.clone()));
+            rendered_options.push(json!({
+                "index": index,
+                "value": val,
+                "label": label,
+                "label_json": label_json,
+                "description": desc,
+                "description_json": description_json,
+                "description_text": description_text,
+                "level_text": level_text,
+                "level_text_json": level_text_json,
+            }));
+        }
+        let decision_ctx = json!({
+            "name": question.name,
+            "type": question.kind.as_str(),
+            "state": input,
+            "state_json": state_json,
+            "state_text": state_text,
+            "instructions": question.instructions,
+            "instructions_json": instructions_json,
+            "instructions_text": instructions_text,
+            "options": rendered_options,
+        });
+        let tokens = state.frontend.render_decision_question(decision_ctx)?;
+        if tokens.is_empty() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "rendered decision prompt produced zero tokens",
+            ));
+        }
+        if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "rendered decision prompt token exceeds model input vocabulary",
+            ));
+        }
+        if !rejected_tokens.is_empty() && tokens.iter().any(|t| rejected_tokens.contains(t)) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "rendered decision prompt contains a token outside the prepared frontend contract",
+            ));
+        }
+        if tokens.len() > max_item_tokens {
+            return Err(Error::admission(
+                AdmissionError::Context,
+                format!(
+                    "decision question token count {} exceeds prepared encode capacity of {max_item_tokens}",
+                    tokens.len()
+                ),
+            ));
+        }
+        total_tokens = total_tokens
+            .checked_add(tokens.len())
+            .filter(|&sum| sum <= crate::server::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "total decision tokens exceed maximum of {} per request",
+                        crate::server::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+                    ),
+                )
+            })?;
+        items.push(crate::server::encode_runtime::EncodeItem {
+            tokens,
+            shared_prefix_len: 0,
+        });
+        option_counts.push(count);
+    }
+
+    if encode_runtime.catalog().any_binds_shared_prefix() && !items.is_empty() {
+        let first = &items[0].tokens;
+        let common = items[1..].iter().fold(first.len(), |acc, item| {
+            first[..acc]
+                .iter()
+                .zip(&item.tokens)
+                .take_while(|(a, b)| a == b)
+                .count()
+        });
+        for item in &mut items {
+            item.shared_prefix_len = common;
+        }
+    }
+
+    Ok(PreparedDecisionWork::Encode {
+        items,
+        option_counts,
+        core_parameters,
+    })
+}
+
+async fn score_encode(
+    state: &HttpState,
+    items: Vec<crate::server::encode_runtime::EncodeItem>,
+    option_counts: &[usize],
+    core_parameters: crate::model::CoreParameters,
+) -> Result<(Vec<(Vec<f64>, f64)>, [u64; 3])> {
+    let encode_runtime = state.runtime.encode_runtime().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "decision scoring is not supported by this model core",
+        )
+    })?;
+    let input_tokens: u64 = items.iter().map(|item| item.tokens.len() as u64).sum();
+    let ticket = encode_runtime.submit(crate::server::encode_runtime::EncodeRequest {
+        items,
+        output: crate::server::encode_runtime::EncodeOutputSelection::Score,
+        core_parameters,
+    })?;
+    let response = ticket.wait().await?;
+    if response.dim == 0
+        || response.values.len() != option_counts.len().saturating_mul(response.dim)
+    {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "encode decision response dimensions do not match requested questions",
+        ));
+    }
+    let mut answers = Vec::with_capacity(option_counts.len());
+    for (row_idx, &count) in option_counts.iter().enumerate() {
+        if count == 0 || count > response.dim {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "decision option count exceeds encode score output width",
+            ));
+        }
+        let start = row_idx * response.dim;
+        let logits = &response.values[start..start + count];
+        answers.push(logit_probabilities(logits)?);
+    }
+    Ok((answers, [input_tokens, 0, 0]))
+}
+
+fn logit_probabilities(logits: &[f32]) -> Result<(Vec<f64>, f64)> {
+    if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "non-finite or empty decision readout logits",
+        ));
+    }
+    let maximum = logits
+        .iter()
+        .map(|&v| f64::from(v))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut probabilities: Vec<f64> = logits
+        .iter()
+        .map(|&v| (f64::from(v) - maximum).exp())
+        .collect();
+    let sum: f64 = probabilities.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "invalid decision readout softmax denominator",
+        ));
+    }
+    for value in &mut probabilities {
+        *value /= sum;
+    }
+    Ok((probabilities, 1.0))
 }
 
 fn mode(probabilities: &[f64]) -> usize {

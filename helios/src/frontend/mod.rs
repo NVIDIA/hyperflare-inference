@@ -2619,6 +2619,67 @@ impl Frontend {
         Ok(out_ids)
     }
 
+    /// True when this frontend carries a compiled Jinja prompt template.
+    #[cfg(feature = "server")]
+    pub fn has_compiled_template(&self) -> bool {
+        self.prompt_encoder == PromptEncoder::Jinja && self.template.is_some()
+    }
+
+    /// Renders one structured decision question through the core's compiled Jinja template while
+    /// keeping every field interpolated from `decision_question` encoded strictly with the
+    /// ordinary tokenizer so untrusted request text cannot inject control tokens.
+    #[cfg(feature = "server")]
+    pub fn render_decision_question(&self, decision_question: Json) -> Result<Vec<u32>> {
+        let template = self.template.as_ref().ok_or_else(|| {
+            Error::admission(
+                crate::AdmissionError::Feature,
+                "decision prompt template is not configured on this model core",
+            )
+        })?;
+        let mut context = self.defaults.clone();
+        context.insert(
+            "messages".into(),
+            serde_json::json!([{"role": "user", "content": ""}]),
+        );
+        context.insert("decision_question".into(), decision_question);
+        let rendered = template
+            .render_with_defaults(&context, &[], &[])
+            .map_err(|error| {
+                Error::frontend(FrontendError::Template(Failure::caused_by(
+                    error.to_string(),
+                    error,
+                )))
+            })?;
+        if rendered.text.is_empty() {
+            return Err(Error::admission(
+                crate::AdmissionError::Feature,
+                "decision prompt template produced empty output",
+            ));
+        }
+        let text = rendered.text;
+        let ordinary = rendered.ordinary;
+        let (ids, offsets) =
+            encode_with_budget(&self.tokenizer, &text, false, &self.encode_threads)?;
+        if ordinary.is_empty() {
+            return Ok(ids);
+        }
+        let mut out_ids = Vec::with_capacity(ids.len());
+        let mut out_offsets = Vec::with_capacity(offsets.len());
+        self.push_segment(
+            &text,
+            &ordinary,
+            &ids,
+            &offsets,
+            0,
+            true,
+            &mut out_ids,
+            &mut out_offsets,
+            None,
+            None,
+        )?;
+        Ok(out_ids)
+    }
+
     pub fn render_chat(
         &self,
         messages: &[Json],

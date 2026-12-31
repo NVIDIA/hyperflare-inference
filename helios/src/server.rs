@@ -1132,12 +1132,24 @@ impl From<&str> for StartFailure {
 pub(super) fn validate_encode_http_capabilities(
     encode_only: bool,
     capabilities: &crate::model::CoreCapabilities,
+    has_compiled_template: bool,
 ) -> Result<()> {
-    if encode_only && !capabilities.serves_embeddings() && !capabilities.serves_rerank() {
-        return Err(Error::execution(
-            ExecutionError::Manifest,
-            "encode-only HTTP server requires an EMBEDDING_F32 output or scalar (S=1) SCORE_F32 output",
-        ));
+    if encode_only {
+        if !capabilities.serves_embeddings()
+            && !capabilities.serves_rerank()
+            && !capabilities.serves_encode_decisions()
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "encode-only HTTP server requires an EMBEDDING_F32 output or SCORE_F32 output",
+            ));
+        }
+        if capabilities.serves_encode_decisions() && !has_compiled_template {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "multi-option SCORE_F32 encode decision core requires a Jinja prompt template",
+            ));
+        }
     }
     Ok(())
 }
@@ -1203,7 +1215,11 @@ impl Server {
         let encode_only = has_encode && !has_text && !has_diffusion;
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
-        validate_encode_http_capabilities(encode_only, &capabilities)?;
+        validate_encode_http_capabilities(
+            encode_only,
+            &capabilities,
+            frontend.has_compiled_template(),
+        )?;
         let images = probe_video_input_capabilities(
             &mut capabilities,
             images,

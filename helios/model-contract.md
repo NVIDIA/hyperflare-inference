@@ -228,10 +228,14 @@ graphs exclusively, with zero paged KV storage (`pages == 0`, `page_tokens == 0`
 `snapshots == 0`), zero continuation state rows (`state_rows == 0`, empty
 `GraphContract.state`, absent `draft_cursor` and `pending_token`), zero output
 vocabulary (`vocabulary == 0`, positive `input_vocabulary`), omitted
-`sampling_defaults`, and `PromptEncoder::PROMPT_RAW_TEXT` (`4`) with only the
-`tokenizer` payload asset. Each `ENCODE` graph declares at least one bulk
-float32 output—`EMBEDDING_F32` (`10`, `float32 [B, D]`, `D > 0`, `rate_hz == 0`)
-and/or `SCORE_F32` (`11`, `float32 [B, S]`, `S > 0`, `rate_hz == 0`)—matched 1:1
+`sampling_defaults`, and either `PromptEncoder::PROMPT_RAW_TEXT` (`4`, with only
+the `tokenizer` payload asset for `/v1/embeddings` and scalar `S == 1`
+`/v1/rerank` cores) or `PromptEncoder::PROMPT_JINJA` (`0`, bundling both
+`tokenizer` and `chat_template` payload assets for multi-option `S >= 2`
+`SCORE_F32` decision cores serving `/v1/systemone` and `/v1/decisions`). Each
+`ENCODE` graph declares at least one bulk float32 output—`EMBEDDING_F32` (`10`,
+`float32 [B, D]`, `D > 0`, `rate_hz == 0`) and/or `SCORE_F32` (`11`,
+`float32 [B, S]`, `S > 0`, `rate_hz == 0`)—matched 1:1
 by `ExecutionGraph.output_bindings`, and all `ENCODE` graphs in one core declare
 identical output kinds and dimensions. `ENCODE` graphs may bind `LIVE_ROWS`,
 `REQUEST_SLOT`, `REQUEST_GENERATION`, `QUERY_LENGTH`, `PROMPT_TOKEN`,

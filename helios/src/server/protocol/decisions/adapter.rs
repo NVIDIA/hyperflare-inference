@@ -21,19 +21,16 @@ struct Decisions {
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 enum Decision {
     Predicate {
-        #[serde(rename = "name")]
-        _name: Option<String>,
+        name: Option<String>,
         instructions: String,
     },
     Choice {
-        #[serde(rename = "name")]
-        _name: Option<String>,
+        name: Option<String>,
         instructions: String,
         choices: Vec<Choice>,
     },
     Score {
-        #[serde(rename = "name")]
-        _name: Option<String>,
+        name: Option<String>,
         instructions: String,
         levels: Vec<Level>,
     },
@@ -130,9 +127,11 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
         _ => return Err("decision input must be text or user messages".into()),
     };
     let mut questions = Vec::new();
-    for question in body.questions {
-        let (instructions, options) = match question {
-            Decision::Predicate { instructions, .. } => (
+    for (q_idx, question) in body.questions.into_iter().enumerate() {
+        let (name, kind, instructions, options) = match question {
+            Decision::Predicate { name, instructions } => (
+                name.unwrap_or_else(|| q_idx.to_string()),
+                QuestionKind::Noul,
                 instructions,
                 vec![
                     json!({"value":false,"description":null}),
@@ -140,9 +139,9 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                 ],
             ),
             Decision::Choice {
+                name,
                 instructions,
                 choices,
-                ..
             } => {
                 if !(2..=128).contains(&choices.len()) {
                     return Err("choice requires 2 through 128 choices".into());
@@ -160,17 +159,24 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                     .into_iter()
                     .map(|choice| json!({"value":choice.value,"description":choice.description}))
                     .collect();
-                (instructions, options)
+                (
+                    name.unwrap_or_else(|| q_idx.to_string()),
+                    QuestionKind::Choice,
+                    instructions,
+                    options,
+                )
             }
             Decision::Score {
+                name,
                 instructions,
                 levels,
-                ..
             } => {
                 if !(2..=10).contains(&levels.len()) {
                     return Err("score requires 2 through 10 levels".into());
                 }
                 (
+                    name.unwrap_or_else(|| q_idx.to_string()),
+                    QuestionKind::Score,
                     instructions,
                     levels
                         .into_iter()
@@ -189,6 +195,8 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
             }
         };
         questions.push(Question {
+            name,
+            kind,
             instructions: json!(instructions),
             options,
         });

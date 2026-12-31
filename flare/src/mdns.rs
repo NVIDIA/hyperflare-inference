@@ -49,6 +49,8 @@ const AUDIO_SPEECH_PROTOCOL: &str = "audio-speech";
 const EMBEDDINGS_PROTOCOL: &str = "embeddings";
 /// The profile's token for the rerank route under `/v1`.
 const RERANK_PROTOCOL: &str = "rerank";
+/// The profile's tokens for structured decision routes under `/v1`.
+const DECISIONS_PROTOCOLS: [&str; 2] = ["systemone", "decisions"];
 /// The profile's token for the audio-transcriptions route under `/v1`.
 const AUDIO_TRANSCRIPTION_PROTOCOL: &str = "audio-transcriptions";
 /// The profile's token for the audio-translations route under `/v1`.
@@ -97,6 +99,9 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     }
     if capabilities.serves_rerank() {
         tokens.push(RERANK_PROTOCOL);
+    }
+    if capabilities.serves_encode_decisions() {
+        tokens.extend(DECISIONS_PROTOCOLS);
     }
     if capabilities.serves_audio_transcription() {
         tokens.push(AUDIO_TRANSCRIPTION_PROTOCOL);
@@ -1632,6 +1637,32 @@ mod tests {
         assert_eq!(
             protocols_for_capabilities(&asr).as_deref(),
             Some("audio-translations")
+        );
+
+        let mut decision_enc = CoreCapabilities {
+            input_modalities: vec![Modality::Text],
+            output_modalities: vec![Modality::Score],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            audio_outputs: Vec::new(),
+            embedding_dim: None,
+            score_dim: Some(256),
+            speech: None,
+            transcription: None,
+            iteration_bounds: None,
+        };
+        assert_eq!(
+            protocols_for_capabilities(&decision_enc).as_deref(),
+            Some("systemone,decisions")
+        );
+        decision_enc.score_dim = Some(1);
+        assert_eq!(
+            protocols_for_capabilities(&decision_enc).as_deref(),
+            Some("rerank")
         );
     }
 
