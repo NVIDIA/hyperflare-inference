@@ -5133,6 +5133,75 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
+    fn auto_tool_budget_error_classifies_llguidance_parser_limits() {
+        use crate::error::{AdmissionError, Error};
+        for message in [
+            "grammar size (number of symbols) too big (limit for this grammar: 131072)",
+            "initial lexer configuration (grammar) too big (limit for this grammar: 1000000)",
+            "too many states: 32768 >= 32768",
+            "fuel exhausted when checking relevance of lexemes (1000000)",
+            "lexer precomputation failed; either increase limits.initial_lexer_fuel or disable limits.precompute_large_lexemes",
+            "DNF too large, fuel exhausted",
+            "schema too large",
+        ] {
+            let error = Error::admission(
+                AdmissionError::Grammar,
+                format!("invalid grammar: {message}"),
+            );
+            assert!(
+                crate::grammar::strict::auto_tool_budget_error(&error),
+                "unclassified parser-limit error: {message}"
+            );
+        }
+        let error = Error::admission(
+            AdmissionError::Grammar,
+            "invalid grammar: unexpected token '}'",
+        );
+        assert!(!crate::grammar::strict::auto_tool_budget_error(&error));
+    }
+
+    #[test]
+    fn delimited_args_auto_parser_limit_overflow_falls_back_to_unconstrained() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        // 1000 non-strict tools with 60-character names stays under the raw
+        // MAX_GRAMMAR_BYTES Lark budget but exceeds llguidance's ParserLimits.
+        let tools: Vec<Value> = (0..1000)
+            .map(|index| {
+                let mut name = format!("tool_{index:04}_");
+                let mut state = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                while name.len() < 60 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    name.push_str(&format!("{state:016x}"));
+                }
+                name.truncate(60);
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": name,
+                        "strict": false
+                    }
+                })
+            })
+            .collect();
+        let request = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [{"role": "user", "content": "Use a tool."}],
+                "tool_choice": "auto",
+                "tools": tools
+            }),
+            false,
+        )
+        .unwrap()
+        .request;
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
     fn delimited_args_auto_keeps_standalone_custom_lark_post_validated() {
         let (frontend, compiler, config) = delimited_args_renderer();
         let request = decode(

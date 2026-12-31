@@ -106,8 +106,20 @@ pub(super) fn grammar_err(message: impl Into<String>) -> Error {
 
 pub(crate) fn auto_tool_budget_error(error: &Error) -> bool {
     let message = error.to_string();
-    message.contains("strict schema expansion limit")
-        || message.contains("composed strict tool grammar exceeds")
+    const LIMIT_ERRORS: &[&str] = &[
+        "strict schema expansion limit",
+        "composed strict tool grammar exceeds",
+        // llguidance ParserLimits overflow messages (grammar.rs configures
+        // max_grammar_size/max_lexer_states well below the raw Lark budget).
+        "too big (limit for this grammar:",
+        "too many states:",
+        "fuel exhausted",
+        "lexer precomputation failed",
+        "DNF too large",
+        "schema too large",
+        "consider making your grammar left-recursive",
+    ];
+    LIMIT_ERRORS.iter().any(|needle| message.contains(needle))
 }
 
 pub(crate) fn valid_wire_ident(name: &str) -> bool {
