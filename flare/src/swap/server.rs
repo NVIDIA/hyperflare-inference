@@ -1007,7 +1007,6 @@ async fn proxy_inference_request(
     let band_header_val = parts
         .headers
         .get(&state.catalogue.scheduler.band_header)
-        .or_else(|| parts.headers.get("X-Farm-Request-Class"))
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let caller_header_val = state
@@ -1123,11 +1122,14 @@ async fn proxy_inference_request(
             band_header_val.as_deref(),
         );
 
+        let echo_model = (decision.alias_group.is_none() && queried_model != decision.target_model)
+            .then_some(queried_model.as_str());
         let attempt_res = execute_scheduled_attempt(
             &state,
             &parts,
             outbound_body,
             &decision.target_model,
+            echo_model,
             band,
             &caller,
             loaded_only,
@@ -1187,6 +1189,7 @@ async fn execute_scheduled_attempt(
     parts: &http::request::Parts,
     outbound_body: Bytes,
     target_model: &str,
+    echo_model: Option<&str>,
     band: usize,
     caller: &str,
     loaded_only: bool,
@@ -1494,7 +1497,7 @@ async fn execute_scheduled_attempt(
                 }
             }
 
-            let (final_bytes, timings) = if status.is_success() {
+            let (mut final_bytes, timings) = if status.is_success() {
                 if state.catalogue.listen.synthesize_missing_timings {
                     match maybe_inject_synthesized_timings(
                         &raw_bytes,
@@ -1514,6 +1517,11 @@ async fn execute_scheduled_attempt(
             } else {
                 (raw_bytes, None)
             };
+            if status.is_success()
+                && let Some(alias) = echo_model
+            {
+                final_bytes = maybe_echo_json_model_field(final_bytes, alias);
+            }
 
             if status.is_success() {
                 state
@@ -1592,6 +1600,7 @@ async fn execute_scheduled_attempt(
         let mut body_stream = upstream_resp.into_body();
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Frame<Bytes>, io::Error>>(32);
 
+        let echo_stream = echo_model.map(str::to_owned);
         tokio::spawn(async move {
             let _pump_guard = ServeDoneGuard {
                 tx: actor_tx_stream,
@@ -1605,7 +1614,11 @@ async fn execute_scheduled_attempt(
 
             if let Some(initial) = first_committed_chunk {
                 scanner.push_chunk(&initial);
-                if chunk_tx.send(Ok(Frame::data(initial))).await.is_err() {
+                let out_chunk = match echo_stream.as_deref() {
+                    Some(alias) => maybe_echo_sse_model_field(initial, alias),
+                    None => initial,
+                };
+                if chunk_tx.send(Ok(Frame::data(out_chunk))).await.is_err() {
                     client_cancelled = true;
                 }
             }
@@ -1617,7 +1630,14 @@ async fn execute_scheduled_attempt(
                             if let Some(data_ref) = frame.data_ref() {
                                 scanner.push_chunk(data_ref);
                             }
-                            if chunk_tx.send(Ok(frame)).await.is_err() {
+                            let out_frame = match (echo_stream.as_deref(), frame.into_data()) {
+                                (Some(alias), Ok(data)) => {
+                                    Frame::data(maybe_echo_sse_model_field(data, alias))
+                                }
+                                (_, Ok(data)) => Frame::data(data),
+                                (_, Err(other)) => other,
+                            };
+                            if chunk_tx.send(Ok(out_frame)).await.is_err() {
                                 client_cancelled = true;
                                 break;
                             }
@@ -1657,6 +1677,56 @@ async fn execute_scheduled_attempt(
         return AttemptOutcome::Delivered(builder.body(SwapBody::Stream(chunk_rx)).unwrap());
     }
     unreachable!()
+}
+
+fn maybe_echo_json_model_field(bytes: Bytes, alias: &str) -> Bytes {
+    let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+        return bytes;
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return bytes;
+    };
+    if !obj.get("model").is_some_and(Value::is_string) {
+        return bytes;
+    }
+    obj.insert("model".to_owned(), Value::String(alias.to_owned()));
+    serde_json::to_vec(&val).map_or(bytes, Bytes::from)
+}
+
+fn maybe_echo_sse_model_field(chunk: Bytes, alias: &str) -> Bytes {
+    let Ok(text) = std::str::from_utf8(&chunk) else {
+        return chunk;
+    };
+    if !text.contains("\"model\"") {
+        return chunk;
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut changed = false;
+    for chunk_line in text.split_inclusive('\n') {
+        let trimmed = chunk_line.trim_end_matches(['\r', '\n']);
+        let suffix = &chunk_line[trimmed.len()..];
+        if let Some(json_str) = trimmed.strip_prefix("data: ")
+            && json_str.starts_with('{')
+            && let Ok(mut val) = serde_json::from_str::<Value>(json_str)
+            && let Some(obj) = val.as_object_mut()
+            && obj.get("model").is_some_and(Value::is_string)
+        {
+            obj.insert("model".to_owned(), Value::String(alias.to_owned()));
+            if let Ok(rewritten) = serde_json::to_string(&val) {
+                out.push_str("data: ");
+                out.push_str(&rewritten);
+                out.push_str(suffix);
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(chunk_line);
+    }
+    if changed {
+        Bytes::from(out)
+    } else {
+        chunk
+    }
 }
 
 fn rebuild_buffered_response(

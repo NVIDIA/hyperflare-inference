@@ -212,13 +212,11 @@ impl FlareWorkerManager {
             argv.push(mc.to_string());
         }
 
-        // Advertise canonical catalogue ID first, followed by declared aliases.
+        // Advertise the canonical catalogue ID via single-valued `--served-model-name`; declared
+        // `entry.aliases` are rewritten to `model_id` on outbound requests and echoed back in
+        // JSON/SSE responses by the swap proxy so child `flare run` needs no multi-alias flag.
         argv.push("--served-model-name".to_owned());
         argv.push(model_id.to_owned());
-        for alias in &entry.aliases {
-            argv.push("--served-model-name".to_owned());
-            argv.push(alias.clone());
-        }
 
         if let Some(key_file) = &entry.api_key_file {
             argv.push("--api-key-file".to_owned());
@@ -1002,8 +1000,10 @@ max_concurrency = 8
         assert!(argv.windows(2).any(|w| w == ["--memory-limit", "30G"]));
         assert!(argv.windows(2).any(|w| w == ["--max-concurrency", "8"]));
         assert!(argv.windows(2).any(|w| w == ["--served-model-name", "qwen"]));
-        assert!(argv.windows(2).any(|w| w == ["--served-model-name", "coder"]));
-        assert!(argv.windows(2).any(|w| w == ["--served-model-name", "q3"]));
+        assert_eq!(
+            argv.iter().filter(|a| a.as_str() == "--served-model-name").count(),
+            1
+        );
 
         let auto_cat = SwapCatalogue::from_toml_str(
             r#"

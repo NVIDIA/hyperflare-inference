@@ -200,8 +200,7 @@ impl AliasGroupRouter {
         let Some(canonical) = self.catalogue.resolve_model_id(queried_name) else {
             return Ok(None);
         };
-        let rewrite = (!self.catalogue.model_declares_name(canonical, queried_name))
-            .then(|| canonical.to_owned());
+        let rewrite = (queried_name != canonical).then(|| canonical.to_owned());
         Ok(Some(RouteDecision {
             target_model: canonical.to_owned(),
             rewrite_model_to: rewrite,
@@ -281,10 +280,9 @@ impl AliasGroupRouter {
         };
 
         let target = cands[chosen_idx].model_id.clone();
-        // Preserve caller's `model` string when the chosen worker natively declares it; rewrite
-        // when redirecting to a sibling model that does not recognize the group/alias name.
-        let rewrite_model_to = (!self.catalogue.model_declares_name(&target, queried_name))
-            .then(|| target.clone());
+        // Child `flare run` workers register their canonical `model_id` via `--served-model-name`,
+        // so rewrite outbound requests whenever the caller addressed a group or alias name.
+        let rewrite_model_to = (queried_name != target).then(|| target.clone());
 
         Ok(RouteDecision {
             target_model: target,
@@ -898,7 +896,7 @@ limits = { chat-copy = { max_tokens = 4096, text_only = true } }
             .unwrap()
             .unwrap();
         assert_eq!(d_a1.target_model, "chat");
-        assert_eq!(d_a1.rewrite_model_to, None); // `chat` natively declares `chat-alias`!
+        assert_eq!(d_a1.rewrite_model_to.as_deref(), Some("chat"));
 
         // Conversation B arrives while Conversation A is still in flight on `chat` (load == 1 >= spill):
         // spills to `chat-copy`!

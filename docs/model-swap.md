@@ -38,6 +38,7 @@ port = 8080
 # api_key = "..."          # mutually exclusive with api_key_file
 # api_key_file = "/path"
 max_body_bytes = "32M"
+synthesize_missing_timings = false # inject approximate timings on engines omitting #1002 timings
 
 [pools]
 gpu0 = 32000               # positive integer units; omitted => exclusive pool `default = 1`
@@ -47,16 +48,22 @@ ram = 128000
 core = "Qwen/Qwen3-Coder-30B-FLARE" # mutually exclusive with `endpoint = "http://127.0.0.1:8001"`
 aliases = ["coder"]
 gpus = [0]
+# tensor_parallel = 1
+# deployment = "default"
+# port = 18001             # optional fixed localhost port for spawned child worker
 memory_limit = "30G"
+# kv_cache_limit = "auto"
 max_concurrency = 8
 capacities = { gpu0 = 30000, ram = 16000 }
 evict_cost = 10
 sleep_level = "2"          # "1", "2", "auto", or "process"
 sleep_timeout = "30s"      # 1s..=3600s drain timeout passed to POST /v1/sleep
+# warm_index = true        # optional query flag passed to POST /v1/sleep
 startup_timeout = "300s"
 stop_timeout = "30s"
 ttl = "0s"
 preload = false
+extra_args = []            # optional extra CLI args appended to child `flare run`
 
 [models.glimmer-30b]
 core = "/srv/cores/glimmer-30b.safetensors"
@@ -73,16 +80,24 @@ wake_mode = "blocking"     # "blocking" or "progressive"
 [alias_groups."coder-ha"]
 models = ["qwen-coder", "glimmer-30b"]
 balance = "loaded"         # "ordered" (""), "loaded", "least-busy", or "overflow"
+unlisted = false           # omit from GET /v1/models when true
+# band = 0                 # optional priority band override for group traffic
+# spill = 1                # overflow primary concurrency threshold before spilling
+# full = 4                 # overflow primary hard limit
+# limits = { "glimmer-30b" = { max_tokens = 32768, text_only = true } }
+# needs = {}               # optional overflow member capability constraints
 
 [keys.farm]
-token = "sk-farm"          # mutually exclusive with token_file
+token = "sk-farm"          # mutually exclusive with token_file = "/path/to/token"
 band = 0
 wake_classes = ["interactive"]
 
 [scheduler]
 policy = "turns"           # "turns" or "fifo"
+fifo_priority = false      # priority-order queued bands when policy = "fifo"
 min_turn = "10s"
 min_turn_by_band = ["6s", "0s", "0s"]
+idle_release = "3s"
 idle_release_by_band = ["1s", "3s", "10s"]
 quick_release = "300ms"    # "off" disables single-caller quick release
 quick_cooldown = "30s"
@@ -104,17 +119,23 @@ band_header = "X-Flare-Request-Class"
 caller_header = "X-Flare-Caller"
 default_band = 1
 classes = { interactive = 0, agent = 1, batch = 2 }
+key_bands = {}             # optional key_name -> band override table
 person_guard = { concurrency = 0, window = "5m" }
 preempt = { after = "0s", max_replays = 2, max_body_bytes = "32M" }
 ```
 
 ## Alias groups and named routing
 
-- Direct requests match canonical model IDs or declared `models.<id>.aliases`. Declared aliases
-  are passed via `--served-model-name` to child `flare run` workers and left untouched in
-  proxied JSON bodies so Helios echoes the caller's queried alias. Unknown model names fail
-  before scheduler enqueue without waking any sleeping worker, returning OpenAI `404`
-  (`code: "model_not_found"`) or Anthropic `404` (`type: "not_found_error"` on `/v1/messages*`).
+- Direct requests match canonical model IDs or declared `models.<id>.aliases`. Child `flare run`
+  workers are launched with a single `--served-model-name <id>`, while the swap proxy rewrites
+  outbound JSON `model` fields to `<id>` and echoes direct `models.<id>.aliases` back in
+  buffered JSON and SSE `data:` responses without requiring multi-alias CLI flags on child
+  workers. Unknown model names fail before scheduler enqueue without waking any sleeping worker,
+  returning OpenAI `404` (`code: "model_not_found"`) or Anthropic `404`
+  (`type: "not_found_error"` on `/v1/messages*`).
+- On Unix, `flare swap` traps `SIGINT` and `SIGTERM` and sends `SIGTERM` before `SIGKILL` after
+  `stop_timeout` when stopping child workers; on non-Unix platforms, child termination falls back
+  to `Child::kill()`.
 - `alias_groups` select among available member models (excluding models in active `fail_backoff`
   or within the `30 s` pre-first-byte failure window) and attach `X-Flare-Swap-Model` and
   `X-Flare-Swap-Alias-Group` response headers:

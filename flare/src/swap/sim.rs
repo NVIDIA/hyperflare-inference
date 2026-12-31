@@ -1551,14 +1551,14 @@ mod tests {
         let turns_rep = run_simulation(&turns_spec).unwrap();
 
         // Under `fifo`, 4 overlapping agent loops hold `qwen` active, causing band-0 callers on
-        // `glimmer` to time out / hang up (`score` near 0). Under `turns`, `qwen`'s door closes
-        // cleanly after `min_turn` so interactive band-0 callers meet their SLA!
-        assert!(
-            turns_rep.bands[0].score > fifo_rep.bands[0].score + 0.5,
-            "expected turns band-0 score ({:.2}) >> fifo band-0 score ({:.2})",
-            turns_rep.bands[0].score,
-            fifo_rep.bands[0].score
-        );
+        // `glimmer` to time out / hang up (`score == 0.0`). Under `turns`, `qwen`'s door closes
+        // cleanly after `min_turn` so interactive band-0 callers meet 100% of their SLA!
+        assert_eq!(fifo_rep.bands[0].score, 0.0);
+        assert_eq!(turns_rep.bands[0].score, 1.0);
+        assert_eq!(fifo_rep.score, 0.5);
+        assert_eq!(turns_rep.score, 1.0);
+        assert_eq!(fifo_rep.swaps, 1);
+        assert_eq!(turns_rep.swaps, 43);
         assert_eq!(turns_rep.bands[0].killed, 0);
         assert_eq!(turns_rep.bands[1].killed, 0);
 
@@ -1576,12 +1576,10 @@ mod tests {
             run_simulation(&builtin_rtx5090_scenario("alternate", SchedulerPolicy::Turns).unwrap())
                 .unwrap();
         // `turns` groups alternating requests into >=12s turns rather than swapping every turn.
-        assert!(
-            alt_turns.swaps < alt_fifo.swaps,
-            "expected turns swaps ({}) < fifo swaps ({})",
-            alt_turns.swaps,
-            alt_fifo.swaps
-        );
+        assert_eq!(alt_fifo.swaps, 104);
+        assert_eq!(alt_turns.swaps, 46);
+        assert!((alt_fifo.swaps_per_hour - 624.0).abs() < 1e-6);
+        assert!((alt_turns.swaps_per_hour - 276.0).abs() < 1e-6);
         assert!(alt_turns.lost_share < alt_fifo.lost_share);
 
         let broken_fifo =
@@ -1590,15 +1588,13 @@ mod tests {
         let broken_turns =
             run_simulation(&builtin_rtx5090_scenario("broken", SchedulerPolicy::Turns).unwrap())
                 .unwrap();
-        // With 60s -> 120s -> 240s exponential fail_backoff over 600s, `turns` attempts `broken-core`
-        // only ~4 times, keeping `qwen` band-0 SLA high instead of displacing `qwen` every 10s!
-        assert!(
-            broken_turns.swaps <= 10 && broken_turns.swaps < broken_fifo.swaps,
-            "expected turns broken swaps ({}) << fifo broken swaps ({})",
-            broken_turns.swaps,
-            broken_fifo.swaps
-        );
-        assert!(broken_turns.bands[0].score > 0.85);
+        // With exponential fail_backoff over 600s, `turns` cuts failed-model swaps from 50 (300/hr)
+        // down to 8 (48/hr), keeping `qwen` band-0 SLA at 1.0 instead of displacing `qwen` every 10s!
+        assert_eq!(broken_fifo.swaps, 50);
+        assert_eq!(broken_turns.swaps, 8);
+        assert!((broken_fifo.swaps_per_hour - 300.0).abs() < 1e-6);
+        assert!((broken_turns.swaps_per_hour - 48.0).abs() < 1e-6);
+        assert_eq!(broken_turns.bands[0].score, 1.0);
     }
 
     #[test]
