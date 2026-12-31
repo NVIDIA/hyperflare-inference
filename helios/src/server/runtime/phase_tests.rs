@@ -28944,3 +28944,221 @@ fn queued_vision_request_readmits_after_a_successful_handoff_store() {
             });
     });
 }
+
+fn chat_audio_request(fixture: &Fixture, tokens: Vec<u32>) -> (Incoming, Generation, String) {
+    let audio = crate::model::PreparedAudioInput {
+        sample_rate: 16_000,
+        channels: 1,
+        planar: vec![0.125; 64],
+        samples_per_channel: 64,
+    };
+    let salt = super::compute_speech_cache_salt(None, None, Some(&audio));
+    let (mut incoming, generation) = fixture.incoming(tokens, 2);
+    incoming.prompt.data.audio_reference = Some(audio);
+    incoming.prompt.data.audio_token_span = Some(10..26);
+    incoming.derived_cache_salt = Some(salt.clone());
+    (incoming, generation, salt)
+}
+
+fn unpinned_salted_checkpoint(
+    worker: &mut Worker<'_>,
+    token: u32,
+    end: usize,
+    salt: &str,
+) -> crate::cache::CheckpointId {
+    let spec = RequestSpec {
+        prompt: vec![token; end + 1],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+    let plan = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&spec, &Default::default(), Some(salt))
+        .unwrap();
+    let key = plan.history().key_at(end as u64).unwrap();
+    let pages = (end as u64 - plan.resident_tokens()) as usize / 64;
+    let admitted = worker
+        .scheduler
+        .admit_planned(
+            spec,
+            plan,
+            Some(crate::scheduler::InboundRequest {
+                key,
+                consumed_tokens: end as u64,
+                pages,
+                split_child: None,
+                ephemeral: false,
+            }),
+        )
+        .unwrap();
+    worker.scheduler.finish_inbound(key, true).unwrap();
+    let id = worker
+        .scheduler
+        .request(admitted.handle)
+        .unwrap()
+        .prefix()
+        .unwrap();
+    worker.scheduler.cancel(admitted.handle).unwrap();
+    id
+}
+
+fn audio_slot_fixture() -> (Fixture, ExecutionManifest) {
+    use crate::execution::{BufferDescriptor, Dtype};
+    use crate::model::contract::{
+        AudioInputCapabilities, GraphContract, GraphOperation, InputIndexing, ValueSource,
+    };
+
+    let mut fixture = Fixture::new();
+    fixture.config.contract.audio_input = AudioInputCapabilities {
+        feature_slots: 1,
+        sample_rate: 16_000,
+        channels: 1,
+        max_samples: 16_000,
+        supports_ref_text: false,
+    };
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    fixture.config.contract.graphs.push(GraphContract {
+        graph: "audio_encode".into(),
+        kind: GraphOperation::AudioEncode,
+        state_rows_per_request: 1,
+        inputs: vec![
+            crate::model::testing::binding("ae_slot", ValueSource::RequestSlot, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_gen", ValueSource::RequestGeneration, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_feature_slot", ValueSource::AudioFeatureSlot, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_length", ValueSource::AudioLength, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_tensor", ValueSource::AudioTensor, InputIndexing::Scalar, 0, 0),
+        ],
+        outputs: vec![],
+        state: vec![],
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+    });
+    let align = |off: usize, a: usize| (off + a - 1) & !(a - 1);
+    let mut cursor = align(manifest.input_frame_bytes, 8);
+    let mut add_buf = |name: &str, dtype: Dtype, shape: Vec<usize>| -> crate::execution::InputBinding {
+        let elems: usize = shape.iter().product();
+        let nbytes = elems * dtype.size();
+        cursor = align(cursor, dtype.size());
+        let off = cursor;
+        cursor += nbytes;
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            dtype,
+            shape,
+            strides,
+            nbytes,
+            address: 0x1000_0000usize + off,
+        });
+        crate::execution::InputBinding {
+            buffer_name: name.into(),
+            host_offset: off,
+            nbytes,
+        }
+    };
+    let reserved = manifest.graphs[0].input_bindings[..2].to_vec();
+    let ae_bindings = vec![
+        reserved[0].clone(),
+        reserved[1].clone(),
+        add_buf("ae_slot", Dtype::Int32, vec![1]),
+        add_buf("ae_gen", Dtype::Int64, vec![1]),
+        add_buf("ae_feature_slot", Dtype::Int32, vec![1]),
+        add_buf("ae_length", Dtype::Int32, vec![1]),
+        add_buf("ae_tensor", Dtype::Float32, vec![1, 16_000]),
+    ];
+    manifest.input_frame_bytes = align(cursor, 8);
+    let max_handle = manifest.graphs.iter().map(|g| g.handle).max().unwrap_or(1);
+    manifest.graphs.push(crate::execution::GraphDescriptor {
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        handle: max_handle + 1,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        input_bindings: ae_bindings,
+        output_bindings: vec![],
+        ..manifest.graphs[0].clone()
+    });
+    for (i, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = i + 1;
+    }
+    (fixture, manifest)
+}
+
+#[test]
+fn queued_audio_request_readmits_when_checkpoint_publications_change() {
+    let (fixture, manifest) = audio_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker_with_manifest(receiver, &manifest);
+    worker.scheduler.set_audio_input_slots(1);
+
+    let (first, _first_generation, _first_salt) = chat_audio_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    assert!(!worker.scheduler.has_available_audio_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation, waiting_salt) = chat_audio_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].audio_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    // Without a new checkpoint publication or freed audio slot, `admit()` short-circuits
+    // before repeating any host-store lookup.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_audio_slot());
+    let lookups_before = fake_store(&mut worker).lookup_calls;
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    assert_eq!(worker.pending[0].audio_slot_required, Some(publications));
+
+    // Publishing a salted prefix checkpoint covering `0..70` (past `audio_token_span = 10..26`)
+    // advances `snapshot_publications()` and allows `waiting` to admit and skip `AUDIO_ENCODE`
+    // while the single audio feature slot remains occupied by `first`.
+    unpinned_salted_checkpoint(&mut worker, 0, 70, &waiting_salt);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications + 1);
+    assert_eq!(
+        worker.admit().unwrap(),
+        ControlFlow::Continue(true),
+        "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"
+    );
+    assert!(
+        worker.pending.is_empty(),
+        "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"
+    );
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_audio_slot());
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Restore);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
+}

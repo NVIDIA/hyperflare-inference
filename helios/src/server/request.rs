@@ -4439,6 +4439,85 @@ mod tests {
             second_clip_err,
             Err(Error::Admission(AdmissionError::Invalid(_)))
         ));
+
+        // 9. `CachedChatAudio` stores only a 32-byte SHA-256 digest of `source_url` rather than
+        // duplicating up to ~85 MiB of base64 text inside `RenderedPrefix` (so >24 MiB WAV clips
+        // fit within `ChatPrefixCache` 32 MiB and WebSocket `LocalCacheSlot` 64 MiB budgets).
+        {
+            // 96 kHz stereo 32-bit PCM for 100,000 frames => ~30.5 MiB raw WAV (~40.7 MiB base64 URL),
+            // which resamples down to 16 kHz mono (~16,667 F32 samples = ~66.7 KiB planar PCM).
+            let frames = 100_000u32;
+            let channels = 2u16;
+            let sr = 96_000u32;
+            let bytes_per_sample = 4u16;
+            let data_bytes = frames * u32::from(channels) * u32::from(bytes_per_sample) * 10;
+            // Wait: 100_000 * 2 * 4 * 10 = 8,000,000 frames -> 32,000,000 bytes (> 24 MiB WAV)!
+            // At 192 kHz 8-channel 32-bit PCM, 1,000,000 frames = 32,000,000 bytes WAV,
+            // duration = 5.208 s => ~83,333 resampled 16 kHz mono samples (within max_samples=480,000).
+            let big_frames = 1_000_000u32;
+            let big_channels = 8u16;
+            let big_sr = 192_000u32;
+            let big_data_bytes = big_frames * u32::from(big_channels) * 4;
+            assert!(big_data_bytes > 24 * 1024 * 1024);
+            let mut wav_big = Vec::with_capacity(44 + big_data_bytes as usize);
+            wav_big.extend_from_slice(b"RIFF");
+            wav_big.extend_from_slice(&(36u32 + big_data_bytes).to_le_bytes());
+            wav_big.extend_from_slice(b"WAVEfmt ");
+            wav_big.extend_from_slice(&16u32.to_le_bytes());
+            wav_big.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            wav_big.extend_from_slice(&big_channels.to_le_bytes());
+            wav_big.extend_from_slice(&big_sr.to_le_bytes());
+            wav_big.extend_from_slice(&(big_sr * u32::from(big_channels) * 4).to_le_bytes());
+            wav_big.extend_from_slice(&(big_channels * 4).to_le_bytes());
+            wav_big.extend_from_slice(&32u16.to_le_bytes());
+            wav_big.extend_from_slice(b"data");
+            wav_big.extend_from_slice(&big_data_bytes.to_le_bytes());
+            wav_big.resize(44 + big_data_bytes as usize, 0u8);
+            let wav_big_b64 = base64::engine::general_purpose::STANDARD.encode(&wav_big);
+            drop(wav_big);
+            assert!(wav_big_b64.len() > 40 * 1024 * 1024);
+
+            let mut big_cfg = config.clone();
+            big_cfg.contract.audio_input.max_samples = 480_000;
+            let big_dec = crate::server::protocol::decode(
+                crate::server::protocol::Protocol::Responses,
+                serde_json::json!({
+                    "model": "omni-test",
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {"type": "input_audio", "data": wav_big_b64, "format": "wav"},
+                                {"type": "input_text", "text": "Summarize."}
+                            ]
+                        }
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            let big_turn1 = prepare_validated_inference_with_prefix(
+                &frontend,
+                Some(&proc),
+                &compiler,
+                &big_cfg,
+                &big_dec.request,
+                0,
+                false,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+            let big_prefix = big_turn1.prefix.expect("big WAV prefix handle");
+            assert!(
+                big_prefix.estimated_bytes() < 2 * 1024 * 1024,
+                "RenderedPrefix retained base64 URL instead of SHA-256 digest: {} bytes",
+                big_prefix.estimated_bytes()
+            );
+            let _ = (frames, channels, sr, bytes_per_sample, data_bytes);
+        }
     }
 }
 
@@ -4660,9 +4739,13 @@ fn expand_chat_audio(
         ));
     }
 
+    let source_url_sha256: [u8; 32] = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(source_url.as_bytes()).into()
+    };
     let prior = previous_prefix
         .and_then(crate::frontend::RenderedPrefix::prior_chat_audio)
-        .filter(|cached| cached.source_url == source_url);
+        .filter(|cached| cached.source_url_sha256 == source_url_sha256);
 
     // When `render_chat_with_prefix` reused a prefix boundary past the prior audio soft-token
     // span, `rendered.token_ids` already contains the expanded soft tokens and `next_prefix`
@@ -4715,7 +4798,6 @@ fn expand_chat_audio(
         ctx.insert("audio_channels".into(), serde_json::json!(audio.channels));
         ctx.insert("audio_duration_ms".into(), serde_json::json!(duration_ms));
         ctx.insert("task".into(), serde_json::json!("transcribe"));
-        ctx.insert("timestamps".into(), serde_json::json!(false));
         ctx.insert("language".into(), Value::Null);
         ctx.insert("prompt".into(), Value::Null);
         frontend.render_transcription_prompt(
@@ -4727,7 +4809,6 @@ fn expand_chat_audio(
                 "audio_channels",
                 "audio_duration_ms",
                 "task",
-                "timestamps",
             ],
         )
     };
@@ -4825,7 +4906,7 @@ fn expand_chat_audio(
     );
     if let Some(prefix) = next_prefix.as_mut() {
         let cached = std::sync::Arc::new(crate::frontend::CachedChatAudio {
-            source_url: source_url.to_owned(),
+            source_url_sha256,
             token_span: pre_image_span.clone(),
             audio: std::sync::Arc::clone(&audio),
             raw_cache_salt: raw_cache_salt.clone(),

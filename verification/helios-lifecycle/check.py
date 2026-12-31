@@ -2519,6 +2519,33 @@ def main():
                      "fatal deferred sync must clear worker health"),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::queued_audio_request_readmits_when_checkpoint_publications_change",
+                [
+                    ("chat-audio full prefix hit still demands audio slot",
+                     "                && incoming\n"
+                     "                    .prompt\n"
+                     "                    .data\n"
+                     "                    .audio_token_span\n"
+                     "                    .as_ref()\n"
+                     "                    .is_none_or(|span| span.end > consumed);",
+                     "                && incoming\n"
+                     "                    .prompt\n"
+                     "                    .data\n"
+                     "                    .audio_token_span\n"
+                     "                    .as_ref()\n"
+                     "                    .is_none_or(|_span| true);",
+                     "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"),
+                    ("chat-audio precheck blocks readmission after checkpoint publication",
+                     "            let precheck_audio_slot = incoming.prompt.data.audio_reference.is_some()\n"
+                     "                && (incoming.prompt.data.audio_token_span.is_none()\n"
+                     "                    || incoming.audio_slot_required == Some(self.scheduler.snapshot_publications()));",
+                     "            let precheck_audio_slot = incoming.prompt.data.audio_reference.is_some();",
+                     "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

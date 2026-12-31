@@ -9,12 +9,12 @@
 use serde_json::Value as Json;
 use std::ops::Range;
 
-/// Cached decoded audio payload, token span, and derived speech prefix-cache salt
-/// retained across chained turns after chat audio soft-token splicing.
+/// Cached decoded audio payload, token span, source-URL SHA-256 digest, and derived
+/// speech prefix-cache salt retained across chained turns after chat audio soft-token splicing.
 #[cfg(feature = "server")]
 #[derive(Clone, Debug)]
 pub(crate) struct CachedChatAudio {
-    pub source_url: String,
+    pub source_url_sha256: [u8; 32],
     /// Post-audio-splice, pre-image-expansion audio soft-token span in `token_ids`.
     pub token_span: Range<usize>,
     pub audio: std::sync::Arc<crate::model::PreparedAudioInput>,
@@ -26,7 +26,6 @@ pub(crate) struct CachedChatAudio {
 impl CachedChatAudio {
     pub fn estimated_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.source_url.len()
             + self.raw_cache_salt.as_ref().map_or(0, String::len)
             + self.derived_cache_salt.len()
             + std::mem::size_of::<crate::model::PreparedAudioInput>()
@@ -249,9 +248,13 @@ impl RenderedPrefix {
 
         for (byte, tok_opt) in mark_ends.iter_mut() {
             if let Some(tok) = *tok_opt {
-                if *byte <= b_start && tok <= at {
-                    // Unchanged before the audio placeholder.
-                } else if *byte >= b_end && tok >= at + plen {
+                if *byte == b_start {
+                    *tok_opt = Some(splice.audio_span_start);
+                } else if *byte == b_end {
+                    *tok_opt = Some(splice.audio_span_end);
+                } else if *byte < b_start && tok <= at {
+                    // Unchanged strictly before the audio placeholder.
+                } else if *byte > b_end && tok >= at + plen {
                     *tok_opt = Some((tok + elen) - plen);
                 } else {
                     *tok_opt = None;
@@ -517,4 +520,94 @@ pub(super) fn resolve_prefix_marks(
         }
     }
     Some((prefix_tokens, suffix_bytes))
+}
+
+#[cfg(all(test, feature = "server"))]
+mod splice_mark_tests {
+    use super::*;
+
+    #[test]
+    fn apply_chat_audio_splice_maps_exact_placeholder_marks_with_nonempty_tails() {
+        // Placeholder occupies bytes 10..19 (`token_at = 2`, `placeholder_tokens = 2`), and
+        // re-tokenizing `left_text` / `right_text` inserts `left_tail = 1` token and
+        // `right_head = 3` tokens around a 2-token `audio_span` (`3..5`), so `elen = 6`.
+        let mut prefix = RenderedPrefix {
+            kind: PrefixKind::JinjaText {
+                text: "0123456789(<audio>)abcdef".to_owned(),
+                token_ids: vec![1, 2, 3, 4, 5, 6],
+                ordinary: vec![],
+                cuts: vec![
+                    TextCut {
+                        byte_end: 5,
+                        token_end: 1,
+                        last_token_id: 1,
+                        last_token_span: (0, 5),
+                        after_closing_token: false,
+                    },
+                    TextCut {
+                        byte_end: 25,
+                        token_end: 6,
+                        last_token_id: 6,
+                        last_token_span: (22, 25),
+                        after_closing_token: false,
+                    },
+                ],
+                mark_ends: vec![
+                    (5, Some(1)),
+                    (10, Some(2)),
+                    (15, Some(3)),
+                    (19, Some(3)), // `tok < at + plen` (3 < 4) when placeholder merged right
+                    (25, Some(6)),
+                ],
+                has_images: false,
+                prior_audio: None,
+            },
+        };
+        let audio = std::sync::Arc::new(CachedChatAudio {
+            source_url_sha256: [0x42; 32],
+            token_span: 3..5,
+            audio: std::sync::Arc::new(crate::model::PreparedAudioInput {
+                sample_rate: 16_000,
+                channels: 1,
+                planar: vec![0.0; 16],
+                samples_per_channel: 16,
+            }),
+            raw_cache_salt: None,
+            derived_cache_salt: "flare-speech-v1:test".to_owned(),
+        });
+        prefix.apply_chat_audio_splice(
+            super::super::ChatAudioSplice {
+                byte_start: 10,
+                byte_end: 19,
+                token_at: 2,
+                placeholder_tokens: 2,
+                expanded_tokens: 6,
+                audio_span_start: 3,
+                audio_span_end: 5,
+            },
+            &[1, 2, 20, 90, 90, 30, 31, 32, 5, 6],
+            audio,
+        );
+        let PrefixKind::JinjaText {
+            ref mark_ends,
+            ref cuts,
+            ..
+        } = prefix.kind
+        else {
+            panic!("expected JinjaText");
+        };
+        assert_eq!(
+            mark_ends,
+            &[
+                (5, Some(1)),
+                (10, Some(3)),  // exact `audio_span_start`
+                (15, None),     // interior mark cleared
+                (19, Some(5)),  // exact `audio_span_end` (not shifted past `right_head` to 8, nor cleared)
+                (25, Some(10)), // shifted by `elen - plen = +4`
+            ]
+        );
+        assert_eq!(cuts.len(), 2);
+        assert_eq!(cuts[0].token_end, 1);
+        assert_eq!(cuts[1].token_end, 10);
+    }
 }
