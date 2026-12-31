@@ -555,6 +555,14 @@ fn record_tokens(
         .chain(record.generated_tokens.iter())
 }
 
+fn record_prederived_salt(record: &super::continuations::ContinuationRecord) -> Option<&str> {
+    record
+        .prefix
+        .as_deref()
+        .and_then(RenderedPrefix::prior_chat_audio)
+        .map(|audio| audio.derived_cache_salt.as_str())
+}
+
 fn closed_prefix_boundary(prefix: Option<&RenderedPrefix>, prompt_len: usize) -> usize {
     prefix
         .and_then(RenderedPrefix::last_message_token_end)
@@ -764,13 +772,19 @@ async fn run_prefill_anchor(
         closed_prefix_boundary(next_prefix.as_deref(), rendered_tokens.len());
     if let Some(cleanup) = abort_cleanup.as_mut() {
         if let Some(parent_rec) = parent {
-            let shared = common_conditioned_prefix_len(
-                rendered_tokens.as_slice(),
-                &conditioning,
-                record_tokens(parent_rec),
-                &parent_rec.conditioning,
-            );
-            cleanup.retain_up_to_tokens = cleanup.retain_up_to_tokens.min(shared);
+            if prepared.prompt.prederived_cache_salt.as_deref()
+                != record_prederived_salt(parent_rec)
+            {
+                cleanup.retain_up_to_tokens = 0;
+            } else {
+                let shared = common_conditioned_prefix_len(
+                    rendered_tokens.as_slice(),
+                    &conditioning,
+                    record_tokens(parent_rec),
+                    &parent_rec.conditioning,
+                );
+                cleanup.retain_up_to_tokens = cleanup.retain_up_to_tokens.min(shared);
+            }
         }
         if let Ok(history) = build_continuation_prefix_history(
             &model,
@@ -1090,35 +1104,39 @@ impl ContinuationService for ContinuationsGrpc {
         if req.evict_prefix_cache
             && let Ok((model, _)) = self.state.text_runtime()
         {
+            let removed_prederived_salt = record_prederived_salt(&removed);
             let retain_up_to_tokens = if !req.evict_stop_continuation_id.is_empty() {
                 self.state
                     .continuations
                     .get(&req.evict_stop_continuation_id)
                     .map(|stop| {
+                        if removed_prederived_salt != record_prederived_salt(&stop) {
+                            0
+                        } else {
+                            common_conditioned_prefix_len(
+                                record_tokens(&removed),
+                                &removed.conditioning,
+                                record_tokens(&stop),
+                                &stop.conditioning,
+                            )
+                        }
+                    })
+            } else if let Some(parent_id) = removed.parent_continuation_id.as_deref() {
+                self.state.continuations.get(parent_id).map(|stop| {
+                    if removed_prederived_salt != record_prederived_salt(&stop) {
+                        0
+                    } else {
                         common_conditioned_prefix_len(
                             record_tokens(&removed),
                             &removed.conditioning,
                             record_tokens(&stop),
                             &stop.conditioning,
                         )
-                    })
-            } else if let Some(parent_id) = removed.parent_continuation_id.as_deref() {
-                self.state.continuations.get(parent_id).map(|stop| {
-                    common_conditioned_prefix_len(
-                        record_tokens(&removed),
-                        &removed.conditioning,
-                        record_tokens(&stop),
-                        &stop.conditioning,
-                    )
+                    }
                 })
             } else {
                 Some(0)
             };
-            let removed_prederived_salt = removed
-                .prefix
-                .as_deref()
-                .and_then(RenderedPrefix::prior_chat_audio)
-                .map(|audio| audio.derived_cache_salt.as_str());
             if let Some(retain_up_to) = retain_up_to_tokens
                 && let Ok(history) = build_continuation_prefix_history(
                     model,
@@ -2319,7 +2337,14 @@ async fn run_session_turn(
     );
 
     let mut abort_cleanup = if start.ephemeral_prefix_cache {
-        let mut cleanup = BranchAbortCleanup::new(Arc::clone(&model), parent_prefix_tokens as u64);
+        let retain_tokens = if prepared.prompt.prederived_cache_salt.as_deref()
+            != parent.as_deref().and_then(record_prederived_salt)
+        {
+            0u64
+        } else {
+            parent_prefix_tokens as u64
+        };
+        let mut cleanup = BranchAbortCleanup::new(Arc::clone(&model), retain_tokens);
         if let Ok(history) = build_continuation_prefix_history(
             &model,
             &core_parameters,

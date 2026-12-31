@@ -4444,16 +4444,8 @@ mod tests {
         // duplicating up to ~85 MiB of base64 text inside `RenderedPrefix` (so >24 MiB WAV clips
         // fit within `ChatPrefixCache` 32 MiB and WebSocket `LocalCacheSlot` 64 MiB budgets).
         {
-            // 96 kHz stereo 32-bit PCM for 100,000 frames => ~30.5 MiB raw WAV (~40.7 MiB base64 URL),
-            // which resamples down to 16 kHz mono (~16,667 F32 samples = ~66.7 KiB planar PCM).
-            let frames = 100_000u32;
-            let channels = 2u16;
-            let sr = 96_000u32;
-            let bytes_per_sample = 4u16;
-            let data_bytes = frames * u32::from(channels) * u32::from(bytes_per_sample) * 10;
-            // Wait: 100_000 * 2 * 4 * 10 = 8,000,000 frames -> 32,000,000 bytes (> 24 MiB WAV)!
-            // At 192 kHz 8-channel 32-bit PCM, 1,000,000 frames = 32,000,000 bytes WAV,
-            // duration = 5.208 s => ~83,333 resampled 16 kHz mono samples (within max_samples=480,000).
+            // At 192 kHz 8-channel 32-bit PCM, 1,000,000 frames = 32,000,000 bytes WAV
+            // (~42.7 MiB base64 URL), resampled down to ~83,333 16 kHz mono samples (~333 KiB).
             let big_frames = 1_000_000u32;
             let big_channels = 8u16;
             let big_sr = 192_000u32;
@@ -4516,7 +4508,6 @@ mod tests {
                 "RenderedPrefix retained base64 URL instead of SHA-256 digest: {} bytes",
                 big_prefix.estimated_bytes()
             );
-            let _ = (frames, channels, sr, bytes_per_sample, data_bytes);
         }
     }
 }
@@ -4636,6 +4627,7 @@ pub(super) fn validate_media_parts(
         processor: Option<&ImageProcessor>,
         chat_audio_supported: bool,
         allow_audio: bool,
+        audio_clips: &mut usize,
     ) -> Result<()> {
         for part in parts {
             match part {
@@ -4675,21 +4667,30 @@ pub(super) fn validate_media_parts(
                             "audio input requires a base64 WAV (data:audio/wav;base64,...) payload",
                         ));
                     }
+                    *audio_clips += 1;
+                    if *audio_clips > 1 {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            "at most one input_audio clip is supported per request",
+                        ));
+                    }
                 }
                 super::inference::Part::ToolResult { content, .. } => {
-                    check_parts(content, processor, chat_audio_supported, false)?;
+                    check_parts(content, processor, chat_audio_supported, false, audio_clips)?;
                 }
                 _ => {}
             }
         }
         Ok(())
     }
+    let mut audio_clips = 0usize;
     for message in messages {
         check_parts(
             &message.parts,
             processor,
             chat_audio_supported,
             message.role == super::inference::Role::User,
+            &mut audio_clips,
         )?;
     }
     Ok(())

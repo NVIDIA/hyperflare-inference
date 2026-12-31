@@ -1677,7 +1677,7 @@ authentication middleware (`Authorization: Bearer KEY` and/or `x-api-key: KEY`,
 returning gRPC `UNAUTHENTICATED` on invalid or missing credentials) and
 advertising `"continuations-grpc"` in mDNS discovery. User `ConversationMessage`
 turns support `MessagePart.image_url` on vision cores and `MessagePart.audio_url`
-(`data:audio/wav;base64,...`, field tag `7`) on chat-audio cores under the same
+(`data:audio/wav;base64,...`, field tag `6`) on chat-audio cores under the same
 single-clip soft-token expansion and `flare-speech-v1:` prefix-cache isolation
 invariants as HTTP routes.
 See [transactional-continuations.md](transactional-continuations.md) for the
