@@ -1826,10 +1826,39 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
-        .with_state(state);
+        .with_state(state.clone());
     authed
         .merge(public)
+        .fallback(
+            unmatched_route.layer(middleware::from_fn_with_state(state, authorize)),
+        )
         .layer(DefaultBodyLimit::max(max_body_bytes))
+}
+
+fn is_grpc_request(headers: &HeaderMap) -> bool {
+    const GRPC_PREFIX: &[u8] = b"application/grpc";
+    headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+        let trimmed = value.as_bytes().trim_ascii_start();
+        trimmed.len() >= GRPC_PREFIX.len()
+            && trimmed[..GRPC_PREFIX.len()].eq_ignore_ascii_case(GRPC_PREFIX)
+            && matches!(
+                trimmed.get(GRPC_PREFIX.len()),
+                None | Some(b'+' | b';' | b' ' | b'\t')
+            )
+    })
+}
+
+async fn unmatched_route(request: Request) -> Response {
+    if is_grpc_request(request.headers()) {
+        return tonic::Status::unimplemented("").into_http::<axum::body::Body>();
+    }
+    let path = request.uri().path();
+    let protocol = protocol::Protocol::from_path(path);
+    http::error(
+        protocol,
+        StatusCode::NOT_FOUND,
+        format!("unknown route {path}"),
+    )
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
@@ -2907,12 +2936,7 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
         }
         let valid = auth_header_valid && presented > 0 && all_match;
         if !valid {
-            if request
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.starts_with("application/grpc"))
-            {
+            if is_grpc_request(request.headers()) {
                 return tonic::Status::unauthenticated("missing or invalid API key")
                     .into_http::<axum::body::Body>();
             }
