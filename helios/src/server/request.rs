@@ -3010,7 +3010,7 @@ mod tests {
                 phase: None,
             },
         ];
-        validate_media_parts(&messages, Some(&processor)).unwrap();
+        validate_media_parts(&messages, Some(&processor), false).unwrap();
         let described = describe_images(&[video_url], Some(&processor), None).unwrap();
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
         assert_eq!(described.len(), 1);
