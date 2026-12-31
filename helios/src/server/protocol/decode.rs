@@ -5094,6 +5094,49 @@ SOURCE: /[\s\S]+/
         )
         .unwrap();
         assert!(prepared.prompt.grammar.is_some());
+        let prepared = crate::server::request::prepare_validated_inference_with_prefix_and_grammar_delivery(
+            &frontend, None, &compiler, &config, &request, 0, false, None, None, false, false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
+    fn delimited_args_auto_keeps_standalone_custom_lark_post_validated() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let request = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Edit notes",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "exec_command",
+                        "strict": false,
+                        "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}
+                    },
+                    {
+                        "type": "custom",
+                        "name": "apply_patch",
+                        "description": "Apply a patch.",
+                        "format": {
+                            "type": "grammar",
+                            "syntax": "lark",
+                            "definition": "start: /[\\s\\S]+/"
+                        }
+                    }
+                ],
+                "tool_choice": "auto"
+            }),
+            false,
+        )
+        .unwrap()
+        .request;
+        let prepared = crate::server::request::prepare_inference(
+            &frontend, None, &compiler, &config, &request, 0, false,
+        )
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_none());
     }
 
     #[test]

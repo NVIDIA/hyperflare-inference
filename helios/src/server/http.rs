@@ -567,25 +567,27 @@ pub(super) async fn start_generation(
         let mut prepared = Vec::with_capacity(size);
         for prompt_index in 0..prompt_count {
             let base_index = prompt_index * choices;
-            let mut first = request::prepare_validated_inference_with_prefix(
-                &prepare_state.frontend,
-                prepare_state.images.as_deref(),
-                grammar,
-                model.config(),
-                &decoded.request,
-                base_index,
-                count || warmup_only,
-                model.input_store(),
-                if base_index == 0 {
-                    previous_prefix.as_deref()
-                } else {
-                    None
-                },
-                (capture_prefix
-                    || (chat_prefix_keys.is_some()
-                        && cache_write_policy.allows_gpu_checkpoints()))
-                    && base_index == 0,
-            )
+            let mut first =
+                request::prepare_validated_inference_with_prefix_and_grammar_delivery(
+                    &prepare_state.frontend,
+                    prepare_state.images.as_deref(),
+                    grammar,
+                    model.config(),
+                    &decoded.request,
+                    base_index,
+                    count || warmup_only,
+                    model.input_store(),
+                    if base_index == 0 {
+                        previous_prefix.as_deref()
+                    } else {
+                        None
+                    },
+                    (capture_prefix
+                        || (chat_prefix_keys.is_some()
+                            && cache_write_policy.allows_gpu_checkpoints()))
+                        && base_index == 0,
+                    model.has_grammar_delivery(),
+                )
             .map_err(preparation_error)?;
             if !capture_prefix
                 && cache_write_policy.allows_gpu_checkpoints()

@@ -729,7 +729,7 @@ async fn run_prefill_anchor(
     let mut prepared = tokio::task::spawn_blocking(move || {
         let _permit = frontend_permit;
         request::compile_strict_validators_requiring_raw(&prep_grammar, &inf_request)?;
-        request::prepare_validated_inference_with_prefix(
+        request::prepare_validated_inference_with_prefix_and_grammar_delivery(
             &prep_state.frontend,
             prep_state.images.as_deref(),
             &prep_grammar,
@@ -740,6 +740,7 @@ async fn run_prefill_anchor(
             prep_model.input_store(),
             previous_prefix.as_deref(),
             true,
+            prep_model.has_grammar_delivery(),
         )
     })
     .await
@@ -2196,7 +2197,7 @@ async fn run_session_turn(
         let _permit = frontend_permit;
         let strict_validators =
             request::compile_strict_validators_requiring_raw(&prep_grammar, &inf_request)?;
-        let prepared = request::prepare_validated_inference_with_prefix(
+        let prepared = request::prepare_validated_inference_with_prefix_and_grammar_delivery(
             &prep_state.frontend,
             prep_state.images.as_deref(),
             &prep_grammar,
@@ -2207,6 +2208,7 @@ async fn run_session_turn(
             prep_model.input_store(),
             parent_prefix.as_deref(),
             true,
+            prep_model.has_grammar_delivery(),
         )?;
         Ok::<_, Error>((prepared, strict_validators))
     })

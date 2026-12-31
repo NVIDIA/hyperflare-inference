@@ -231,8 +231,49 @@ pub(super) fn prepare_validated_inference_with_prefix(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
-    prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
-        input_store, previous_prefix, capture_prefix, false)
+    prepare_validated_inference_with_prefix_and_grammar_delivery(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        previous_prefix,
+        capture_prefix,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_validated_inference_with_prefix_and_grammar_delivery(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
+    grammar_delivery: bool,
+) -> Result<PreparedInference> {
+    prepare_inference_inner(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        previous_prefix,
+        capture_prefix,
+        false,
+        grammar_delivery,
+    )
 }
 
 pub(super) fn prepare_for_tokenization(
@@ -244,7 +285,7 @@ pub(super) fn prepare_for_tokenization(
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
     prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
-        input_store, None, false, true)
+        input_store, None, false, true, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +301,7 @@ fn prepare_inference_inner(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
     allow_over_context: bool,
+    grammar_delivery: bool,
 ) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
@@ -548,6 +590,7 @@ fn prepare_inference_inner(
     // completion-time validation alone when the request cannot use a tool grammar.
     let constrain_choice = require_call
         && raw.is_none()
+        && !count_only
         && opts.token_stops.is_empty()
         && !opts.ignore_eos
         && !continuation
@@ -561,13 +604,23 @@ fn prepare_inference_inner(
         });
     let auto_delimited_args = raw.is_none()
         && !count_only
+        && grammar_delivery
         && request.tool_choice == ToolChoice::Auto
         && opts.token_stops.is_empty()
         && !opts.ignore_eos
         && !continuation
-        && tool_syntax
-            .as_ref()
-            .is_some_and(|(kind, _, _)| crate::grammar::strict::compiles_auto_tool_grammar(*kind));
+        && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
+            crate::grammar::strict::compiles_auto_tool_grammar(*kind)
+                && !request.tools.iter().filter(|tool| selected_tool(tool)).any(|tool| {
+                    !tool.strict
+                        && tool.grammar.as_ref().is_some_and(|grammar| {
+                            !crate::grammar::strict::compiles_custom_tool_grammar(
+                                *kind,
+                                &grammar.syntax,
+                            )
+                        })
+                })
+        });
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
         if has_active_strict_tool
             || has_compilable_custom_grammar
@@ -3023,7 +3076,7 @@ mod tests {
                 phase: None,
             },
         ];
-        validate_media_parts(&messages, Some(&processor)).unwrap();
+        validate_media_parts(&messages, Some(&processor), false).unwrap();
         let described = describe_images(&[video_url], Some(&processor), None).unwrap();
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 0);
         assert_eq!(described.len(), 1);

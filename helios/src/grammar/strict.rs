@@ -3187,24 +3187,14 @@ impl GrammarCompiler {
             &mut subgrammars,
         )?;
         if let Some((open, close)) = reasoning {
-            rules.push_str(&self.delimited_region(
-                "thinking_body",
-                close,
-                &[close, delimited.call_open.as_str()],
-            ));
-            rules.push_str(&format!(
-                "thinking: {} thinking_body\n",
-                self.marker(open)
-            ));
-            rules.push_str(&self.delimited_region(
-                "thinking_tool_body",
-                delimited.call_open.as_str(),
-                &[close, delimited.call_open.as_str()],
-            ));
-            rules.push_str(&format!(
-                "thinking_tool: {} thinking_tool_body\n",
-                self.marker(open)
-            ));
+            let call_open = delimited.call_open.as_str();
+            for (body, rule, terminator) in [
+                ("thinking_body", "thinking", close),
+                ("thinking_tool_body", "thinking_tool", call_open),
+            ] {
+                rules.push_str(&self.delimited_region(body, terminator, &[close, call_open]));
+                rules.push_str(&format!("{rule}: {} {body}\n", self.marker(open)));
+            }
         }
         if !plan.require_call {
             if has_structured_answer {
@@ -3306,9 +3296,11 @@ impl GrammarCompiler {
                 serde_json::to_string(&tool.name).unwrap()
             );
             rules.push_str(&format!("tool_{index}: {call_open} {body}\n"));
-            rules.push_str(&format!("tool_tail_{index}: {body}\n"));
+            if reasoning.is_some() {
+                rules.push_str(&format!("tool_tail_{index}: {body}\n"));
+                tool_tail_rules.push(format!("tool_tail_{index}"));
+            }
             tool_rules.push(format!("tool_{index}"));
-            tool_tail_rules.push(format!("tool_tail_{index}"));
         }
         let allow_undeclared_free = plan.allow_undeclared
             && !plan.tools.is_empty()
@@ -3317,7 +3309,6 @@ impl GrammarCompiler {
                 .iter()
                 .all(|tool| matches!(tool.constraint, ToolConstraint::Free));
         if allow_undeclared_free {
-            debug_assert!(has_free_payload);
             let excluded: Vec<String> = plan
                 .tools
                 .iter()
@@ -3336,14 +3327,11 @@ impl GrammarCompiler {
                     .map(|marker| serde_json::to_string(marker).unwrap()),
                 )
                 .collect();
-            let other = if excluded.is_empty() {
-                "OTHER: /[^\\s]+/\n".to_owned()
-            } else {
-                format!(
-                    "OTHER: (/[^\\s]+/ & ~({}))\n",
-                    excluded.join(" | ")
-                )
-            };
+            debug_assert!(!excluded.is_empty());
+            let other = format!(
+                "OTHER: (/[^\\s]+/ & ~({}))\n",
+                excluded.join(" | ")
+            );
             let mut og = GrammarWithLexer::from_lark(format!("{other}start: OTHER\n"));
             og.name = Some("delimited_other_name".into());
             subgrammars.push(og);
@@ -3351,9 +3339,11 @@ impl GrammarCompiler {
             rules.push_str(&format!(
                 "tool_undeclared: {call_open} {body}\n"
             ));
-            rules.push_str(&format!("tool_undeclared_tail: {body}\n"));
+            if reasoning.is_some() {
+                rules.push_str(&format!("tool_undeclared_tail: {body}\n"));
+                tool_tail_rules.push("tool_undeclared_tail".into());
+            }
             tool_rules.push("tool_undeclared".into());
-            tool_tail_rules.push("tool_undeclared_tail".into());
         }
         if tool_rules.is_empty() {
             return Err(grammar_err(
@@ -3361,15 +3351,20 @@ impl GrammarCompiler {
             ));
         }
         rules.push_str(&format!("tool: {}\n", tool_rules.join(" | ")));
-        let tool_tails = tool_tail_rules.join(" | ");
         if plan.single_call {
-            rules.push_str(&format!(
-                "tools: ws tool ws\ntools_after_open: ws ({tool_tails}) ws\n"
-            ));
+            rules.push_str("tools: ws tool ws\n");
         } else {
-            rules.push_str(&format!(
-                "tools: ws tool (ws tool)* ws\ntools_after_open: ws ({tool_tails}) (ws tool)* ws\n"
-            ));
+            rules.push_str("tools: ws tool (ws tool)* ws\n");
+        }
+        if reasoning.is_some() {
+            let tool_tails = tool_tail_rules.join(" | ");
+            if plan.single_call {
+                rules.push_str(&format!("tools_after_open: ws ({tool_tails}) ws\n"));
+            } else {
+                rules.push_str(&format!(
+                    "tools_after_open: ws ({tool_tails}) (ws tool)* ws\n"
+                ));
+            }
         }
         let ending = if plan.require_call {
             "tools"

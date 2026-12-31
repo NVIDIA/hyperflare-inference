@@ -129,7 +129,11 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   speculative mask generation (such as multi-rank TP deployments), tools stay
   `strict = false` so speculative decoding remains at full draft width while
   `TOOL_CHOICE_ALLOWED` preserves token-0 KV prefix invariance and harness
-  dispatch rejects out-of-scope tool calls with explicit error messages. Per-turn
+  dispatch rejects out-of-scope tool calls with explicit error messages; the
+  `DELIMITED_ARGS_JSON` auto-mode wire grammar is also gated on
+  `Execution.grammar_delivery`, so non-strict `"auto"` turns remain
+  unconstrained there, and gRPC `ToolChoice::Allowed { required: false }`
+  stays grammar-free as an explicit auto-like opt-out. Per-turn
   `TOOL_CHOICE_ALLOWED` subsets restrict callable tools without invalidating
   token 0:
   - Main trunk (`allowed_tools = ["scout", "audit", "modify"]`,
