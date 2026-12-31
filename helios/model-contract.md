@@ -265,7 +265,8 @@ ordinary tokenizer):
 
 - `messages`: `[{"role": "user", "content": ""}]`.
 - `decision_state`: the request `state` (`POST /v1/systemone`) or normalized
-  text `input` (`POST /v1/decisions`), inserted once per request.
+  text `input` (`POST /v1/decisions`), shared across all questions in the
+  request.
 - `decision_question`: `{"name": <string>, "type": "noul" | "choice" | "score",
   "instructions": <JSON>, "options": [{"value": <JSON>, "description": <JSON>},
   ...]}`. On `POST /v1/decisions`, questions omitting `name` populate

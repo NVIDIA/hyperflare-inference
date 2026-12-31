@@ -1087,12 +1087,17 @@ fn prepare_encode_questions_with_total_cap(
     for question in questions {
         let count = question.options.len();
         if count == 0 || count > score_dim {
-            return Err(Error::admission(
-                AdmissionError::Invalid,
+            let message = if question.kind == QuestionKind::Choice {
                 format!(
-                    "question option count {count} exceeds {score_dim} options per choice supported by this decision core"
-                ),
-            ));
+                    "choice option count {count} exceeds {score_dim} options per choice supported by this decision core"
+                )
+            } else {
+                format!(
+                    "{} option count {count} exceeds {score_dim} options supported by this decision core",
+                    question.kind.as_str()
+                )
+            };
+            return Err(Error::admission(AdmissionError::Invalid, message));
         }
         question_contexts.push(json!({
             "name": &question.name,

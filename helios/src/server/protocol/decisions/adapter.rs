@@ -157,12 +157,17 @@ pub(super) fn parse_with_limit(
                     )
                     .into());
                 }
-                for (index, choice) in choices.iter().enumerate() {
-                    if !matches!(choice.value, Value::String(_) | Value::Bool(_))
-                        || choices[..index]
-                            .iter()
-                            .any(|other| other.value == choice.value)
-                    {
+                let mut seen_strings = HashSet::with_capacity(choices.len());
+                let mut seen_false = false;
+                let mut seen_true = false;
+                for choice in &choices {
+                    let unique = match &choice.value {
+                        Value::String(s) => seen_strings.insert(s.as_str()),
+                        Value::Bool(false) => !std::mem::replace(&mut seen_false, true),
+                        Value::Bool(true) => !std::mem::replace(&mut seen_true, true),
+                        _ => false,
+                    };
+                    if !unique {
                         return Err("choice values must be distinct strings or booleans".into());
                     }
                 }

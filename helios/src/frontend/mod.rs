@@ -2681,6 +2681,24 @@ impl Frontend {
                 {"value": true, "description": null}
             ]
         });
+        let q_choice_alt_instr = serde_json::json!({
+            "name": "probe_choice",
+            "type": "choice",
+            "instructions": "__flare_decision_probe_choice_alt_instructions__",
+            "options": [
+                {"value": "opt_a", "description": "desc_a"},
+                {"value": true, "description": null}
+            ]
+        });
+        let q_choice_alt_opts = serde_json::json!({
+            "name": "probe_choice",
+            "type": "choice",
+            "instructions": "__flare_decision_probe_choice__",
+            "options": [
+                {"value": "opt_alt_x", "description": "desc_alt_x"},
+                {"value": false, "description": "desc_alt_y"}
+            ]
+        });
         let q_noul = serde_json::json!({
             "name": "probe_noul",
             "type": "noul",
@@ -2715,15 +2733,22 @@ impl Frontend {
             Ok(out.text)
         };
         let base = render_probe(&mut context, &state_a, &q_choice)?;
+        let choice_alt_instr_out = render_probe(&mut context, &state_a, &q_choice_alt_instr)?;
+        let choice_alt_opts_out = render_probe(&mut context, &state_a, &q_choice_alt_opts)?;
         let noul_out = render_probe(&mut context, &state_a, &q_noul)?;
         let score_out = render_probe(&mut context, &state_a, &q_score)?;
         let obj_state_out = render_probe(&mut context, &state_b, &q_choice)?;
         if base.is_empty()
+            || choice_alt_instr_out.is_empty()
+            || choice_alt_opts_out.is_empty()
             || noul_out.is_empty()
             || score_out.is_empty()
             || obj_state_out.is_empty()
+            || base == choice_alt_instr_out
+            || base == choice_alt_opts_out
             || base == noul_out
             || base == score_out
+            || noul_out == score_out
             || base == obj_state_out
         {
             return Err(Error::execution(

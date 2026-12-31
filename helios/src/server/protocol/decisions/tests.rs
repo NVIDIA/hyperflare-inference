@@ -943,14 +943,21 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     let token_seg_fe = load_fe("token_seg.jinja", template_src, 1);
     assert!(token_seg_fe.probe_decision_template().is_err());
 
-    // Templates that fail on `noul`/`score` option shapes or non-string JSON object `decision_state`
+    // Templates that fail on `noul`/`score` option shapes (even when wrapped in non-empty static
+    // framing tokens), ignore `instructions`/`options`, or ignore JSON object `decision_state`
     // are rejected at startup by `probe_decision_template()`.
     let choice_only_fe = load_fe(
         "choice_only.jinja",
-        r#"{% if decision_question.type == 'choice' %}{{ decision_state }}:{{ decision_question.options[0].description ~ '' }}{% endif %}"#,
+        r#"{{ bos_token }}{% if decision_question.type == 'choice' %}{{ decision_state | tojson }}:{{ decision_question.instructions | tojson }}:{{ decision_question.options | tojson }}{% endif %}{{ eos_token }}"#,
         0,
     );
     assert!(choice_only_fe.probe_decision_template().is_err());
+    let type_only_fe = load_fe(
+        "type_only.jinja",
+        r#"{{ bos_token }}{{ decision_state | tojson }}:{{ decision_question.type }}{{ eos_token }}"#,
+        0,
+    );
+    assert!(type_only_fe.probe_decision_template().is_err());
     let string_state_only_fe = load_fe(
         "string_state_only.jinja",
         r#"{% if decision_state is string %}{{ decision_state }}:{{ decision_question | tojson }}{% endif %}"#,
@@ -1285,7 +1292,7 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     assert!((res_dec["answers"][1]["confidence"].as_f64().unwrap() - p_true).abs() < 1e-6);
 
     // 4. Rejections: options > score_dim (4), image assets on non-vision core, and NaN readback.
-    let (st_too_many, _) = http_json(
+    let (st_too_many, err_too_many) = http_json(
         addr,
         "POST",
         "/v1/systemone",
@@ -1303,6 +1310,39 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
     )
     .await;
     assert_eq!(st_too_many, 400);
+    assert!(
+        err_too_many["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("options per choice"),
+        "unexpected choice error: {err_too_many}"
+    );
+
+    let (st_score_too_many, err_score_too_many) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "state": "x",
+            "questions": {
+                "q": {
+                    "type": "score",
+                    "criteria": ["l0", "l1", "l2", "l3", "l4"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_score_too_many, 400);
+    assert!(
+        err_score_too_many["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("score option count 5 exceeds 4 options supported by this decision core"),
+        "unexpected score error: {err_score_too_many}"
+    );
 
     let (st_img, _) = http_json(
         addr,
@@ -1501,6 +1541,35 @@ async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_san
         assert_eq!(
             res_200["answers"]["intent"]["probabilities"]
                 .as_object()
+                .unwrap()
+                .len(),
+            200
+        );
+
+        let choices_200: Vec<Value> = (0..200)
+            .map(|i| json!({"value": format!("intent_{i}"), "description": null}))
+            .collect();
+        let (st_dec_200, res_dec_200) = http_json(
+            wide_addr,
+            "POST",
+            "/v1/decisions",
+            &[],
+            Some(json!({
+                "model": wide_config.model_id,
+                "input": "transfer funds",
+                "questions": [{
+                    "type": "choice",
+                    "name": "intent",
+                    "instructions": "pick intent",
+                    "choices": choices_200
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_dec_200, 200, "{res_dec_200}");
+        assert_eq!(
+            res_dec_200["answers"][0]["probabilities"]
+                .as_array()
                 .unwrap()
                 .len(),
             200
