@@ -219,7 +219,11 @@ OpenAI/Responses errors use
 `max_completion_tokens` is omitted or `null` and zero context remains, while
 explicit `max_tokens: 0` keeps the output-limit range error—`unsupported_feature`,
 `invalid_grammar`, `invalid_image`), `401` `authentication_error`, `403`
-`permission_error` (cross-origin browser or `Sec-Fetch-Site` rejection), `408`
+`permission_error` (cross-origin browser or `Sec-Fetch-Site` rejection, including
+on unmatched non-GET routes), `404` `not_found_error` (`unknown route <path>` on
+unmatched non-gRPC paths after `authorize`; unmatched `application/grpc` paths
+return HTTP 200 with `grpc-status: 12` `UNIMPLEMENTED` when authenticated or
+`16` `UNAUTHENTICATED`), `408`
 `REQUEST_TIMEOUT` (60 s body-read timeout on generation/image/video/audio
 routes, 15 s on control routes), `413` `request_too_large` (or
 `invalid_request_error` on control and audio routes), `415` unsupported
