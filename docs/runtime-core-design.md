@@ -202,8 +202,19 @@ Other setup errors and transfer errors fail the export. Workers never resubmit
 an in-flight batch through a different interface. Windows uses unbuffered
 overlapped I/O. Unaligned ranges use aligned scratch reads.
 
-Publication verifies source bytes and cached objects before reuse. Engram
-weight and scale planes resolve across up to eight workers largest-first,
+Publication verifies source bytes and cached objects before reuse. Each rank
+pins one file per distinct native path string used by external extent
+directories, segments and strided initializers. Channel and payload
+names are checked before any of these files is opened, and each spelling must
+open successfully. Up to eight workers hash those files, starting with the
+largest, and share the read-ahead digest pool described below: files of at
+least 32 MiB use up to 64 MiB of buffers each, so one rank's scan holds at most
+512 MiB. Ranks are assembled one at a time. A failed read stops workers from
+taking further files and names the file. After the workers join, rank assembly
+takes cache leases and stores atom blobs in first-use order. Segment indices
+and initializer ranges follow the original declarations.
+
+Engram weight and scale planes resolve across up to eight workers largest-first,
 stopping on first error and recording leases in declared table/shard order:
 single-file planes share a process-wide read-ahead digest pool (bounded to 16
 concurrent digests and 1 GiB of buffers), while multi-file planes stream-hash

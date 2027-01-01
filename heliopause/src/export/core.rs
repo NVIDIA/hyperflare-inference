@@ -13,6 +13,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{BufReader, BufWriter, Write},
     path::Path,
@@ -1200,6 +1201,103 @@ fn lease_payload(
     };
     leases.insert(id, opened.clone());
     Ok(Some(opened))
+}
+
+type ExtentSource = (
+    helios_core::core::PayloadId,
+    helios_core::core::export::PayloadSource,
+);
+
+/// Check the names that rank assembly turns into payload paths, before any source is read.
+/// Initializers that repeat a source reuse its first payload, so their names are not used.
+fn validate_extent_names(rank: &RankOutput) -> Result<()> {
+    for extent in &rank.external_extents {
+        safe_group(&extent.channel)?;
+        for name in extent.segment_names.iter().take(extent.segments.len()) {
+            if !name.is_empty() {
+                safe_relative_stem(name)?;
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    for init in &rank.strided_initializers {
+        if seen.insert(&init.source_path)
+            && let Some(name) = init.payload_name.as_deref()
+            && !name.is_empty()
+        {
+            safe_relative_stem(name)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pin each whole-file source once. Only the byte scans run concurrently.
+/// Acquire leases and install atom blobs in first-use order after the workers join.
+fn resolve_extent_files(
+    rank: &RankOutput,
+    cache: Option<&helios_core::core::cache::Root>,
+    leases: &mut LeaseMap,
+) -> Result<HashMap<OsString, ExtentSource>> {
+    use super::RankSourcePath;
+    use helios_core::core::export as payload_export;
+
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+    rank.try_visit_source_paths(|source| -> Result<()> {
+        let path = match source {
+            RankSourcePath::PayloadPart { .. } => return Ok(()),
+            RankSourcePath::ExternalExtentDirectory { path, .. }
+            | RankSourcePath::ExternalExtentSegment { path, .. }
+            | RankSourcePath::StridedInitializer { path, .. } => path,
+        };
+        // Path equality ignores a trailing slash or dot. Opening a file with
+        // either suffix requires a directory, so compare exact native strings.
+        let key = path.as_os_str();
+        if seen.insert(key.to_owned()) {
+            let nbytes = fs::metadata(path)?.len();
+            if nbytes == 0 {
+                return Err(invalid(format!(
+                    "external extent file {} is empty",
+                    path.display()
+                )));
+            }
+            files.push((key.to_owned(), payload_export::pin_file(path, nbytes)?));
+        }
+        Ok(())
+    })?;
+    let ids = payload_export::run_payload_workers(
+        files.len(),
+        payload_export::MAX_PAYLOAD_INSTALL_WORKERS,
+        |index| files[index].1.len(),
+        |index| {
+            let (path, pinned) = &files[index];
+            pinned.digest().map_err(|error| {
+                invalid(format!("hash external extent file {}: {error}", path.display()))
+            })
+        },
+        |error| invalid(format!("spawn extent digest worker: {error}")),
+        || invalid("extent digest worker panicked"),
+    )?;
+
+    let atom_dir = rank
+        .weight_payload
+        .as_ref()
+        .and_then(|sources| sources.lcm_atom_dir.as_deref());
+    let mut resolved = HashMap::with_capacity(files.len());
+    for ((path, pinned), id) in files.into_iter().zip(ids) {
+        let source = if let Some(root) = cache
+            && let Some(object) = lease_payload(root, leases, id)?
+            && object.length() == pinned.len()
+        {
+            object.slice().clone().into()
+        } else if let Some(dir) = atom_dir {
+            super::lcm_atoms::store_slice_as_atom_blob(dir, &pinned, id)?
+        } else {
+            pinned.into()
+        };
+        resolved.insert(path, (id, source));
+    }
+    Ok(resolved)
 }
 
 fn stream_pieces(
@@ -2703,42 +2801,18 @@ fn rank_plan_with_atoms(
             attributes: function.attributes.clone(),
         })
         .collect();
-    let extent_atom_dir = rank
-        .weight_payload
-        .as_ref()
-        .and_then(|sources| sources.lcm_atom_dir.as_deref());
-    let resolve_extent_file = |path: &Path,
-                               leases: &mut LeaseMap|
-     -> Result<(
-        helios_core::core::PayloadId,
-        u64,
-        payload_export::PayloadSource,
-    )> {
-        let nbytes = fs::metadata(path)?.len();
-        if nbytes == 0 {
-            return Err(invalid(format!(
-                "external extent file {} is empty",
-                path.display()
-            )));
-        }
-        let pinned = payload_export::pin_file(path, nbytes)?;
-        let id = pinned.digest()?;
-        if let Some(root) = cache
-            && let Some(object) = lease_payload(root, leases, id)?
-            && object.length() == nbytes
-        {
-            return Ok((id, nbytes, object.slice().clone().into()));
-        }
-        if let Some(atom_dir) = extent_atom_dir {
-            let source = super::lcm_atoms::store_slice_as_atom_blob(atom_dir, &pinned, id)?;
-            return Ok((id, nbytes, source));
-        }
-        Ok((id, nbytes, pinned.into()))
+    validate_extent_names(rank)?;
+    let extents = resolve_extent_files(rank, cache, leases)?;
+    let resolve_extent_file = |path: &Path| -> Result<_> {
+        let (id, source) = extents
+            .get(path.as_os_str())
+            .ok_or_else(|| invalid(format!("missing extent source {}", path.display())))?;
+        Ok((*id, source.len(), source.clone()))
     };
     let mut external_extents = Vec::with_capacity(rank.external_extents.len());
     for ext in &rank.external_extents {
         let safe_ch = safe_group(&ext.channel)?;
-        let (dir_id, dir_nbytes, dir_source) = resolve_extent_file(&ext.directory, leases)?;
+        let (dir_id, dir_nbytes, dir_source) = resolve_extent_file(&ext.directory)?;
         let dir_relative = format!(
             "deployments/{deployment_id}/rank-{rank_index}/extents-{safe_ch}-dir.safetensors"
         );
@@ -2746,14 +2820,14 @@ fn rank_plan_with_atoms(
             payloads.push(payload_export::PublishPayload {
                 role: pwire::PayloadRole::Weights,
                 relative: dir_relative,
-                source: dir_source.into(),
+                source: dir_source,
                 id: dir_id,
                 tensor: None,
             });
         }
         let mut segment_uses = Vec::with_capacity(ext.segments.len());
         for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
-            let (seg_id, seg_nbytes, seg_source) = resolve_extent_file(seg_path, leases)?;
+            let (seg_id, seg_nbytes, seg_source) = resolve_extent_file(seg_path)?;
             let seg_relative = match ext.segment_names.get(seg_idx) {
                 Some(name) if !name.is_empty() => {
                     format!("weights/{}.safetensors", safe_relative_stem(name)?)
@@ -2767,7 +2841,7 @@ fn rank_plan_with_atoms(
                 payloads.push(payload_export::PublishPayload {
                     role: pwire::PayloadRole::Weights,
                     relative: seg_relative,
-                    source: seg_source.into(),
+                    source: seg_source,
                     id: seg_id,
                     tensor: None,
                 });
@@ -2795,13 +2869,11 @@ fn rank_plan_with_atoms(
         });
     }
 
-    let mut seen_strided: HashMap<PathBuf, (helios_core::core::PayloadId, u64)> = HashMap::new();
+    let mut seen_strided = BTreeSet::new();
     strided_initializers.reserve(rank.strided_initializers.len());
     for (strided_idx, init) in rank.strided_initializers.iter().enumerate() {
-        let (seg_id, seg_nbytes) = if let Some(&cached) = seen_strided.get(&init.source_path) {
-            cached
-        } else {
-            let (id, nbytes, source) = resolve_extent_file(&init.source_path, leases)?;
+        let (seg_id, seg_nbytes, source) = resolve_extent_file(&init.source_path)?;
+        if seen_strided.insert(&init.source_path) {
             let relative = match &init.payload_name {
                 Some(name) if !name.is_empty() => {
                     let stem = safe_relative_stem(name)?;
@@ -2820,18 +2892,16 @@ fn rank_plan_with_atoms(
                     }
                 }
             };
-            if rank_payload_ids.insert(id) {
+            if rank_payload_ids.insert(seg_id) {
                 payloads.push(payload_export::PublishPayload {
                     role: pwire::PayloadRole::Weights,
                     relative,
-                    source: source.into(),
-                    id,
+                    source,
+                    id: seg_id,
                     tensor: None,
                 });
             }
-            seen_strided.insert(init.source_path.clone(), (id, nbytes));
-            (id, nbytes)
-        };
+        }
         let total_nbytes = init
             .record_stride
             .checked_mul(init.record_count)
@@ -7916,6 +7986,292 @@ mod payload_export_tests {
         let mut actual_tuned = vec![0u8; 32];
         tuned_slice.read_at(0, &mut actual_tuned).unwrap();
         assert_eq!(actual_tuned, tuned_bytes);
+    }
+
+    #[test]
+    fn rank_plan_preserves_extent_order_and_hashes_shared_segments_once() -> Result<()> {
+        use helios_core::core::PayloadId;
+
+        let root = tempfile::tempdir()?;
+        let mut rank = staged_rank(root.path());
+        let directory = root.path().join("experts.dir");
+        let mut entries = Vec::new();
+        let mut segments = Vec::new();
+        let mut ids = Vec::new();
+        for index in 0u32..11 {
+            let path = root.path().join(format!("expert-{index}"));
+            let bytes = vec![index as u8; (index as usize + 1) * 4096];
+            fs::write(&path, &bytes)?;
+            ids.push(PayloadId::of(&bytes));
+            segments.push(path);
+            entries.extend_from_slice(&index.to_le_bytes());
+            entries.extend_from_slice(&0u32.to_le_bytes());
+            entries.extend_from_slice(&0u64.to_le_bytes());
+            entries.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        }
+        fs::write(&directory, entries)?;
+        for channel in ["experts", "shared"] {
+            rank.external_extents
+                .push(super::super::ExternalExtentInput {
+                    channel: channel.into(),
+                    directory: directory.clone(),
+                    segments: segments.clone(),
+                    segment_names: vec![],
+                });
+        }
+        rank.index.ranks[0].allocations.push(wire::Allocation {
+            name: "shared-destination".into(),
+            nbytes: 64,
+            alignment: 256,
+            address: Some(0x2000),
+            ..Default::default()
+        });
+        for offset in [0, 32] {
+            rank.strided_initializers
+                .push(super::super::ResolvedStridedInitializer {
+                    source_path: segments[0].clone(),
+                    source_offset: offset,
+                    record_stride: 16,
+                    record_count: 2,
+                    fields: vec![super::super::ResolvedStridedField {
+                        allocation: "shared-destination".into(),
+                        destination_offset: offset,
+                        destination_stride: 16,
+                        source_offset: 0,
+                        nbytes: 16,
+                        inner_count: 0,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    }],
+                    payload_name: None,
+                });
+        }
+        let build = || {
+            rank_plan(
+                &rank,
+                0,
+                1,
+                &[],
+                root.path(),
+                "gb202-tp1-pool",
+                None,
+                &mut LeaseMap::new(),
+            )
+        };
+        #[cfg(unix)]
+        let plan = {
+            let (result, bytes) =
+                helios_core::core::container::count_payload_reads(&segments, build);
+            assert_eq!(bytes, 4096 * (1..=11u64).sum::<u64>());
+            result?
+        };
+        #[cfg(not(unix))]
+        let plan = build()?;
+        assert_eq!(plan.body.strided_initializers.len(), 2);
+        for (init, offset) in plan.body.strided_initializers.iter().zip([0, 32]) {
+            let slice = init.source.as_ref().unwrap().slice.as_ref().unwrap();
+            assert_eq!(slice.payload_id, ids[0].as_bytes());
+            assert_eq!((slice.offset, slice.nbytes), (offset, 32));
+        }
+        assert_eq!(plan.body.external_extents.len(), 2);
+        for table in &plan.body.external_extents {
+            assert_eq!(table.segments.len(), ids.len());
+            for (index, (segment, id)) in table.segments.iter().zip(&ids).enumerate() {
+                let slice = segment.slice.as_ref().unwrap();
+                assert_eq!(slice.payload_id, id.as_bytes());
+                assert_eq!(slice.nbytes, 4096 * (index as u64 + 1));
+                assert_eq!(plan.payloads.iter().filter(|p| p.id == *id).count(), 1);
+            }
+        }
+        let output = root.path().join("published");
+        let signer = publisher();
+        publish_payload(&output, &[rank], vec![], None, &signer, None, false, "directory")?;
+        verify_published(&Metadata::open(&output)?, &signer)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extent_file_with_a_trailing_directory_component_blocks_publication() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut rank = staged_rank(root.path());
+        let segment = root.path().join("expert.seg");
+        let directory = root.path().join("experts.dir");
+        fs::write(&segment, [7])?;
+        let mut entry = [0u8; 24];
+        entry[16..].copy_from_slice(&1u64.to_le_bytes());
+        fs::write(&directory, entry)?;
+        for (channel, path) in [("first", segment.clone()), ("second", segment.join("."))] {
+            rank.external_extents
+                .push(super::super::ExternalExtentInput {
+                    channel: channel.into(),
+                    directory: directory.clone(),
+                    segments: vec![path],
+                    segment_names: vec![],
+                });
+        }
+        let output = root.path().join("published");
+        let error = publish_payload(
+            &output,
+            &[rank],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_extent_names_are_rejected_before_any_source_is_opened() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let missing = root.path().join("missing");
+        let extent = |channel: &str, segment_name: &str| super::super::ExternalExtentInput {
+            channel: channel.into(),
+            directory: missing.clone(),
+            segments: vec![missing.clone()],
+            segment_names: vec![segment_name.into()],
+        };
+        let strided = |payload_name: &str| super::super::ResolvedStridedInitializer {
+            source_path: missing.clone(),
+            source_offset: 0,
+            record_stride: 16,
+            record_count: 1,
+            fields: vec![],
+            payload_name: Some(payload_name.into()),
+        };
+        let plan = |rank: &RankOutput| {
+            rank_plan(
+                rank,
+                0,
+                1,
+                &[],
+                root.path(),
+                "gb202-tp1-pool",
+                None,
+                &mut LeaseMap::new(),
+            )
+            .err()
+            .unwrap()
+        };
+        let base = || {
+            let mut rank = staged_rank(root.path());
+            rank.external_extents.push(extent("experts", ""));
+            rank
+        };
+
+        let mut channel = base();
+        channel.external_extents.push(extent("../experts", ""));
+        let mut segment = base();
+        segment.external_extents.push(extent("shared", "../segment"));
+        let mut initializer = base();
+        initializer.strided_initializers.push(strided("../weights"));
+        for rank in [&channel, &segment, &initializer] {
+            let error = plan(rank).to_string();
+            assert!(error.contains("unsafe"), "{error}");
+        }
+
+        // The name of a repeated source is not used, so the missing file is reported.
+        let mut repeated = base();
+        repeated.strided_initializers.extend([strided("weights"), strided("../weights")]);
+        assert_eq!(
+            plan(&repeated).downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_empty_extent_blocks_publication() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut rank = staged_rank(root.path());
+        let segment = root.path().join("missing.seg");
+        let directory = root.path().join("experts.dir");
+        fs::write(&directory, [0; 24])?;
+        rank.external_extents
+            .push(super::super::ExternalExtentInput {
+                channel: "experts".into(),
+                directory,
+                segments: vec![segment.clone()],
+                segment_names: vec![],
+            });
+        let output = root.path().join("published");
+        let publish = || {
+            publish_payload(
+                &output,
+                std::slice::from_ref(&rank),
+                vec![],
+                None,
+                &publisher(),
+                None,
+                false,
+                "directory",
+            )
+        };
+        let error = publish().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!output.exists());
+        fs::write(&segment, [])?;
+        let error = publish().unwrap_err();
+        assert!(
+            error.to_string().contains("missing.seg is empty"),
+            "{error}"
+        );
+        assert!(!output.exists());
+        Ok(())
+    }
+
+    /// Linux opens a directory for reading and rejects the read, so this source passes the
+    /// open checks and fails inside a digest worker.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_extent_is_named_and_blocks_publication() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut rank = staged_rank(root.path());
+        let directory = root.path().join("experts.dir");
+        fs::write(&directory, [0; 24])?;
+        let readable = root.path().join("readable.seg");
+        fs::write(&readable, [7])?;
+        let unreadable = root.path().join("unreadable.seg");
+        fs::create_dir(&unreadable)?;
+        // Some filesystems report zero bytes for an empty directory, which fails the size check.
+        fs::write(unreadable.join("entry"), [7])?;
+        rank.external_extents
+            .push(super::super::ExternalExtentInput {
+                channel: "experts".into(),
+                directory,
+                segments: vec![readable, unreadable.clone()],
+                segment_names: vec![],
+            });
+        let output = root.path().join("published");
+        let error = publish_payload(
+            &output,
+            &[rank],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains(&format!("hash external extent file {}", unreadable.display())),
+            "{error}"
+        );
+        assert!(!output.exists());
+        Ok(())
     }
 
     #[test]
