@@ -411,7 +411,7 @@ pub(super) async fn create(
                 0
             };
 
-            let mut decoded_cache = std::collections::HashMap::new();
+            let mut processed_cache = super::embeddings::ProcessedImageCache::new();
             let mut items = Vec::with_capacity(doc_items.len());
             let mut item_images = Vec::with_capacity(doc_items.len());
             let mut total_tokens = 0usize;
@@ -430,7 +430,7 @@ pub(super) async fn create(
                     &combined,
                     &prefix_tokens,
                     &encode_frontend.pair_suffix_tokens,
-                    &mut decoded_cache,
+                    &mut processed_cache,
                 )?;
                 validate_tokens(&tokens)?;
                 total_tokens = total_tokens

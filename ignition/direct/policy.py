@@ -36,6 +36,8 @@ import math
 import heapq
 from dataclasses import dataclass, field
 
+from ignition.preparation.contract import REQUEST_LANES
+
 # helios/src/scheduler/policy.rs PolicyConfig::default.
 OUTPUT_TOKEN_VALUE = 64.
 TOKEN_FAIRNESS = 16.
@@ -43,7 +45,6 @@ DELIVERY_FAIRNESS = 4.
 DECODE_AGE_PRICE = .1
 ADAPTATION_MS = 100.
 ESTIMATE_TTL_NS = 30_000_000_000
-REQUEST_LANES = 64
 
 _KINDS = {"init": "init", "restore": "restore", "prefill": "prefill", "resume": "resume", "snapshot": "snapshot"}
 

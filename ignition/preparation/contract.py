@@ -657,7 +657,7 @@ def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=
     )
 
 
-_REQUEST_LANES = 64
+REQUEST_LANES = 64
 _VISION_KEYS = frozenset({
     "feature_slots",
     "features_per_request",
@@ -742,8 +742,8 @@ def validate_vision_capacity(vision) -> dict:
     ):
         if not _is_int(value) or int(value) <= 0:
             raise ValueError(f"enabled vision requires positive integer {label}")
-    if int(feature_slots) > _REQUEST_LANES:
-        raise ValueError(f"enabled vision feature_slots exceeds REQUEST_LANES ({_REQUEST_LANES})")
+    if int(feature_slots) > REQUEST_LANES:
+        raise ValueError(f"enabled vision feature_slots exceeds REQUEST_LANES ({REQUEST_LANES})")
     if not _is_int(patch_features) or int(patch_features) < 0 or int(patch_features) % 3 != 0:
         raise ValueError("enabled vision requires non-negative patch_features divisible by 3")
     if not isinstance(patch_capacities, (list, tuple)) or len(patch_capacities) == 0:

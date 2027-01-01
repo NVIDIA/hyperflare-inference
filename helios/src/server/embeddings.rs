@@ -313,13 +313,62 @@ fn append_coalesced_parts(
     flush_text(&mut text_buf, out)
 }
 
+pub(super) struct CachedProcessedImage {
+    processed: Arc<crate::frontend::images::ProcessedImages>,
+    input: crate::frontend::images::ImageInput,
+}
+
+pub(super) type ProcessedImageCache = std::collections::HashMap<String, CachedProcessedImage>;
+
+fn merge_processed_images(
+    items: &[Arc<crate::frontend::images::ProcessedImages>],
+) -> Arc<crate::frontend::images::ProcessedImages> {
+    if items.len() == 1 {
+        return Arc::clone(&items[0]);
+    }
+    let total_pixels: usize = items.iter().map(|p| p.pixel_values.len()).sum();
+    let total_geom: usize = items.iter().map(|p| p.geometry.len()).sum();
+    let total_pos: usize = items.iter().map(|p| p.position_ids.len()).sum();
+    let total_idx: usize = items.iter().map(|p| p.interpolation_indices.len()).sum();
+    let total_w: usize = items.iter().map(|p| p.interpolation_weights.len()).sum();
+    let mut pixel_values = Vec::with_capacity(total_pixels);
+    let mut geometry = Vec::with_capacity(total_geom);
+    let mut position_ids = Vec::with_capacity(total_pos);
+    let mut interpolation_indices = Vec::with_capacity(total_idx);
+    let mut interpolation_weights = Vec::with_capacity(total_w);
+    let mut cu_seqlens = Vec::with_capacity(total_geom + 1);
+    cu_seqlens.push(0i32);
+    let mut patch_cursor = 0i32;
+    for item in items {
+        pixel_values.extend_from_slice(&item.pixel_values);
+        geometry.extend_from_slice(&item.geometry);
+        position_ids.extend_from_slice(&item.position_ids);
+        interpolation_indices.extend_from_slice(&item.interpolation_indices);
+        interpolation_weights.extend_from_slice(&item.interpolation_weights);
+        for &seq in item.cu_seqlens.iter().skip(1) {
+            cu_seqlens.push(patch_cursor.saturating_add(seq));
+        }
+        if let Some(&last) = item.cu_seqlens.last() {
+            patch_cursor = patch_cursor.saturating_add(last);
+        }
+    }
+    Arc::new(crate::frontend::images::ProcessedImages {
+        pixel_values,
+        geometry,
+        position_ids,
+        interpolation_indices,
+        interpolation_weights,
+        cu_seqlens,
+    })
+}
+
 pub(super) fn encode_multimodal_parts(
     state: &HttpState,
     parts: &[MultimodalPart],
     prefix: &[u32],
     suffix: &[u32],
 ) -> Result<(Vec<u32>, Option<Arc<crate::frontend::images::ProcessedImages>>)> {
-    let mut cache = std::collections::HashMap::new();
+    let mut cache = ProcessedImageCache::new();
     encode_multimodal_parts_with_cache(state, parts, prefix, suffix, &mut cache)
 }
 
@@ -328,7 +377,7 @@ pub(super) fn encode_multimodal_parts_with_cache(
     parts: &[MultimodalPart],
     prefix: &[u32],
     suffix: &[u32],
-    decoded_cache: &mut std::collections::HashMap<String, crate::frontend::images::RgbImage>,
+    processed_cache: &mut ProcessedImageCache,
 ) -> Result<(Vec<u32>, Option<Arc<crate::frontend::images::ProcessedImages>>)> {
     let config = state.runtime.config();
     let input_vocab = config.contract.input_vocabulary;
@@ -386,19 +435,33 @@ pub(super) fn encode_multimodal_parts_with_cache(
             )
         })?;
 
-    let mut rgb_images = Vec::with_capacity(image_urls.len());
+    let mut per_image_processed = Vec::with_capacity(image_urls.len());
+    let mut image_inputs = Vec::with_capacity(image_urls.len());
     for url in &image_urls {
-        if let Some(cached) = decoded_cache.get(*url) {
-            rgb_images.push(cached.clone());
-        } else {
+        if !processed_cache.contains_key(*url) {
             let decoded = super::request::decode_image_data_url_rgb(url, processor)?;
-            decoded_cache.insert((*url).to_owned(), decoded.clone());
-            rgb_images.push(decoded);
+            let description = processor
+                .describe_image(&decoded)
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            let processed = processor
+                .process(std::slice::from_ref(&decoded))
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            processed_cache.insert(
+                (*url).to_owned(),
+                CachedProcessedImage {
+                    processed: Arc::new(processed),
+                    input: crate::frontend::images::ImageInput {
+                        description,
+                        source: crate::frontend::images::ImageSource::Decoded(Arc::new(decoded)),
+                    },
+                },
+            );
         }
+        let cached = &processed_cache[*url];
+        per_image_processed.push(Arc::clone(&cached.processed));
+        image_inputs.push(cached.input.clone());
     }
-    let processed = processor
-        .process(&rgb_images)
-        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    let processed = merge_processed_images(&per_image_processed);
     let total_features = processed.geometry.iter().try_fold(0usize, |acc, g| {
         acc.checked_add(g.tokens)
             .filter(|&sum| sum <= config.contract.vision.features_per_request)
@@ -426,16 +489,16 @@ pub(super) fn encode_multimodal_parts_with_cache(
         message_boundaries: Vec::new(),
         ordinary: Vec::new(),
     };
-    let prepared = crate::model::prepare_input(
+    let prepared = crate::model::prepare_image_inputs(
         config,
         &state.frontend,
         Some(processor),
         &rendered,
-        rgb_images,
+        image_inputs,
     )
     .map_err(|error| error.admission_context(AdmissionError::Image))?;
     validate_tokens(&prepared.tokens)?;
-    Ok((prepared.tokens, Some(Arc::new(processed))))
+    Ok((prepared.tokens, Some(processed)))
 }
 
 enum EmbeddingInput {
