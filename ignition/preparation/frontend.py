@@ -46,9 +46,10 @@ IMAGE_PROFILES = frozenset({
     "area_budget",
     "max_side_patch_merge",
     "sliced_canvas",
+    "hy4",
 })
 
-_EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4"})
+_EMPTY_IMAGE_PROFILES = frozenset({"padded_grid", "glm", "radio", "moonvit", "deepseek4", "hy4"})
 
 
 @dataclass(frozen=True)

@@ -74,6 +74,12 @@ pub fn prepare_image_inputs(
                 config.contract.frontend.position_dimensions,
             )?
         }
+        Some(ImageLayoutKind::Hy4) => crate::frontend::images::layouts::hy4::prepare_input(
+            config.contract.frontend.image_tokens.as_ref(),
+            processor,
+            rendered,
+            &images,
+        )?,
         Some(ImageLayoutKind::Glm) => crate::frontend::images::layouts::glm::prepare_input(
             frontend,
             processor,

@@ -44,6 +44,7 @@ pub(crate) fn pixel_row_width(
         ImageLayoutKind::Radio => ImagePreparationKind::Radio,
         ImageLayoutKind::Glm => ImagePreparationKind::Glm,
         ImageLayoutKind::ClassToken => ImagePreparationKind::PaddedGrid,
+        ImageLayoutKind::Hy4 => ImagePreparationKind::Hy4,
         ImageLayoutKind::Bracketed
         | ImageLayoutKind::RowBroken
         | ImageLayoutKind::SlicedCanvas => unreachable!(),
@@ -80,7 +81,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Radio
             | ImageLayoutKind::ClassToken
             | ImageLayoutKind::RowBroken
-            | ImageLayoutKind::SlicedCanvas,
+            | ImageLayoutKind::SlicedCanvas
+            | ImageLayoutKind::Hy4,
             "vision_num_features",
         ) => (Int32, 1),
         (
@@ -88,7 +90,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken,
+            | ImageLayoutKind::ClassToken
+            | ImageLayoutKind::Hy4,
             "vision_interpolation_indices",
         ) => (Int64, patches * 4),
         (
@@ -96,7 +99,8 @@ pub(crate) fn tensor_layout(
             | ImageLayoutKind::Moonvit
             | ImageLayoutKind::Step
             | ImageLayoutKind::Radio
-            | ImageLayoutKind::ClassToken,
+            | ImageLayoutKind::ClassToken
+            | ImageLayoutKind::Hy4,
             "vision_interpolation_weights",
         ) => (Float32, patches * 4),
         (ImageLayoutKind::Mimo, "vision_column_indices" | "vision_row_indices") => {
@@ -137,6 +141,7 @@ pub(crate) fn prepare(
         ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::RowBroken => row_broken(config, handle, images, image, destination_feature_offset),
         ImageLayoutKind::SlicedCanvas => sliced_canvas(config, handle, images, image, destination_feature_offset),
+        ImageLayoutKind::Hy4 => merged_grid(config, handle, images, image, destination_feature_offset),
     }
 }
 
@@ -152,7 +157,7 @@ fn merged_grid(
         Some(ImageLayoutKind::Moonvit | ImageLayoutKind::Step)
     ) {
         588
-    } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Radio) {
+    } else if matches!(config.contract.frontend.image_layout, Some(ImageLayoutKind::Radio | ImageLayoutKind::Hy4)) {
         768
     } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Glm) {
         1176
@@ -996,6 +1001,16 @@ mod tests {
                 ImageLayoutKind::RowBroken,
                 4,
                 588,
+            ),
+            (
+                ImageSettings::Hy4 {},
+                ImageLimits {
+                    patches_per_feature: 4,
+                    ..ImageLimits::default()
+                },
+                ImageLayoutKind::Hy4,
+                4,
+                768,
             ),
         ];
         for (settings, limits, layout, patches_per_feature, patch_features) in cases {

@@ -602,6 +602,7 @@ enum ImagePreparationKind {
   AREA_BUDGET_IMAGE_PREPARATION = 11;
   MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
   SLICED_CANVAS_IMAGE_PREPARATION = 13;
+  HY4_IMAGE_PREPARATION = 14;
 }
 enum ImageLayoutKind {
   IMAGE_LAYOUT_UNSPECIFIED = 0;
@@ -617,6 +618,7 @@ enum ImageLayoutKind {
   CLASS_TOKEN_IMAGE_LAYOUT = 10;
   ROW_BROKEN_IMAGE_LAYOUT = 11;
   SLICED_CANVAS_IMAGE_LAYOUT = 12;
+  HY4_IMAGE_LAYOUT = 13;
 }
 message ToolParser {
   ToolParserKind kind = 1;
@@ -819,6 +821,7 @@ message ImageSettings {
     AreaBudgetImageSettings area_budget = 11;
     MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
     SlicedCanvasImageSettings sliced_canvas = 13;
+    Empty hy4 = 14;
   }
 }
 message SlicedCanvasImageSettings {

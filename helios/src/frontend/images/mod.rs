@@ -14,6 +14,7 @@ mod deepseek_row_major;
 pub(crate) mod layouts;
 mod mimo;
 mod glm;
+mod hy4;
 mod area_budget;
 mod moonvit;
 mod orientation;
@@ -341,6 +342,7 @@ pub enum ImageSettings {
     AreaBudget(AreaBudgetImageSettings),
     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
     SlicedCanvas(SlicedCanvasImageSettings),
+    Hy4 {},
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -395,6 +397,7 @@ impl ImageSettings {
             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
             Self::SlicedCanvas(_) => ImagePreparationKind::SlicedCanvas,
+            Self::Hy4 {} => ImagePreparationKind::Hy4,
         }
     }
 }
@@ -495,6 +498,7 @@ enum Profile {
     AreaBudget(area_budget::Processor),
     MaxSidePatchMerge(max_side_patch_merge::Processor),
     SlicedCanvas(sliced_canvas::Processor),
+    Hy4,
 }
 
 impl ImageProcessor {
@@ -535,6 +539,7 @@ impl ImageProcessor {
             ImageSettings::SlicedCanvas(settings) => {
                 Profile::SlicedCanvas(sliced_canvas::Processor::load(settings, limits)?)
             }
+            ImageSettings::Hy4 {} => Profile::Hy4,
             ImageSettings::Mimo(settings) => Profile::MiMo(mimo::load(&settings, limits)?),
             ImageSettings::PatchMerge(settings) => Profile::PatchMerge(patch_merge::Processor::load(settings, limits)?),
             ImageSettings::Qwen(settings) => {
@@ -888,15 +893,15 @@ impl ImageProcessor {
         hash.update((image.height as u64).to_le_bytes());
         if matches!(
             self.profile,
-            Profile::AreaBudget(_) | Profile::MaxSidePatchMerge(_)
+            Profile::AreaBudget(_) | Profile::MaxSidePatchMerge(_) | Profile::Hy4
         ) && let Some(alpha) = &image.alpha
         {
             area_budget::hash_composited_rgb(&image.pixels, alpha, &mut hash);
         } else {
             hash.update(&image.pixels);
         }
-        // MoonViT resizes retained alpha and CMYK planes; the padded grid composites alpha.
-        if matches!(self.profile, Profile::Moonvit | Profile::PaddedGrid) {
+        // MoonViT resizes retained alpha and CMYK planes; the padded grid and Hy4 composite alpha.
+        if matches!(self.profile, Profile::Moonvit | Profile::PaddedGrid | Profile::Hy4) {
             hash.update([u8::from(image.nearest_resize)]);
             for channel in [&image.alpha, &image.cmyk] {
                 hash.update([u8::from(channel.is_some())]);
@@ -962,6 +967,7 @@ impl ImageProcessor {
             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
             Profile::SlicedCanvas(_) => ImagePreparationKind::SlicedCanvas,
+            Profile::Hy4 => ImagePreparationKind::Hy4,
         }
     }
 
@@ -1017,6 +1023,7 @@ impl ImageProcessor {
     pub(crate) fn expected_patches_per_feature(&self) -> Option<usize> {
         match &self.profile {
             Profile::PatchMerge(_) => Some(MERGE * MERGE),
+            Profile::Hy4 => Some(MERGE * MERGE),
             Profile::AreaBudget(processor) => Some(processor.patches_per_feature()),
             Profile::MaxSidePatchMerge(processor) => Some(processor.patches_per_feature()),
             Profile::SlicedCanvas(processor) => Some(processor.patches_per_feature()),
@@ -1176,7 +1183,7 @@ impl ImageProcessor {
         // ignores RGB tRNS keys.
         let retain_alpha = match self.profile {
             Profile::Moonvit => info.color_type != png::ColorType::Rgb,
-            Profile::PaddedGrid | Profile::AreaBudget(_) | Profile::MaxSidePatchMerge(_) => true,
+            Profile::PaddedGrid | Profile::AreaBudget(_) | Profile::MaxSidePatchMerge(_) | Profile::Hy4 => true,
             _ => false,
         };
         let nearest =
@@ -1199,7 +1206,7 @@ impl ImageProcessor {
                 e,
             )))
         })?;
-        let orientation = if matches!(self.profile, Profile::Moonvit | Profile::DeepseekRowMajor(_) | Profile::PaddedGrid) {
+        let orientation = if matches!(self.profile, Profile::Moonvit | Profile::DeepseekRowMajor(_) | Profile::PaddedGrid | Profile::Hy4) {
             1
         } else {
             reader
@@ -1372,7 +1379,7 @@ impl ImageProcessor {
                 "animated WebP is unsupported; provide a still image",
             ))));
         }
-        let orientation = if matches!(self.profile, Profile::Moonvit | Profile::DeepseekRowMajor(_) | Profile::PaddedGrid) {
+        let orientation = if matches!(self.profile, Profile::Moonvit | Profile::DeepseekRowMajor(_) | Profile::PaddedGrid | Profile::Hy4) {
             1
         } else {
             decoder
@@ -1398,6 +1405,7 @@ impl ImageProcessor {
                     | Profile::PaddedGrid
                     | Profile::AreaBudget(_)
                     | Profile::MaxSidePatchMerge(_)
+                    | Profile::Hy4
             )
             .then(|| decoded.chunks_exact(4).map(|pixel| pixel[3]).collect());
             // Free the 4-channel RGBA buffer before orientation allocates a rotated copy.
@@ -1522,6 +1530,7 @@ impl ImageProcessor {
                         | Profile::PaddedGrid
                         | Profile::AreaBudget(_)
                         | Profile::MaxSidePatchMerge(_)
+                        | Profile::Hy4
                 )
             })
             .map(|transparent| {
@@ -1548,6 +1557,7 @@ impl ImageProcessor {
             Profile::AreaBudget(profile) => profile.geometry(width, height),
             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
             Profile::SlicedCanvas(profile) => profile.geometry(width, height),
+            Profile::Hy4 => hy4::geometry(self.limits, width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -1565,6 +1575,7 @@ impl ImageProcessor {
             Profile::AreaBudget(profile) => profile.resized_rgb(image),
             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
             Profile::SlicedCanvas(profile) => profile.resized_rgb(image),
+            Profile::Hy4 => hy4::resized_rgb(self.limits, image),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -1587,6 +1598,7 @@ impl ImageProcessor {
             Profile::AreaBudget(profile) => profile.process(images),
             Profile::MaxSidePatchMerge(profile) => profile.process(images),
             Profile::SlicedCanvas(profile) => profile.process(images),
+            Profile::Hy4 => hy4::process(self.limits, images),
         }
     }
     pub fn expand_prompt(
@@ -1634,6 +1646,7 @@ impl ImageProcessor {
             Profile::SlicedCanvas(_) => {
                 Err("sliced-canvas image expansion requires its prepared layout".into())
             }
+            Profile::Hy4 => Err("Hy4 image expansion requires its prepared layout".into()),
         }
     }
 }
@@ -1651,6 +1664,7 @@ pub(super) fn fixed_patch_features(
         ImagePreparationKind::Radio => Some(768),
         ImagePreparationKind::Glm => Some(1176),
         ImagePreparationKind::PaddedGrid => Some(padded_grid::FEATURES),
+        ImagePreparationKind::Hy4 => Some(hy4::FEATURES),
         ImagePreparationKind::PatchMerge
         | ImagePreparationKind::AreaBudget
         | ImagePreparationKind::MaxSidePatchMerge

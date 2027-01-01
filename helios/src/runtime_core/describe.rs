@@ -695,6 +695,7 @@ pub(super) fn vision_json(
             Profile::SlicedCanvas(c) => Value::Object(super::protobuf::sliced_canvas_image_json(c, true)),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
+            Profile::Hy4(_) => json!({"profile": "hy4"}),
         }
     });
     let mut value = json!({
