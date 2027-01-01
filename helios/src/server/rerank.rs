@@ -398,37 +398,24 @@ pub(super) async fn create(
             prefix_tokens.extend_from_slice(&instruct_tokens);
             prefix_tokens.extend_from_slice(&encode_frontend.pair_query_prefix_tokens);
 
-            // Preserve shared_prefix_len when the query has no images (coalescing adjacent Text parts).
-            let shared_prefix_len = if !query.has_images() {
-                let (q_tokens, _) = super::embeddings::encode_multimodal_parts(
-                    &state_for_tok,
-                    &query.parts,
-                    &prefix_tokens,
-                    &encode_frontend.pair_doc_prefix_tokens,
-                )?;
-                q_tokens.len()
-            } else {
-                0
-            };
-
             let mut processed_cache = super::embeddings::ProcessedImageCache::new();
+            let query_prefix = super::embeddings::prepare_rerank_query_prefix(
+                &state_for_tok,
+                &query.parts,
+                &prefix_tokens,
+                &encode_frontend.pair_doc_prefix_tokens,
+                &mut processed_cache,
+            )?;
+            let shared_prefix_len = query_prefix.shared_prefix_len;
+
             let mut items = Vec::with_capacity(doc_items.len());
             let mut item_images = Vec::with_capacity(doc_items.len());
             let mut total_tokens = 0usize;
             for doc in &doc_items {
-                let mut combined = Vec::with_capacity(query.parts.len() + doc.parts.len() + 1);
-                combined.extend(query.parts.iter().cloned());
-                // Always insert a Tokens boundary (even when pair_doc_prefix_tokens is empty)
-                // so append_coalesced_parts flushes query text before tokenizing document text,
-                // keeping tokenization and shared_prefix_len aligned with the text-only path.
-                combined.push(super::embeddings::MultimodalPart::Tokens(
-                    encode_frontend.pair_doc_prefix_tokens.clone(),
-                ));
-                combined.extend(doc.parts.iter().cloned());
-                let (tokens, processed) = super::embeddings::encode_multimodal_parts_with_cache(
+                let (tokens, processed) = super::embeddings::encode_rerank_doc_with_prefix(
                     &state_for_tok,
-                    &combined,
-                    &prefix_tokens,
+                    &query_prefix,
+                    &doc.parts,
                     &encode_frontend.pair_suffix_tokens,
                     &mut processed_cache,
                 )?;

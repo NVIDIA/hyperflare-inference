@@ -141,9 +141,10 @@ Under contract version 3, a prepared model may additionally declare multi-reques
 `1 <= W <= P`, 64-aligned `max(64, B) <= P <= B * W`,
 `P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill (`B == 1`)
 retains `packed_token_capacity == 0`, and `SCORED_PREFILL` stays `B == 1`.
-Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
-`IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT` when
-`B >= 2`. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
+Packed prefill is text-only: shared `PREFILL` validation forbids
+`IMAGE_FEATURE_SLOT`, `IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and
+`IMAGE_RIGHT_CONTEXT` when `B >= 2` (stateless `ENCODE` graphs follow the
+separate `GraphOperation::ENCODE` rules below). `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
 `QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
 completing lane), packs active tokens contiguously within `P`, and rejects
 image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
