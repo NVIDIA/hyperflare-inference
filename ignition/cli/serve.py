@@ -81,6 +81,10 @@ def _audio_input_body_bytes(prepared) -> int:
     audio_input = contract.get("audio_input") or {}
     max_samples = int(audio_input.get("max_samples") or 0)
     if max_samples > 0:
+        if (contract.get("frontend") or {}).get("transcription"):
+            # Long-form transcription chunks audio across up to 128 encoder windows (64M planar
+            # samples), so reserve Helios's 256 MiB HTTP body cap for multi-minute uploads.
+            return _MAX_BODY_BYTES
         channels = max(1, int(audio_input.get("channels") or 1))
         # Reserve space for uncompressed float32/PCM WAV + multipart framing overhead (minimum 16 MiB).
         declared = max(declared, 16 << 20, max_samples * channels * 8)

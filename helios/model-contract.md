@@ -264,8 +264,10 @@ via Helios's sandboxed Jinja engine with `audio_samples`, `sample_rate`,
 `audio_channels`, `audio_duration_ms`, `language`, `prompt` (verified at request
 render time to ensure the template consumes `prompt` for the active request
 context, returning HTTP 400 `unsupported_feature` if ignored, and encoded as
-ordinary text so caller text cannot inject control tokens), and `task`
-(`"transcribe"` or `"translate"`), alongside optional `languages` allowlist
+ordinary text so caller text cannot inject control tokens), `task`
+(`"transcribe"` or `"translate"`), and `timestamps` (`true` when the requested
+`response_format` consumes timed segments—`"verbose_json"`, `"srt"`, `"vtt"`,
+or `"diarized_json"`—and `false` for `"json"` and `"text"`), alongside optional `languages` allowlist
 (also compatible with `LANGUAGE_INDEX`), `default_language`, and optional
 `default_max_tokens_per_second` / `default_max_tokens_offset` bounds. Dedicated
 non-chat ASR cores (empty `assistant_marker`, no tools, reasoning,

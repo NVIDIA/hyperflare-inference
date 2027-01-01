@@ -28,7 +28,7 @@ Clients execute tools and return results in subsequent turns.
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
-| `POST /v1/audio/transcriptions` / `POST /v1/audio/translations` | Multipart WAV `file` (bounded to `audio_input.max_samples`), optional `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`), `temperature`, `stream` | JSON, plain text, `verbose_json`, or SSE `transcript.text.delta` / `transcript.text.done` events |
+| `POST /v1/audio/transcriptions` / `POST /v1/audio/translations` | Multipart WAV `file` (segmented across `audio_input.max_samples` windows up to 128 chunks and 256 MiB resampled planar PCM), optional `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`, `diarized_json`), `timestamp_granularities[]` (`segment`, `word`), `temperature`, `stream` | JSON, plain text, SubRip (`srt`), WebVTT (`vtt`), `verbose_json`, `diarized_json`, or SSE `transcript.text.delta` / `transcript.text.done` events |
 | `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
 | `flare.prefill.v1.PrefillService` (HTTP/2 gRPC on the same port) | Disaggregated prefill scope verification (`GetPrefillScope`) and token-level zero-decode handoff (`PrefillHandoff`) | Internal Decode-to-Prefill handoff over centralized Selene (see [disaggregated-serving.md](disaggregated-serving.md)) |
 
@@ -1616,21 +1616,44 @@ continuation routes from discovery, skip grammar compilation, and reject
   unless `LANGUAGE_INDEX` is bound with multiple languages), `prompt` (accepted
   when the compiled template consumes `prompt` for the active request context;
   ignored prompts return HTTP 400 `unsupported_feature`),
-  `response_format` (`"json"` default, `"text"`, or `"verbose_json"` reporting
-  `task`, `language`, `duration`, and `text`; `"srt"`, `"vtt"`,
-  `"diarized_json"`, `timestamp_granularities[]`, and `chunking_strategy` return
-  HTTP 400 `unsupported_feature`), `temperature` (resolved through the shared
+  `response_format` (`"json"` default, `"text"`, `"verbose_json"`, `"srt"`,
+  `"vtt"`, or `"diarized_json"`), `timestamp_granularities` /
+  `timestamp_granularities[]` (`"segment"` and/or `"word"`, valid with
+  `"verbose_json"` and `"diarized_json"`; `verbose_json` omits `segments` when
+  `timestamp_granularities[]` explicitly selects `"word"` without `"segment"`;
+  `chunking_strategy` returns HTTP 400 `unsupported_feature`), `temperature`
+  (resolved through the shared
   `sampling_defaults` and `sampling_ranges` clamping path; omitted inherits core
   defaults), and `stream` (`true` streams OpenAI SSE `transcript.text.delta` and
   `transcript.text.done` events and requires `response_format` `"json"` or
   omitted; generation is validated and enqueued before returning HTTP `200`).
   Multipart uploads enforce the shared `audio_input` `max_body_bytes` budget
   (HTTP `413` `request_too_large`) and a 60 s body-read deadline (HTTP `408`).
-  Input WAVs are resampled to `audio_input` geometry and bounded strictly to
-  `16..=audio_input.max_samples` (longer clips return HTTP `400`). Prompts are
-  rendered by the core's sandboxed Jinja `prompt_template` or
-  `translation_prompt_template`, keeping untrusted `prompt` text encoded as
-  ordinary tokens so it cannot inject control tokens.
+  Input WAVs are resampled to `audio_input` geometry, bounded before resampling
+  to `16..=min(128 * audio_input.max_samples, 67_108_864 / channels)` samples per
+  channel (256 MiB resampled planar F32 cap; shorter or longer clips return HTTP
+  `400`), and segmented across sequential `audio_input.max_samples` chunks
+  (zero-padding any trailing `< 16`-sample tail to 16 samples while accumulating
+  per-chunk time offsets clamped to `[offset, chunk_end]` so segment timestamps
+  remain monotonic across long-form recordings). Prompts are rendered by the
+  core's sandboxed Jinja `prompt_template` or `translation_prompt_template`
+  (exposing boolean `timestamps` alongside `audio_samples`, `sample_rate`,
+  `audio_channels`, `audio_duration_ms`, `task`, `language`, and `prompt`),
+  keeping untrusted `prompt` text encoded as ordinary tokens so it cannot inject
+  control tokens. Generated added/special tokens are inspected before stripping
+  special tokens: `<|SS.FF|>` timestamp tokens (`0.00..=30.00`) delimit timed
+  segments (falling back to `[offset, chunk_end]` segments for non-empty chunks
+  when no timestamp tokens are emitted), `<|lang:xx|>` / `<|language:xx|>` (and
+  contract-declared `<|xx|>` language tokens) populate `language` when the
+  request omitted `language`, `<|speaker:...>` / `<|spk:...>` assign speaker
+  labels (normalizing numeric IDs to `SPEAKER_XX`, and defaulting every segment
+  to `"SPEAKER_00"` in `"diarized_json"` when no speaker tag is emitted), and
+  optional `<|event:...>` / `<|audio_event:...>`, `<|emotion:...>` /
+  `<|emo:...>`, `<|vad:A:V:D>`, and `<|prosody:...>` special tokens populate
+  `audio_events`, per-segment `emotion`, and top-level `paralinguistics` on
+  `"verbose_json"` and `"diarized_json"` while remaining stripped from `"json"`,
+  `"text"`, SSE deltas, and subtitle cue text. Requesting `"word"` granularity
+  interpolates character-proportional `words` spans within each timed segment.
 
 ## Clients and tests
 
