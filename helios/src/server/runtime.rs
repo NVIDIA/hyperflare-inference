@@ -3369,7 +3369,13 @@ impl ModelRuntime {
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
-            let (derived_cache_salt, audio_digest) = prompt.derive_cache_salt_and_audio_digest();
+            let (derived_cache_salt, raw_audio_digest) = prompt.derive_cache_salt_and_audio_digest();
+            // Warm AUDIO_FEATURE_SLOT reuse is only safe for stateless speaker-reference
+            // conditioning on speech-synthesis models (has_audio_output). Multimodal and
+            // ASR encoders bind audio feature slots to (request_slot, request_generation)
+            // on device, so reusing a cached slot on a different request fails validation
+            // (device error 32).
+            let audio_digest = if has_audio_output { raw_audio_digest } else { None };
             let host_lookup = prompt.cache_write_policy.allows_gpu_checkpoints();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),

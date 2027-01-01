@@ -1519,8 +1519,9 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   sampling parameters are clamped to core-declared ranges (`max_tokens: 0` is
   rejected); prefix-cache keys isolate requests by `language_index` and a
   SHA-256 digest of the prepared `audio_reference` PCM; and Helios caches
-  encoded `AUDIO_FEATURE_SLOT` entries across requests by that reference audio
-  digest (sharing warm slots concurrently, evicting idle slots LRU, honoring
+  encoded `AUDIO_FEATURE_SLOT` entries across speech-synthesis requests
+  (`audio_output` enabled) by that reference audio digest (sharing warm slots
+  concurrently, evicting idle slots LRU, honoring
   `Cache-Control: no-store` by skipping cache writes while still reading
   already-warm slots, and invalidating on `POST /v1/cache/reset` or VMM
   sleep). On standalone diffusion
