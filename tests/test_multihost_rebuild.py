@@ -1078,6 +1078,7 @@ def test_rebuild_unified_respects_cli_compile_workers_and_multihost_session(tmp_
             "rebuild", "fake-core",
             "--config", str(cfg_path),
             "--tp", "1,2",
+            "--gpus", "0,1",
             "--tuning-gpus", "0,1,2,3",
             "--compile-workers", "2",
         ],
@@ -1116,6 +1117,8 @@ def test_rebuild_unified_respects_cli_compile_workers_and_multihost_session(tmp_
         Path(cmd[dest_idx]).mkdir(parents=True, exist_ok=True)
 
     assert _rebuild_unified(default_args, (1, 2), runner=default_runner) == 0
+    # Automatic children select ranks only after reading their source architecture.
+    assert all("--gpus" not in cmd for cmd in default_children.values())
     assert default_children["tp2"][default_children["tp2"].index("--tuning-gpus") + 1] == "0,1,2,3"
     assert default_children["tp1"][default_children["tp1"].index("--tuning-gpus") + 1] == "0,1,2,3"
 

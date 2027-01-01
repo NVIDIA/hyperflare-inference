@@ -82,6 +82,15 @@ def resolve_parameters(model: ResolvedModel, args, configuration: Configuration 
     return resolved
 
 
+def automatic_gpus(configuration, model, gpus, tp, *, parameters, explicit_flags, lcm_shards):
+    """Choose rank order for a fixed TP size before binding child and tuning GPU lists."""
+    plan = planning.plan(
+        model.recipe, model.checkpoint, tuple(gpus), requested_tp=tp, parameters=parameters,
+        reserve_bytes=configuration.reserve_bytes, explicit_flags=explicit_flags, lcm_shards=lcm_shards,
+    )
+    return ",".join(str(gpu.index) for gpu in plan.gpus)
+
+
 def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
            gpus: str | None = None,
            parameters: RecipeParameters | None = None,
@@ -153,7 +162,8 @@ def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> plannin
                     "tuning replicas require identical enforced power limits during autotuning "
                     "(apply a uniform nvidia-smi -pl cap or pass --autotune-effort off)"
                 )
-        minimum = (plan.fixed_bytes + plan.headroom_bytes + plan.reserve_bytes
+        minimum = (plan.rank_weights[position % count] + plan.graph_bytes + plan.live_bytes
+                   + plan.headroom_bytes + plan.reserve_bytes
                    + plan.minimum_pages * plan.costs.page_bytes)
         if gpu.free_bytes < minimum:
             raise UsageError(f"tuning GPU {gpu.index} needs at least {minimum >> 20} MiB free for a model replica")

@@ -156,6 +156,37 @@ def _gpu(index, free_gib=95, capability=(12, 0)):
                         96 * GIB, int(free_gib * GIB), capability)
 
 
+def test_unequal_weight_shards_limit_pages_in_device_order():
+    recipe = _recipe(ranks=(2,))
+    costs = replace(recipe.ranks[2], weight_offsets=(8 * GIB, -8 * GIB))
+    recipe = replace(recipe, ranks={2: costs})
+    cp = recipe.checkpoints[0]
+    gpus = (_gpu(0, 52), _gpu(1, 36))
+    plan = planning.fit(recipe, cp, gpus)
+    assert plan.rank_weights == (38 * GIB, 22 * GIB)
+    assert plan.to_dict()["rank_weights_bytes"] == list(plan.rank_weights)
+    assert plan.fits
+    for gpu, weight in zip(gpus, plan.rank_weights):
+        available = gpu.free_bytes - weight - plan.graph_bytes - plan.live_bytes - plan.headroom_bytes - plan.reserve_bytes
+        assert plan.page_bytes <= available < plan.page_bytes + costs.page_bytes
+    inverted = planning.fit(recipe, cp, gpus[::-1])
+    assert not inverted.fits and inverted.limiting_rank == 0
+    assert plan.free_bytes == gpus[0].free_bytes
+    assert plan.to_dict()["weights_bytes"] == 38 * GIB
+    assert plan.supply_bytes == gpus[0].free_bytes - plan.headroom_bytes - plan.reserve_bytes
+    reversed_gpus = (_gpu(0, 36), _gpu(1, 52), _gpu(2, 27))
+    auto = planning.plan(recipe, cp, reversed_gpus)
+    assert tuple(g.index for g in auto.gpus) == (1, 0)
+    assert auto.pages == plan.pages
+    with pytest.raises(planning.CapacityError, match="on rank 0"):
+        planning.plan(recipe, cp, reversed_gpus, selected=(0, 1))
+    with pytest.raises(ValueError, match="summing to zero"):
+        replace(costs, weight_offsets=(1, 0))
+    for offsets in ((0,), (31 * GIB, -31 * GIB)):
+        with pytest.raises(planning.UsageError, match="weight offsets"):
+            planning.fit(replace(recipe, ranks={2: replace(costs, weight_offsets=offsets)}), cp, gpus)
+
+
 def test_custom_parameter_hooks_validation_automatic_sizing_and_manifest(monkeypatch):
     monkeypatch.setattr("ignition.preparation.source_identity.source_identity", lambda: "test-source")
     unsupported = _recipe("plain", ranks=(1, 2, 4), parameters=ToyShardingParameters(
@@ -780,6 +811,34 @@ def test_automatic_selection_requires_prefill_chunk_to_fit_context(monkeypatch):
     assert tp2_plan.world_size == 2
     assert tp2_plan.context >= params.prefill_chunk
 
+    # With 6 GiB and 4 GiB shards, index order leaves only 2 GiB for pages
+    # on rank zero. Reversing the pair leaves 4 GiB on each rank.
+    unequal = replace(recipe, ranks={2: replace(recipe.ranks[2], weight_offsets=(GIB, -GIB))})
+    pair = (replace(small_gpu, free_bytes=8 * GIB + headroom),
+            replace(large_gpu, free_bytes=10 * GIB + headroom))
+    placed = planning.plan(unequal, ckpt, pair, parameters=params)
+    assert placed.gpus == pair[::-1]
+    assert placed.context >= params.prefill_chunk
+    with pytest.raises(planning.UsageError, match="prefill-chunk-size"):
+        planning.plan(unequal, ckpt, pair, selected=(0, 1), parameters=params)
+
+    # Model Linux small-SoC headroom even when the test runs on Windows.
+    monkeypatch.setattr(planning, "is_small_integrated_memory", lambda total_bytes: total_bytes <= 16 * GIB)
+    # The two integrated GPUs fit 128 pages each. Adding a discrete GPU
+    # increases group headroom by 896 MiB, more than its extra free memory.
+    shared = replace(small_gpu, integrated=True, total_bytes=16 * GIB,
+                     free_bytes=8 * GIB + headroom - 896 * MIB)
+    devices = (shared, replace(shared, index=1, uuid="GPU-0001"),
+               replace(large_gpu, index=2, uuid="GPU-0002", free_bytes=shared.free_bytes + 256 * MIB))
+    with pytest.raises(UsageError, match="--prefill-chunk-size 16,384 exceeds the 8,192-token context"):
+        planning.plan(unequal, ckpt, devices, parameters=params)
+
+    larger = replace(devices[1], free_bytes=shared.free_bytes + 2 * GIB)
+    discrete = replace(devices[2], free_bytes=larger.free_bytes + 256 * MIB)
+    reordered = planning.plan(unequal, ckpt, (shared, larger, discrete), parameters=params)
+    assert reordered.gpus == (larger, shared)
+    assert reordered.context >= params.prefill_chunk
+
     # Explicit --gpus still surfaces the exact UsageError when the chosen GPU cannot hold prefill_chunk.
     with pytest.raises(UsageError, match="--prefill-chunk-size 16,384 exceeds"):
         planning.plan(recipe, ckpt, (small_gpu, large_gpu), selected=(0,), parameters=params)
@@ -792,7 +851,6 @@ def test_automatic_selection_requires_prefill_chunk_to_fit_context(monkeypatch):
 
     # Small integrated GPU (<= 16 GiB total) uses SMALL_INTEGRATED_HEADROOM_BYTES so it fits minimum_pages,
     # while a discrete GPU with slightly more raw free memory still falls short of discrete headroom.
-    monkeypatch.setattr(planning, "is_small_integrated_memory", lambda total_bytes: total_bytes <= 16 * GIB)
     small_tp1 = replace(
         _recipe(device_gib=2, ranks=(1,), parameters=params),
         page_tokens=64,
@@ -1109,6 +1167,15 @@ def test_sparse_nvml_gpu_indices_select_by_device_index_not_position(monkeypatch
         serve.export(export_args)
     assert seen_export_gpus == ["1,2"]
 
+    # TP=1 also fits on GPU 2. Keep the requested TP and assign the larger shard there.
+    fake_model.recipe = replace(recipe, ranks={**recipe.ranks, 2: replace(
+        recipe.ranks[2], weight_offsets=(8 * GIB, -8 * GIB))})
+    monkeypatch.setattr(Host, "discover", staticmethod(lambda: rebuild_host))
+    with pytest.raises(RuntimeError, match="stop-after-prepare"):
+        serve.export(parse_args(["export", ckpt.alias, "--tp", "2"], recipes=(fake_model.recipe,)))
+    assert seen_export_gpus[-1] == "2,1"
+
+    monkeypatch.setattr(Host, "discover", staticmethod(lambda: sparse_host))
     # join() resolves --gpu by NVML index and defaults omitted --gpu to the first available GPU.
     import sys
     parsed_join = parse_args(["join", "127.0.0.1:29500", "--rank", "1", "--ranks", "2"])
@@ -1139,3 +1206,22 @@ def test_sparse_nvml_gpu_indices_select_by_device_index_not_position(monkeypatch
         assert session_gpus == [2, 1]
         with pytest.raises(UsageError, match="--gpu 0 names a GPU this host does not have"):
             serve.join(parse_args(["join", "127.0.0.1:29500", "--rank", "1", "--ranks", "2", "--gpu", "0"]))
+
+
+def test_unequal_rebuild_keeps_source_architecture_and_tp():
+    from ignition.cli.preparation import Host
+    from ignition.cli.rebuild import select_rebuild_gpus
+
+    recipe = _recipe(device_gib=20, ranks=(1, 2))
+    recipe = replace(recipe, ranks={**recipe.ranks, 2: replace(
+        recipe.ranks[2], weight_offsets=(8 * GIB, -8 * GIB))})
+    small = planning.Gpu(1, "Small", "GPU-1", 96 * GIB, 12 * GIB, (12, 0))
+    large = replace(small, index=2, uuid="GPU-2", free_bytes=80 * GIB)
+    other = replace(large, index=0, uuid="GPU-0", capability=(12, 1))
+    selected = select_rebuild_gpus(
+        SimpleNamespace(reserve_bytes=0), SimpleNamespace(recipe=recipe, checkpoint=recipe.checkpoints[0]),
+        Host(gpus=(other, small, large), restriction=None),
+        importer=SimpleNamespace(tensor_parallel=2, architecture=(12, 0)),
+        parameters=recipe.parameters, explicit_flags=frozenset(), gpus_arg=None,
+    )
+    assert selected == "2,1"

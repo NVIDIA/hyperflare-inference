@@ -1208,6 +1208,18 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
         ("tp4", "0,1,2,3", all16),
     ]
 
+    # Each child must receive the rank order that fits its own shard sizes.
+    model.recipe = replace(recipe, ranks={**recipe.ranks, 2: replace(
+        recipe.ranks[2], weight_offsets=(1 << 30, -(1 << 30)))})
+    pair = _fake_sm120_host(2)
+    pair = replace(pair, gpus=(replace(pair.gpus[0], free_bytes=3 << 30), pair.gpus[1]))
+    rc, plans, jobs = _run(
+        pair, tp_sizes=(1, 2), gpus=None, tuning_gpus=None,
+        raw_argv=["export", "multitp-demo", "--tp", "1,2"],
+    )
+    assert [_flag_value(cmd, "--gpus") for _, cmd in jobs] == ["1", "1,0"]
+    model.recipe = recipe
+
     # Non-zero serving GPUs inside a range tuning pool are moved to the front so tuning_devices() passes.
     rc, plans, jobs = _run(
         host16,
@@ -1330,21 +1342,8 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
     # Same silicon (identical capability, integrated flag, and CUDA cores) with different
     # OEM product names (Workstation vs Max-Q) is admitted by tuning_devices(); differing
     # CUDA core counts are still rejected up front.
-    from dataclasses import dataclass as dc_dataclass
     from ignition.cli.preparation import tuning_devices as cli_tuning_devices
-
-    @dc_dataclass(frozen=True)
-    class _DummyPlan:
-        world_size: int
-        gpus: tuple
-        compile_workers: int | None
-        fixed_bytes: int
-        headroom_bytes: int
-        reserve_bytes: int
-        minimum_pages: int
-        costs: object
-        tuning_gpus: tuple = ()
-        autotune_effort: str = "default"
+    from ignition.planning import fit
 
     base8 = _fake_sm120_host(8)
     mixed_oem_gpus = (
@@ -1365,18 +1364,19 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
         ),
     )
     mixed_oem_host = replace(base8, gpus=mixed_oem_gpus)
-    dummy_plan = _DummyPlan(
-        world_size=2,
-        gpus=mixed_oem_gpus[:2],
-        compile_workers=None,
-        fixed_bytes=0,
-        headroom_bytes=0,
-        reserve_bytes=0,
-        minimum_pages=0,
-        costs=SimpleNamespace(page_bytes=0),
-    )
-    admitted = cli_tuning_devices(dummy_plan, mixed_oem_host, "0,1,2,3")
+    unequal = replace(recipe, ranks={2: replace(recipe.ranks[2], weight_offsets=(1 << 30, -(1 << 30)))})
+    replica_plan = fit(unequal, checkpoint, mixed_oem_gpus[:2], parameters=base_params)
+    tuning_off = replace(replica_plan.parameters, autotune_effort="off")
+    admitted = cli_tuning_devices(replica_plan, mixed_oem_host, "0,1,2,3")
     assert tuple(g.index for g in admitted.tuning_gpus) == (0, 1, 2, 3)
+
+    # A replica with room for the smaller shard can serve rank one only.
+    small = replace(mixed_oem_gpus[3], free_bytes=replica_plan.fixed_bytes + replica_plan.headroom_bytes
+                    + replica_plan.reserve_bytes + replica_plan.minimum_pages * replica_plan.costs.page_bytes - 1)
+    limited = replace(mixed_oem_host, gpus=(*mixed_oem_gpus[:3], small))
+    assert cli_tuning_devices(replica_plan, limited, "0,1,2,3").tuning_gpus[-1] == small
+    with pytest.raises(UsageError, match="tuning GPU 3 needs"):
+        cli_tuning_devices(replica_plan, limited, "0,1,3,2")
 
     # Uncapped mixed-TDP (600 W vs 300 W) fails fast at CLI admission during autotuning,
     # but is permitted when autotune_effort == "off".
@@ -1385,11 +1385,11 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
         *(replace(g, power_limit_mw=300_000) for g in mixed_oem_gpus[1:]),
     )
     mixed_tdp_host = replace(base8, gpus=mixed_tdp_gpus)
-    mixed_tdp_plan = replace(dummy_plan, gpus=mixed_tdp_gpus[:2])
+    mixed_tdp_plan = replace(replica_plan, gpus=mixed_tdp_gpus[:2])
     with pytest.raises(UsageError, match="identical enforced power limits"):
         cli_tuning_devices(mixed_tdp_plan, mixed_tdp_host, "0,1,2,3")
     admitted_off = cli_tuning_devices(
-        replace(mixed_tdp_plan, autotune_effort="off"), mixed_tdp_host, "0,1,2,3"
+        replace(mixed_tdp_plan, parameters=tuning_off), mixed_tdp_host, "0,1,2,3"
     )
     assert tuple(g.index for g in admitted_off.tuning_gpus) == (0, 1, 2, 3)
 
@@ -1397,7 +1397,7 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
     unknown_tdp_gpus = tuple(replace(g, power_limit_mw=None) for g in mixed_oem_gpus)
     with pytest.raises(UsageError, match="identical enforced power limits"):
         cli_tuning_devices(
-            replace(dummy_plan, gpus=unknown_tdp_gpus[:2]),
+            replace(replica_plan, gpus=unknown_tdp_gpus[:2]),
             replace(base8, gpus=unknown_tdp_gpus),
             "0,1,2,3",
         )
@@ -1412,16 +1412,16 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
         replace(mixed_oem_gpus[0], index=3, uuid="GPU-3", power_limit_mw=600_000),
     )
     same_name_host = replace(base8, gpus=same_name_mixed_tdp)
-    same_name_plan = replace(dummy_plan, gpus=same_name_mixed_tdp[:2])
+    same_name_plan = replace(replica_plan, gpus=same_name_mixed_tdp[:2])
     with pytest.raises(UsageError, match="identical enforced power limits"):
         cli_tuning_devices(same_name_plan, same_name_host, "0,1,2,3")
     admitted_same_off = cli_tuning_devices(
-        replace(same_name_plan, autotune_effort="off"), same_name_host, "0,1,2,3"
+        replace(same_name_plan, parameters=tuning_off), same_name_host, "0,1,2,3"
     )
     assert tuple(g.index for g in admitted_same_off.tuning_gpus) == (0, 1, 2, 3)
     same_name_unknown_tdp = tuple(replace(g, power_limit_mw=None) for g in same_name_mixed_tdp)
     admitted_same_none = cli_tuning_devices(
-        replace(dummy_plan, gpus=same_name_unknown_tdp[:2]),
+        replace(replica_plan, gpus=same_name_unknown_tdp[:2]),
         replace(base8, gpus=same_name_unknown_tdp),
         "0,1,2,3",
     )
@@ -1436,7 +1436,7 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
         ),
     )
     with pytest.raises(UsageError, match="match its corresponding serving GPU"):
-        cli_tuning_devices(dummy_plan, diff_cores_host, "0,1,2,3")
+        cli_tuning_devices(replica_plan, diff_cores_host, "0,1,2,3")
 
 
 def test_export_unified_single_tp_leaves_tuning_gpus_unchanged(tmp_path, monkeypatch):

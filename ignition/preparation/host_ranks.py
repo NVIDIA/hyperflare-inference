@@ -617,6 +617,31 @@ def parse_address(text):
     return host, port_num
 
 
+def _exchange_stage_with_sentinel(stage_path, tombstone):
+    """Keep the writer's path occupied for the entire directory move on Linux."""
+    import ctypes
+
+    if sys.platform != "linux":
+        return False
+    try:
+        renameat2 = ctypes.CDLL(None).renameat2
+    except (OSError, AttributeError):
+        return False
+    try:
+        tombstone.touch(mode=0o600, exist_ok=False)
+    except OSError:
+        return False
+    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    renameat2.restype = ctypes.c_int
+    at_fdcwd, rename_exchange = -100, 2
+    if renameat2(at_fdcwd, os.fsencode(stage_path), at_fdcwd, os.fsencode(tombstone), rename_exchange) == 0:
+        return True
+    # Some filesystems only support ordinary rename.
+    with contextlib.suppress(OSError):
+        tombstone.unlink()
+    return False
+
+
 def _cleanup_export_stage(stage_box, lock):
     """Reclaim an active export staging directory before abrupt process exit.
 
@@ -636,13 +661,14 @@ def _cleanup_export_stage(stage_box, lock):
         try:
             if stage_path is not None and stage_path.name:
                 tombstone = stage_path.with_name(f"{stage_path.name}.aborted.{os.getpid()}")
-                renamed = False
-                try:
-                    os.rename(stage_path, tombstone)
-                    renamed = True
-                except OSError:
-                    pass
-                if renamed:
+                if _exchange_stage_with_sentinel(stage_path, tombstone):
+                    sentinel_path = stage_path
+                else:
+                    try:
+                        os.rename(stage_path, tombstone)
+                    except OSError:
+                        tombstone = None
+                if tombstone is not None and sentinel_path is None:
                     for attempt in range(2):
                         try:
                             fd = os.open(stage_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -658,6 +684,7 @@ def _cleanup_export_stage(stage_box, lock):
                             os.close(fd)
                             sentinel_path = stage_path
                             break
+                if tombstone is not None:
                     shutil.rmtree(tombstone, ignore_errors=True)
                 if sentinel_path is None:
                     shutil.rmtree(stage_path, ignore_errors=True)
@@ -2019,8 +2046,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
     finished = threading.Event()
     owned_sources = []
     peer_lcm_atom_dir = [None]
-    peer_export_stage_lock = threading.Lock()
-    peer_export_stage = [None]
+    disconnected = threading.Event()
 
     def _cleanup_peer_atom_dir():
         atom_path = peer_lcm_atom_dir[0]
@@ -2039,13 +2065,12 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         return peer_lcm_atom_dir[0]
 
     def _cleanup_on_disconnect():
+        disconnected.set()
         for owned_source in list(owned_sources):
             with contextlib.suppress(BaseException):
                 owned_source.close()
         with contextlib.suppress(BaseException):
             _cleanup_peer_atom_dir()
-        with contextlib.suppress(BaseException):
-            _cleanup_export_stage(peer_export_stage, peer_export_stage_lock)
 
     _watch_until_closed(
         [control],
@@ -2215,23 +2240,23 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         command = receive_json(control)
         if isinstance(command, dict) and command.get("cmd") == "export":
             import flare_heliopause
+            from .peer_workspace import peer_workspace
             from .runtime_core import export_model
 
             options = command["options"]
             settings = _decode_export_options(command.get("settings"))
             if settings is None:
                 raise ValueError("export command requires export options")
-            core = None
-            try:
-                with peer_export_stage_lock:
-                    native_stage = flare_heliopause.NativeExportStage(
-                        None, export_staging, core_cache)
-                    peer_export_stage[0] = native_stage
+            if disconnected.is_set():
+                raise ConnectionError("rank zero disconnected before export")
+            with contextlib.ExitStack() as resources:
+                resources.callback(_cleanup_peer_atom_dir)
+                graphs, peer_cache = resources.enter_context(peer_workspace(
+                    export_staging, core_cache, cached=settings.cache is not None,
+                ))
+                native_stage = flare_heliopause.NativeExportStage(None, graphs, core_cache)
+                resources.callback(native_stage.close)
                 path = Path(native_stage.rank_path(rank))
-                # Peer hosts never commit a local model entry; capture transient blobs inside the
-                # export stage when rank zero uses the core cache, or stage raw files directly on
-                # cacheless throwaway child exports so `combine` does not require a cache root.
-                peer_cache = None if settings.cache is None else Path(native_stage.path) / "peer-cache"
                 if progress is not None:
                     progress(f"exporting rank {rank}")
                 export_atom_dir = _ensure_peer_atom_dir() if settings.lcm_atom_dir is not None else None
@@ -2245,23 +2270,18 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,
                                            progress=progress, bundle_only=True, sources=True)
-                inventory = core.memory_inventory
-                # Release GPU weights, graphs, and host regions before hashing and
-                # streaming staged export artifacts so unified-memory peers do not
-                # hold resident model storage during transfer.
-                recorder = None
-                _release_exported_rank_resources(model, storage, core)
-                send_export_sources(control, core, inventory,
-                                    channels=[channel for channel, _ in source.channel_stats])
-                source.close_transport()
-            finally:
-                core = None
-                with peer_export_stage_lock:
-                    stage = peer_export_stage[0]
-                    peer_export_stage[0] = None
-                    if stage is not None:
-                        stage.close()
-                _cleanup_peer_atom_dir()
+                try:
+                    inventory = core.memory_inventory
+                    # Release GPU weights, graphs, and host regions before hashing and
+                    # streaming staged export artifacts so unified-memory peers do not
+                    # hold resident model storage during transfer.
+                    recorder = None
+                    _release_exported_rank_resources(model, storage, core)
+                    send_export_sources(control, core, inventory,
+                                        channels=[channel for channel, _ in source.channel_stats])
+                    source.close_transport()
+                finally:
+                    core = None
             command = receive_json(control)
             if not (isinstance(command, dict) and command.get("cmd") == "close"):
                 raise RuntimeError("exported peer rank only accepts close handoff")

@@ -258,6 +258,9 @@ class Plan:
             object.__setattr__(self, "parameters", replace(self.parameters, tensor_parallel=self.world_size))
         context = self.parameter_context
         self.parameters.validate(context)
+        offsets = self.costs.weight_offsets
+        if offsets and (len(offsets) != self.world_size or min(offsets) < -self.weights_bytes):
+            raise UsageError("weight offsets must give a nonnegative weight allocation for every selected GPU")
         _validate_declared_context(self.recipe, self.checkpoint, self.declared_context)
         if self.benchmark_selection is not None:
             selection = self.benchmark_selection
@@ -393,7 +396,8 @@ class Plan:
 
     @property
     def fixed_bytes(self) -> int:
-        return self.weights_bytes + self.graph_bytes + self.live_bytes
+        weights = self.rank_weights
+        return weights[self._limiting_rank(weights)] + self.graph_bytes + self.live_bytes
 
     @property
     def demand_pages(self) -> int:
@@ -412,7 +416,19 @@ class Plan:
 
     @property
     def free_bytes(self) -> int:
-        return min(gpu.free_bytes for gpu in self.gpus)
+        return self.gpus[self.limiting_rank].free_bytes
+
+    @property
+    def rank_weights(self) -> tuple[int, ...]:
+        offsets = self.costs.weight_offsets or (0,) * self.world_size
+        return tuple(self.weights_bytes + offset for offset in offsets)
+
+    def _limiting_rank(self, weights: tuple[int, ...]) -> int:
+        return min(range(self.world_size), key=lambda rank: self.gpus[rank].free_bytes - weights[rank])
+
+    @property
+    def limiting_rank(self) -> int:
+        return self._limiting_rank(self.rank_weights)
 
     @property
     def headroom_bytes(self) -> int:
@@ -481,7 +497,9 @@ class Plan:
             "benchmark_selection": None if self.benchmark_selection is None else self.benchmark_selection.to_dict(),
             "context": self.context,
             "checkpoint_context": self.declared_context,
-            "weights_bytes": self.weights_bytes,
+            "weights_bytes": self.rank_weights[self.limiting_rank],
+            **({"rank_weights_bytes": list(self.rank_weights), "limiting_rank": self.limiting_rank}
+               if self.costs.weight_offsets else {}),
             "mapped_host_bytes": self.checkpoint.mapped_host_bytes,
             "graph_bytes": self.graph_bytes,
             "mixed_shapes": self.mixed_shapes,
@@ -616,17 +634,19 @@ def _per_gpu(plan: Plan) -> str:
 
 
 def _shortfall(plan: Plan, options: list[str], scope: str) -> CapacityError:
+    rank = plan.limiting_rank
     need = plan.fixed_bytes + plan.page_bytes
+    label = f" on rank {rank}" if plan.costs.weight_offsets else _per_gpu(plan)
     page_line = (
-        f"= {_gib(need)} GiB{_per_gpu(plan)};"
+        f"= {_gib(need)} GiB{label};"
         if plan.page_tokens == 0
         else (
             f"+ {_gib(plan.page_bytes)} GiB minimum pages ({plan.concurrency} × {MINIMUM_REQUEST_TOKENS:,} tokens)"
-            f" = {_gib(need)} GiB{_per_gpu(plan)};"
+            f" = {_gib(need)} GiB{label};"
         )
     )
     lines = [
-        f"needs {_gib(plan.weights_bytes)} GiB weights + {_gib(plan.graph_bytes)} GiB graphs"
+        f"needs {_gib(plan.rank_weights[rank])} GiB weights + {_gib(plan.graph_bytes)} GiB graphs"
         f" + {_gib(plan.live_bytes)} GiB live state",
         page_line,
         f"has {_gib(plan.free_bytes)} GiB free − {_gib(plan.headroom_bytes)} GiB headroom"
@@ -654,6 +674,7 @@ def host_shape_error(roce_ring: bool, roce_chain: bool, hosts: int | None) -> st
 
 def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
          selected: tuple[int, ...] | None = None,
+         requested_tp: int | None = None,
          parameters: RecipeParameters | None = None,
          reserve_bytes: int | None = None,
          cache_states: int | None = None,
@@ -661,8 +682,8 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
          lcm_shards: int | None = None) -> Plan:
     """Select GPUs and size the plan, or raise a capacity error that lists working settings.
 
-    Without `selected`, the plan uses the smallest supported tensor-parallel size
-    for which enough GPUs fit, taking the first such GPUs in index order.
+    `selected` binds rank order. `requested_tp` fixes the rank count while allowing
+    automatic placement. Otherwise use the smallest supported size that fits.
     """
     from ignition.preparation.core_snapshot import current_lcm_shards
 
@@ -680,6 +701,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     params.validate(pre_context)
 
     world_sizes = recipe.checkpoint_tensor_parallel(checkpoint)
+    if requested_tp is not None:
+        if requested_tp not in world_sizes or (selected is not None and len(selected) != requested_tp):
+            raise UsageError(f"cannot plan --tp {requested_tp} for {checkpoint.alias} on the selected GPUs")
+        world_sizes = (requested_tp,)
     capabilities = preparation_capabilities(recipe)
     architectures = (SUPPORTED_ARCHITECTURES if capabilities == SUPPORTED_CAPABILITIES else
                      ", ".join(f"SM{major}{minor}" for major, minor in capabilities))
@@ -739,9 +764,31 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         if len(fitting) < world_size:
             fitting = sorted(sorted(supported, key=lambda gpu: -gpu.free_bytes)[:world_size],
                              key=lambda gpu: gpu.index)
-        return fitted(tuple(fitting[:world_size]), candidate_params, flags=flags)
+        candidate = fitted(tuple(fitting[:world_size]), candidate_params, flags=flags)
+        if not candidate.costs.weight_offsets or _fits_chunk(candidate, candidate_params):
+            return candidate
+
+        # A discrete GPU can increase the headroom required on every rank.
+        # Exhaust the current group's placement before changing its members.
+        weights = candidate.rank_weights
+        by_size = sorted(range(world_size), key=lambda rank: -weights[rank])
+        best = candidate
+        for pool in (candidate.gpus, supported):
+            by_space = sorted(pool, key=lambda gpu: -gpu.free_bytes)
+            paired = list(candidate.gpus)
+            for rank, gpu in zip(by_size, by_space):
+                paired[rank] = gpu
+            if tuple(paired) in (candidate.gpus, best.gpus):
+                continue
+            alternative = fitted(tuple(paired), candidate_params, flags=flags)
+            if _fits_chunk(alternative, candidate_params):
+                return alternative
+            if alternative.fits and (not best.fits or alternative.context > best.context):
+                best = alternative
+        return best
 
     def candidates(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = explicit_flags) -> list[Plan]:
+        # Explicit GPU order is binding.
         if chosen is not None:
             return [fitted(chosen, candidate_params, flags=flags)]
         candidate_sizes = candidate_params.filter_world_sizes(
