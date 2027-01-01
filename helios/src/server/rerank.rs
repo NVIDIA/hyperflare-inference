@@ -418,11 +418,12 @@ pub(super) async fn create(
             for doc in &doc_items {
                 let mut combined = Vec::with_capacity(query.parts.len() + doc.parts.len() + 1);
                 combined.extend(query.parts.iter().cloned());
-                if !encode_frontend.pair_doc_prefix_tokens.is_empty() {
-                    combined.push(super::embeddings::MultimodalPart::Tokens(
-                        encode_frontend.pair_doc_prefix_tokens.clone(),
-                    ));
-                }
+                // Always insert a Tokens boundary (even when pair_doc_prefix_tokens is empty)
+                // so append_coalesced_parts flushes query text before tokenizing document text,
+                // keeping tokenization and shared_prefix_len aligned with the text-only path.
+                combined.push(super::embeddings::MultimodalPart::Tokens(
+                    encode_frontend.pair_doc_prefix_tokens.clone(),
+                ));
                 combined.extend(doc.parts.iter().cloned());
                 let (tokens, processed) = super::embeddings::encode_multimodal_parts_with_cache(
                     &state_for_tok,

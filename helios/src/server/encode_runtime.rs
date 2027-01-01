@@ -2573,6 +2573,7 @@ impl EncodeRuntime {
                 ));
             }
             let mut total_features = 0usize;
+            let mut total_patches = 0usize;
             for geom in &imgs.geometry {
                 if geom.tokens == 0 {
                     return Err(Error::admission(
@@ -2589,6 +2590,9 @@ impl EncodeRuntime {
                         ),
                     ));
                 }
+                total_patches = total_patches.checked_add(geom.patches).ok_or_else(|| {
+                    Error::admission(AdmissionError::Image, "image patch count overflow")
+                })?;
                 total_features = total_features
                     .checked_add(geom.tokens)
                     .filter(|&sum| sum <= vision.features_per_request)
@@ -2601,6 +2605,20 @@ impl EncodeRuntime {
                             ),
                         )
                     })?;
+            }
+            if !imgs.position_ids.is_empty() && imgs.position_ids.len() != total_patches {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    "image position_ids length does not match total patch count",
+                ));
+            }
+            if imgs.pixel_values.is_empty()
+                || (total_patches > 0 && imgs.pixel_values.len() % total_patches != 0)
+            {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    "image pixel_values length does not match total patch count",
+                ));
             }
         }
         self.submit_inner(request, item_images)

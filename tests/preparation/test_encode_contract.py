@@ -587,9 +587,32 @@ def test_encode_contract_and_server_config_with_vision_graphs():
             assets={},
         )
 
+    # feature_slots == 64 (REQUEST_LANES) passes; 65 is rejected.
+    max_lanes_mc = contract.model_contract(
+        vocabulary=0,
+        input_vocabulary=1000,
+        page_tokens=0,
+        vision={**valid_vision, "feature_slots": 64},
+        graphs=graphs,
+        frontend=mm_frontend,
+    )
+    assert max_lanes_mc["vision"]["feature_slots"] == 64
+
+    # 3D position_dimensions is rejected on encode contracts.
+    with pytest.raises(ValueError, match="position_dimensions"):
+        contract.model_contract(
+            vocabulary=0,
+            input_vocabulary=1000,
+            page_tokens=0,
+            vision=valid_vision,
+            graphs=graphs,
+            frontend={**mm_frontend, "position_dimensions": 3},
+        )
+
     # Malformed enabled vision is rejected even when a VISION graph is present.
     for bad_vision in (
         {**valid_vision, "feature_slots": 0},
+        {**valid_vision, "feature_slots": 65},
         {**valid_vision, "patch_capacities": []},
         {**valid_vision, "patch_capacities": [65]},
         {**valid_vision, "patch_capacities": [64, 64]},

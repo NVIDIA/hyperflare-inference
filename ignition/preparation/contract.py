@@ -657,6 +657,7 @@ def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=
     )
 
 
+_REQUEST_LANES = 64
 _VISION_KEYS = frozenset({
     "feature_slots",
     "features_per_request",
@@ -741,8 +742,8 @@ def validate_vision_capacity(vision) -> dict:
     ):
         if not _is_int(value) or int(value) <= 0:
             raise ValueError(f"enabled vision requires positive integer {label}")
-    if int(feature_slots) > 128:
-        raise ValueError("enabled vision feature_slots exceeds REQUEST_LANES (128)")
+    if int(feature_slots) > _REQUEST_LANES:
+        raise ValueError(f"enabled vision feature_slots exceeds REQUEST_LANES ({_REQUEST_LANES})")
     if not _is_int(patch_features) or int(patch_features) < 0 or int(patch_features) % 3 != 0:
         raise ValueError("enabled vision requires non-negative patch_features divisible by 3")
     if not isinstance(patch_capacities, (list, tuple)) or len(patch_capacities) == 0:
@@ -808,6 +809,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
             raise ValueError("encode model_contract with VISION graphs requires enabled vision capabilities")
         if not resolved_input_vocabulary:
             raise ValueError("encode model_contract requires positive input_vocabulary")
+        if isinstance(frontend, Mapping) and frontend.get("position_dimensions", 0) != 0:
+            raise ValueError("encode model_contract requires 1D positions (position_dimensions == 0)")
     if resolved_input_vocabulary < vocabulary:
         raise ValueError("input_vocabulary must be at least vocabulary")
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,

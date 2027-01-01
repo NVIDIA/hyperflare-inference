@@ -59,6 +59,9 @@ def encode_server_config(
         raise ValueError("encode server_config requires vocabulary == 0")
     if not is_disabled_audio_input(model_contract.get("audio_input")):
         raise ValueError("encode server_config cannot enable audio_input")
+    contract_frontend = model_contract.get("frontend")
+    if isinstance(contract_frontend, Mapping) and contract_frontend.get("position_dimensions", 0) != 0:
+        raise ValueError("encode server_config requires 1D positions (position_dimensions == 0)")
     cache = model_contract.get("cache")
     if isinstance(cache, Mapping) and (
         cache.get("page_tokens", 0) != 0
