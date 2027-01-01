@@ -165,6 +165,12 @@ pub struct ServerConfig {
     pub allowed_origins: Vec<String>,
     /// Names requests may use for the model in addition to its identifier.
     pub served_names: Vec<String>,
+    /// Reject generation requests whose `model` is not the core ID or a served alias.
+    pub strict_model_names: bool,
+    /// Reject `/v1/systemone` and `/v1/decisions` requests whose `model` is not accepted.
+    pub strict_systemone_names: bool,
+    /// Default and additional model names advertised/accepted by `/v1/systemone` and `/v1/decisions`.
+    pub served_systemone_names: Vec<String>,
     /// Default reasoning-token cap for conversational requests without a budget.
     pub thinking_token_budget: Option<u32>,
     /// Setting that raises the per-request context, appended to context rejections.
@@ -207,6 +213,9 @@ impl Default for ServerConfig {
             api_key: None,
             allowed_origins: Vec::new(),
             served_names: Vec::new(),
+            strict_model_names: false,
+            strict_systemone_names: false,
+            served_systemone_names: Vec::new(),
             thinking_token_budget: None,
             context_hint: String::new(),
             capacity_hint: String::new(),
@@ -1467,7 +1476,14 @@ impl Server {
                             }
                         }
                     }
-                    let router = router(state, &config.served_names, config.max_body_bytes);
+                    let router = router_with_policy(
+                        state,
+                        &config.served_names,
+                        &config.served_systemone_names,
+                        config.max_body_bytes,
+                        config.strict_model_names,
+                        config.strict_systemone_names,
+                    );
                     let listener = match tokio::net::TcpListener::bind(config.bind).await {
                         Ok(listener) => listener,
                         Err(error) => {
@@ -1735,8 +1751,57 @@ impl Drop for Server {
 
 /// Routes generation and model discovery behind API-key authentication; health
 /// and metrics expose no request content and stay unauthenticated.
+#[cfg(test)]
 pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_bytes: usize) -> Router {
+    router_with_policy(state, served_names, &[], max_body_bytes, false, false)
+}
+
+fn strict_post(
+    route: MethodRouter<Arc<HttpState>>,
+    state: Arc<HttpState>,
+    names: Arc<models::ModelNames>,
+    body_read_slots: Arc<Semaphore>,
+    allow_multipart: bool,
+) -> MethodRouter<Arc<HttpState>> {
+    let route = route
+        .layer(Extension(names.clone()))
+        .layer(middleware::from_fn_with_state(state.clone(), admit_http));
+    if names.enforce {
+        route.layer(middleware::from_fn_with_state(
+            http::ModelAliasEnforcement {
+                state,
+                names,
+                body_read_slots,
+                allow_multipart,
+            },
+            http::enforce_model_alias,
+        ))
+    } else {
+        route
+    }
+}
+
+pub(crate) fn router_with_policy(
+    state: Arc<HttpState>,
+    served_names: &[String],
+    served_systemone_names: &[String],
+    max_body_bytes: usize,
+    strict_model_names: bool,
+    strict_systemone_names: bool,
+) -> Router {
     let tokenizer_names: Arc<[String]> = models::model_names(state.runtime.config(), served_names).into();
+    let generation_names = Arc::new(models::ModelNames::new(
+        state.runtime.config(),
+        served_names,
+        strict_model_names,
+    ));
+    let decision_names = Arc::new(models::ModelNames::for_decisions(
+        state.runtime.config(),
+        served_names,
+        served_systemone_names,
+        strict_systemone_names,
+    ));
+    let body_read_slots = Arc::new(Semaphore::new(state.ingress_capacity.max(1)));
     let scope_state = state.clone();
     let model_catalog = Arc::new(
         models::ModelCatalog::new(
@@ -1799,22 +1864,81 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
                 .post(audio::create_voice),
         )
         .route("/v1/audio/voices/{voice_id}", delete(audio::delete_voice))
-        .route("/v1/chat/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/completions", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/messages", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/messages/count_tokens", post(http::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route(
+            "/v1/chat/completions",
+            strict_post(
+                post(http::generate),
+                state.clone(),
+                generation_names.clone(),
+                body_read_slots.clone(),
+                false,
+            ),
+        )
+        .route(
+            "/v1/completions",
+            strict_post(
+                post(http::generate),
+                state.clone(),
+                generation_names.clone(),
+                body_read_slots.clone(),
+                false,
+            ),
+        )
+        .route(
+            "/v1/messages",
+            strict_post(
+                post(http::generate),
+                state.clone(),
+                generation_names.clone(),
+                body_read_slots.clone(),
+                false,
+            ),
+        )
+        .route(
+            "/v1/messages/count_tokens",
+            strict_post(
+                post(http::generate),
+                state.clone(),
+                generation_names.clone(),
+                body_read_slots.clone(),
+                false,
+            ),
+        )
         .route(
             "/v1/responses",
-            MethodRouter::new()
-                .post(http::generate.layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-                .get(websocket::responses_websocket),
+            strict_post(
+                post(http::generate),
+                state.clone(),
+                generation_names.clone(),
+                body_read_slots.clone(),
+                false,
+            )
+            .get(websocket::responses_websocket.layer(Extension(generation_names))),
         )
         .route(
             "/v1/responses/{id}",
             get(responses::retrieve).delete(responses::delete),
         )
-        .route("/v1/systemone", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
-        .route("/v1/decisions", post(protocol::decisions::generate).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
+        .route(
+            "/v1/systemone",
+            strict_post(
+                post(protocol::decisions::generate),
+                state.clone(),
+                decision_names.clone(),
+                body_read_slots.clone(),
+                true,
+            ),
+        )
+        .route(
+            "/v1/decisions",
+            strict_post(
+                post(protocol::decisions::generate),
+                state.clone(),
+                decision_names,
+                body_read_slots,
+                false,
+            ),
+        )
         .route("/v1/sleep", get(sleep_status_handler).post(sleep_handler))
         .route("/v1/wake_up", post(wake_up_handler))
         .route("/v1/cache/capacity", get(cache_capacity_handler).post(resize_cache_handler))

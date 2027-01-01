@@ -27,6 +27,7 @@ _SECTIONS = {
                "scheduler_policy": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool,
+               "strict_model_names": bool, "strict_systemone_names": bool, "served_systemone_name": str,
                "prefill_servers": list, "prefill_handoff_policy": str, "prefill_api_key_file": str},
     "defaults": {"model": str, "max_concurrency": int, "embedding_table_storage": str},
     "memory": {"reserve": str, "limit": str, "kv_cache_limit": str,
@@ -56,6 +57,9 @@ _BUILT_IN = {
     "server.sleep_on_idle": "off",
     "server.sleep_on_idle_level": "auto",
     "server.wake_on_request": False,
+    "server.strict_model_names": False,
+    "server.strict_systemone_names": False,
+    "server.served_systemone_name": "",
     "server.prefill_servers": (),
     "server.prefill_handoff_policy": "fallback",
     "server.prefill_api_key_file": "",
@@ -437,8 +441,11 @@ class Configuration:
                 raise UsageError(f"{path}: scheduler_policy in [{section}] must be balanced, throughput, or interactive")
             if key == "embedding_table_storage" and value.strip().lower() not in ("", "auto", "disk", "ram"):
                 raise UsageError(f"{path}: embedding_table_storage in [{section}] must be auto, disk, or ram")
-            if key == "served_model_name" and not value.strip():
-                raise UsageError(f"{path}: served_model_name in [{section}] must not be empty")
+            if key in ("served_model_name", "served_systemone_name"):
+                if not value.strip():
+                    raise UsageError(f"{path}: {key} in [{section}] must not be empty")
+                if any(not part.strip() for part in value.split(",")):
+                    raise UsageError(f"{path}: {key} in [{section}] must not contain empty aliases")
             if key == "scheduler_checkpoint_extra_work_fraction" and not (0 <= value <= 1 and math.isfinite(value)):
                 raise UsageError(f"{path}: {key} in [{section}] must be finite and between zero and one")
             if key == "sleep_on_idle":

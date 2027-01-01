@@ -38,7 +38,7 @@ def test_systemone_cold_warm_structured_questions_and_usage(service):
         response = http.post('/v1/systemone', json=body)
         assert response.status_code == 200, response.text
         result = response.json()
-        assert result['model'] == card['root']
+        assert result['model'] == card['id']
         assert list(result['answers']) == list(body['questions'])
         assert 0 <= result['answers']['refund']['noul'] <= 1
         for name in ['team', 'urgency']:

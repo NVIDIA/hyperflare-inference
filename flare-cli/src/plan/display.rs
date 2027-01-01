@@ -18,8 +18,23 @@ fn switch(value: bool) -> &'static str {
 impl fmt::Display for Plan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "{} · TP {}", self.model, self.tensor_parallel)?;
-        if let Some(alias) = &self.served_model_name {
-            writeln!(f, "Alias        {alias}")?;
+        if !self.served_model_name.is_empty() {
+            writeln!(f, "Alias        {}", self.served_model_name.join(", "))?;
+        }
+        if !self.served_systemone_name.is_empty() {
+            writeln!(
+                f,
+                "System One   {}",
+                self.served_systemone_name.join(", ")
+            )?;
+        }
+        if self.strict_model_names || self.strict_systemone_names {
+            writeln!(
+                f,
+                "Strict names generation {} · decisions {}",
+                switch(self.strict_model_names),
+                switch(self.strict_systemone_names)
+            )?;
         }
         let source = &self.source;
         let version = source

@@ -44,10 +44,13 @@ pub struct Settings {
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
     pub wake_on_request: bool,
+    pub strict_model_names: bool,
+    pub strict_systemone_names: bool,
+    pub served_systemone_names: Vec<String>,
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
-    pub model_served_names: std::collections::HashMap<String, String>,
+    pub model_served_names: std::collections::HashMap<String, Vec<String>>,
     pub model_embedding_table_storage:
         std::collections::HashMap<String, Option<flare_helios::engram::Storage>>,
 }
@@ -288,6 +291,9 @@ impl Settings {
             .unwrap_or(sleep_on_idle.is_some());
         let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
         let allowed_origins = configuration.allowed_origins()?;
+        let strict_model_names = configuration.strict_model_names();
+        let strict_systemone_names = configuration.strict_systemone_names();
+        let served_systemone_names = configuration.served_systemone_names()?;
         let mut model_concurrency = std::collections::HashMap::new();
         let mut model_served_names = std::collections::HashMap::new();
         let mut model_embedding_table_storage = std::collections::HashMap::new();
@@ -295,8 +301,9 @@ impl Settings {
             if let Some(value) = model.max_concurrency {
                 model_concurrency.insert(name.clone(), value.get());
             }
-            if let Some(served) = configuration.served_model_name(name) {
-                model_served_names.insert(name.clone(), served.to_owned());
+            let served = configuration.served_model_names(name)?;
+            if !served.is_empty() {
+                model_served_names.insert(name.clone(), served);
             }
             if let Some(storage) = configuration.model_embedding_table_storage(name)? {
                 model_embedding_table_storage.insert(name.clone(), storage);
@@ -373,6 +380,9 @@ impl Settings {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            strict_model_names,
+            strict_systemone_names,
+            served_systemone_names,
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,
@@ -380,17 +390,17 @@ impl Settings {
             model_embedding_table_storage,
         })
     }
-    pub fn served_model_name(&self, names: &[&str]) -> Result<Option<&str>> {
-        let mut selected: Option<&str> = None;
+    pub fn served_model_name(&self, names: &[&str]) -> Result<Option<&[String]>> {
+        let mut selected: Option<&[String]> = None;
         for name in names {
             if let Some(value) = self.model_served_names.get(*name) {
-                if selected.is_some_and(|previous| previous != value.as_str()) {
+                if selected.is_some_and(|previous| previous != value.as_slice()) {
                     return Err(
                         "Conflicting served_model_name settings for this model and its aliases"
                             .into(),
                     );
                 }
-                selected = Some(value.as_str());
+                selected = Some(value.as_slice());
             }
         }
         Ok(selected)
@@ -539,7 +549,7 @@ mod runtime_tests {
         }
 
         let config = Configuration::parse(
-            "[models.first]\nserved_model_name = ' primary-name '\n[models.same]\nserved_model_name = 'primary-name'\n[models.other]\nserved_model_name = 'other-name'\n",
+            "[models.first]\nserved_model_name = ' primary-name '\n[models.same]\nserved_model_name = 'primary-name'\n[models.other]\nserved_model_name = 'other-name'\n[models.multi_a]\nserved_model_name = 'alpha, beta'\n[models.multi_b]\nserved_model_name = 'alpha,beta'\n[models.multi_other]\nserved_model_name = 'alpha, gamma'\n",
         )
         .unwrap();
         let settings =
@@ -547,13 +557,18 @@ mod runtime_tests {
         assert_eq!(settings.served_model_name(&["unlisted"]).unwrap(), None);
         assert_eq!(
             settings.served_model_name(&["first"]).unwrap(),
-            Some("primary-name")
+            Some(&["primary-name".to_owned()][..])
         );
         assert_eq!(
             settings.served_model_name(&["first", "same"]).unwrap(),
-            Some("primary-name")
+            Some(&["primary-name".to_owned()][..])
         );
         assert!(settings.served_model_name(&["first", "other"]).is_err());
+        assert_eq!(
+            settings.served_model_name(&["multi_a", "multi_b"]).unwrap(),
+            Some(&["alpha".to_owned(), "beta".to_owned()][..])
+        );
+        assert!(settings.served_model_name(&["multi_a", "multi_other"]).is_err());
     }
 
     #[test]

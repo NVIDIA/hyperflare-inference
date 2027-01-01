@@ -1935,7 +1935,7 @@ fn runtime_settings_pending_reload(
 
 fn apply_settings_to_server_config(
     settings: &Settings,
-    served_model_name: Option<&str>,
+    served_model_name: Option<&[String]>,
     config: &mut serde_json::Value,
 ) {
     config["thinking_token_budget"] = serde_json::json!(settings.thinking_token_budget);
@@ -1945,8 +1945,10 @@ fn apply_settings_to_server_config(
     if let Some(policy) = &settings.scheduler_policy {
         config["scheduler_policy"] = policy.clone().into();
     }
-    if let Some(name) = served_model_name {
-        config["served_names"] = serde_json::json!([name]);
+    if let Some(names) = served_model_name {
+        if !names.is_empty() {
+            config["served_names"] = serde_json::json!(names);
+        }
     }
     if let Some(fraction) = settings.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
@@ -1959,6 +1961,15 @@ fn apply_settings_to_server_config(
     if settings.sleep_on_idle.is_some() || settings.wake_on_request {
         config["wake_on_request"] = settings.wake_on_request.into();
         config["wake_on_request_from_config"] = true.into();
+    }
+    if settings.strict_model_names {
+        config["strict_model_names"] = true.into();
+    }
+    if settings.strict_systemone_names {
+        config["strict_systemone_names"] = true.into();
+    }
+    if !settings.served_systemone_names.is_empty() {
+        config["served_systemone_names"] = serde_json::json!(settings.served_systemone_names);
     }
 }
 
@@ -3109,7 +3120,7 @@ impl Worker {
             .settings
             .served_model_name(&names)
             .map_err(|e| e.to_string())?
-            .map(str::to_owned);
+            .map(<[String]>::to_vec);
         let gpu = self.settings.runtime.gpu;
         let cuda_ordinal = crate::hardware::desktop_cuda_ordinal(gpu).map_err(|e| e.to_string())?;
         let mut options = self
@@ -4276,7 +4287,7 @@ mod download_root_workflow_tests {
         let settings =
             Settings::resolve(cfg, Path::new("user"), Path::new("config.toml")).unwrap();
         let served_name = settings.served_model_name(&["demo"]).unwrap();
-        assert_eq!(served_name, Some("custom-demo"));
+        assert_eq!(served_name, Some(&["custom-demo".to_owned()][..]));
 
         let mut json = serde_json::json!({
             "served_names": ["core-default-alias"]
@@ -4323,5 +4334,54 @@ mod download_root_workflow_tests {
             &active_names,
             &active_identity,
         ));
+    }
+
+    #[test]
+    fn desktop_server_config_propagates_strict_and_served_systemone_names() {
+        use crate::configuration::Configuration;
+
+        let default_settings = Settings::resolve(
+            Configuration::parse("").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert!(!default_settings.strict_model_names);
+        assert!(!default_settings.strict_systemone_names);
+        assert!(default_settings.served_systemone_names.is_empty());
+        let mut default_json = serde_json::json!({});
+        apply_settings_to_server_config(&default_settings, None, &mut default_json);
+        assert!(default_json.get("strict_model_names").is_none());
+        assert!(default_json.get("strict_systemone_names").is_none());
+        assert!(default_json.get("served_systemone_names").is_none());
+
+        let enabled_settings = Settings::resolve(
+            Configuration::parse(
+                "[server]\nstrict_model_names = true\nstrict_systemone_names = true\nserved_systemone_name = 'jev-latest, jev'\n",
+            )
+            .unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert!(enabled_settings.strict_model_names);
+        assert!(enabled_settings.strict_systemone_names);
+        assert_eq!(
+            enabled_settings.served_systemone_names,
+            vec!["jev-latest", "jev"]
+        );
+        let mut enabled_json = serde_json::json!({});
+        let multi = vec!["primary".to_owned(), "secondary".to_owned()];
+        apply_settings_to_server_config(&enabled_settings, Some(&multi), &mut enabled_json);
+        assert_eq!(
+            enabled_json["served_names"],
+            serde_json::json!(["primary", "secondary"])
+        );
+        assert_eq!(enabled_json["strict_model_names"], true);
+        assert_eq!(enabled_json["strict_systemone_names"], true);
+        assert_eq!(
+            enabled_json["served_systemone_names"],
+            serde_json::json!(["jev-latest", "jev"])
+        );
     }
 }

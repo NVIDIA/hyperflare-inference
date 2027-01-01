@@ -50,6 +50,126 @@ pub(super) fn model_names(model: &ModelConfig, served_names: &[String]) -> Vec<S
         .collect()
 }
 
+#[derive(Clone)]
+pub(super) struct ModelNames {
+    pub(super) enforce: bool,
+    pub(super) default_model: String,
+    pub(super) names: Arc<HashSet<String>>,
+}
+
+pub(super) enum StrictModelResult<'a> {
+    Accepted,
+    NotAnObject,
+    MissingOrInvalidType,
+    NotFound(&'a str),
+}
+
+impl ModelNames {
+    pub(super) fn new(model: &ModelConfig, served_names: &[String], enforce: bool) -> Self {
+        Self::with_default(
+            response_name(model, served_names).to_owned(),
+            model_names(model, served_names),
+            enforce,
+        )
+    }
+
+    pub(super) fn for_decisions(
+        model: &ModelConfig,
+        served_names: &[String],
+        served_systemone_names: &[String],
+        enforce: bool,
+    ) -> Self {
+        let default_model = served_systemone_names
+            .iter()
+            .chain(served_names.iter())
+            .find(|name| !name.is_empty())
+            .map(String::as_str)
+            .unwrap_or(&model.model_id)
+            .to_owned();
+        let all: Vec<String> = std::iter::once(&model.model_id)
+            .chain(served_names)
+            .chain(served_systemone_names)
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .collect();
+        Self::with_default(default_model, all, enforce)
+    }
+
+    pub(super) fn with_default(default_model: String, names: Vec<String>, enforce: bool) -> Self {
+        Self {
+            enforce,
+            default_model,
+            names: Arc::new(names.into_iter().collect()),
+        }
+    }
+
+    pub(super) fn accepts(&self, model: &str) -> bool {
+        !model.trim().is_empty() && self.names.contains(model)
+    }
+
+    pub(super) fn response_model(&self, requested: Option<&str>) -> String {
+        if let Some(model) = requested
+            && self.accepts(model)
+        {
+            return model.to_owned();
+        }
+        self.default_model.clone()
+    }
+
+    pub(super) fn validate_strict_model<'a>(&self, model: Option<&'a str>) -> StrictModelResult<'a> {
+        if !self.enforce {
+            return StrictModelResult::Accepted;
+        }
+        match model {
+            Some(model) if self.accepts(model) => StrictModelResult::Accepted,
+            Some(model) => StrictModelResult::NotFound(model),
+            None => StrictModelResult::MissingOrInvalidType,
+        }
+    }
+
+    pub(super) fn validate_strict<'a>(&self, body: &'a Value) -> StrictModelResult<'a> {
+        if !self.enforce {
+            return StrictModelResult::Accepted;
+        }
+        let Some(object) = body.as_object() else {
+            return StrictModelResult::NotAnObject;
+        };
+        self.validate_strict_model(object.get("model").and_then(Value::as_str))
+    }
+}
+
+pub(super) fn strict_model_rejection(
+    protocol: super::protocol::Protocol,
+    result: StrictModelResult<'_>,
+) -> Option<(StatusCode, Value)> {
+    match result {
+        StrictModelResult::Accepted => None,
+        StrictModelResult::NotAnObject => Some((
+            StatusCode::BAD_REQUEST,
+            protocol.error(StatusCode::BAD_REQUEST, "request body must be a JSON object"),
+        )),
+        StrictModelResult::MissingOrInvalidType => Some((
+            StatusCode::BAD_REQUEST,
+            protocol.error(StatusCode::BAD_REQUEST, "model must be a string"),
+        )),
+        StrictModelResult::NotFound(model) => Some(model_not_found_response(protocol, model)),
+    }
+}
+
+pub(super) fn model_not_found_response(
+    protocol: super::protocol::Protocol,
+    model: &str,
+) -> (StatusCode, Value) {
+    if protocol == super::protocol::Protocol::Messages {
+        (
+            StatusCode::NOT_FOUND,
+            protocol.error(StatusCode::NOT_FOUND, format!("model: {model}")),
+        )
+    } else {
+        (StatusCode::NOT_FOUND, model_not_found_body(model))
+    }
+}
+
 impl ModelCatalog {
     pub(super) fn new(
         model: &ModelConfig,

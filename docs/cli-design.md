@@ -146,10 +146,12 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
 rank 0's local `[memory] limit` and `[memory] reserve`) to paired peers; when `--hosts` is omitted on
 a multi-host core, `flare run` auto-targets a sole matching saved Orbit cluster
 or paired peer set. `flare orbit run` applies serving flags to all ranks and
-rank-0 flags (`--host`, `--port`, `--served-model-name`, `--core-parameter`, `--no-advertise`,
-`--scheduler-policy`, `--sleep-on-idle`, `--sleep-on-idle-level`,
-`--wake-on-request`, `--no-wake-on-request`, and `--api-key-file` read on rank
-0) to rank 0. Retired scheduler/MTP flags found in saved `orbit.toml` groups are
+rank-0 flags (`--host`, `--port`, `--served-model-name`,
+`--served-systemone-name`, `--strict-model-names`, `--no-strict-model-names`,
+`--strict-systemone-names`, `--no-strict-systemone-names`, `--core-parameter`,
+`--no-advertise`, `--scheduler-policy`, `--sleep-on-idle`,
+`--sleep-on-idle-level`, `--wake-on-request`, `--no-wake-on-request`, and
+`--api-key-file` read on rank 0) to rank 0. Retired scheduler/MTP flags found in saved `orbit.toml` groups are
 warned and dropped on load/apply.
 `--transfer-streams N` (`1..=64`, default `8` or saved group value) sets
 parallel fabric TCP streams per destination file on `orbit push`/`orbit run`
@@ -392,8 +394,34 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   A rolling change to a different core can temporarily hold both tables.
 - **Served names, listener, video/audio storage, and mDNS.** Cores embed the
   recipe's canonical name; `--served-model-name` (`[models.<name>]
-  served_model_name`) replaces advertised aliases while keeping the canonical ID
-  accepted and exposed as `root`. `--core-parameter NAME=VALUE` (repeatable;
+  served_model_name`) replaces advertised aliases, given repeatedly or
+  comma-separated (commas split aliases and surrounding whitespace is trimmed;
+  empty entries are rejected), while keeping the canonical ID accepted and
+  exposed as `root`. Requests naming any declared alias or the canonical ID
+  echo that requested name; undeclared names fall back to the first served
+  alias (else the canonical ID) unless strict enforcement is enabled.
+  `--strict-model-names` / `--no-strict-model-names` (`[server]
+  strict_model_names`, opt-in; off by default) rejects requests with an
+  undeclared string `model` with HTTP 404 (`model_not_found` on OpenAI/Responses
+  HTTP and WebSocket routes, `not_found_error` on `/v1/messages` and
+  `/v1/messages/count_tokens`) and missing/non-string `model` with HTTP 400
+  before admission or wake (`ignition debug-serve --strict-model-names` applies
+  only to Helios serving and rejects `--direct`). While strict enforcement is
+  enabled, concurrent pre-admission body reads for model validation are bounded
+  by `ingress_capacity` (returning HTTP `429` `rate_limit_error` and
+  incrementing `flare_admission_rejections_total{reason="http_slots"}` when
+  saturated; each validated request retains its validation-read slot across
+  admission and any idle-sleep wake until handler entry). `--served-systemone-name`
+  (`[server] served_systemone_name`, repeatable or comma-separated) declares the
+  default and additional model names for `/v1/systemone` and `/v1/decisions`
+  (falling back to `--served-model-name`'s default, else the canonical ID,
+  while continuing to accept and echo declared `--served-model-name` aliases
+  and the canonical ID). `--strict-systemone-names` /
+  `--no-strict-systemone-names` (`[server] strict_systemone_names`, opt-in; off
+  by default) independently enforces `/v1/systemone` and `/v1/decisions` with
+  HTTP 404 `model_not_found` (before admission or wake for JSON bodies, and
+  after parsing the `request` part before reading image parts for multipart
+  uploads). `--core-parameter NAME=VALUE` (repeatable;
   last occurrence per name wins) overrides the default FP32 value of a
   core-declared parameter for requests that omit it across all generation
   endpoints and in `/v1/models` `flare.core_parameters[].default`. Values are
@@ -828,12 +856,12 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `strict_model_names` (boolean; default `false`), `strict_systemone_names` (boolean; default `false`), `served_systemone_name` (comma-separated default and extra decision aliases), `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca`, `pool_cert`, `pool_key`, `pool_token_file` (`deny_unknown_fields` in native Flare) |
-| `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
+| `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name` (single or comma-separated aliases), `embedding_table_storage` |
 | `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 | `[updates]` | *(omitted)* | `auto` (`true` or `false`; overrides standalone background auto-updates for installations carrying `install.json`; `deny_unknown_fields` in native Flare) |
@@ -848,7 +876,9 @@ and `[updates]`, ignoring unused keys
 everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[server] scheduler_policy`, `[memory]`, `[defaults] embedding_table_storage`,
+`[server] scheduler_policy`, `[server] strict_model_names`,
+`[server] strict_systemone_names`, `[server] served_systemone_name`,
+`[memory]`, `[defaults] embedding_table_storage`,
 the advisory `[paths] embedding_table_share` (attached only when effective
 storage is `ram`), `[models.<name>] served_model_name`, and `[models.<name>]
 embedding_table_storage`. `[roce]` applies to multi-host serving ranks, core
