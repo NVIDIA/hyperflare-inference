@@ -186,6 +186,8 @@ impl OrbitView {
                         Some(history) => history.sample(now, snapshot),
                         None => entry.history = Some(History::new(now, snapshot)),
                     }
+                    let media = serde_json::from_value(g["metrics"]["media"].clone()).ok();
+                    entry.history.as_mut().unwrap().sample_media(now, media);
                     entry.metrics_at = Some(at);
                 }
             }
@@ -607,6 +609,9 @@ fn render_plots(frame: &mut Frame, orbit: &OrbitView, area: Rect) {
         );
         return;
     };
+    if history.render_media(frame, area) {
+        return;
+    }
     let r = history.rates();
     let s = history.snapshot();
     let acceptance = r
@@ -803,6 +808,41 @@ mod tests {
             "groups": [{"id": id, "name": "ds41", "rank": rank, "gpus": ["GPU-a"], "running": running,
                         "exit": null, "uptime_seconds": 3, "metrics_at": at, "metrics": metrics}],
         })
+    }
+
+    #[test]
+    fn rank_zero_media_metrics_select_aggregate_plots_and_legacy_samples_restore_text() {
+        use ratatui::backend::TestBackend;
+        let mut view = orbit(&["leader"]);
+        for (at, media, expected) in [
+            (
+                1,
+                json!({"layout":"diffusion", "image_output":true, "images_ready":7, "denoise_steps":42}),
+                "42 completed steps",
+            ),
+            (2, Value::Null, "VERIFY"),
+        ] {
+            let mut sample = json!({"active":1});
+            if !media.is_null() {
+                sample["media"] = media;
+            }
+            view.apply(Update {
+                node: 0,
+                result: Ok(report("group", 0, true, sample, at)),
+            });
+            let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            terminal
+                .draw(|frame| render_plots(frame, &view, frame.area()))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains(expected), "{text}");
+        }
     }
 
     #[test]

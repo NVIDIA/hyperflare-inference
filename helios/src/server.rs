@@ -20,6 +20,7 @@ mod listener;
 mod latency;
 pub use latency::FirstResponseSnapshot;
 mod metrics;
+mod media;
 mod models;
 mod observation;
 pub(crate) mod prefill_client;
@@ -1692,7 +1693,7 @@ impl Server {
         let mut dashboard = self.dashboard.lock().unwrap_or_else(|e| e.into_inner());
         if dashboard.is_none() && self.healthy() {
             *dashboard = dashboard::Dashboard::start(
-                self.runtime.metrics_handle(),
+                self.state.clone(),
                 format!("{} · {}", self.runtime.config().model_id, self.address),
                 self.runtime.config().has_learned_drafts(),
             )?;
@@ -2767,6 +2768,15 @@ fn worker_telemetry_response(
             .into_response(),
     }
 }
+impl HttpState {
+    fn input_stats(&self) -> (flare_selene::input::InputStats, crate::frontend::images::ImagePreparationCounts) {
+        (
+            self.runtime.input_store().map(|store| store.stats()).unwrap_or_default(),
+            self.images.as_ref().map(|processor| processor.preparation_counts()).unwrap_or_default(),
+        )
+    }
+}
+
 async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderMap) -> Response {
     let first_response = state.first_response.snapshot();
     let accept = headers.get(header::ACCEPT).and_then(|value| value.to_str().ok());
@@ -2774,16 +2784,18 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
         Ok(format) => format,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
-    let input_metrics = metrics::input_metrics(
-        state.runtime.input_store().map(|store| store.stats()).unwrap_or_default(),
-        state.images.as_ref().map(|processor| processor.preparation_counts()).unwrap_or_default(),
-    );
+    let (stats, preparation) = state.input_stats();
+    let input_metrics = metrics::input_metrics(stats, preparation);
     if format == metrics::Format::Json {
         let learned_drafter = state.runtime.config().has_learned_drafts();
         let snapshot = state.runtime.metrics().snapshot(learned_drafter);
         let mut value = snapshot.json(learned_drafter);
         if let Some(object) = value.as_object_mut() {
             object.insert("first_response".into(), serde_json::to_value(first_response).unwrap());
+            if let Some(layout) = state.media_layout() {
+                let media = state.media_snapshot(layout, stats, preparation, first_response.median_seconds);
+                object.insert("media".into(), serde_json::to_value(media).unwrap());
+            }
             for (name, _, _, count) in input_metrics {
                 object.insert(name.into(), count.into());
             }

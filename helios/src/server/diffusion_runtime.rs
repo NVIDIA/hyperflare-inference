@@ -800,6 +800,7 @@ pub enum DiffusionEvent {
 
 /// Handle for one child image generation item. Dropping it cancels unfinished work.
 pub struct DiffusionGeneration {
+    pub(super) job: Arc<super::media::Job>,
     pub events: async_mpsc::Receiver<DiffusionEvent>,
     _capacity: Option<Arc<OwnedSemaphorePermit>>,
     cancelled: Arc<AtomicBool>,
@@ -832,6 +833,7 @@ impl Drop for DiffusionGeneration {
 }
 
 pub(super) struct IncomingDiffusion {
+    job: Arc<super::media::Job>,
     _capacity: Option<Arc<OwnedSemaphorePermit>>,
     pub(super) request: DiffusionRequest,
     events: async_mpsc::Sender<DiffusionEvent>,
@@ -1046,6 +1048,8 @@ pub(super) fn build_diffusion_generations(
     requests: Vec<DiffusionRequest>,
     permits: Vec<Arc<OwnedSemaphorePermit>>,
     event_capacity: usize,
+    media: &super::media::MediaMetrics,
+    catalog: &DiffusionCatalog,
 ) -> (Vec<IncomingDiffusion>, Vec<DiffusionGeneration>) {
     let mut incoming = Vec::with_capacity(requests.len());
     let mut generations = Vec::with_capacity(requests.len());
@@ -1057,7 +1061,9 @@ pub(super) fn build_diffusion_generations(
         let (tx, rx) = async_mpsc::channel(channel_cap);
         let cancelled = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
+        let job = media.diffusion(&req, catalog.resolutions[req.resolution_index]);
         incoming.push(IncomingDiffusion {
+            job: job.clone(),
             _capacity: Some(permit.clone()),
             request: req,
             events: tx,
@@ -1065,6 +1071,7 @@ pub(super) fn build_diffusion_generations(
             failure: failure.clone(),
         });
         generations.push(DiffusionGeneration {
+            job,
             events: rx,
             _capacity: Some(permit),
             cancelled,
@@ -1170,6 +1177,10 @@ pub(super) fn admit_one_diffusion_for_cohort(
                 let slot = handle.slot as usize;
                 let image_slot = scheduler.diffusion_image_slot(handle)?;
                 debug_assert!(active[slot].is_none());
+                item.job.admitted();
+                if !item.request.vision_images.is_empty() {
+                    metrics.media.inputs(item.request.vision_images.len() as u64, 0, 0, 0);
+                }
                 active[slot] = Some(ActiveDiffusion {
                     handle,
                     incoming: item,
@@ -1213,7 +1224,19 @@ pub(super) fn apply_diffusion_completion(
     scheduler.advance_to(now_ns)?;
     let events = scheduler.complete_diffusion(completion.fence, &completion.records, timing)?;
     metrics.replay_completed(now_ns, timing, 0);
+    metrics.scheduler_trace.record_completion(
+        now_ns,
+        completion.fence,
+        completion.graph_index,
+        timing,
+        events.iter().map(|event| event.handle),
+        None,
+        scheduler.refresh_credit_ns(),
+    );
 
+    if let Some(event) = events.first() {
+        metrics.media.graph(event.kind, timing);
+    }
     for event in events {
         if event.cancelled {
             continue;
@@ -1242,6 +1265,13 @@ pub(super) fn apply_diffusion_completion(
                 ),
             );
             continue;
+        }
+        let incoming = &active[slot].as_ref().unwrap().incoming;
+        if !incoming.is_cancelled() {
+            incoming.job.completed(event.kind, event.completed_steps);
+            if event.kind == GraphKind::DiffusionDenoise {
+                metrics.media.step();
+            }
         }
         match event.kind {
             GraphKind::Vision => {}
@@ -1657,6 +1687,9 @@ where
             return Err("executor refused a reserved diffusion vision submission".into());
         }
         metrics.launched(plan.step.kind);
+        metrics.scheduler_trace.submitted(
+            plan.step.graph_index, plan.step.lanes.len(), plan.duration_ns, false,
+        );
         return Ok(());
     }
     diffusion_inputs.pack_active(&plan.step, active, catalog)?;
@@ -1672,6 +1705,9 @@ where
         return Err("executor refused a reserved diffusion submission".into());
     }
     metrics.launched(plan.step.kind);
+    metrics.scheduler_trace.submitted(
+        plan.step.graph_index, plan.step.lanes.len(), plan.duration_ns, false,
+    );
     Ok(())
 }
 
@@ -1919,6 +1955,10 @@ impl DiffusionWorker {
     }
 
     fn update_metrics(&self) {
+        self.metrics.scheduler_trace.sample_requests(
+            self.scheduler.as_request_scheduler(),
+            |_| None,
+        );
         self.metrics.diffusion_scheduler(
             self.scheduler.active_count(),
             self.scheduler.free_slots(),
@@ -2080,8 +2120,7 @@ impl DiffusionWorker {
             if &self.waiting[idx].request.cohort == cohort {
                 let item = self.waiting.remove(idx).unwrap();
                 if !item.is_cancelled() {
-                    item.fail(error.clone());
-                    self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                    item.fail(&self.metrics, error.clone());
                 }
             } else {
                 idx += 1;
@@ -2975,7 +3014,7 @@ impl DiffusionRuntime {
         }
 
         let (incoming, generations) =
-            build_diffusion_generations(requests, permits, self.event_capacity);
+            build_diffusion_generations(requests, permits, self.event_capacity, &self.metrics.media, &self.catalog);
 
         let gate = self.admission_gate.lock().unwrap_or_else(|e| e.into_inner());
         if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
@@ -4540,6 +4579,9 @@ pub(crate) mod tests {
         )
         .unwrap();
 
+        let trace = &runtime.metrics().scheduler_trace;
+        trace.start();
+
         // Build a 2-image request: [text_tok, img0_tokens..., text_tok, img1_tokens..., text_tok].
         let img0 = make_prepared_qwen_image(&processor, 32, 32, 11, 1..2, 0);
         let img0_tokens = img0.geometry.tokens;
@@ -4610,6 +4652,19 @@ pub(crate) mod tests {
         let img = decoded.expect("expected decoded image");
         assert_eq!((img.width, img.height), (16, 16));
         assert_eq!(img.bytes, vec![51u8; 16 * 16 * 3]);
+
+        let mut samples = VecDeque::with_capacity(super::super::metrics::scheduler::TRACE_CAPACITY);
+        let (_, dispatch) = trace.drain(&mut samples);
+        let dispatch = dispatch.unwrap();
+        assert_eq!(dispatch.requests, 1);
+        assert_eq!(manifest.graphs[dispatch.graph].kind, GraphKind::DiffusionDecode);
+        assert_eq!(samples.len(), 6);
+        assert!(samples.iter().all(|sample| sample.generations[0] == 1 && sample.selection.is_none()));
+        assert_eq!(
+            samples.iter().map(|sample| manifest.graphs[sample.graph].kind).collect::<Vec<_>>(),
+            recorded.lock().unwrap().iter().map(|step| step.kind).collect::<Vec<_>>(),
+        );
+        trace.stop();
 
         // Verify exact upload order and payload for both Vision steps and DiffusionEncode.
         {
@@ -6648,6 +6703,7 @@ pub(crate) mod tests {
                     seed: i,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: AdapterCohort::base(),
                 }])
                 .unwrap();
             let mut completed = false;
@@ -6698,6 +6754,7 @@ pub(crate) mod tests {
                     seed: i,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: AdapterCohort::base(),
                 }])
                 .unwrap();
             let mut saw_error = false;
@@ -7193,6 +7250,7 @@ pub(crate) mod tests {
             .pop()
             .unwrap();
         assert!(collect_first_byte(&mut g_bad).await.is_err());
+        assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), 1);
         assert!(runtime.healthy());
 
         // Recoverable Execution error (rolled back to Base, !poisoned, !undrained) must fail only
@@ -7206,6 +7264,7 @@ pub(crate) mod tests {
             collect_first_byte(&mut g_oom).await,
             Err(Error::Execution(_))
         ));
+        assert_eq!(runtime.metrics().failed.load(Ordering::Relaxed), 2);
         assert!(runtime.healthy());
 
         // Switching back to Base succeeds (already at Base after rollback, so no new switch needed).

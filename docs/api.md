@@ -262,11 +262,34 @@ state only:
   or `Accept` ranking `application/json` ahead of `text/plain` (`?format=prometheus`
   forces text; invalid `format` returns HTTP 400). JSON responses include the
   fields deserialized by `flare_helios::server::Snapshot` alongside
-  `first_response`, input/image metrics, optional `persistent_worker`, and
+  `first_response`, input metrics, optional `media` and `persistent_worker`, and
   `sleep: {"is_sleeping": bool, "level": 1 | 2 | null}`;
   `flare_helios::server::view` keeps rate history. Prometheus text includes the
   `flare_sleeping` gauge (`1` while VMM physical backing is released for sleep,
   `0` while awake).
+
+For multimodal cores, JSON metrics include a `media` object. Its `layout` is
+`vision_chat`, `omni`, `diffusion`, `speech`, or `transcription`. The input and
+output flags describe the routes available after startup probes. Per-request
+identifiers, geometry, and content stay local to the serving process.
+
+- `images_in`, `clips_in`, `frames_in`, and `audio_in_ns` count admitted input
+  work, including cached prompt spans. `prepared_images` and `payload_hits`
+  count preprocessing and prepared-input cache hits independently.
+  `vision_gpu_ns` and `audio_encode_gpu_ns` report the slowest rank's GPU time
+  for the last corresponding graph. Zero means no timing is available.
+- `queued` counts diffusion outputs awaiting model admission.
+  `oldest_wait_seconds` measures the longest such wait. `running` includes
+  admitted diffusion outputs and enqueued speech and transcription requests.
+  `finalizing` counts decoded diffusion outputs awaiting encoding or publication.
+  `denoise_steps` sums successful iterations across outputs since startup.
+- `images_ready` counts final encoded images individually and excludes previews.
+  `videos_ready` advances after the store publishes both MP4 and metadata.
+  An attached soundtrack belongs to the video. `audio_ready` counts standalone
+  diffusion audio, `speech_ready` counts autoregressive speech responses, and
+  `transcripts_ready` counts completed transcription and translation responses.
+  These counters measure server-side readiness since startup. Client receipt
+  can occur later.
 
 See `helios/src/server/metrics.rs` and
 [tiered prefix cache offload](prefix-cache-offload.md) for full counter, gauge,

@@ -6,6 +6,7 @@
 
 //! Terminal rendering consumes bounded telemetry independently of execution.
 
+mod media;
 mod prefill;
 mod scheduler;
 mod worker;
@@ -71,6 +72,7 @@ pub mod view {
     pub use crate::execution::{PersistentWorkerSnapshot, WorkerState};
     pub use crate::server::WorkerTelemetryResponse;
     pub use crate::server::metrics::Snapshot;
+    pub use crate::server::media::{MediaLayout, MediaSnapshot};
     pub use {crossterm, ratatui};
 }
 
@@ -100,7 +102,7 @@ pub(super) struct Dashboard {
 
 impl Dashboard {
     pub fn start(
-        metrics: Arc<Metrics>,
+        state: Arc<super::HttpState>,
         title: String,
         learned_drafter: bool,
     ) -> io::Result<Option<Self>> {
@@ -112,6 +114,7 @@ impl Dashboard {
         {
             return Ok(None);
         }
+        let metrics = state.runtime.metrics_handle();
         let (stop, receiver) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("flare-dashboard".into())
@@ -130,6 +133,7 @@ impl Dashboard {
                     terminal.clear()?;
                     let start = Instant::now();
                     let mut history = History::new(start, metrics.snapshot(learned_drafter));
+                    let media_layout = state.media_layout();
                     let mut scheduler = scheduler::SchedulerView::default();
                     let mut worker = worker::WorkerView::new(start);
                     worker.sample(start, metrics.persistent_worker_snapshot());
@@ -143,6 +147,17 @@ impl Dashboard {
                         let now = Instant::now();
                         if now.duration_since(sampled) >= REFRESH {
                             history.sample(now, metrics.snapshot(learned_drafter));
+                            if let Some(layout) = media_layout {
+                                let (stats, preparation) = state.input_stats();
+                                let median = match layout {
+                                    view::MediaLayout::VisionChat | view::MediaLayout::Omni => {
+                                        state.first_response.snapshot().median_seconds
+                                    }
+                                    _ => None,
+                                };
+                                let media = state.media_snapshot(layout, stats, preparation, median);
+                                history.sample_media(now, Some(media));
+                            }
                             scheduler.sample(
                                 &metrics.scheduler_trace,
                                 super::observation::monotonic_ns(),
@@ -413,6 +428,7 @@ pub struct History {
     points: VecDeque<(f64, Rates)>,
     snapshot: Snapshot,
     rates: Rates,
+    media: Option<media::MediaView>,
 }
 
 impl History {
@@ -424,6 +440,7 @@ impl History {
             points: VecDeque::new(),
             snapshot,
             rates: Rates::default(),
+            media: None,
         }
     }
 
@@ -551,7 +568,7 @@ fn render_header(frame: &mut Frame, title: &str, history: &History, area: Rect) 
             ),
             Span::styled(" / HELIOS  ", Style::default().fg(CYAN)),
             Span::styled(
-                if s.active > 0 {
+                if s.active > 0 || history.media.as_ref().is_some_and(|m| m.busy()) {
                     "● RUNNING"
                 } else {
                     "● READY"
@@ -568,7 +585,7 @@ fn render_header(frame: &mut Frame, title: &str, history: &History, area: Rect) 
     );
 }
 
-fn render_overview(
+pub(super) fn render_overview(
     frame: &mut Frame,
     history: &History,
     worker: &worker::WorkerView,
@@ -580,6 +597,10 @@ fn render_overview(
         area,
     );
     let s = history.snapshot;
+    if let Some(media) = &history.media {
+        media.render(frame, area, history, Some((metrics, worker)));
+        return;
+    }
     let r = history.rates;
     let acceptance = r
         .acceptance

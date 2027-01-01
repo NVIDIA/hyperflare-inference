@@ -1985,6 +1985,8 @@ async fn json_response(
     _extra_ingress: Option<OwnedSemaphorePermit>,
 ) -> Response {
     let count = generations.len();
+    // A buffered response publishes the whole batch together, after every encoder succeeds.
+    let jobs: Vec<_> = generations.iter().map(|generation| generation.job.clone()).collect();
     let mut active: Vec<Option<DiffusionGeneration>> =
         generations.into_iter().map(Some).collect();
     let mut encoded: Vec<Option<String>> = vec![None; count];
@@ -2073,6 +2075,9 @@ async fn json_response(
             );
         };
         data.push(json!({ "b64_json": b64 }));
+    }
+    for job in jobs {
+        job.finish();
     }
     let body = json!({
         "created": unix_timestamp_secs(),
@@ -2193,7 +2198,7 @@ fn stream_response(
                     }
                 }
                 Some(DiffusionEvent::Completed(image)) => {
-                    active[idx] = None;
+                    let job = active[idx].take().unwrap().job.clone();
                     remaining -= 1;
                     let encoded = tokio::task::spawn_blocking(move || {
                         encode_image_b64(&image, output_format, output_compression)
@@ -2201,6 +2206,7 @@ fn stream_response(
                     .await;
                     match encoded {
                         Ok(Ok(b64)) => {
+                            job.finish();
                             let event_name = format!("{event_prefix}.completed");
                             let payload = json!({
                                 "type": event_name,
@@ -2866,6 +2872,7 @@ pub(crate) mod tests {
             .map(|s| i64::from_le_bytes(s.uploads["sampling_seed"][0..8].try_into().unwrap()) as u64)
             .collect();
         assert_eq!(encode_seeds, vec![1000, 1001]);
+        assert_eq!(runtime.metrics().media.snapshot().images_ready, 2);
 
         serving.abort();
         runtime.close();
@@ -4356,7 +4363,7 @@ pub(crate) mod tests {
                 "model": "omni-test-core",
                 "prompt": "sunset",
                 "size": "16x16",
-                "steps": 3,
+                "num_inference_steps": 3,
                 "seed": 77,
                 "output_format": "png"
             })),
@@ -4390,6 +4397,14 @@ pub(crate) mod tests {
         let info = reader.next_frame(&mut decoded_png).unwrap();
         assert_eq!((info.width, info.height), (16, 16));
         assert_eq!(&decoded_png[..info.buffer_size()], pattern_rgb(16, 16, 77).as_slice());
+
+        let (status, _, bytes) = send_json(addr, "GET", "/metrics?format=json", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let metrics: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(metrics["media"]["layout"], "omni");
+        assert_eq!(metrics["media"]["images_ready"], 1);
+        assert_eq!(metrics["media"]["denoise_steps"], 3);
+        assert!(metrics["media"].get("jobs").is_none());
 
         serving.abort();
         let shutdown = runtime.close();
@@ -8478,6 +8493,7 @@ pub(crate) mod tests {
         assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
         let ok_json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(ok_json["data"].as_array().unwrap().len(), 1);
+        assert_eq!(runtime.metrics().media.snapshot().images_ready, 1);
 
         // 3. Streaming SSE with n=2 and partial_images=2 emits per-index partial_image events (8x8) before completed (16x16).
         let (st, _, raw_sse) = send_json(
@@ -8544,6 +8560,7 @@ pub(crate) mod tests {
         let p1 = partial_events.iter().find(|ev| ev["index"] == 1 && ev["partial_image_index"] == 0).unwrap();
         assert_ne!(p0["b64_json"], p1["b64_json"], "batched n=2 previews must carry distinct per-row bytes");
         assert!(completed_events.iter().all(|ev| ev["size"] == "16x16"));
+        assert_eq!(runtime.metrics().media.snapshot().images_ready, 3);
 
         serving.abort();
         let shutdown = runtime.close();

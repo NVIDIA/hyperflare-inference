@@ -11,7 +11,7 @@ use super::super::metrics::scheduler::{
 use super::*;
 use crate::{
     execution::GraphKind,
-    scheduler::{RequestHandle, RequestPhase},
+    scheduler::{DiffusionPhase, RequestHandle, RequestPhase},
 };
 
 const INTERVAL_NS: u64 = 2_000_000_000;
@@ -114,7 +114,7 @@ impl SchedulerView {
             .requests
             .iter()
             .flatten()
-            .map(|r| r.handle)
+            .map(RequestDetail::handle)
             .collect();
         for sample in self.samples.iter().rev() {
             for (slot, generation) in sample.generations.iter().copied().enumerate() {
@@ -137,7 +137,7 @@ impl SchedulerView {
     }
 
     fn request_detail(&self, handle: RequestHandle) -> Option<RequestDetail> {
-        self.detail.requests[handle.slot as usize].filter(|r| r.handle == handle)
+        self.detail.requests[handle.slot as usize].filter(|r| r.handle() == handle)
     }
 
     fn activity(
@@ -155,7 +155,12 @@ impl SchedulerView {
             if age >= HISTORY_NS || width == 0 {
                 continue;
             }
-            let column = width - 1 - (age as u128 * width as u128 / HISTORY_NS as u128) as usize;
+            // Anchor measured durations at host completion. Untimed graphs occupy one column.
+            let column = |age: u64| {
+                width - 1 - (age.min(HISTORY_NS - 1) as u128 * width as u128 / HISTORY_NS as u128) as usize
+            };
+            let first = column(age.saturating_add(sample.gpu_ns.unwrap_or(0).saturating_sub(1)));
+            let last = column(age);
             if let Some(graph) = catalog.get(sample.graph) {
                 let model_work = |kind| {
                     matches!(
@@ -165,12 +170,18 @@ impl SchedulerView {
                             | GraphKind::ScoredPrefill
                             | GraphKind::Decode
                             | GraphKind::Speculative
+                            | GraphKind::Mixed
                             | GraphKind::Vision
                             | GraphKind::AudioEncode
+                            | GraphKind::DiffusionEncode
+                            | GraphKind::DiffusionDenoise
+                            | GraphKind::DiffusionDecode
                     )
                 };
-                if model_work(graph.kind) || !bins[column].is_some_and(model_work) {
-                    bins[column] = Some(graph.kind);
+                for bin in &mut bins[first..=last] {
+                    if model_work(graph.kind) || !bin.is_some_and(model_work) {
+                        *bin = Some(graph.kind);
+                    }
                 }
             }
         }
@@ -193,11 +204,12 @@ impl SchedulerView {
         metrics: &SchedulerMetrics,
     ) {
         let catalog = metrics.catalog.get().map_or(&[][..], Vec::as_slice);
+        let diffusion = catalog.iter().any(|graph| graph.kind.is_diffusion());
         let rows = Layout::vertical([
             Constraint::Length(3),
             Constraint::Percentage(42),
             Constraint::Min(4),
-            Constraint::Length(2),
+            Constraint::Length(if diffusion { 3 } else { 2 }),
         ])
         .split(area);
         let last = self
@@ -236,16 +248,22 @@ impl SchedulerView {
             rows[0],
         );
         self.render_graphs(frame, rows[1], catalog);
-        self.render_requests(frame, rows[2], catalog);
+        self.render_requests(frame, rows[2], catalog, diffusion);
         let dropped = metrics.dropped.load(Ordering::Relaxed);
         let truncated = self
             .truncated_at_ns
             .is_some_and(|at| self.now_ns.saturating_sub(at) < HISTORY_NS);
-        frame.render_widget(Paragraph::new(vec![
-            Line::from(" GPU time: max rank interval. Share is of observed graph time, not utilization."),
-            Line::from(format!(" ↑ ↓ requests   P prefill  D decode  S speculative  I/R/U/C/V setup   dropped {dropped}{}",
-                if truncated { " · history truncated" } else { "" })),
-        ]).style(Style::default().fg(MUTED)), rows[3]);
+        let mut legend = vec![
+            Line::from(format!(
+                " ↑↓ P prefill D decode S spec M mixed V vision A audio I/R/U/C setup  dropped {dropped}{}",
+                if truncated { " · history truncated" } else { "" }
+            )),
+        ];
+        if diffusion {
+            legend.push(Line::from(" Diffusion   E encode   N denoise   K decode"));
+        }
+        legend.push(Line::from(" Max rank GPU time at host completion. Share of timed graphs."));
+        frame.render_widget(Paragraph::new(legend).style(Style::default().fg(MUTED)), rows[3]);
     }
 
     fn completion_line(&self, catalog: &[GraphLabel]) -> String {
@@ -254,32 +272,38 @@ impl SchedulerView {
             return " Waiting for graph completion timings".to_owned();
         };
         let name = catalog.get(sample.graph).map_or("?", |graph| graph.name.as_str());
-        let status = match sample.selection.freshness {
+        let gpu = sample.gpu_ns.map_or_else(|| "?".to_owned(), |ns| format!("{:.2}", ms(ns)));
+        let Some(selection) = sample.selection else {
+            return format!(
+                " Done #{} {name} · GPU {gpu} wall {:.2} ms{}",
+                sample.fence.0, ms(sample.wall_ns), if sample.queued { " queued" } else { "" },
+            );
+        };
+        let status = match selection.freshness {
             CostFreshness::Unknown => "unknown",
             CostFreshness::Fresh => "fresh",
             CostFreshness::Stale => "stale",
         };
-        let origin = match sample.selection.origin {
+        let origin = match selection.origin {
             TimingOrigin::Ordinary => "service".to_owned(),
             TimingOrigin::Discovery => "discovery".to_owned(),
-            TimingOrigin::Acceptance => sample.selection.refresh_episode
+            TimingOrigin::Acceptance => selection.refresh_episode
                 .map_or_else(|| "acceptance".to_owned(), |id| format!("acceptance #{id}")),
-            TimingOrigin::Refresh => sample.selection.refresh_episode
+            TimingOrigin::Refresh => selection.refresh_episode
                 .map_or_else(|| "refresh".to_owned(), |id| format!("refresh #{id}")),
         };
-        let estimate = if sample.selection.retained_ns == 0 {
+        let estimate = if selection.retained_ns == 0 {
             "?".to_owned()
         } else {
-            format!("{:.2}", ms(sample.selection.retained_ns))
+            format!("{:.2}", ms(selection.retained_ns))
         };
-        let gpu = sample.gpu_ns.map_or_else(|| "?".to_owned(), |ns| format!("{:.2}", ms(ns)));
-        let age = sample.selection.observed_at_ns.map_or_else(|| "?".to_owned(), |at| {
-            format!("{:.1}s", sample.selection.selected_at_ns.saturating_sub(at) as f64 / 1e9)
+        let age = selection.observed_at_ns.map_or_else(|| "?".to_owned(), |at| {
+            format!("{:.1}s", selection.selected_at_ns.saturating_sub(at) as f64 / 1e9)
         });
         format!(
             " Done #{} {name} · {origin}/{status} · est {estimate} GPU {gpu} wall {:.2} ms{} · age {age} · credit {:.2}→{:.2} ms",
             sample.fence.0, ms(sample.wall_ns), if sample.queued { " queued" } else { "" },
-            sample.selection.credit_ns / 1e6, sample.credit_after_ns / 1e6,
+            selection.credit_ns / 1e6, sample.credit_after_ns / 1e6,
         )
     }
 
@@ -372,12 +396,12 @@ impl SchedulerView {
         frame.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn render_requests(&self, frame: &mut Frame, area: Rect, catalog: &[GraphLabel]) {
+    fn render_requests(&self, frame: &mut Frame, area: Rect, catalog: &[GraphLabel], diffusion: bool) {
         let requests = self.requests();
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .title(format!(
-                " REQUEST COMPLETIONS · last 10s · {} rows{} ",
+                " REQUEST TIMELINE · last 10s · {} rows{} ",
                 requests.len(),
                 if requests.len() == REQUEST_ROWS {
                     " (limit)"
@@ -389,11 +413,15 @@ impl SchedulerView {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         let wide = inner.width >= 100;
+        let progress = if diffusion { "Prompt/Step" } else { "Prompt" };
+        let show_progress = diffusion && inner.width >= 60;
         let header = if wide {
             format!(
                 " {:<14} {:<10} {:>11} {:>6} {:>7} {:>7} {:>7} ",
-                "Request", "Phase", "Prompt", "Output", "Gap ms", "Out ms", "Bursts"
+                "Request", "Phase", progress, "Output", "Gap ms", "Out ms", "Bursts"
             )
+        } else if show_progress {
+            format!(" {:<14} {:<10} {progress:>11} {:>6} ", "Request", "Phase", "Gap ms")
         } else {
             format!(" {:<14} {:<10} {:>6} ", "Request", "Phase", "Gap ms")
         };
@@ -414,20 +442,41 @@ impl SchedulerView {
             let label = format!("{}.{}", handle.slot, handle.generation);
             let detail = self.request_detail(*handle);
             let prefix = match detail {
-                Some(r) => {
-                    let phase = phase(r.phase);
-                    let gap = ms(self.detail.at_ns.saturating_sub(r.last_progress_ns));
+                Some(RequestDetail::Text {
+                    phase: request_phase, consumed, prompt, generated, last_progress_ns,
+                    last_output_ns, published_deliveries, ..
+                }) => {
+                    let phase = phase(request_phase);
+                    let gap = ms(self.detail.at_ns.saturating_sub(last_progress_ns));
+                    let tokens = format!("{}/{}", consumed.min(prompt as u64), prompt);
                     if wide {
-                        let output_gap = r.last_output_ns.map_or_else(
+                        let output_gap = last_output_ns.map_or_else(
                             || "—".to_owned(),
                             |at| format!("{:.0}", ms(self.detail.at_ns.saturating_sub(at))),
                         );
                         format!(
                             " {label:<14} {phase:<10} {:>11} {:>6} {gap:>7.0} {output_gap:>7} {:>7} ",
-                            format!("{}/{}", r.consumed.min(r.prompt as u64), r.prompt),
-                            r.generated,
-                            r.published_deliveries
+                            tokens, generated, published_deliveries
                         )
+                    } else if show_progress {
+                        format!(" {label:<14} {phase:<10} {tokens:>11} {gap:>6.0} ")
+                    } else {
+                        format!(" {label:<14} {phase:<10} {gap:>6.0} ")
+                    }
+                }
+                Some(RequestDetail::Diffusion(request)) => {
+                    let phase = match request.phase {
+                        DiffusionPhase::Vision => "vision",
+                        DiffusionPhase::Encode => "encode",
+                        DiffusionPhase::Denoise => "denoise",
+                        DiffusionPhase::Decode => "media out",
+                    };
+                    let gap = ms(self.detail.at_ns.saturating_sub(request.last_progress_ns));
+                    let steps = format!("{}/{}", request.completed_steps, request.total_steps);
+                    if wide {
+                        format!(" {label:<14} {phase:<10} {steps:>11} {:>6} {gap:>7.0} {:>7} {:>7} ", "—", "—", "—")
+                    } else if show_progress {
+                        format!(" {label:<14} {phase:<10} {steps:>11} {gap:>6.0} ")
                     } else {
                         format!(" {label:<14} {phase:<10} {gap:>6.0} ")
                     }
@@ -469,9 +518,9 @@ fn shape(graph: &GraphLabel) -> String {
         GraphKind::Resume => "resume",
         GraphKind::Snapshot => "snapshot",
         GraphKind::Vision => "vision",
-        GraphKind::DiffusionEncode => "diffusion encode",
-        GraphKind::DiffusionDenoise => "diffusion denoise",
-        GraphKind::DiffusionDecode => "diffusion decode",
+        GraphKind::DiffusionEncode => "diff encode",
+        GraphKind::DiffusionDenoise => "denoise",
+        GraphKind::DiffusionDecode => "diff decode",
         GraphKind::AudioEncode => "audio encode",
         GraphKind::Encode => "encode",
         GraphKind::PatchBegin => "patch begin",
@@ -575,7 +624,7 @@ mod tests {
             gpu_ns,
             wall_ns: gpu_ns.unwrap_or(0),
             queued: false,
-            selection: Default::default(),
+            selection: Some(Default::default()),
             credit_after_ns: 0.0,
             generations,
         }
@@ -597,7 +646,7 @@ mod tests {
             sample(9_800_000_000, 2, 2, Some(1_000_000)),
         ]);
         view.detail.at_ns = view.now_ns;
-        view.detail.requests[0] = Some(RequestDetail {
+        view.detail.requests[0] = Some(RequestDetail::Text {
             handle: RequestHandle {
                 slot: 0,
                 generation: 2,
@@ -671,6 +720,55 @@ mod tests {
         assert_eq!(view.offset, 1);
         view.scroll(-100);
         assert_eq!(view.offset, 0);
+    }
+
+    #[test]
+    fn diffusion_and_text_share_a_timeline_without_synthetic_text_selection_or_counts() {
+        let (mut view, mut metrics, history) = fixture();
+        let mut labels = catalog();
+        labels.push(GraphLabel {
+            name: "denoise_1".into(),
+            kind: GraphKind::DiffusionDenoise,
+            batch: 1,
+            tokens: 512,
+            prefill: 0,
+            packed: 0,
+        });
+        let handle = RequestHandle { slot: 1, generation: 7 };
+        metrics.scheduler_trace.catalog = std::sync::OnceLock::from(labels);
+        let trace = &metrics.scheduler_trace;
+        trace.start();
+        trace.details(|| {
+            let mut detail = view.detail;
+            detail.requests[1] = Some(RequestDetail::Diffusion(
+                crate::scheduler::diffusion::DiffusionProgress {
+                    handle,
+                    phase: DiffusionPhase::Denoise,
+                    completed_steps: 4,
+                    total_steps: 8,
+                    last_progress_ns: view.now_ns,
+                },
+            ));
+            detail
+        });
+        let mut timing = crate::execution::ExecutionTiming::default();
+        timing.gpu_ns[0] = Some(500_000_000);
+        timing.gpu_ns[1] = Some(1_500_000_000);
+        trace.record_completion(
+            view.now_ns, crate::cache::Fence(8), 3, timing, [handle].into_iter(), None, 0.,
+        );
+        view.sample(trace, view.now_ns);
+        let catalog = trace.catalog.get().unwrap();
+        assert_eq!(view.totals(catalog.len())[0].gpu_ns, 1_500_000_000);
+        assert!(!view.completion_line(catalog).contains("credit"));
+        for width in [80, 150] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 38)).unwrap();
+            terminal.draw(|frame| view.render(frame, frame.area(), history.snapshot(), trace)).unwrap();
+            let text: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+            for label in ["speculative", "1.7", "4/8", "NNNN", "N denoise", "GPU 1500.00"] {
+                assert!(text.contains(label), "missing {label} in {text}");
+            }
+        }
     }
 
     #[test]

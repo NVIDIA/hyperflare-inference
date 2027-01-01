@@ -52,13 +52,33 @@ native execution, and exits `0`; unexpected runtime failure exits `1`. Failed
 CUDA drains retain prepared resources until process exit; worker recovery is
 unsupported.
 
-The terminal dashboard reads native metrics without touching the GPU and starts
-when stderr is an interactive terminal (redirected stderr emits plain logs).
-Dashboard telemetry runs only while active: the execution thread writes to a
-preallocated 1024-completion buffer under a nonblocking lock, the UI retains at
-most 16,384 completions and 128 request rows (overflow or contention increments
-the dropped-update counter), request state samples on demand every 500 ms, and
-terminal input preserves Ctrl-C shutdown handling.
+The terminal dashboard starts when stderr is interactive. Redirected stderr
+receives plain logs. The dashboard samples host metrics every 500 ms and
+preserves Ctrl-C shutdown handling.
+
+**Overview** selects panels from the effective core capabilities at startup.
+Text-only cores show prefill, generation, verification, and draft acceptance.
+Media chat keeps the two token plots. Input work and generated media occupy the
+lower panels when available. A spare panel shows draft acceptance and depth or
+median first-response time. Verification rate moves to the footer on
+speculative media cores. Dedicated diffusion, speech, and transcription cores
+show output progress, timing, and recent results.
+
+Diffusion progress counts completed denoise steps per output. Seconds per step
+includes scheduling gaps between successive completions for that output.
+Decode and finalization can continue after the last step. **Ready** counts
+[completed outputs](../docs/api.md#health-and-metrics) over the last 60 seconds
+of observation and since server start. Speech playback speed divides the audio
+duration offered to the response by elapsed time since HTTP admission.
+Transcription speed uses the input duration and the completed request time.
+
+**Scheduler** places text and diffusion graphs on the same request timeline.
+Each timed graph contributes its slowest rank's GPU duration once, including
+batched graphs. Overlapping graphs can run concurrently, so the shares describe
+recorded graph time. While the dashboard runs, the execution thread writes
+to a preallocated 1024-completion buffer under a nonblocking lock. The UI
+retains at most 16,384 completions and 128 request rows. The dashboard reports
+dropped updates separately from cumulative media counters.
 
 Native APIs return `flare_helios::Error` with distinct `AdmissionError`,
 `ExecutionError`, and `FrontendError` variants preserving underlying sources

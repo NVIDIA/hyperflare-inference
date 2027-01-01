@@ -556,6 +556,7 @@ impl HandoffFallbackReason {
 
 #[derive(Default)]
 pub(super) struct Metrics {
+    pub media: super::media::MediaMetrics,
     pub scheduler_trace: scheduler::SchedulerMetrics,
     pub prefill_plot: std::sync::OnceLock<Box<super::dashboard::PrefillPlot>>,
     total_pages: u64,

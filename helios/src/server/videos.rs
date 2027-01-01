@@ -273,15 +273,15 @@ impl VideoStore {
         }
     }
 
-    fn complete_job(&self, id: &str, mp4_bytes: &[u8], deleted: &AtomicBool) {
+    fn complete_job(&self, id: &str, mp4_bytes: &[u8], deleted: &AtomicBool) -> bool {
         if deleted.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let Some(mut record) = ({
             let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             active.get(id).map(|j| j.record.clone())
         }) else {
-            return;
+            return false;
         };
 
         if let Err(err) = self.write_atomic(&self.mp4_path(id), mp4_bytes) {
@@ -291,12 +291,12 @@ impl VideoStore {
                 format!("failed to write video file: {err}"),
                 deleted,
             );
-            return;
+            return false;
         }
 
         if deleted.load(Ordering::Acquire) {
             let _ = fs::remove_file(self.mp4_path(id));
-            return;
+            return false;
         }
 
         record.status = VideoJobStatus::Completed;
@@ -313,7 +313,7 @@ impl VideoStore {
                     format!("failed to write video metadata: {err}"),
                     deleted,
                 );
-                return;
+                return false;
             }
         };
 
@@ -324,10 +324,11 @@ impl VideoStore {
         if deleted.load(Ordering::Acquire) {
             let _ = fs::remove_file(self.mp4_path(id));
             let _ = fs::remove_file(self.json_path(id));
-        } else {
-            self.record_written_bytes(mp4_bytes.len() as u64 + json_bytes as u64);
-            self.maybe_sweep();
+            return false;
         }
+        self.record_written_bytes(mp4_bytes.len() as u64 + json_bytes as u64);
+        self.maybe_sweep();
+        true
     }
 
     fn fail_job(&self, id: &str, code: &str, message: String, deleted: &AtomicBool) {
@@ -1569,6 +1570,7 @@ async fn drive_video_job(
     let bg_store = store.clone();
     let bg_id = id.clone();
     let bg_deleted = deleted.clone();
+    let job = generation.job.clone();
     let bg_res = tokio::task::spawn_blocking(move || {
         let audio = video.audio.as_ref().map(|a| tinymp4::AudioPcmF32 {
             sample_rate: a.sample_rate,
@@ -1576,7 +1578,11 @@ async fn drive_video_job(
             planar: &a.planar,
         });
         match tinymp4::mux_mp4_pcm(&video.clip, audio) {
-            Ok(mp4_bytes) => bg_store.complete_job(&bg_id, &mp4_bytes, &bg_deleted),
+            Ok(mp4_bytes) => {
+                if bg_store.complete_job(&bg_id, &mp4_bytes, &bg_deleted) {
+                    job.finish();
+                }
+            }
             Err(err) => bg_store.fail_job(&bg_id, "mux_failed", err.to_string(), &bg_deleted),
         }
     })
@@ -2461,7 +2467,9 @@ mod tests {
             let (st, _, b) = http_call(addr, "GET", &format!("/v1/videos/{id}"), &[], &[]).await;
             assert_eq!(st, 200);
             final_rec = serde_json::from_slice(&b).unwrap();
-            if final_rec.status == VideoJobStatus::Completed {
+            if final_rec.status == VideoJobStatus::Completed
+                && runtime.metrics().media.snapshot().videos_ready > 0
+            {
                 break;
             }
             assert_ne!(final_rec.status, VideoJobStatus::Failed, "{final_rec:?}");
@@ -2470,6 +2478,9 @@ mod tests {
         assert_eq!(final_rec.status, VideoJobStatus::Completed);
         assert_eq!(final_rec.progress, 100);
         assert!(final_rec.completed_at.is_some());
+        let media = runtime.metrics().media.snapshot();
+        assert_eq!(media.videos_ready, 1);
+        assert_eq!(media.audio_ready, 0);
 
         // Confirm DiffusionDenoise received video_frames == 24.
         {
@@ -2599,6 +2610,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_storage_failure_after_denoise_does_not_publish_a_clip() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let (addr, serving, runtime, _, dir) = start_video_test_server(Some(gate.clone())).await;
+        let (status, _, body) = http_call(
+            addr,
+            "POST",
+            "/v1/videos",
+            &[("Content-Type", "application/json")],
+            br#"{"prompt":"ocean waves"}"#,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let created: VideoJobRecord = serde_json::from_slice(&body).unwrap();
+        // Force atomic MP4 publication to fail while keeping metadata writable.
+        fs::create_dir(dir.join(format!("{}.mp4", created.id))).unwrap();
+        gate.store(true, Ordering::Release);
+        let path = format!("/v1/videos/{}", created.id);
+        let failed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let (status, _, body) = http_call(addr, "GET", &path, &[], &[]).await;
+                assert_eq!(status, 200);
+                let record: VideoJobRecord = serde_json::from_slice(&body).unwrap();
+                if record.status == VideoJobStatus::Failed {
+                    break record;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(failed.error.unwrap().code, "storage_error");
+        assert_eq!(runtime.metrics().media.snapshot().videos_ready, 0);
+        serving.abort();
+        let _ = runtime.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn video_http_delete_cancels_in_flight_job() {
         let gate = Arc::new(AtomicBool::new(false));
         let (addr, serving, runtime, _, dir) = start_video_test_server(Some(gate.clone())).await;
@@ -2630,6 +2679,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!dir.join(format!("{id}.mp4")).exists());
         assert!(!dir.join(format!("{id}.json")).exists());
+        assert_eq!(runtime.metrics().media.snapshot().videos_ready, 0);
 
         serving.abort();
         let _ = runtime.close();

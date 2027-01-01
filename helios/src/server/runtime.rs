@@ -2814,6 +2814,8 @@ impl ModelRuntime {
             requests,
             permits,
             self.event_capacity,
+            &self.metrics.media,
+            catalog,
         );
         self.sender
             .try_send(WorkerMessage::Diffusion(incoming))
@@ -4465,28 +4467,10 @@ impl<'a> Worker<'a> {
             if progress {
                 self.update_metrics();
             }
-            self.metrics.scheduler_trace.details(|| {
-                use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
-                SchedulerDetail {
-                    at_ns: super::observation::monotonic_ns(),
-                    outstanding: executor.outstanding(),
-                    requests: std::array::from_fn(|slot| {
-                        let active = self.active.get(slot)?.as_ref()?;
-                        let live = self.scheduler.request(active.request).ok()?;
-                        let accounting = live.accounting();
-                        Some(RequestDetail {
-                            handle: live.handle,
-                            phase: live.phase,
-                            consumed: live.consumed_tokens,
-                            prompt: live.prompt_tokens,
-                            generated: live.generated_tokens,
-                            last_progress_ns: accounting.last_progress_ns,
-                            last_output_ns: accounting.last_output_ns,
-                            published_deliveries: accounting.published_deliveries,
-                        })
-                    }),
-                }
-            });
+            self.metrics.scheduler_trace.sample_requests(
+                &self.scheduler,
+                |slot| self.active.get(slot)?.as_ref().map(|active| active.request),
+            );
             if progress {
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                 {
@@ -7091,6 +7075,35 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
+    fn record_media_inputs(&self, prompt: &Prompt) {
+        use crate::frontend::images::ImageSource;
+
+        if prompt.conditioned_inputs.is_empty() && prompt.data.audio_reference.is_none() {
+            return;
+        }
+        let mut images = 0;
+        let mut clips = 0;
+        let mut frames = 0;
+        // Count the full prompt, including chunks covered by a prefix hit.
+        for input in &prompt.conditioned_inputs {
+            match &input.source {
+                ImageSource::Decoded(_) | ImageSource::Encoded { .. } => images += 1,
+                ImageSource::VideoChunk { frame_range, .. } => {
+                    clips += u64::from(frame_range.start == 0);
+                    frames += frame_range.len() as u64;
+                }
+                ImageSource::VideoClip(clip) => {
+                    clips += 1;
+                    frames += clip.frame_count() as u64;
+                }
+            }
+        }
+        let audio_ns = prompt.data.audio_reference.as_ref().map_or(0, |audio| {
+            (audio.samples_per_channel as u128 * 1_000_000_000 / u128::from(audio.sample_rate)) as u64
+        });
+        self.metrics.media.inputs(images, clips, frames, audio_ns);
+    }
+
     fn try_admit_one_text<E: RuntimeExecutor>(
         &mut self,
         mut executor: Option<&mut E>,
@@ -7513,6 +7526,7 @@ impl<'a> Worker<'a> {
             let request = self.scheduler.request(handle)?;
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                self.record_media_inputs(&incoming.prompt);
                 if let Some(tokens) = request.admission_gpu_prefix_tokens() {
                     self.metrics.admission_gpu_prefix(tokens);
                 }
@@ -7861,6 +7875,7 @@ impl<'a> Worker<'a> {
             self.metrics.model_step(prefill + generated.len() as u64);
         }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+        self.metrics.media.graph(kind, completion.timing);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
@@ -9252,7 +9267,7 @@ impl<'a> Worker<'a> {
         }
         self.metrics
             .scheduler_trace
-            .submitted(submitted_ns, graph, step, feedback);
+            .submitted(graph, step.lanes.len(), step.estimated_duration_ns(), feedback);
         Ok(true)
     }
 

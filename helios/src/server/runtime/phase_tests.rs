@@ -384,6 +384,7 @@ fn gpu_prefix_histogram_counts_first_admission_after_image_capacity_rollbacks() 
         let stats = worker.scheduler.stats();
         assert_eq!(stats.cache_lookups - before.cache_lookups, 3 + retries);
         assert_eq!(stats.host_lookups - before.host_lookups, 3 + retries);
+        assert_eq!(worker.metrics.media.snapshot().images_in, images as u64);
         assert_eq!(stats.cache_hits - before.cache_hits, 2 + retries);
         let report = worker.metrics.render();
         assert!(report.contains("flare_admission_gpu_prefix_tokens_count 2\n"));
@@ -396,6 +397,7 @@ fn gpu_prefix_histogram_counts_first_admission_after_image_capacity_rollbacks() 
         assert!(worker.pending.is_empty());
         let report = worker.metrics.render();
         assert!(report.contains("flare_admission_gpu_prefix_tokens_count 3\n"));
+        assert_eq!(worker.metrics.media.snapshot().images_in, 2 * images as u64);
         assert!(report.contains("flare_admission_gpu_prefix_tokens_sum 2\n"));
     }
 }
@@ -7472,6 +7474,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
         let live = worker.scheduler.request(active.request).unwrap();
         assert_eq!(live.consumed_tokens, consumed);
         assert_eq!(active.selected_images.len(), expected);
+        assert_eq!(worker.metrics.media.snapshot().images_in, 2);
         assert_eq!(live.image_slot.is_some(), expected != 0);
         assert_eq!(active.incoming.prompt.data.vision_token_indices, canonical);
         if expected == 1 {
@@ -7547,6 +7550,7 @@ fn failed_host_restore_replans_all_images_from_the_shallower_prefix() {
     assert_eq!(active.selected_images.len(), 2);
     assert_eq!(active.next_image, 0);
     assert!(active.incoming.readmitted);
+    assert_eq!(worker.metrics.media.snapshot().images_in, 2);
     assert!(!active.incoming.host_lookup);
     assert_eq!(active.carried.prompt_tokens, Some(90));
     assert_eq!(active.carried.reused_prompt_tokens, Some(56));
@@ -8614,6 +8618,10 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
     let shutdown = closer.join().unwrap();
     assert!(decode_exited.load(Ordering::Acquire));
     assert!(executor_closed.load(Ordering::Acquire));
+    let media = runtime.metrics().media.snapshot();
+    assert_eq!(media.images_in, 0);
+    assert_eq!(media.clips_in, 1);
+    assert_eq!(media.frames_in, 2);
     assert!(
         !shutdown.drained,
         "direct ModelRuntime::close() must propagate undrained ImagePreparation state"
