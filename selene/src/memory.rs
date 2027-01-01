@@ -12,8 +12,10 @@
 //! through the shared [`PageCopier`](super::PageCopier) in windows of at most
 //! [`WINDOW_PAGES`] pages; the record stays resident until evicted. `fetch`
 //! copies a looked-up chain of resident records back into the ids a ticket
-//! names. At most [`IN_FLIGHT_WINDOWS`] windows of one record are submitted at
-//! a time; the rest wait in the store and follow as replies arrive.
+//! names. At most [`IN_FLIGHT_WINDOWS`] windows of a copy-out or of a compressed
+//! restore are submitted at a time, and [`IN_FLIGHT_RESTORE_WINDOWS`] windows of
+//! all restores together; the rest wait in the store and follow as replies
+//! arrive.
 //!
 //! A checkpoint whose parent's copy-out is still in flight is held back until
 //! that copy-out finishes, then stored as the parent's child, or as a root
@@ -62,8 +64,15 @@ use super::{
     slab::{SlabPool, Slot, WINDOW_PAGES},
 };
 
-/// Windows of one record submitted to the transfer threads at a time.
+/// Windows of one copy-out or of one compressed restore submitted to the transfer
+/// threads at a time.
 pub const IN_FLIGHT_WINDOWS: usize = crate::shared::WINDOW_CREDITS as usize;
+/// Windows of all restores together submitted at a time. After the first ones,
+/// windows follow only when the store is polled, once per model step. Enough must
+/// be queued for the time a restore may keep `CopyEngineGate` between two steps.
+/// Copy-outs keep to [`QUEUE_DEPTH`](super::QUEUE_DEPTH) windows, which still fit
+/// beside them.
+pub const IN_FLIGHT_RESTORE_WINDOWS: usize = super::RANK_QUEUE_DEPTH / 4 * 3;
 
 /// Compact packed unit directory stored tightly inside a [`MemoryRecord`]'s slabs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,14 +285,22 @@ impl Pending {
         }
     }
 
-    /// Submit queued windows until [`IN_FLIGHT_WINDOWS`] are in flight. A
+    /// Submit queued windows until `limit` are in flight. A
     /// refused window stays at the front of the queue and its error is
     /// returned; the windows accepted before it count as in flight.
-    fn pump(&mut self, submit: &mut impl FnMut(Job) -> Result<()>) -> Option<Error> {
-        while self.error.is_none() && self.in_flight < IN_FLIGHT_WINDOWS {
+    fn pump(
+        &mut self,
+        limit: usize,
+        submit: &mut impl FnMut(Job) -> Result<()>,
+    ) -> Option<Error> {
+        while self.error.is_none() && self.in_flight < limit {
             let Some(job) = self.queued.front() else {
                 break;
             };
+            // Each compressed window is decoded on the processor or in staging buffers.
+            if job.codec.is_some() && self.in_flight >= IN_FLIGHT_WINDOWS {
+                break;
+            }
             if let Err(error) = submit(job.clone()) {
                 return Some(error);
             }
@@ -2766,11 +2783,15 @@ impl Core {
     /// produce one: then its record fails.
     fn pump(&mut self, submit: &mut impl FnMut(Job) -> Result<()>) {
         let ids: Vec<JobId> = self.inbound.keys().copied().collect();
+        let submitted: usize = self.inbound.values().map(|inbound| inbound.pending.in_flight).sum();
+        let mut room = IN_FLIGHT_RESTORE_WINDOWS.saturating_sub(submitted);
         for id in ids {
-            let refused = self
-                .inbound
-                .get_mut(&id)
-                .and_then(|inbound| inbound.pending.pump(submit));
+            let refused = self.inbound.get_mut(&id).and_then(|inbound| {
+                let before = inbound.pending.in_flight;
+                let refused = inbound.pending.pump(before + room, submit);
+                room -= inbound.pending.in_flight - before;
+                refused
+            });
             if let Some(error) = refused
                 && self.in_flight_jobs() == 0
                 && let Some(inbound) = self.inbound.get_mut(&id)
@@ -2779,11 +2800,16 @@ impl Core {
             }
         }
         let ids: Vec<JobId> = self.outbound.keys().copied().collect();
+        let submitted: usize =
+            self.outbound.values().map(|outbound| outbound.pending.in_flight).sum();
+        let mut room = super::QUEUE_DEPTH.saturating_sub(submitted);
         for id in ids {
-            let refused = self
-                .outbound
-                .get_mut(&id)
-                .and_then(|outbound| outbound.pending.pump(submit));
+            let refused = self.outbound.get_mut(&id).and_then(|outbound| {
+                let before = outbound.pending.in_flight;
+                let refused = outbound.pending.pump(IN_FLIGHT_WINDOWS.min(before + room), submit);
+                room -= outbound.pending.in_flight - before;
+                refused
+            });
             if let Some(error) = refused
                 && self.in_flight_jobs() == 0
                 && let Some(outbound) = self.outbound.get_mut(&id)
@@ -6636,6 +6662,61 @@ mod tests {
                 .collect::<Vec<_>>(),
             [Direction::In, Direction::Out]
         );
+    }
+
+    #[test]
+    fn a_restore_queues_its_windows_at_once_and_leaves_room_for_copy_outs() {
+        // 130 windows of 64 pages and one of a single page.
+        let pages = 130 * WINDOW_PAGES as u64 + 1;
+        let mut core = store_core(pages as usize + 64, 4, false);
+        let full = history(pages * PT + 1, 21);
+        let root = published(&full, pages * PT + 1, None, 0, 1);
+        assert!(core.store(&root).unwrap());
+        finish(&mut core);
+        let hit = core.lookup(&full, 0, u64::MAX).unwrap();
+        let ticket = InboundTicket {
+            key: root.key,
+            pages: (20_000..20_000 + pages as u32).map(PageId).collect(),
+            slot: StateSlotId(7),
+        };
+        core.fetch_chain(&hit.chain, ticket).unwrap();
+        let mut submitted = Vec::new();
+        pump_into(&mut core, &mut submitted);
+        assert_eq!(submitted.len(), IN_FLIGHT_RESTORE_WINDOWS);
+        assert!(IN_FLIGHT_RESTORE_WINDOWS + crate::QUEUE_DEPTH <= crate::RANK_QUEUE_DEPTH);
+        assert!(submitted.iter().all(|job| job.direction == Direction::In));
+    }
+
+    #[test]
+    fn two_restores_share_the_queue_and_copy_outs_keep_their_part() {
+        let pages = 100 * WINDOW_PAGES as u64;
+        let mut core = store_core(3 * pages as usize + 64, 8, false);
+        let roots: Vec<_> = (0..2u32)
+            .map(|n| {
+                let full = history(pages * PT + 1, 31 + n);
+                let root = published(&full, pages * PT + 1, None, 0, 1 + n);
+                assert!(core.store(&root).unwrap());
+                finish(&mut core);
+                (full, root)
+            })
+            .collect();
+        for (n, (full, root)) in roots.iter().enumerate() {
+            let hit = core.lookup(full, 0, u64::MAX).unwrap();
+            let first = 20_000 * (n as u32 + 1);
+            let ticket = InboundTicket {
+                key: root.key,
+                pages: (first..first + pages as u32).map(PageId).collect(),
+                slot: StateSlotId(7 + n as u32),
+            };
+            core.fetch_chain(&hit.chain, ticket).unwrap();
+        }
+        let other = history(200, 41);
+        assert!(core.store(&published(&other, 200, None, 0, 9)).unwrap());
+        let mut submitted = Vec::new();
+        pump_into(&mut core, &mut submitted);
+        let count = |direction| submitted.iter().filter(|job| job.direction == direction).count();
+        assert_eq!(count(Direction::In), IN_FLIGHT_RESTORE_WINDOWS);
+        assert_eq!(count(Direction::Out), 1);
     }
 
     /// Marks every resident record as announced, as the hasher would have.

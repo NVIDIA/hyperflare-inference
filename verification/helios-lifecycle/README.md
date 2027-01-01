@@ -463,7 +463,7 @@ and scheduler cancellation require their separate contracts and execution tests.
 ## Copy Engine gate
 
 `CopyEngineGate.tla` checks `CopyEngineGate` (`helios/src/offload/copy_gate.rs`)
-with `MaxPeers = 2`, `MaxOffload = 2`, `MaxUrgentStreak = 2`,
+with `MaxPeers = 2`, `MaxOffload = 3`, `MaxUrgentStreak = 2`,
 `MaxBackgroundStreak = 4`, and `MaxBgDeferrals = 2`. The shipped
 `MAX_PEER_STREAK_BACKGROUND = 64` cadence (`MAX_PEER_STREAK_URGENT = 4`,
 `MAX_URGENT_WAVES_BEFORE_BACKGROUND = 2`) and gated background batch quantum
@@ -474,7 +474,10 @@ model immediate peer-copy entry, peer waiting, peer wakeup, peer wait timeout,
 peer exit (including independent urgent and background peer streaks with bounded
 deferral aging), immediate/waiting/waking/non-blocking offload entry across both
 `Urgent` (inbound H2D restore) and `Background` (opportunistic outbound D2H
-capture) priorities, offload exit (including peer-free background wave arming
+capture) priorities, a restore joining the wave another rank is running while a
+peer graph waits (`RestoreJoinImmediate`, `RestoreWakeAndJoin`; the wave ends on
+wall time, so the model allows joining whenever a restore is active and never
+requires it), offload exit (including peer-free background wave arming
 once urgent deferrals reach the limit), emergency unpin promotion
 (`ToggleBgUrgent`), terminal gate poisoning (`Poison` on post-commit submission
 failure or unconfirmed GPU drain), poisoned waiter aborts (`PeerAbortPoisoned`,
@@ -498,13 +501,15 @@ either side is waiting (`ProgressAvailable`).
 `offload::copy_gate::tests::copy_engine_gate_matches_model` explores the
 bounded reachable state graph through the production `CopyEngineGate` transition
 helpers, `should_yield_to_offload()`, `try_enter_offload_batch()`,
+`enter_offload_batch()` for a restore that joins a wave,
 `set_background_urgent()`, and `poison()`, emitting a 14-integer projection
 (`peerActive`, `peerWaiting`, `urgentActive`, `bgActive`, `urgentWaiting`,
 `bgWaiting`, `bgUrgent`, saturated `urgentPeerStreak`, saturated `bgPeerStreak`,
 saturated `bgDeferrals`, `turn`, `waveRemaining`, `poisoned`,
 `unconfirmedPeerLive`) checked against `CopyEngineGate.AllowedEdge`. TLA+
 mutations in `check.py --mutations` verify that removing mutual-exclusion
-checks, leaving an offload turn armed after draining the wave, starving armed
+checks, letting a restore join beside an active peer graph, leaving an offload
+turn armed after draining the wave, starving armed
 urgent offload waves behind waiting peers, or allowing waiting offload batches
 to enter after `Poison` violates `MutualExclusion`, `OffloadWaveDrainable`,
 `ProgressAvailable`, and `UnconfirmedPeerExcludesOffload`. Coupled Rust

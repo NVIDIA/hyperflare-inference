@@ -95,6 +95,14 @@ OffloadMustWait(st, prio) ==
         ELSE IF st.turn = BackgroundTurn /\ st.waveRemaining > 0 THEN FALSE
         ELSE st.turn = UrgentTurn \/ st.peerWaiting > 0 \/ st.urgentWaiting > 0
 
+\* A restore may join the wave another rank is running although a peer graph waits.
+\* The wave ends on wall time, which the model leaves open: joining is always possible
+\* here, never required.
+RestoreMayJoin(st) ==
+    /\ st.peerActive = 0
+    /\ st.urgentActive > 0
+    /\ OffloadMustWait(st, UrgentPrio)
+
 DecWaiting(st, prio) ==
     IF prio = UrgentPrio THEN
         LET nextW == st.urgentWaiting - 1
@@ -208,6 +216,18 @@ OffloadWakeAndEnter(before, after, prio) ==
     /\ ~OffloadMustWait(before, prio)
     /\ after = TakeOffloadLease(DecWaiting(before, prio), prio)
 
+RestoreJoinImmediate(before, after) ==
+    /\ ~before.poisoned
+    /\ OffloadActive(before) + before.urgentWaiting + before.bgWaiting < MaxOffload
+    /\ RestoreMayJoin(before)
+    /\ after = TakeOffloadLease(before, UrgentPrio)
+
+RestoreWakeAndJoin(before, after) ==
+    /\ ~before.poisoned
+    /\ before.urgentWaiting > 0
+    /\ RestoreMayJoin(before)
+    /\ after = TakeOffloadLease(DecWaiting(before, UrgentPrio), UrgentPrio)
+
 OffloadTryReject(before, after, prio) ==
     /\ ~before.poisoned
     /\ prio \in {UrgentPrio, BackgroundPrio}
@@ -269,6 +289,8 @@ Next == PeerEnterImmediate(state, state')
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadEnterImmediate(state, state', prio))
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadWaitStart(state, state', prio))
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadWakeAndEnter(state, state', prio))
+     \/ RestoreJoinImmediate(state, state')
+     \/ RestoreWakeAndJoin(state, state')
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadTryReject(state, state', prio))
      \/ (\E prio \in {UrgentPrio, BackgroundPrio} : OffloadExit(state, state', prio))
      \/ (\E urgent \in BOOLEAN : ToggleBgUrgent(state, state', urgent))
@@ -403,6 +425,8 @@ AllowedEdge(edge) ==
          [] action[1] = 13 -> PeerAbortPoisoned(before, after)
          [] action[1] = 14 -> OffloadAbortPoisoned(before, after, action[2])
          [] action[1] = 15 -> PoisonedReject(before, after)
+         [] action[1] = 16 -> RestoreJoinImmediate(before, after)
+         [] action[1] = 17 -> RestoreWakeAndJoin(before, after)
          [] OTHER -> FALSE
 
 Spec == Init /\ [][Next]_state

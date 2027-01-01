@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{CLOSE_TIMEOUT, HostRegistrar, Job, JobId, SharedCopier};
+use crate::{CLOSE_TIMEOUT, HostRegistrar, Job, JobId, QUEUE_DEPTH, SharedCopier};
 
 use super::{
     announce::Announcer,
@@ -955,13 +955,18 @@ pub(crate) fn queue_job<O>(
     id
 }
 
+/// Submits queued jobs while the copier holds fewer than [`QUEUE_DEPTH`]. Later jobs
+/// stay in `pending`, where [`Engine::queue_job`] puts restores ahead of copy-outs.
 pub(crate) fn submit_pending<O>(
     copier: &SharedCopier,
     pending: &mut VecDeque<(Job, O)>,
     jobs: &mut HashMap<JobId, O>,
 ) -> Vec<(O, crate::Result<()>)> {
     let mut failed = Vec::new();
-    while let Some((job, owner)) = pending.pop_front() {
+    while !pending.is_empty() && copier.lock().unwrap().in_flight() < QUEUE_DEPTH {
+        let Some((job, owner)) = pending.pop_front() else {
+            break;
+        };
         let result = copier.lock().unwrap().submit(job.clone());
         match result {
             Ok(()) => {

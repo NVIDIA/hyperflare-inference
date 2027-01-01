@@ -41,8 +41,8 @@ use std::{
 };
 
 use flare_selene::{
-    CLOSE_TIMEOUT, CacheGeometry, Direction, Error, Job, JobId, Layout, PageCopier, QUEUE_DEPTH,
-    Reply, Result,
+    CLOSE_TIMEOUT, CacheGeometry, Direction, Error, Job, JobId, Layout, PageCopier,
+    RANK_QUEUE_DEPTH, Reply, Result,
     geometry::{RankLayout, invalid},
     slab::{RankPart, SlabPool, WINDOW_PAGES},
 };
@@ -434,10 +434,10 @@ fn d2h_tail_fence_applies(direction: Direction, pageable: bool) -> bool {
 ///
 /// When `copy_gate` is `Some`, each [`Self::batch`] call synchronizes the batch
 /// (draining the stream before releasing the lease on error). Non-urgent batches
-/// acquire and release an offload lease per call; urgent background waves may
-/// retain and carry a single lease across consecutive batches and immediately
-/// queued outbound windows via [`Self::with_lease`] and
-/// [`Self::finish_returning_lease`] while `should_continue_wave()` holds. When
+/// acquire and release an offload lease per call; restore waves and urgent
+/// background waves may retain and carry a single lease across consecutive batches
+/// and immediately queued windows of the same direction via [`Self::with_lease`]
+/// and [`Self::finish_returning_lease`] while `should_continue_wave()` holds. When
 /// `None`, batches enqueue without intermediate syncs and [`Self::finish`]
 /// performs one sync at window end; dropping before `finish` drains any
 /// already-enqueued ungated batches.
@@ -714,12 +714,7 @@ impl RankWorker {
             &mut self.descriptors,
         )?;
         coalesce_descriptors(&mut self.descriptors, batch_limit);
-        let initial_lease = if job.direction == Direction::Out {
-            carried_lease.take()
-        } else {
-            *carried_lease = None;
-            None
-        };
+        let initial_lease = carried_lease.take();
         let mut copies = GatedCopies::with_lease(
             &self.stream,
             &self.event,
@@ -787,9 +782,9 @@ impl RankWorker {
 /// Measures active per-rank execution time starting after `job` is dequeued
 /// from `jobs` and ending before sending [`RankReply`], subtracting any time
 /// spent blocked in [`TimedGate::enter_offload_batch`]. Carries an active
-/// urgent background wave lease only into an immediately queued outbound job;
-/// drops the lease before blocking on `jobs.recv()`, on inbound jobs, or on
-/// errors.
+/// wave lease only into an immediately queued job of the same direction;
+/// drops the lease before blocking on `jobs.recv()`, before a job of the other
+/// direction, or on errors.
 fn serve_jobs_with_lease<F>(
     rank: usize,
     copy_gate: Option<Arc<super::CopyEngineGate>>,
@@ -807,9 +802,7 @@ fn serve_jobs_with_lease<F>(
     let mut carried: Option<super::copy_gate::OffloadBatchGuard<'_>> = None;
     let mut next_job = jobs.recv().ok();
     while let Some(job) = next_job {
-        if job.direction != Direction::Out {
-            carried = None;
-        }
+        carried = carried.filter(|lease| lease.priority() == offload_priority(job.direction));
         let timed_gate = gate_ref.map(TimedGate::new);
         let started = Instant::now();
         let (result, bytes) = execute(&job, timed_gate.as_ref(), &mut carried);
@@ -830,15 +823,11 @@ fn serve_jobs_with_lease<F>(
         if replies.send(reply).is_err() {
             break;
         }
-        // Only carry an urgent background wave lease into an immediately queued
-        // outbound job; always drop before blocking on `jobs.recv()`.
+        // Only carry a wave lease into an immediately queued job of the same
+        // direction; always drop before blocking on `jobs.recv()`.
         next_job = if carried.is_some() {
             match jobs.try_recv() {
-                Ok(queued) if queued.direction == Direction::Out => Some(queued),
-                Ok(queued) => {
-                    carried = None;
-                    Some(queued)
-                }
+                Ok(queued) => Some(queued),
                 Err(mpsc::TryRecvError::Empty) => {
                     carried = None;
                     jobs.recv().ok()
@@ -915,7 +904,7 @@ impl Transfers {
             if transfers.profile.is_none() {
                 geometry.codec_fields.clear();
             }
-            let (sender, jobs) = mpsc::sync_channel(QUEUE_DEPTH);
+            let (sender, jobs) = mpsc::sync_channel(RANK_QUEUE_DEPTH);
             let (ready_sender, ready) = mpsc::channel();
             let decode = transfers.decode.clone();
             let gpu_cubin = gpu_cubins
@@ -994,7 +983,7 @@ impl PageCopier for Transfers {
     /// Queue the job on every rank without waiting.
     ///
     /// `Err` means no rank accepted the job and no reply follows: a rank's
-    /// queue already holds [`QUEUE_DEPTH`] jobs, a thread has stopped, `close`
+    /// queue already holds [`RANK_QUEUE_DEPTH`] jobs, a thread has stopped, `close`
     /// ran, or the (id, window) pair is already in flight. After `Ok`, exactly
     /// one [`Reply`] follows from `poll`. A thread that stops between that
     /// check and its send counts as a failed rank reply: the ranks that did
@@ -1014,9 +1003,9 @@ impl PageCopier for Transfers {
                     "offload thread for rank {rank} has stopped"
                 )));
             }
-            if thread.outstanding >= QUEUE_DEPTH {
+            if thread.outstanding >= RANK_QUEUE_DEPTH {
                 return Err(invalid(format!(
-                    "offload queue for rank {rank} holds {QUEUE_DEPTH} jobs"
+                    "offload queue for rank {rank} holds {RANK_QUEUE_DEPTH} jobs"
                 )));
             }
         }
@@ -1901,7 +1890,7 @@ mod tests {
                 let _ = parked.recv();
             })
         };
-        let (accepting, accepted) = mpsc::sync_channel(QUEUE_DEPTH);
+        let (accepting, accepted) = mpsc::sync_channel(RANK_QUEUE_DEPTH);
         let (full, _full_receiver) = mpsc::sync_channel(1);
         full.try_send(job(Direction::In)).unwrap();
         let (disconnected, gone) = mpsc::sync_channel(1);
@@ -1995,7 +1984,7 @@ mod tests {
         let work = Arc::new(work);
         let mut ranks = Vec::with_capacity(geom.len());
         for (rank, rank_geometry) in geom.iter().enumerate() {
-            let (sender, jobs) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+            let (sender, jobs) = mpsc::sync_channel::<Job>(RANK_QUEUE_DEPTH);
             let replies = reply_sender.clone();
             let gate_rank = copy_gate.clone();
             let work_rank = Arc::clone(&work);
@@ -3802,6 +3791,54 @@ mod tests {
                 (4, true),
             ]
         );
+    }
+
+    #[test]
+    fn a_restore_beside_long_graphs_moves_many_windows_per_wave() {
+        // Graphs of 20 ms run back to back while a restore of 60 windows, 1 ms each, is
+        // queued. One window per four graphs would take 240 graphs.
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let (job_tx, job_rx) = mpsc::sync_channel::<Job>(64);
+        let (reply_tx, reply_rx) = mpsc::channel::<RankReply>();
+        let gate_worker = Arc::clone(&gate);
+        let first = gate.enter_peer_graph().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_jobs_with_lease(0, Some(gate_worker), job_rx, reply_tx, |_job, gate, carried| {
+                if carried.is_none() {
+                    *carried = Some(
+                        gate.unwrap()
+                            .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+                            .unwrap(),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                (Ok(()), 64)
+            });
+        });
+        for window in 0..60 {
+            let mut j = job(Direction::In);
+            j.window = window;
+            job_tx.send(j).unwrap();
+        }
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(first);
+        let mut graphs = 0;
+        let mut replies = 0;
+        let mut longest = Duration::ZERO;
+        while replies < 60 {
+            assert!(graphs < 120, "{replies} of 60 windows after {graphs} graphs");
+            let asked = Instant::now();
+            let graph = gate.enter_peer_graph().unwrap();
+            longest = longest.max(asked.elapsed());
+            std::thread::sleep(Duration::from_millis(20));
+            drop(graph);
+            graphs += 1;
+            replies += reply_rx.try_iter().inspect(|r| assert!(r.result.is_ok())).count();
+        }
+        // Four graphs earn a wave of a fifth of their time, plus the window under way.
+        assert!(longest < Duration::from_millis(80), "a graph waited {longest:?}");
+        drop(job_tx);
+        worker.join().unwrap();
     }
 
     #[test]

@@ -517,6 +517,13 @@ def main():
                  "OffloadWakeAndEnter(before, after, prio) ==\n"
                  "    /\\ TRUE",
                  "UnconfirmedPeerExcludesOffload"),
+                ("CopyEngineGate",
+                 "RestoreMayJoin(st) ==\n"
+                 "    /\\ st.peerActive = 0\n"
+                 "    /\\ st.urgentActive > 0",
+                 "RestoreMayJoin(st) ==\n"
+                 "    /\\ TRUE",
+                 "MutualExclusion"),
                 ("RankProtocol", "before.queue[i].ready = Peers",
                  "before.queue[i].ready # {}", "CommitRequiresEveryPeer"),
                 ("RankProtocol", "Head(before.queue).done = Ranks",
@@ -1564,6 +1571,29 @@ def main():
                      "        self.background_peer_streak = 0;\n"
                      "        if bg_ready {",
                      "arming UrgentOffload must not reset background_peer_streak"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::a_restore_wave_is_capped_shared_by_late_ranks_and_ends_with_its_last_lease",
+                [
+                    ("restore joins a wave after its deadline",
+                     "                .is_some_and(|deadline| Instant::now() < deadline)",
+                     "                .is_some()",
+                     "a restore must not join a wave after its deadline"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/offload/copy_gate.rs",
+                "offload::copy_gate::tests::copy_engine_gate_matches_model",
+                [
+                    ("restore joins without a restore that holds the gate",
+                     "            && self.state.peer_graphs_active == 0\n"
+                     "            && self.state.urgent_active > 0\n",
+                     "            && self.state.peer_graphs_active == 0\n",
+                     "a restore joins a wave only while another restore holds the gate"),
                 ],
             )
             check_mutations(

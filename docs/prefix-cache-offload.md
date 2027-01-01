@@ -633,7 +633,12 @@ scanning disk records, then attaching one shared `Binding` to each rank's
   ungated. `CopyEngineGate` separates latency-critical inbound H2D restores
   (`OffloadPriority::Urgent`, 16 MiB batches, bounded fairness wave every 4
   peer-copy admissions blocking new background D2H admissions while urgent
-  batches are active or waiting) from opportunistic outbound D2H checkpoint
+  batches are active or waiting; a wave of waiting restores lasts `1/5` of the
+  longest wait before it, at most `200 ms`, shared by all ranks: uncompressed
+  restores keep the gate across consecutive batches and queued windows until it
+  ends, and a rank that arrives late joins it instead of waiting for the next
+  one; on-GPU decode attempts never wait at the gate and do not join) from
+  opportunistic outbound D2H checkpoint
   captures (`OffloadPriority::Background`, 4 MiB default gated quanta,
   configurable via `--prefix-cache-background-batch-bytes` /
   `[prefix_cache] background_batch_bytes` across `1M..=16M` for raw transfers,
@@ -740,11 +745,12 @@ Section 4 isolation thresholds hold for derived defaults. Non-obvious rules:
 - In `CompositeStore`, memory contents are a subset of disk contents (counting
   in-flight writes) and memory evicts only durable records.
 - Slab allocation never blocks; unsatisfiable allocations fail their job.
-- The model stream never waits on offload; the worker waits only for a bounded
-  in-flight offload batch (at most 16 MiB for inbound H2D restores or the
-  configured 1M..=16M quantum, default 4 MiB, for gated outbound D2H captures,
-  or one unit for GPU-codec pages or rows exceeding that quantum) to drain
-  before launching a gated peer-access graph. If a gated
+- The model stream never waits on offload; before launching a gated peer-access
+  graph, the worker waits only for a bounded offload wave (at most `200 ms` for
+  inbound H2D restores and `8 ms` for urgent outbound D2H captures) and the batch
+  under way at its end (at most 16 MiB for restores or the configured 1M..=16M
+  quantum, default 4 MiB, for gated captures, or one unit for GPU-codec pages or
+  rows exceeding that quantum). If a gated
   submission fails post-commit or executor teardown does not confirm GPU drain, `CopyEngineGate` is
   terminally poisoned so dropping Rust leases cannot admit new Copy Engine
   batches while peer-copy graphs remain live. Stalled peer sockets fail their
