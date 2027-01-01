@@ -52,8 +52,8 @@ flare-cli/target/release/flare --version
 ```
 
 Cargo downloads the Rust dependencies pinned in `flare-cli/Cargo.lock` from
-crates.io. A source build reports version `0.0.0` because release builds set the
-version.
+crates.io and GitHub. A source build reports version `0.0.0` because release
+builds set the version.
 
 You can run the binary from the build directory. To install it for your user
 without a Debian package:
@@ -61,6 +61,9 @@ without a Debian package:
 ```sh
 install -D -m 755 flare-cli/target/release/flare ~/.local/bin/flare
 ```
+
+If the shell cannot find `flare`, log out and back in so that `~/.local/bin` is
+added to your `PATH`.
 
 Skip this step if you install the Debian package. A copy in `~/.local/bin`
 usually takes precedence over the package's `/usr/bin/flare`.
