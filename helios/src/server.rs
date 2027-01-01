@@ -147,8 +147,46 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
-#[cfg_attr(not(feature = "runtime-core"), allow(dead_code))]
-type GraphCostCacheLocation = (std::path::PathBuf, [u8; 32]);
+#[cfg_attr(
+    not(all(feature = "runtime-core", target_os = "linux")),
+    allow(dead_code)
+)]
+struct GraphCostCacheLocation {
+    root: std::path::PathBuf,
+    core: [u8; 32],
+    transfer_pools: Vec<TransferPoolScope>,
+}
+
+#[cfg(all(feature = "runtime-core", target_os = "linux"))]
+impl GraphCostCacheLocation {
+    fn for_model(root: std::path::PathBuf, owner: &crate::runtime_core::NativeModel) -> Self {
+        // The same core can load with different amounts of memory available
+        // for transfers. Keep only the capacities, without retaining any pool.
+        let transfer_pools = owner
+            .async_transfer_handles()
+            .iter()
+            .map(|channel| TransferPoolScope {
+                rank: channel.rank(),
+                channel: channel.name().to_owned(),
+                device_bytes: channel.device_pool_bytes(),
+                host_bytes: channel.host_pool_bytes(),
+            })
+            .collect();
+        Self {
+            root,
+            core: owner.core_envelope_digest(),
+            transfer_pools,
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TransferPoolScope {
+    rank: usize,
+    channel: String,
+    device_bytes: u64,
+    host_bytes: u64,
+}
 
 pub struct ServerConfig {
     /// Write operational diagnostics to stderr for command-line callers.

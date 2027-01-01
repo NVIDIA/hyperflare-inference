@@ -70,7 +70,8 @@ impl LoadedSession {
     #[cfg(target_os = "linux")]
     pub fn set_graph_cost_cache_root(&mut self, root: std::path::PathBuf) {
         if !matches!(self.peers, Some(RankPeers::Processes(_))) {
-            self.graph_cost_cache = Some((root, self.owner.core_envelope_digest()));
+            self.graph_cost_cache =
+                Some(super::GraphCostCacheLocation::for_model(root, &self.owner));
         }
     }
 

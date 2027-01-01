@@ -521,7 +521,10 @@ mod retained_cost_qual_tests {
                     PolicyConfig::default(),
                     crate::scheduler::DiffusionPolicyConfig::default(),
                     false,
-                    Some((cache_root.to_path_buf(), owner.core_envelope_digest())),
+                    Some(crate::server::GraphCostCacheLocation::for_model(
+                        cache_root.to_path_buf(),
+                        &owner,
+                    )),
                 )
                 .unwrap()
             };

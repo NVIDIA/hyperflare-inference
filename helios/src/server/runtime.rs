@@ -2587,15 +2587,14 @@ impl ModelRuntime {
                     None
                 };
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
-                let graph_cost_cache = graph_cost_cache.and_then(|((root, core), rank_devices)| {
+                let graph_cost_cache = graph_cost_cache.and_then(|(location, rank_devices)| {
                     match cost_cache::Cache::new(
-                        root,
-                        core,
+                        location,
                         &rank_devices,
                         &worker_config,
                         executor.manifest(),
                     ) {
-                        Ok(cache) => {
+                        Ok(mut cache) => {
                             let restored = match cache.load(&mut scheduler) {
                                 Ok(n) => n,
                                 Err(error) => {

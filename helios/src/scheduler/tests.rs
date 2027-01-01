@@ -614,7 +614,7 @@ fn shared_system_prompt_root_demotes_after_unshared_cold_leaf() {
     s.commit_device_demotion(fourth).unwrap();
 }
 
-pub(super) fn scheduler(active: usize, pages: u32, snapshots: u32) -> RequestScheduler {
+pub(crate) fn scheduler(active: usize, pages: u32, snapshots: u32) -> RequestScheduler {
     scheduler_with_geometry(active, pages, snapshots, 64, 4)
 }
 
