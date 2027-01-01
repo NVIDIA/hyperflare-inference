@@ -130,8 +130,7 @@ fn parse_systemone_with_limit(
                         map.is_empty()
                             || (map.len() == 2
                                 && map.contains_key("false")
-                                && map.contains_key("true")
-                                && map.values().all(description))
+                                && map.contains_key("true"))
                     })
                 {
                     return Err(invalid("noul criteria must define false and true"));

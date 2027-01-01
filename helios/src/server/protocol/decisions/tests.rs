@@ -32,6 +32,14 @@ fn systemone_wire_fixtures_preserve_structured_values_and_false_true_order() {
             json!({"value":true,"description":{"meaning":"yes"}})
         ]
     );
+    let (_, empty_noul) = parse_systemone(body(json!({"type":"noul","criteria":{}}))).unwrap();
+    assert_eq!(
+        empty_noul[0].options,
+        [
+            json!({"value":false,"description":null}),
+            json!({"value":true,"description":null})
+        ]
+    );
 }
 
 #[test]
@@ -52,6 +60,13 @@ fn systemone_schema_rejections_have_jev_details() {
         assert_eq!(error["detail"][0]["loc"], json!(["body", "questions", "q"]));
         assert!(error["detail"][0]["msg"].is_string());
     }
+    let (_, bad_noul_desc) =
+        parse_systemone(body(json!({"type":"noul","criteria":{"false":42,"true":null}})))
+            .unwrap_err();
+    assert_eq!(
+        bad_noul_desc["detail"][0]["msg"],
+        json!("criteria descriptions must be text, objects, arrays or null")
+    );
     for key in ["model", "state", "questions"] {
         let mut value = body(json!({"type":"noul"}));
         value.as_object_mut().unwrap().remove(key);
