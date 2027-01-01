@@ -1954,32 +1954,6 @@ impl RankVmmState {
         self.persistent_worker = worker;
     }
 
-    /// Reload clean base-core weights directly into mapped fixed-VA device allocations without
-    /// unmapping or remapping VMM ranges. Callers must quiesce all serving work first.
-    ///
-    /// Pauses any persistent worker and async-transfer channels before issuing `cuCtxSynchronize`
-    /// and resumes them before returning so background workers never deadlock or race with
-    /// in-place weight reloads.
-    #[cfg(test)]
-    pub(super) fn reload_base_weights_in_place(
-        &mut self,
-        dirty_ranges: Option<&[(u64, u64)]>,
-    ) -> Result<u64> {
-        if self.poisoned || self.sleeping_level.is_some() {
-            return self.reload_base_weights_in_place_paused(dirty_ranges);
-        }
-        if let Err(err) = self.pause_workers() {
-            self.poisoned = true;
-            return Err(err);
-        }
-        let result = self.reload_base_weights_in_place_paused(dirty_ranges);
-        if let Err(resume_err) = self.resume_workers() {
-            self.poisoned = true;
-            return Err(result.err().unwrap_or(resume_err));
-        }
-        result
-    }
-
     /// Reload clean base-core weights directly into mapped fixed-VA device allocations while
     /// persistent workers and async-transfer channels are already paused by the caller.
     ///
@@ -13332,20 +13306,20 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         );
         rank.test_set_poisoned(true);
         let before = CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst);
-        let err = rank.reload_base_weights_in_place(None).unwrap_err();
+        let err = rank.reload_base_weights_in_place_paused(None).unwrap_err();
         assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
         assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
 
         // 2. Sleeping rank fails with AdmissionError::Conflict without mutating state.
         rank.test_set_poisoned(false);
         rank.test_set_sleeping(Some(SleepLevel::Level1));
-        let err = rank.reload_base_weights_in_place(None).unwrap_err();
+        let err = rank.reload_base_weights_in_place_paused(None).unwrap_err();
         assert!(matches!(err, Error::Admission(AdmissionError::Conflict(_))));
         assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
 
         // 3. Missing reload plan rejects cleanly.
         rank.test_set_sleeping(None);
-        let err = rank.reload_base_weights_in_place(None).unwrap_err();
+        let err = rank.reload_base_weights_in_place_paused(None).unwrap_err();
         assert!(matches!(err, Error::Execution(ExecutionError::Manifest(_))));
 
         // 4. Attached reload plan: empty dirty slice is a zero-byte no-op; uncovered dirty VA fails
@@ -13366,19 +13340,29 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             }),
         );
         let before = CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst);
-        assert_eq!(rank_with_plan.reload_base_weights_in_place(Some(&[])).unwrap(), 0);
+        assert_eq!(
+            rank_with_plan
+                .reload_base_weights_in_place_paused(Some(&[]))
+                .unwrap(),
+            0
+        );
         assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
 
         // Uncovered dirty range fails closed before touching CUDA driver.
         assert!(
             rank_with_plan
-                .reload_base_weights_in_place(Some(&[(0x1000, 0x2000)]))
+                .reload_base_weights_in_place_paused(Some(&[(0x1000, 0x2000)]))
                 .is_err()
         );
         assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
 
         // Full reload (`None`) succeeds with 0 planned bytes and runs pre + post context sync.
-        assert_eq!(rank_with_plan.reload_base_weights_in_place(None).unwrap(), 0);
+        assert_eq!(
+            rank_with_plan
+                .reload_base_weights_in_place_paused(None)
+                .unwrap(),
+            0
+        );
         assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before + 2);
     }
 
@@ -13457,15 +13441,21 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         // 1. Selective reload rejects pinned and out-of-bounds ranges before touching CUDA.
         ZERO_CALLS.lock().unwrap().clear();
         let sync_before = SYNC_CALLS.load(AtomicOrdering::SeqCst);
-        assert!(rank.reload_base_weights_in_place(Some(&[(0x30000, 0x30100)])).is_err());
-        assert!(rank.reload_base_weights_in_place(Some(&[(0x13800, 0x14800)])).is_err());
+        assert!(
+            rank.reload_base_weights_in_place_paused(Some(&[(0x30000, 0x30100)]))
+                .is_err()
+        );
+        assert!(
+            rank.reload_base_weights_in_place_paused(Some(&[(0x13800, 0x14800)]))
+                .is_err()
+        );
         assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before);
         assert!(ZERO_CALLS.lock().unwrap().is_empty());
 
         // 2. Selective reload inside mapped fixed allocation zeros the exact sparse zero gap and
         //    executes pre-reload, post-zero, and post-reload context syncs (3 total).
         let restored = rank
-            .reload_base_weights_in_place(Some(&[(0x10200, 0x10600)]))
+            .reload_base_weights_in_place_paused(Some(&[(0x10200, 0x10600)]))
             .unwrap();
         assert_eq!(restored, 0x400);
         assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before + 3);
@@ -13479,7 +13469,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
         //    `tuning_output_spans`.
         ZERO_CALLS.lock().unwrap().clear();
         let sync_before = SYNC_CALLS.load(AtomicOrdering::SeqCst);
-        let full_restored = rank.reload_base_weights_in_place(None).unwrap();
+        let full_restored = rank.reload_base_weights_in_place_paused(None).unwrap();
         assert_eq!(full_restored, 0x4000 - 0x10 - 0x100);
         assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before + 3);
         assert_eq!(

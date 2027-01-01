@@ -131,8 +131,7 @@ fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
             },
             cli::CacheCommand::Adapters(a) => CommandUpdatePolicy {
                 background_update: true,
-                non_run_swap_notice: !a.json
-                    && !matches!(a.command, Some(cli::CacheAdaptersCommand::List { json: true })),
+                non_run_swap_notice: !a.json,
             },
             cli::CacheCommand::Select(_) | cli::CacheCommand::Remove(_) => CommandUpdatePolicy {
                 background_update: true,
@@ -221,17 +220,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .unwrap_or_else(|| home.join(".config/flare/config.toml"));
     let configuration = config::Configuration::load(&config_path, parsed.config.is_some())
         .map_err(|error| error.to_string())?;
-    let (cli_adapter_dirs, core_cache_from_cli) = match &parsed.command {
+    let (raw_cli_adapter_dirs, core_cache_from_cli) = match &parsed.command {
         cli::Command::Run(run) => {
-            let cli_dirs: Vec<std::path::PathBuf> = run
-                .adapter_dirs
-                .iter()
-                .map(|dir| config::expand(&home, dir))
-                .collect();
             let core_cache_from_cli = matches.subcommand_matches("run").is_some_and(|m| {
                 m.value_source("core_cache") == Some(clap::parser::ValueSource::CommandLine)
             });
-            (cli_dirs, core_cache_from_cli)
+            (run.adapter_dirs.clone(), core_cache_from_cli)
         }
         _ => (Vec::new(), false),
     };
@@ -486,6 +480,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
     args.validate_disaggregated()?;
+    let cli_adapter_dirs: Vec<std::path::PathBuf> = raw_cli_adapter_dirs
+        .iter()
+        .map(|dir| config::expand(&home, dir))
+        .collect();
     validate_cli_adapter_dirs(&cli_adapter_dirs)?;
     let prefill_key = if !args.prefill_server.is_empty() {
         configuration
@@ -609,8 +607,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         if !args.hosts.is_empty() {
             validate_hosts_and_token_file(&args)?;
             launched = Some(
-                launch::Peers::start(&mut args, &authorized, &publisher, &root)
-                    .map_err(|e| e.to_string())?,
+                launch::Peers::start(
+                    &mut args,
+                    &raw_cli_adapter_dirs,
+                    &authorized,
+                    &publisher,
+                    &root,
+                )
+                .map_err(|e| e.to_string())?,
             );
         }
         let (authorized, membership) = match (

@@ -556,7 +556,9 @@ pub(super) async fn resolve_request_cohort(
 /// `AdapterCohort::base()` on recoverable failure so all ranks stay on the same cohort.
 ///
 /// On error, returns `(error, recoverable)` where `recoverable == true` guarantees every rank
-/// remains drained, unpoisoned, and synchronized on `controller.active_cohort()`.
+/// remains drained, unpoisoned, and synchronized on `controller.active_cohort()`, and
+/// `recoverable == false` always returns `Error::Execution(_)` so admin drain callers classify
+/// the failure as fatal.
 pub(super) fn apply_cohort_coordinated(
     controller: &dyn crate::execution::AdapterController,
     target: &AdapterCohort,
@@ -565,6 +567,16 @@ pub(super) fn apply_cohort_coordinated(
         std::time::Duration,
     ) -> Result<Option<crate::execution::AdapterSwitchOutcome>>,
 ) -> std::result::Result<crate::execution::AdapterSwitchOutcome, (Error, bool)> {
+    let unrecoverable = |err: Error, context: &str| -> (Error, bool) {
+        let err = match err {
+            Error::Execution(_) => err,
+            other => Error::execution(
+                crate::ExecutionError::Worker,
+                format!("{context}: {other}"),
+            ),
+        };
+        (err, false)
+    };
     let peer_outcome = match apply_peers(target, ADAPTER_SWITCH_TIMEOUT) {
         Ok(outcome) => outcome,
         Err(peer_err) => {
@@ -584,7 +596,7 @@ pub(super) fn apply_cohort_coordinated(
                 }
                 return Err((peer_err, true));
             }
-            return Err((peer_err, false));
+            return Err(unrecoverable(peer_err, "peer adapter switch failed"));
         }
     };
     match controller.apply_cohort(target) {
@@ -603,12 +615,18 @@ pub(super) fn apply_cohort_coordinated(
         }
         Err(local_err) => {
             if controller.is_poisoned() || controller.has_undrained_work() {
-                return Err((local_err, false));
+                return Err(unrecoverable(
+                    local_err,
+                    "adapter controller poisoned or undrained during switch",
+                ));
             }
             if peer_outcome.is_some() {
                 if target.is_base() {
                     if !controller.active_cohort().is_base() {
-                        return Err((local_err, false));
+                        return Err(unrecoverable(
+                            local_err,
+                            "rank-0 failed to restore base weights after peers restored base",
+                        ));
                     }
                     return Err((local_err, true));
                 }
@@ -1616,13 +1634,15 @@ mod tests {
         assert_eq!(local.active_cohort(), AdapterCohort::base());
 
         // 2. Cluster starts on cohort_a. Peers switch to Base, then rank 0 rejects Base while
-        //    remaining on cohort_a -> split Base state is unrecoverable (false).
+        //    remaining on cohort_a -> split Base state is unrecoverable (false) and must escalate
+        //    `Error::Admission(_)` to `Error::Execution(_)` so sleep/balloon drain loops treat it
+        //    as fatal.
         *local.active.lock().unwrap() = cohort_a.clone();
         local
             .reject_base
             .store(true, std::sync::atomic::Ordering::Release);
         peer_active = cohort_a.clone();
-        let (_, recoverable) =
+        let (err, recoverable) =
             apply_cohort_coordinated(&local, &AdapterCohort::base(), |cohort, _| {
                 peer_active = cohort.clone();
                 Ok(Some(AdapterSwitchOutcome {
@@ -1635,5 +1655,45 @@ mod tests {
             })
             .unwrap_err();
         assert!(!recoverable);
+        assert!(
+            matches!(err, Error::Execution(crate::ExecutionError::Worker(_))),
+            "unrecoverable split-Base failure must be Error::Execution, got {err:?}"
+        );
+
+        // 3. Poisoned controller returning Error::Admission(_) must also escalate to
+        //    Error::Execution(_) with recoverable == false.
+        struct PoisonedAdmissionController;
+        impl AdapterController for PoisonedAdmissionController {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _specs: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                AdapterCohort::base()
+            }
+            fn apply_cohort(&self, _target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "controller poisoned during sleeping reload",
+                ))
+            }
+            fn note_base_weights_restored(&self) {}
+            fn is_poisoned(&self) -> bool {
+                true
+            }
+        }
+        let (err, recoverable) = apply_cohort_coordinated(
+            &PoisonedAdmissionController,
+            &AdapterCohort::base(),
+            |_, _| Ok(None),
+        )
+        .unwrap_err();
+        assert!(!recoverable);
+        assert!(
+            matches!(err, Error::Execution(crate::ExecutionError::Worker(_))),
+            "unrecoverable poisoned failure must be Error::Execution, got {err:?}"
+        );
     }
 }

@@ -1599,9 +1599,10 @@ class AliasedFixedVaGuard:
         ctx = C.c_void_p()
         self._cuda.call("cuDevicePrimaryCtxRetain", C.byref(ctx), C.c_int(self._device))
         self._primary_ctx = ctx
-        self._cuda.call("cuCtxPushCurrent_v2", self._primary_ctx)
-        popped = False
+        pushed = False
         try:
+            self._cuda.call("cuCtxPushCurrent_v2", self._primary_ctx)
+            pushed = True
             self._cuda.call(
                 "cuMemGetAllocationGranularity",
                 C.byref(gran),
@@ -1679,16 +1680,17 @@ class AliasedFixedVaGuard:
                     C.c_size_t(1),
                 )
         except BaseException:
-            pop_ctx = C.c_void_p()
-            try:
-                self._cuda.call("cuCtxPopCurrent_v2", C.byref(pop_ctx))
-            except Exception:
-                pass
-            popped = True
+            if pushed:
+                pop_ctx = C.c_void_p()
+                try:
+                    self._cuda.call("cuCtxPopCurrent_v2", C.byref(pop_ctx))
+                except Exception:
+                    pass
+                pushed = False
             self.close()
             raise
         finally:
-            if not popped:
+            if pushed:
                 pop_ctx = C.c_void_p()
                 self._cuda.call("cuCtxPopCurrent_v2", C.byref(pop_ctx))
 

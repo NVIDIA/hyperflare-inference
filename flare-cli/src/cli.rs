@@ -353,8 +353,8 @@ pub struct CacheAdapters {
     #[command(subcommand)]
     pub command: Option<CacheAdaptersCommand>,
 
-    /// Print the listing as JSON (when no subcommand is given).
-    #[arg(long)]
+    /// Print the listing as JSON.
+    #[arg(long, global = true)]
     pub json: bool,
 }
 
@@ -362,11 +362,7 @@ pub struct CacheAdapters {
 pub enum CacheAdaptersCommand {
     /// List prepared adapters under `<core_cache>/adapters`.
     #[command(visible_alias = "ls")]
-    List {
-        /// Print the listing as JSON.
-        #[arg(long)]
-        json: bool,
-    },
+    List,
     /// Remove a prepared adapter directory (and matching `refs/` entry) from `<core_cache>/adapters`.
     #[command(visible_alias = "rm")]
     Remove {
@@ -5231,6 +5227,19 @@ mod cache_cli_tests {
         assert!(opts.windows(2).any(|w| w == ["--adapter-dir", "/srv/adapters-b"]));
         assert_eq!(run.run_args().adapter_dirs, run.adapter_dirs);
 
+        let parsed_default_json =
+            Cli::try_parse_from(["flare", "models", "adapters", "--json"]).unwrap();
+        let Command::Models(models) = parsed_default_json.command else {
+            panic!("expected models");
+        };
+        assert!(matches!(
+            models.command,
+            CacheCommand::Adapters(CacheAdapters {
+                command: None,
+                json: true,
+            })
+        ));
+
         let parsed_ls = Cli::try_parse_from(["flare", "models", "adapters", "ls", "--json"]).unwrap();
         let Command::Models(models) = parsed_ls.command else {
             panic!("expected models");
@@ -5238,8 +5247,8 @@ mod cache_cli_tests {
         assert!(matches!(
             models.command,
             CacheCommand::Adapters(CacheAdapters {
-                command: Some(CacheAdaptersCommand::List { json: true }),
-                ..
+                command: Some(CacheAdaptersCommand::List),
+                json: true,
             })
         ));
 

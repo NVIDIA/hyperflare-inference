@@ -895,7 +895,7 @@ fn manage_adapters(
     plain: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match adapters.command {
-        None => {
+        None | Some(CacheAdaptersCommand::List) => {
             let document = build_adapters_document(model_root)?;
             if adapters.json {
                 write_stdout_line(&serde_json::to_string_pretty(&document)?)?;
@@ -904,16 +904,10 @@ fn manage_adapters(
             }
             Ok(())
         }
-        Some(CacheAdaptersCommand::List { json }) => {
-            let document = build_adapters_document(model_root)?;
-            if json || adapters.json {
-                write_stdout_line(&serde_json::to_string_pretty(&document)?)?;
-            } else {
-                write_stdout(&render_adapters_list(&document, Canvas::terminal(plain)))?;
-            }
-            Ok(())
-        }
         Some(CacheAdaptersCommand::Remove { id }) => {
+            if adapters.json {
+                return Err("`--json` is only supported when listing adapters".into());
+            }
             let removed = remove_cached_adapter(model_root, &id)?;
             let mut output = Canvas::terminal(plain);
             output.heading("Adapter removed");
@@ -2058,6 +2052,22 @@ mod tests {
         let rendered = render_adapters_list(&doc, Canvas::sized(100, false));
         assert!(rendered.contains("3 adapters"), "{rendered}");
         assert!(rendered.contains("style-flat"), "{rendered}");
+
+        // Reject `--json` on `rm` instead of silently ignoring it.
+        let json_rm_err = manage_adapters(
+            &root,
+            CacheAdapters {
+                command: Some(CacheAdaptersCommand::Remove {
+                    id: "style-flat".into(),
+                }),
+                json: true,
+            },
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(json_rm_err.contains("--json"), "{json_rm_err}");
+        assert!(adapters.join("style-flat").exists());
 
         // Reject path traversal and reserved `refs`.
         assert!(remove_cached_adapter(&root, "../models").is_err());

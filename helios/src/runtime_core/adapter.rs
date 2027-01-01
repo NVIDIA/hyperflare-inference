@@ -1950,6 +1950,9 @@ impl AdapterController for NativeAdapterController {
             for rank in &rank_locks {
                 let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(err) = vmm.resume_workers() {
+                    if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
+                        state.undrained = true;
+                    }
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
@@ -1978,7 +1981,15 @@ impl AdapterController for NativeAdapterController {
                     .and_then(Option::as_deref);
                 let reload_res = match vmm.reload_base_weights_in_place_paused(dirty_slice) {
                     Ok(bytes) => Ok(bytes),
-                    Err(_selective_err) if dirty_slice.is_some() => {
+                    Err(selective_err)
+                        if dirty_slice.is_some()
+                            && !matches!(
+                                selective_err,
+                                Error::Execution(
+                                    ExecutionError::Drain(_) | ExecutionError::Driver(_)
+                                )
+                            ) =>
+                    {
                         vmm.reload_base_weights_in_place_paused(None)
                     }
                     Err(err) => Err(err),
@@ -1992,6 +2003,12 @@ impl AdapterController for NativeAdapterController {
                     }
                     Err(err) => {
                         state.poisoned = true;
+                        if matches!(
+                            err,
+                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                        ) {
+                            state.undrained = true;
+                        }
                         return Err(err);
                     }
                 }
@@ -2087,8 +2104,14 @@ impl AdapterController for NativeAdapterController {
                 // error so no out-of-span or partial write can survive.
                 for (rank_idx, rank) in rank_locks.iter().enumerate() {
                     let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-                    if vmm.reload_base_weights_in_place_paused(None).is_err() {
+                    if let Err(reload_err) = vmm.reload_base_weights_in_place_paused(None) {
                         state.poisoned = true;
+                        if matches!(
+                            reload_err,
+                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                        ) {
+                            state.undrained = true;
+                        }
                         return Err(err);
                     }
                     if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
@@ -3076,7 +3099,7 @@ mod tests {
 
         // Switching back to Base triggers selective reload on dirty VA (0x800_0000_0000..0x800_0000_1000)
         // which is uncovered by `DeviceLoadPlan::empty()`, so selective reload fails and MUST fall
-        // back to `reload_base_weights_in_place(None)` cleanly without poisoning.
+        // back to `reload_base_weights_in_place_paused(None)` cleanly without poisoning.
         let back = ctrl.apply_cohort(&AdapterCohort::base()).unwrap();
         assert!(back.switched && back.restored_base);
         assert_eq!(ctrl.active_cohort(), AdapterCohort::base());
@@ -3503,5 +3526,174 @@ mod tests {
             "drain error in pause_workers must mark adapter controller undrained"
         );
         STOP_FLAG_PTR.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn reload_base_weights_driver_failure_marks_controller_poisoned_and_undrained() {
+        use super::super::sleep::DeviceReloadPlan;
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static FAIL_RELOAD_SYNC: AtomicBool = AtomicBool::new(false);
+        static FAIL_PATCH_MEM_CREATE: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn stub_gran(
+            out: *mut usize,
+            _: *const AllocationProperties,
+            _: c_int,
+        ) -> c_int {
+            unsafe { *out = 4096 };
+            0
+        }
+        unsafe extern "C" fn stub_reserve(
+            out: *mut u64,
+            _: usize,
+            _: usize,
+            addr: u64,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = addr };
+            0
+        }
+        unsafe extern "C" fn stub_ctx_sync() -> c_int {
+            if FAIL_RELOAD_SYNC.load(Ordering::SeqCst) {
+                700 // CUDA_ERROR_ILLEGAL_ADDRESS -> ExecutionError::Driver
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn stub_phys_create(
+            out: *mut u64,
+            _: usize,
+            _: *const AllocationProperties,
+            _: u64,
+        ) -> c_int {
+            if FAIL_PATCH_MEM_CREATE.load(Ordering::SeqCst) {
+                2 // CUDA_ERROR_OUT_OF_MEMORY
+            } else {
+                unsafe { *out = 0x5555 };
+                0
+            }
+        }
+        unsafe extern "C" fn stub_stream_create(
+            out: *mut Handle,
+            _: std::ffi::c_uint,
+        ) -> c_int {
+            unsafe { *out = 0x8888usize as Handle };
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.granularity = stub_gran;
+        stub.reserve = stub_reserve;
+        stub.context_sync = stub_ctx_sync;
+        stub.physical_create = stub_phys_create;
+        stub.stream_create = stub_stream_create;
+        let driver = Arc::new(stub);
+
+        let make_ctrl = || {
+            let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+                Arc::clone(&driver),
+                0x1000usize as Handle,
+                0x2000usize as Handle,
+                0,
+                Vec::new(),
+                Some(DeviceReloadPlan {
+                    source_path: PathBuf::from("/nonexistent"),
+                    device_plan: DeviceLoadPlan::empty(),
+                    relocations: Vec::new(),
+                    capacity_target: None,
+                    tuning_output_spans: Vec::new(),
+                    cold_wake: None,
+                }),
+            )));
+            let ctrl = NativeAdapterController::new(
+                "org/model".into(),
+                [12, 0],
+                1,
+                vec![0],
+                vec![Arc::downgrade(&rank_vmm)],
+                vec![HashMap::new()],
+                vec![Vec::new()],
+                vec![RankSignedInitializers::default()],
+                Vec::new(),
+                AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+            )
+            .unwrap();
+            (rank_vmm, ctrl)
+        };
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        // 1. Direct base reload failure with `ExecutionError::Driver` sets both poisoned and undrained.
+        let (_rank_vmm_1, ctrl_1) = make_ctrl();
+        {
+            let mut st = ctrl_1.state.lock().unwrap();
+            st.active = cohort_a.clone();
+            st.dirty_va_ranges = vec![None];
+        }
+        FAIL_PATCH_MEM_CREATE.store(false, Ordering::SeqCst);
+        FAIL_RELOAD_SYNC.store(true, Ordering::SeqCst);
+        let err = ctrl_1.apply_cohort(&AdapterCohort::base()).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Driver(_))));
+        assert!(ctrl_1.is_poisoned());
+        assert!(ctrl_1.has_undrained_work());
+
+        // 2. Fallback base reload failure with `ExecutionError::Driver` after a patch error sets
+        //    both poisoned and undrained.
+        let (rank_vmm_2, ctrl_2) = make_ctrl();
+        {
+            let mut st = ctrl_2.state.lock().unwrap();
+            st.loaded.insert(
+                [0x11; 32],
+                LoadedAdapter {
+                    ranks: vec![LoadedAdapterRank {
+                        rank_vmm: Arc::downgrade(&rank_vmm_2),
+                        driver: Arc::clone(&driver),
+                        context: 0x1000usize as Handle,
+                        execution_context: 0x2000usize as Handle,
+                        device: 0,
+                        rank: 0,
+                        host_vmm: false,
+                        partition_cluster: None,
+                        source_path: PathBuf::new(),
+                        base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
+                        allocations: vec![AdapterAllocationSpec {
+                            name: "adapter_private".into(),
+                            fixed_va: 0xA00_0000_0000,
+                            nbytes: 4096,
+                            has_payload: false,
+                            is_staging: false,
+                            is_private: true,
+                        }],
+                        reference_allocations: HashMap::new(),
+                        device_plan: DeviceLoadPlan::empty(),
+                        relocations: Vec::new(),
+                        scale_address: None,
+                        modules: Vec::new(),
+                        functions: HashMap::new(),
+                        function_symbols: HashMap::new(),
+                        direct_phases: HashMap::new(),
+                        staged_targets: BTreeMap::new(),
+                        _retained_files: Vec::new(),
+                        undrained: false,
+                    }],
+                },
+            );
+        }
+        FAIL_PATCH_MEM_CREATE.store(true, Ordering::SeqCst);
+        FAIL_RELOAD_SYNC.store(true, Ordering::SeqCst);
+        let _err = ctrl_2.apply_cohort(&cohort_a).unwrap_err();
+        assert!(ctrl_2.is_poisoned());
+        assert!(ctrl_2.has_undrained_work());
+
+        FAIL_PATCH_MEM_CREATE.store(false, Ordering::SeqCst);
+        FAIL_RELOAD_SYNC.store(false, Ordering::SeqCst);
     }
 }
