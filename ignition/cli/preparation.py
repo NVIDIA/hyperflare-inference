@@ -153,7 +153,8 @@ def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> plannin
                     "tuning replicas require identical enforced power limits during autotuning "
                     "(apply a uniform nvidia-smi -pl cap or pass --autotune-effort off)"
                 )
-        minimum = (plan.fixed_bytes + plan.headroom_bytes + plan.reserve_bytes
+        minimum = (plan.rank_weights[position % count] + plan.graph_bytes + plan.live_bytes
+                   + plan.headroom_bytes + plan.reserve_bytes
                    + plan.minimum_pages * plan.costs.page_bytes)
         if gpu.free_bytes < minimum:
             raise UsageError(f"tuning GPU {gpu.index} needs at least {minimum >> 20} MiB free for a model replica")
