@@ -902,11 +902,26 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   introduce a call without an answer constraint; with `DELIMITED_ARGS_JSON`,
   Lark-constrained prose may also precede a call (as well as tool-only and
   answer-only turns), while JSON answers (`json_object` or `json_schema`)
-  remain terminal. A forced choice alone does not add a grammar for assistant
-  continuations, custom token stops, `ignore_eos`, non-frame TMLv0 or ATEM
-  starts (`OutputStart::Content` or `OutputStart::ToolBody`), pre-opened DSML
-  blocks (`OutputStart::ToolBody`), Lark answers on DSML, Qwen/ChatML, GLM, and
-  `XML_FUNCTION_ELEMENTS`,
+  remain terminal. For `DELIMITED_ARGS_JSON` auto mode, non-strict tool
+  catalogs without standalone uncompiled custom grammars compile a wire
+  grammar on cores declaring `Execution.grammar_delivery` (matching
+  [Mistral's `auto` reference grammar](https://github.com/mistralai/mistral-common/blob/9db9a26128ca9956cede7d59a5d5d37ae4fea330/src/mistral_common/guidance/grammar_factory.py#L126-L165):
+  a permissive undeclared-name entry when no tool is strict, declared names
+  listed once any tool is strict, as applied by
+  [vLLM's Mistral parser](https://github.com/vllm-project/vllm/blob/2a224176815a58b759e066660d561aed13f860e5/vllm/parser/mistral.py#L434-L466));
+  cores without `Execution.grammar_delivery` and standalone Lark custom tools
+  keep unconstrained auto mode with post-completion validation. The auto
+  grammar is narrower than the parser: it permits prose before at most one call
+  sequence, exact untrimmed declared names, JSON-object arguments, and
+  `call_id` values in `[A-Za-z0-9_-]{1,64}`; unconstrained parsing still
+  accepts trailing prose, reopened reasoning, stray reasoning close markers,
+  trimmed names, and arbitrary call IDs. gRPC `ToolChoice::Allowed { required: false }`
+  is treated as auto-like for tool selection but stays grammar-free so clients
+  can opt out of the auto grammar. A forced choice alone does not add a grammar
+  for assistant continuations, custom token stops, `ignore_eos`, non-frame
+  TMLv0 or ATEM starts (`OutputStart::Content` or `OutputStart::ToolBody`),
+  pre-opened DSML blocks (`OutputStart::ToolBody`), Lark answers on DSML,
+  Qwen/ChatML, GLM, and `XML_FUNCTION_ELEMENTS`,
   or DSML selected tool names outside the wire identifier set (quotes, angle
   brackets, `&`, `\`, `｜`, whitespace, control characters, or >256 bytes),
   which fall back to unconstrained generation with post-completion validation.
@@ -996,8 +1011,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
 
   Strict calls buffer until validated (no partial SSE; limit/stop omits
   incomplete calls, EOS inside errors). Active strict tools, generation-constrained
-  tool choices, compiled custom tool grammars and structured output constraints
-  attach a whole-generation grammar enforced across both
+  tool choices, auto-mode `DELIMITED_ARGS_JSON` on cores declaring
+  `Execution.grammar_delivery`, compiled custom tool grammars and structured
+  output constraints attach a whole-generation grammar enforced across both
   reasoning and answer spans: cores declaring `Execution.grammar_delivery`
   evaluate conditional bitmasks asynchronously mid-graph at full speculative
   widths with up to 2 steps in flight on participating graphs, while cores

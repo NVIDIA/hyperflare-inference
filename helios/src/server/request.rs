@@ -231,8 +231,49 @@ pub(super) fn prepare_validated_inference_with_prefix(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
-    prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
-        input_store, previous_prefix, capture_prefix, false)
+    prepare_validated_inference_with_prefix_and_grammar_delivery(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        previous_prefix,
+        capture_prefix,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_validated_inference_with_prefix_and_grammar_delivery(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
+    grammar_delivery: bool,
+) -> Result<PreparedInference> {
+    prepare_inference_inner(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        previous_prefix,
+        capture_prefix,
+        false,
+        grammar_delivery,
+    )
 }
 
 pub(super) fn prepare_for_tokenization(
@@ -244,7 +285,7 @@ pub(super) fn prepare_for_tokenization(
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
     prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
-        input_store, None, false, true)
+        input_store, None, false, true, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +301,7 @@ fn prepare_inference_inner(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
     allow_over_context: bool,
+    grammar_delivery: bool,
 ) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
@@ -548,6 +590,7 @@ fn prepare_inference_inner(
     // completion-time validation alone when the request cannot use a tool grammar.
     let constrain_choice = require_call
         && raw.is_none()
+        && !count_only
         && opts.token_stops.is_empty()
         && !opts.ignore_eos
         && !continuation
@@ -559,8 +602,35 @@ fn prepare_inference_inner(
                     output.as_ref().map(|out| out.content.start),
                 )
         });
+    let auto_delimited_args = raw.is_none()
+        && !count_only
+        && grammar_delivery
+        && request.tool_choice == ToolChoice::Auto
+        && opts.token_stops.is_empty()
+        && !opts.ignore_eos
+        && !continuation
+        && tool_syntax.as_ref().is_some_and(|(kind, _, _)| {
+            crate::grammar::strict::compiles_auto_tool_grammar(*kind)
+                && !request.tools.iter().filter(|tool| selected_tool(tool)).any(|tool| {
+                    !tool.strict
+                        && tool.grammar.as_ref().is_some_and(|grammar| {
+                            !crate::grammar::strict::compiles_custom_tool_grammar(
+                                *kind,
+                                &grammar.syntax,
+                            )
+                        })
+                })
+        });
+    let auto_only = auto_delimited_args
+        && !has_active_strict_tool
+        && !has_compilable_custom_grammar
+        && !constrain_choice;
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
-        if has_active_strict_tool || has_compilable_custom_grammar || constrain_choice {
+        if has_active_strict_tool
+            || has_compilable_custom_grammar
+            || constrain_choice
+            || auto_delimited_args
+        {
             request
                 .tools
                 .iter()
@@ -592,6 +662,22 @@ fn prepare_inference_inner(
     if !active_tools.is_empty() && raw.is_some() {
         return Err("strict function tools are not supported on raw Completions".into());
     }
+    let compile_answer_constraint = || -> Result<Option<crate::grammar::RequestGrammar>> {
+        match &opts.constraint {
+            Some(Constraint::JsonObject) => Ok(Some(compiler.compile_json_schema_in(
+                &serde_json::json!({"type":"object"}),
+                envelope.as_ref(),
+            )?)),
+            Some(Constraint::Json(schema)) => Ok(Some(compiler.compile_json_schema_in(
+                schema,
+                envelope.as_ref(),
+            )?)),
+            Some(Constraint::Lark(source)) => {
+                Ok(Some(compiler.compile_lark_in(source, envelope.as_ref())?))
+            }
+            None => Ok(None),
+        }
+    };
     let grammar = if !active_tools.is_empty() {
         use crate::grammar::strict::{AnswerConstraint, ToolGrammarPlan};
         let answer_constraint = opts.constraint.as_ref().map(|c| match c {
@@ -607,7 +693,7 @@ fn prepare_inference_inner(
             require_call,
             single_call: !request.parallel_tool_calls,
         };
-        Some(compiler.compile_presented_strict_tools(
+        let compiled = compiler.compile_presented_strict_tools(
             answer_constraint,
             envelope.as_ref(),
             &plan,
@@ -616,21 +702,18 @@ fn prepare_inference_inner(
             } else {
                 output.as_mut().map(|o| &mut o.content)
             },
-        )?)
-    } else {
-        match &opts.constraint {
-            Some(Constraint::JsonObject) => Some(compiler.compile_json_schema_in(
-                &serde_json::json!({"type":"object"}),
-                envelope.as_ref(),
-            )?),
-            Some(Constraint::Json(schema)) => {
-                Some(compiler.compile_json_schema_in(schema, envelope.as_ref())?)
+        );
+        match compiled {
+            Ok(grammar) => Some(grammar),
+            Err(error)
+                if auto_only && crate::grammar::strict::auto_tool_budget_error(&error) =>
+            {
+                compile_answer_constraint()?
             }
-            Some(Constraint::Lark(source)) => {
-                Some(compiler.compile_lark_in(source, envelope.as_ref())?)
-            }
-            None => None,
+            Err(error) => return Err(error),
         }
+    } else {
+        compile_answer_constraint()?
     };
     let mut message_boundaries = rendered.message_boundaries.clone();
     let media_conditioned_ends: Vec<usize> = {
