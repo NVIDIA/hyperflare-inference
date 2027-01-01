@@ -1642,18 +1642,9 @@ mod tests {
         let mut decision_enc = CoreCapabilities {
             input_modalities: vec![Modality::Text],
             output_modalities: vec![Modality::Score],
-            logprobs: false,
-            prompt_logprobs: false,
-            image_editing: false,
-            preview_images: false,
-            image_outputs: Vec::new(),
-            video_outputs: Vec::new(),
-            audio_outputs: Vec::new(),
-            embedding_dim: None,
             score_dim: Some(256),
-            speech: None,
             transcription: None,
-            iteration_bounds: None,
+            ..asr
         };
         assert_eq!(
             protocols_for_capabilities(&decision_enc).as_deref(),

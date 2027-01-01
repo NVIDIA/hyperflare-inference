@@ -734,7 +734,7 @@ changes (`--no-advertise` or `[server] advertise = false` disables on
 | --- | --- |
 | `txtvers` / `path` / `tls` | `1` / `/` / `0` (plain HTTP) |
 | `auth` | `1` when API key is configured, else `0` |
-| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens,continuations-grpc` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, `audio-speech` for streaming speech cores, `embeddings` for `EMBEDDING_F32` encoder cores, `rerank` for scalar `SCORE_F32` encoder cores, `systemone,decisions` for multi-option `SCORE_F32` (`S >= 2`) encoder decision cores, or combinations for multimodal output cores |
+| `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens,continuations-grpc` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, `audio-speech` for streaming speech cores, `embeddings` for `EMBEDDING_F32` encoder cores, `rerank` for scalar `SCORE_F32` encoder cores, or combinations for multimodal output cores |
 | `product` / `id` | `flare` / 16 lowercase hex digits (random 64-bit server-start ID, shared with request IDs like `chatcmpl-<id>-<n>`) |
 
 Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
@@ -743,6 +743,8 @@ goodbye on stop/failure (killed processes leave SRV/address cached up to 120 s
 and PTR/TXT up to 75 min). Startup failures (UDP 5353, no multicast interface,
 hostname error) log `Could not advertise over mDNS: REASON` once without
 delaying serving. mDNS does not cross routers or Docker bridge networks.
+Multi-option `SCORE_F32` (`S >= 2`) encoder decision cores additionally include
+`systemone,decisions` in `protocols`.
 
 ### Orbit agent advertisement (`_flare-agent._tcp.local.`)
 
