@@ -3733,3 +3733,479 @@ async fn responses_compaction_enforces_effective_template_defaults_for_generatio
     let _ = state2.shutdown_tx.send(true);
     server_task2.abort();
 }
+
+#[tokio::test]
+async fn text_http_endpoints_route_and_validate_dynamic_adapters() {
+    use crate::execution::{
+        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+        ResolvedAdapter,
+    };
+    use std::collections::VecDeque;
+
+    struct SingleTokenExecutor {
+        manifest: crate::execution::ExecutionManifest,
+        next_fence: u64,
+        pending: VecDeque<FrameCompletion>,
+        slots: Vec<(i64, i64, i64, i64)>,
+        eos: u32,
+    }
+
+    impl RuntimeExecutor for SingleTokenExecutor {
+        fn manifest(&self) -> &crate::execution::ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            self.pending.is_empty()
+        }
+        fn next_fence(&self) -> crate::Result<Fence> {
+            Ok(Fence(self.next_fence + 1))
+        }
+        fn submit_step(
+            &mut self,
+            graph_index: usize,
+            uploads: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> crate::Result<Option<Fence>> {
+            self.next_fence += 1;
+            let fence = Fence(self.next_fence);
+            let kind = self.manifest.graphs[graph_index].kind;
+            let read_i32 = |name: &str| -> Vec<i32> {
+                uploads
+                    .iter()
+                    .find(|u| u.buffer == name)
+                    .map(|u| {
+                        u.bytes
+                            .chunks_exact(4)
+                            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let read_i64 = |name: &str| -> Vec<i64> {
+                uploads
+                    .iter()
+                    .find(|u| u.buffer == name)
+                    .map(|u| {
+                        u.bytes
+                            .chunks_exact(8)
+                            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut records = vec![CompletionRecord::default(); self.slots.len()];
+            match kind {
+                GraphKind::Init | GraphKind::Restore => {
+                    let slots = read_i32("admission_slots");
+                    let gens = read_i64("admission_generations");
+                    let budgets = read_i64("admission_max_new_tokens");
+                    let consumed_vals = read_i64("state_expected_consumed");
+                    let count = read_i32("admission_count").first().copied().unwrap_or(1) as usize;
+                    for row in 0..count.min(slots.len()) {
+                        let slot = slots[row] as usize;
+                        let generation = gens[row];
+                        let budget = budgets[row];
+                        let consumed = if kind == GraphKind::Restore {
+                            consumed_vals.get(row).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        self.slots[slot] = (generation, consumed, 0, budget);
+                        records[slot] = CompletionRecord {
+                            generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: consumed,
+                            generated_tokens: 0,
+                            token_id: -1,
+                            status: if budget > 0 { 1 } else { 2 },
+                            error_code: 0,
+                            reserved: 0,
+                            vector: None,
+                        };
+                    }
+                }
+                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Resume | GraphKind::Decode => {
+                    let slots = read_i32("row_slot_ids");
+                    let gens = read_i64("row_generations");
+                    let lengths = read_i32("query_lengths");
+                    let samples = read_i32("sample_enabled");
+                    let live = read_i32("live_rows").first().copied().unwrap_or(1) as usize;
+                    for row in 0..live.min(slots.len()) {
+                        let slot = slots[row] as usize;
+                        let (_, ref mut consumed, ref mut generated, budget) = self.slots[slot];
+                        if kind.is_prefill() {
+                            *consumed += i64::from(lengths.get(row).copied().unwrap_or(1));
+                        } else if kind == GraphKind::Decode {
+                            *consumed += 1;
+                        }
+                        let should_sample = budget > 0
+                            && *generated < budget
+                            && (!kind.is_prefill() || samples.get(row).copied().unwrap_or(0) != 0);
+                        let (token_id, status) = if should_sample {
+                            *generated += 1;
+                            (i64::from(self.eos), 2)
+                        } else {
+                            (-1, if budget > 0 { 1 } else { 2 })
+                        };
+                        records[slot] = CompletionRecord {
+                            generation: gens[row],
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: *consumed,
+                            generated_tokens: *generated,
+                            token_id,
+                            status,
+                            error_code: 0,
+                            reserved: 0,
+                            vector: None,
+                        };
+                    }
+                }
+                GraphKind::Snapshot => {
+                    let slots = read_i32("row_slot_ids");
+                    let gens = read_i64("row_generations");
+                    let slot = slots[0] as usize;
+                    let (_, consumed, generated, budget) = self.slots[slot];
+                    records[slot] = CompletionRecord {
+                        generation: gens[0],
+                        submission_sequence: fence.0 as i64,
+                        consumed_tokens: consumed,
+                        generated_tokens: generated,
+                        token_id: -1,
+                        status: if budget > 0 && generated < budget { 1 } else { 2 },
+                        error_code: 0,
+                        reserved: 0,
+                        vector: None,
+                    };
+                }
+                _ => {}
+            }
+            self.pending.push_back(FrameCompletion {
+                fence,
+                graph_index,
+                records: records.into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+                timing: Default::default(),
+            });
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> crate::Result<Option<FrameCompletion>> {
+            Ok(self.pending.pop_front())
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.pending.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    struct FakeTextAdapterController {
+        active: Mutex<AdapterCohort>,
+        switches: Mutex<Vec<AdapterCohort>>,
+    }
+
+    impl AdapterController for FakeTextAdapterController {
+        fn list_adapters(&self) -> crate::Result<Vec<AdapterDescriptor>> {
+            let active = self.active.lock().unwrap().clone();
+            let active_scale = active
+                .entries()
+                .iter()
+                .find(|a| a.id == "sql-lora")
+                .map(|a| a.scale);
+            Ok(vec![AdapterDescriptor {
+                id: "sql-lora".into(),
+                adapter_name: "sql-lora".into(),
+                core_id: "55".repeat(32),
+                base_model_identity: "org/test-llm".into(),
+                default_scale: 0.9,
+                phases: vec!["patch_accumulate".into()],
+                touched_bytes: 1024,
+                weight_bytes: 256,
+                loaded: true,
+                active: active_scale.is_some(),
+                active_scale,
+            }])
+        }
+
+        fn active_cohort(&self) -> AdapterCohort {
+            self.active.lock().unwrap().clone()
+        }
+
+        fn resolve_cohort(&self, specs: &[AdapterSpec]) -> crate::Result<AdapterCohort> {
+            let mut entries = Vec::with_capacity(specs.len());
+            for spec in specs {
+                if spec.id != "sql-lora" {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Invalid,
+                        format!("adapter '{}' not found", spec.id),
+                    ));
+                }
+                entries.push(ResolvedAdapter {
+                    id: "sql-lora".into(),
+                    adapter_name: "sql-lora".into(),
+                    core_id: [0x55; 32],
+                    scale: spec.scale.unwrap_or(0.9),
+                });
+            }
+            AdapterCohort::from_resolved(entries)
+        }
+
+        fn apply_cohort(&self, cohort: &AdapterCohort) -> crate::Result<AdapterSwitchOutcome> {
+            let mut active = self.active.lock().unwrap();
+            let switched = *active != *cohort;
+            if switched {
+                self.switches.lock().unwrap().push(cohort.clone());
+                *active = cohort.clone();
+            }
+            Ok(AdapterSwitchOutcome {
+                switched,
+                restored_base: switched,
+                reloaded_bytes: 0,
+                phases_executed: usize::from(switched && !cohort.is_base()),
+                elapsed_ms: 0.4,
+            })
+        }
+
+        fn note_base_weights_restored(&self) {
+            *self.active.lock().unwrap() = AdapterCohort::base();
+        }
+    }
+
+    let mut fixture = responses_tool_fixture();
+    let vocabulary = fixture.frontend.tokenizer().get_vocab_size(true);
+    fixture.config.contract.vocabulary = vocabulary;
+    fixture.config.contract.input_vocabulary = vocabulary;
+    fixture.config.sampling_defaults.top_k = -1;
+    fixture.config.prepared_sequence_tokens = 4096;
+    fixture.config.limits.max_sequence_tokens = 4096;
+    fixture.config.limits.prefill_chunk_size = 512;
+    fixture.config.limits.pages = 256;
+    fixture.config.limits.snapshots = 32;
+    fixture.config.max_new_tokens = 128;
+    if let Some(tools) = fixture.config.contract.frontend.tools.as_mut() {
+        tools.open.clear();
+        tools.close.clear();
+        tools.tag_separator.clear();
+    }
+    fixture
+        .config
+        .contract
+        .graphs
+        .retain(|g| g.kind != crate::model::contract::GraphOperation::Speculative);
+    let eos = fixture.config.eos_token_ids[0];
+    let frontend = Arc::new(fixture.frontend);
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    for (idx, graph) in manifest.graphs.iter_mut().enumerate() {
+        graph.handle = idx + 1;
+    }
+    let slots_count = fixture.config.limits.request_capacity();
+    let model = Arc::new(
+        ModelRuntime::start_with_executor(
+            manifest.clone(),
+            fixture.config.clone(),
+            8,
+            64,
+            frontend.clone(),
+            crate::scheduler::PolicyConfig::default(),
+            crate::scheduler::DiffusionPolicyConfig::default(),
+            move |manifest| {
+                Ok(SingleTokenExecutor {
+                    manifest,
+                    next_fence: 0,
+                    pending: VecDeque::new(),
+                    slots: vec![(0, 0, 0, 0); slots_count],
+                    eos,
+                })
+            },
+        )
+        .unwrap(),
+    );
+    let controller = Arc::new(FakeTextAdapterController {
+        active: Mutex::new(AdapterCohort::base()),
+        switches: Mutex::new(Vec::new()),
+    });
+    model.attach_adapter_controller(controller.clone());
+
+    let grammar = Arc::new(
+        crate::grammar::GrammarCompiler::new(
+            frontend.tokenizer(),
+            vocabulary,
+            &fixture.config.eos_token_ids,
+            &[],
+        )
+        .unwrap(),
+    );
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(&fixture.config.contract, &manifest).unwrap(),
+    );
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let state = Arc::new(crate::server::HttpState {
+        first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: crate::server::ServingRuntime::Text {
+            model: model.clone(),
+            grammar: Some(grammar),
+        },
+        capabilities,
+        frontend,
+        images: None,
+        frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        ingress_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+        websockets: Arc::new(crate::server::websocket::WebSocketLimits::for_http_connections(
+            64,
+        )),
+        max_body_bytes: 32 << 20,
+        frontend_capacity: 2,
+        ingress_capacity: 8,
+        run: 1,
+        ids: std::sync::atomic::AtomicU64::new(1),
+        api_key: None,
+        allowed_origins: vec![],
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::try_default().unwrap()),
+        continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+        served_names: vec![],
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: fixture.config.model_id.clone(),
+        started: std::time::Instant::now(),
+        generated: Mutex::new(VecDeque::new()),
+        accepting: Mutex::new(true),
+        sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx,
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: Mutex::new(None),
+        chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
+    });
+    let app = router(state.clone(), &[], state.max_body_bytes);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Discovery exposes the attached adapter for text runtimes.
+    let (status, listed) = send_http(addr, "GET", "/v1/adapters", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["data"][0]["id"], "sql-lora");
+    assert_eq!(listed["data"][0]["active"], false);
+
+    // Unknown and duplicate adapters return HTTP 400 on chat/completions.
+    for bad in [
+        json!({"model": "qwen-worker-phases", "messages": [{"role": "user", "content": "hi"}], "adapters": [{"id": "missing"}]}),
+        json!({"model": "qwen-worker-phases", "messages": [{"role": "user", "content": "hi"}], "adapters": [{"id": "sql-lora"}, {"id": "sql-lora"}]}),
+    ] {
+        let (status, resp) = send_http(addr, "POST", "/v1/chat/completions", Some(bad), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{resp}");
+    }
+
+    // Exercise all four text generation routes with adapter transitions.
+    let (status, resp) = send_http(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1,
+            "adapters": [{"id": "sql-lora"}]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+
+    let (status, resp) = send_http(
+        addr,
+        "POST",
+        "/v1/completions",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "prompt": "hi",
+            "max_tokens": 1,
+            "adapters": [{"id": "sql-lora", "scale": 0.5}]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+
+    let (status, resp) = send_http(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen-worker-phases",
+            "input": "hi",
+            "max_output_tokens": 1,
+            "adapters": [{"id": "sql-lora", "scale": 0.5}]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resp}");
+
+    let msg_payload = json!({
+        "model": "qwen-worker-phases",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "adapters": []
+    })
+    .to_string();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let msg_req = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nanthropic-version: 2023-06-01\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        msg_payload.len(),
+        msg_payload
+    );
+    stream.write_all(msg_req.as_bytes()).await.unwrap();
+    let mut msg_raw = Vec::new();
+    stream.read_to_end(&mut msg_raw).await.unwrap();
+    let msg_head = std::str::from_utf8(
+        &msg_raw[..msg_raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap()],
+    )
+    .unwrap();
+    assert!(
+        msg_head.starts_with("HTTP/1.1 200"),
+        "expected 200 on /v1/messages, got: {msg_head}"
+    );
+
+    let switches = controller.switches.lock().unwrap();
+    assert_eq!(switches.len(), 3, "expected default->0.5->base switches");
+    assert!((switches[0].entries()[0].scale - 0.9).abs() < 1e-5);
+    assert!((switches[1].entries()[0].scale - 0.5).abs() < 1e-5);
+    assert!(switches[2].is_base());
+    drop(switches);
+
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
+    let shutdown = model.close();
+    assert!(shutdown.drained);
+    assert!(shutdown.error.is_none());
+}

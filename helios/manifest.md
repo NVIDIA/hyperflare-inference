@@ -171,8 +171,10 @@ metadata structures:
   span modified by the rank's patch graphs (`allocation`, `fixed_va`,
   `byte_offset`, `byte_length`, and 32-byte `base_payload_sha256`).
   `base_payload_sha256` commits to the covering signed `RankBody.initializers`
-  slices (`(payload_id, source_offset, byte_length)`) and omitted sparse zero
-  runs. During discovery and loading, Helios matches each span by GPU
+  and `RankBody.strided_initializers` slices (`(payload_id, source_offset,
+  byte_length)`) and omitted sparse zero runs, and rejects spans overlapping
+  load-time allocation relocations (`Pointer` or `TensorMap`). During discovery
+  and loading, Helios matches each local TP rank ordinal and each span by GPU
   virtual-address containment (`[fixed_va + byte_offset, fixed_va + byte_offset
   + byte_length)`) against mapped non-pinned base allocations and verifies
   `base_payload_sha256` against the containing allocation's signed initializers,
@@ -181,14 +183,18 @@ metadata structures:
 
 Adapter device allocations must occupy a fixed-VA window strictly disjoint from
 the base core's allocations and reservations, while separate adapters may reuse
-overlapping adapter-window addresses. During a cohort switch, Helios reserves
+overlapping adapter-window addresses. During a cohort switch, Helios pauses any
+persistent workers and async-transfer channels before touching base weights or
+calling `cuCtxSynchronize`, instantiates adapter patch graphs within the rank's
+CUDA Green Context SM/cluster partition and `host_vmm` configuration, reserves
 merged 1 GiB fixed VA windows once per rank, partitions shared physical handles
 for `staging_buffer` and zero-payload scratch at the cohort's distinct
 mapped-size boundaries (so every `cuMemMap` maps a full handle while total
 physical VRAM equals the cohort peak), loads each adapter's private weight
-handles once, swaps only differing mappings via diff-based VMM remaps, and
-drains and releases every physical handle and VA reservation before returning
-(retaining 0 B of adapter weight, staging, or scratch VRAM while idle).
+handles once, swaps only differing mappings via diff-based VMM remaps, resumes
+paused workers, and drains and releases every physical handle and VA
+reservation before returning (retaining 0 B of adapter weight, staging, or
+scratch VRAM while idle).
 
 ## Asynchronous extent transfers
 

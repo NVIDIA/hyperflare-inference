@@ -235,6 +235,7 @@ async fn spawn_grpc_http_server_with_admin(
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),

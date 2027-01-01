@@ -41,6 +41,8 @@ pub(super) const GRAMMAR_MASKS: u8 = 24;
 pub(super) const DISK_PROGRESS: u8 = 25;
 pub(super) const RESIZE_KV: u8 = 26;
 pub(super) const RESIZED_KV: u8 = 27;
+pub(super) const APPLY_ADAPTER: u8 = 28;
+pub(super) const APPLIED_ADAPTER: u8 = 29;
 /// Sub-operations carried in the first byte of a `SLEEP` frame payload.
 pub(super) const SLEEP_OP_EXECUTE: u8 = 0;
 pub(super) const SLEEP_OP_VALIDATE: u8 = 1;
@@ -1126,6 +1128,42 @@ pub(super) fn completion_into(value: &FrameCompletion, bytes: &mut Vec<u8>) {
             bytes.extend_from_slice(&field.to_le_bytes());
         }
     }
+}
+
+pub(super) fn encode_apply_adapter_cohort(cohort: &crate::execution::AdapterCohort) -> Vec<u8> {
+    let entries = cohort.entries();
+    let mut out = Vec::with_capacity(8 + entries.len() * 36);
+    number(&mut out, entries.len());
+    for entry in entries {
+        out.extend_from_slice(&entry.core_id);
+        out.extend_from_slice(&entry.scale.to_bits().to_le_bytes());
+    }
+    out
+}
+
+pub(super) fn decode_apply_adapter_cohort(
+    bytes: &[u8],
+) -> Result<crate::execution::AdapterCohort> {
+    let mut reader = Reader(bytes);
+    let count = reader.number()?;
+    if count > 256 || count.saturating_mul(36) > reader.0.len() {
+        return Err(invalid("invalid APPLY_ADAPTER cohort entry count"));
+    }
+    let mut resolved = Vec::with_capacity(count);
+    for _ in 0..count {
+        let core_id: [u8; 32] = reader.bytes(32)?.try_into().unwrap();
+        let scale = f32::from_le_bytes(reader.bytes(4)?.try_into().unwrap());
+        let id: String = core_id.iter().map(|b| format!("{b:02x}")).collect();
+        resolved.push(crate::execution::ResolvedAdapter {
+            id: id.clone(),
+            adapter_name: id,
+            core_id,
+            scale,
+        });
+    }
+    reader.end()?;
+    crate::execution::AdapterCohort::from_resolved(resolved)
+        .map_err(|err| invalid(format!("invalid APPLY_ADAPTER cohort payload: {err}")))
 }
 
 pub(super) fn proposal_confidence(reader: &mut Reader<'_>, slots: usize, token_capacity: usize) -> Result<Option<Vec<Vec<f32>>>> {

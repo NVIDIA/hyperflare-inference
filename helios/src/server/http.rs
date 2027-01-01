@@ -561,6 +561,12 @@ pub(super) async fn start_generation(
         {
             previous_prefix = cache.lookup(full_key, head_key);
         }
+        let adapter_controller = prepare_state.runtime.adapter_controller();
+        let cohort = super::models::resolve_request_cohort_sync(
+            adapter_controller.as_ref(),
+            &decoded.request.options.adapters,
+        )
+        .map_err(preparation_error)?;
         let warmup_only = protocol == Protocol::Responses && !decoded.generate;
         let choices = decoded.request.choices;
         let prompt_count = size / choices;
@@ -587,6 +593,7 @@ pub(super) async fn start_generation(
                     && base_index == 0,
             )
             .map_err(preparation_error)?;
+            first.prompt.cohort = cohort.clone();
             if !capture_prefix
                 && cache_write_policy.allows_gpu_checkpoints()
                 && base_index == 0

@@ -218,6 +218,17 @@ impl RankExecutorInner {
         }
     }
 
+    fn apply_adapter_peers(
+        &mut self,
+        target: &super::AdapterCohort,
+        timeout: std::time::Duration,
+    ) -> Result<Option<super::AdapterSwitchOutcome>> {
+        match self {
+            Self::Local(_) | Self::Threaded(_) => Ok(None),
+            Self::Parallel(executor) => executor.apply_adapter_peers(target, timeout).map(Some),
+        }
+    }
+
     fn poison_peer_state(&mut self, error: Error) {
         if let Self::Parallel(executor) = self {
             executor.poison_peer_state(error);
@@ -460,6 +471,15 @@ impl RankExecutor {
         timeout: std::time::Duration,
     ) -> Result<()> {
         self.inner.rollback_kv_peers(previous_pages, timeout)
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn apply_adapter_peers(
+        &mut self,
+        target: &super::AdapterCohort,
+        timeout: std::time::Duration,
+    ) -> Result<Option<super::AdapterSwitchOutcome>> {
+        self.inner.apply_adapter_peers(target, timeout)
     }
 
     #[cfg(feature = "server")]

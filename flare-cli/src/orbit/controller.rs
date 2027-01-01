@@ -5115,6 +5115,9 @@ fn merge_launch_serving_into_run_args(
     if parsed_run.serving.deployment.is_none() {
         parsed_run.serving.deployment = run_args.serving.deployment.clone();
     }
+    if !parsed_run.adapter_dirs.is_empty() {
+        run_args.adapter_dirs = parsed_run.adapter_dirs;
+    }
     run_args.serving = parsed_run.serving;
     Ok(())
 }

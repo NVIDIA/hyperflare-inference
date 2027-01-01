@@ -365,15 +365,18 @@ impl ServingRuntime {
     }
 
     fn attach_adapter_controller(&self, controller: Arc<dyn AdapterController>) {
-        if let Self::Diffusion(diffusion) = self {
-            diffusion.attach_adapter_controller(controller);
+        match self {
+            Self::Text { model, .. } => model.attach_adapter_controller(controller),
+            Self::Diffusion(diffusion) => diffusion.attach_adapter_controller(controller),
+            Self::Encode(encode) => encode.attach_adapter_controller(controller),
         }
     }
 
     pub(crate) fn adapter_controller(&self) -> Option<Arc<dyn AdapterController>> {
         match self {
+            Self::Text { model, .. } => model.adapter_controller(),
             Self::Diffusion(diffusion) => diffusion.adapter_controller(),
-            Self::Text { .. } | Self::Encode(_) => None,
+            Self::Encode(encode) => encode.adapter_controller(),
         }
     }
 

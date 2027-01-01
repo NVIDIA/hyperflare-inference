@@ -412,11 +412,14 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   (default: `[paths].video_dir`, else `~/.cache/flare/videos`).
   `--audio-voices-dir PATH` sets the directory storing `/v1/audio/voices`
   uploaded reference metadata and WAV files (default: `[paths].audio_voices_dir`,
-  else `~/.cache/flare/voices`). `--adapter-dir PATH` (repeatable; additive with
-  `[paths].adapter_dirs` and `<core_cache>/adapters`) adds extra non-cache-managed
-  directories of prepared adapter cores scanned alongside `<core_cache>/adapters`,
-  with explicit CLI directories checked before configured directories and the
-  managed cache. Non-loopback listeners
+  else `~/.cache/flare/voices`). `--adapter-dir PATH` (repeatable on `flare run`
+  and `flare orbit run`; additive with `[paths].adapter_dirs` and
+  `<core_cache>/adapters`) adds extra non-cache-managed directories of prepared
+  adapter cores scanned alongside `<core_cache>/adapters` across single-host
+  and multi-host serving ranks, with explicit CLI directories checked before
+  configured directories and the managed cache. Cached adapters under
+  `<core_cache>/adapters` can be listed and removed with
+  `flare models adapters [ls|rm]`. Non-loopback listeners
   advertise `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server]
   advertise = false` ([mDNS advertisement](api.md#mdns-advertisement)).
 - **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`

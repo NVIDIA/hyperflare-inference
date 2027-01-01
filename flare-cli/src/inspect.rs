@@ -343,6 +343,54 @@ const DYNAMIC_RANK_KEYS: [&str; 5] = [
     "persistent_workers",
 ];
 
+fn render_adapter_rows(canvas: &mut Canvas, adapter: &Value, capitalized: bool) {
+    let labels = if capitalized {
+        [
+            "Adapter name",
+            "Base model",
+            "Source base core",
+            "Default scale",
+            "Patched spans",
+        ]
+    } else {
+        [
+            "adapter name",
+            "base model",
+            "source base core",
+            "default scale",
+            "patched spans",
+        ]
+    };
+    let name = text(&adapter["adapter_name"]);
+    if !name.is_empty() {
+        canvas.row(labels[0], &name);
+    }
+    let base_model = text(&adapter["base_model_identity"]);
+    if !base_model.is_empty() {
+        canvas.row(labels[1], &base_model);
+    }
+    let source_core = text(&adapter["source_base_core_id"]);
+    if !source_core.is_empty() {
+        canvas.row(labels[2], &source_core);
+    }
+    if let Some(scale) = adapter["default_scale"].as_f64() {
+        canvas.row(labels[3], &decimal(scale));
+    }
+    let spans_count = u64_of(&adapter["base_spans_count"]);
+    let spans_bytes = u64_of(&adapter["base_spans_bytes"]);
+    if spans_count > 0 || spans_bytes > 0 {
+        canvas.row(
+            labels[4],
+            &format!(
+                "{} span{} · {}",
+                thousands(spans_count),
+                if spans_count == 1 { "" } else { "s" },
+                bytes(spans_bytes)
+            ),
+        );
+    }
+}
+
 fn has_dynamic_rank_metadata(rank: &Value) -> bool {
     DYNAMIC_RANK_KEYS
         .iter()
@@ -448,6 +496,10 @@ fn render_payload(value: &Value, mut canvas: Canvas) -> String {
         canvas.row("Source", &text(&publisher["official_source"]));
     }
     canvas.row("Hardware", &text(&model["hardware"]));
+    if value["adapter"].is_object() {
+        canvas.heading("Adapter");
+        render_adapter_rows(&mut canvas, &value["adapter"], true);
+    }
     let number = |v: &Value| v.as_u64().map_or_else(|| "—".into(), thousands);
     for deployment in value["deployments"].as_array().into_iter().flatten() {
         canvas.heading(&format!("Deployment {}", text(&deployment["id"])));
@@ -1135,6 +1187,9 @@ pub fn render(value: &Value, width: usize, color: bool) -> String {
     let arch = ranks.first().map(|r| &r["architecture"]);
     if let Some(arch) = arch.and_then(Value::as_array).filter(|a| a.len() == 2) {
         canvas.row("architecture", &format!("sm_{}{}", arch[0], arch[1]));
+    }
+    if value["adapter"].is_object() {
+        render_adapter_rows(&mut canvas, &value["adapter"], false);
     }
     if model["served_names"]
         .as_array()
@@ -2575,5 +2630,37 @@ mod tests {
         assert!(model.contains("https://example.com/license"), "{model}");
         assert!(model.contains("sm120-tp1 (2 available)"), "{model}");
         assert!(model.contains("sm_120"), "{model}");
+    }
+
+    #[test]
+    fn summary_and_payload_render_adapter_metadata() {
+        let mut summary = document();
+        summary["adapter"] = json!({
+            "adapter_name": "sql-lora-r16",
+            "base_model_identity": "org/base-llm",
+            "source_base_core_id": "0123456789abcdef",
+            "default_scale": 0.75,
+            "base_spans_count": 64,
+            "base_spans_bytes": 134_217_728u64,
+        });
+        let verified = render(&summary, 100, false);
+        assert!(verified.contains("sql-lora-r16"), "{verified}");
+        assert!(verified.contains("org/base-llm"), "{verified}");
+        assert!(verified.contains("0123456789abcdef"), "{verified}");
+        assert!(verified.contains("0.75"), "{verified}");
+        assert!(verified.contains("64 spans · 128.0 MiB"), "{verified}");
+
+        let payload_doc = json!({
+            "core": {"path": "/tmp/adapter.safetensors", "format": "payload", "signatures_verified": false},
+            "model": {"identity": "sql-lora-r16", "hardware": "sm_120"},
+            "adapter": summary["adapter"],
+            "deployments": [],
+            "ranks": [],
+        });
+        let unverified = render_payload(&payload_doc, Canvas::sized(100, false));
+        assert!(unverified.contains("Adapter"), "{unverified}");
+        assert!(unverified.contains("sql-lora-r16"), "{unverified}");
+        assert!(unverified.contains("org/base-llm"), "{unverified}");
+        assert!(unverified.contains("64 spans · 128.0 MiB"), "{unverified}");
     }
 }

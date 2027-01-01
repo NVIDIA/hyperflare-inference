@@ -274,6 +274,14 @@ impl AuthorizedCore {
         .ok_or_else(|| invalid("core has no serving contract"))
     }
 
+    /// Authenticated publisher profile for payload-format cores, or `None` for legacy cores.
+    pub fn publisher(&self) -> Option<&Publisher> {
+        match &self.kind {
+            AuthorizedKind::Legacy { .. } => None,
+            AuthorizedKind::Payload(core) => Some(core.source.authorized.verified().publisher()),
+        }
+    }
+
     /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
     pub fn deployment_id(&self) -> Option<&str> {
         match &self.kind {
@@ -2729,7 +2737,7 @@ fn push_peer(
 pub(super) struct LoadedModelDescriptor {
     pub model_identity: String,
     pub adapter: Option<wire::AdapterInfo>,
-    pub rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
+    pub rank_initializers: Vec<crate::core::schema::RankSignedInitializers>,
     pub cluster: Option<wire::Cluster>,
     pub rank_roce: Vec<Option<wire::RoceTransport>>,
     pub peer_memory: Vec<wire::PeerMemory>,

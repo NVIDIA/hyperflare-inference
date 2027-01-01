@@ -25,9 +25,9 @@ use std::{
 };
 
 use super::{
-    CacheCapacityVmmGeometry, CacheResizeVmmOutcome, ExecutionManifest, FrameCompletion,
-    GraphExecutor, OwnedUpload, RankStream, SleepController, SleepLevel, SleepOutcome, Upload,
-    WakeOutcome,
+    AdapterCohort, AdapterController, AdapterSwitchOutcome, CacheCapacityVmmGeometry,
+    CacheResizeVmmOutcome, ExecutionManifest, FrameCompletion, GraphExecutor, OwnedUpload,
+    RankStream, SleepController, SleepLevel, SleepOutcome, Upload, WakeOutcome,
     kv_migration::{KvMigrationOutcome, KvMigrationStart},
     threaded::protocol,
     watchdog::{
@@ -828,6 +828,14 @@ impl TensorParallelExecutor {
         timeout: Duration,
     ) -> Result<()> {
         self.0.rollback_kv_peers(previous_pages, timeout)
+    }
+
+    pub(crate) fn apply_adapter_peers(
+        &mut self,
+        target: &AdapterCohort,
+        timeout: Duration,
+    ) -> Result<AdapterSwitchOutcome> {
+        self.0.apply_adapter_peers(target, timeout)
     }
 
     pub(crate) fn poison_peer_state(&mut self, error: Error) {
@@ -1984,6 +1992,91 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         Ok(WakeOutcome { restored_bytes })
     }
 
+    fn apply_adapter_peers(
+        &mut self,
+        target: &AdapterCohort,
+        timeout: Duration,
+    ) -> Result<AdapterSwitchOutcome> {
+        self.apply_adapter_peers_inner(target, timeout, true)
+    }
+
+    fn apply_adapter_peers_inner(
+        &mut self,
+        target: &AdapterCohort,
+        timeout: Duration,
+        allow_rollback: bool,
+    ) -> Result<AdapterSwitchOutcome> {
+        let started = Instant::now();
+        let wait = timeout.saturating_add(SLEEP_TIMEOUT_PAD).max(TIMEOUT);
+        let payload = encode_apply_adapter_cohort(target);
+        let replies =
+            self.exchange_idle_peers(false, APPLY_ADAPTER, &payload, APPLIED_ADAPTER, wait)?;
+        let mut switched = false;
+        let mut restored_base = false;
+        let mut reloaded_bytes = 0u64;
+        let mut phases_executed = 0usize;
+        let mut recoverable_err: Option<Error> = None;
+        let mut any_applied = false;
+        for (index, reply) in replies.iter().enumerate() {
+            match decode_recoverable_status(index + 1, reply) {
+                Ok(body) => {
+                    any_applied = true;
+                    let parsed = (|| -> Result<(bool, bool, u64, usize)> {
+                        let mut reader = Reader(body);
+                        let flags = reader.bytes(2)?;
+                        let peer_switched = flags[0] != 0;
+                        let peer_restored = flags[1] != 0;
+                        let peer_reloaded = reader.number()? as u64;
+                        let peer_phases = reader.number()?;
+                        reader.end()?;
+                        Ok((peer_switched, peer_restored, peer_reloaded, peer_phases))
+                    })();
+                    match parsed {
+                        Ok((s, r, bytes, phases)) => {
+                            switched |= s;
+                            restored_base |= r;
+                            reloaded_bytes = reloaded_bytes.saturating_add(bytes);
+                            phases_executed = phases_executed.saturating_add(phases);
+                        }
+                        Err(err) => {
+                            self.poison = Some(err.clone());
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(err @ Error::Admission(_)) => {
+                    if recoverable_err.is_none() {
+                        recoverable_err = Some(err);
+                    }
+                }
+                Err(err) => {
+                    self.poison = Some(err.clone());
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(err) = recoverable_err {
+            if any_applied && allow_rollback && !target.is_base() {
+                let base = AdapterCohort::base();
+                if let Err(rb_err) = self.apply_adapter_peers_inner(&base, timeout, false) {
+                    let fatal = invalid(format!(
+                        "adapter rollback failed to restore peer ranks to base after peer rejected ({err}): {rb_err}"
+                    ));
+                    self.poison = Some(fatal.clone());
+                    return Err(fatal);
+                }
+            }
+            return Err(err);
+        }
+        Ok(AdapterSwitchOutcome {
+            switched,
+            restored_base,
+            reloaded_bytes,
+            phases_executed,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
     fn poison<T>(&mut self, err: Error) -> Result<T> {
         self.poison = Some(err.clone());
         Err(err)
@@ -2681,6 +2774,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     watchdog_state: &Arc<WatchdogState>,
     timeout: Duration,
     sleep_controller: Option<&Arc<dyn SleepController>>,
+    adapter_controller: Option<&Arc<dyn AdapterController>>,
 ) -> Result<()> {
     #[cfg(unix)]
     channel.nonblocking(true)?;
@@ -2704,6 +2798,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     let mut idle_since: Option<Instant> = None;
     let mut roce_paused = false;
     let mut wake_tuning_state = WakeTuningState::Closed;
+    let mut last_sleep_level: Option<SleepLevel> = None;
     loop {
         let migrating =
             latched_undrained_error.is_none() && peer_migration_active(migration_started, executor);
@@ -2739,11 +2834,16 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         if let Some((tag, bytes)) = message {
             if tag == DRAIN {
                 watchdog_state.begin_close();
-            } else if tag == SLEEP || tag == WAKE || tag == TUNE || tag == RESIZE_KV {
-                // Sleep backup, level-2 disk reload, live VMM KV resize, and wake-time tuning
-                // replay can legitimately exceed the 150 s step watchdog stall timeout; keep the
-                // watchdog idle across idle VMM and tuning transitions while retaining peer-exit
-                // and active-step stall detection.
+            } else if tag == SLEEP
+                || tag == WAKE
+                || tag == TUNE
+                || tag == RESIZE_KV
+                || tag == APPLY_ADAPTER
+            {
+                // Sleep backup, level-2 disk reload, live VMM KV resize, adapter weight-patching,
+                // and wake-time tuning replay can legitimately exceed the 150 s step watchdog
+                // stall timeout; keep the watchdog idle across idle VMM and tuning transitions
+                // while retaining peer-exit and active-step stall detection.
                 watchdog_state.mark_idle();
                 watchdog_state.record_progress();
             } else {
@@ -2985,6 +3085,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                             executor.synchronize_idle()?;
                             let reply = match controller.sleep(level) {
                                 Ok(outcome) => {
+                                    last_sleep_level = Some(level);
                                     let mut out = Vec::with_capacity(25);
                                     out.push(REPLY_OK);
                                     number(&mut out, outcome.reclaimed_bytes as usize);
@@ -3028,6 +3129,12 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     }
                     let reply = match controller.wake() {
                         Ok(outcome) => {
+                            if last_sleep_level == Some(SleepLevel::Level2)
+                                && let Some(adapter_ctrl) = adapter_controller
+                            {
+                                adapter_ctrl.note_base_weights_restored();
+                            }
+                            last_sleep_level = None;
                             if let Some(grammar) = executor.manifest().grammar_delivery.as_ref() {
                                 grammar.controller.invalidate_device_caches();
                             }
@@ -3043,6 +3150,64 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         Err(err) => return Err(err),
                     };
                     channel.send(WOKEN, &reply)?;
+                    watchdog_state.record_progress();
+                }
+                APPLY_ADAPTER => {
+                    if roce_paused {
+                        return Err(invalid(
+                            "rank adapter switch arrived while RoCE collectives are paused",
+                        ));
+                    }
+                    if active {
+                        return Err(invalid(
+                            "rank adapter switch arrived with outstanding frames",
+                        ));
+                    }
+                    let target = decode_apply_adapter_cohort(&bytes)?;
+                    let reply = match adapter_controller {
+                        None if target.is_base() => {
+                            let mut out = Vec::with_capacity(11);
+                            out.push(REPLY_OK);
+                            out.push(0);
+                            out.push(0);
+                            number(&mut out, 0);
+                            number(&mut out, 0);
+                            out
+                        }
+                        None => encode_recoverable_error(&Error::admission(
+                            AdmissionError::Feature,
+                            "peer rank has no dynamic adapter controller",
+                        )),
+                        Some(controller) => {
+                            executor.synchronize_idle()?;
+                            match controller.apply_cohort(&target) {
+                                Ok(outcome) => {
+                                    let mut out = Vec::with_capacity(19);
+                                    out.push(REPLY_OK);
+                                    out.push(u8::from(outcome.switched));
+                                    out.push(u8::from(outcome.restored_base));
+                                    number(&mut out, outcome.reloaded_bytes as usize);
+                                    number(&mut out, outcome.phases_executed);
+                                    out
+                                }
+                                Err(err)
+                                    if !controller.is_poisoned()
+                                        && !controller.has_undrained_work() =>
+                                {
+                                    if matches!(err, Error::Admission(_)) {
+                                        encode_recoverable_error(&err)
+                                    } else {
+                                        encode_recoverable_error(&Error::admission(
+                                            AdmissionError::Capacity,
+                                            err.to_string(),
+                                        ))
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    };
+                    channel.send(APPLIED_ADAPTER, &reply)?;
                     watchdog_state.record_progress();
                 }
                 RESIZE_KV => {
@@ -3479,6 +3644,21 @@ pub unsafe fn serve_rank_with_sleep(
     world: usize,
     sleep_controller: Option<Arc<dyn SleepController>>,
 ) -> Shutdown {
+    unsafe { serve_rank_with_controllers(manifest, socket, rank, world, sleep_controller, None) }
+}
+
+/// Run a peer's native control loop with optional VMM sleep/wake and dynamic adapter controllers.
+///
+/// # Safety
+/// Same ownership and drain obligations as [`serve_rank`].
+pub unsafe fn serve_rank_with_controllers(
+    manifest: ExecutionManifest,
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    sleep_controller: Option<Arc<dyn SleepController>>,
+    adapter_controller: Option<Arc<dyn AdapterController>>,
+) -> Shutdown {
     if !manifest.persistent_workers.is_empty() {
         return Shutdown {
             drained: true,
@@ -3516,7 +3696,15 @@ pub unsafe fn serve_rank_with_sleep(
             };
         }
     };
-    serve_rank_with_controller(socket, rank, world, leases, executor, sleep_controller)
+    serve_rank_with_controllers_inner(
+        socket,
+        rank,
+        world,
+        leases,
+        executor,
+        sleep_controller,
+        adapter_controller,
+    )
 }
 
 #[cfg(test)]
@@ -3527,9 +3715,10 @@ fn serve_rank_with<E: ParallelRankEngine>(
     leases: crate::offload::PeerGraphLeases,
     executor: E,
 ) -> Shutdown {
-    serve_rank_with_controller(socket, rank, world, leases, executor, None)
+    serve_rank_with_controllers_inner(socket, rank, world, leases, executor, None, None)
 }
 
+#[cfg(test)]
 fn serve_rank_with_controller<E: ParallelRankEngine>(
     socket: RankStream,
     rank: usize,
@@ -3537,6 +3726,18 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
     leases: crate::offload::PeerGraphLeases,
     executor: E,
     sleep_controller: Option<Arc<dyn SleepController>>,
+) -> Shutdown {
+    serve_rank_with_controllers_inner(socket, rank, world, leases, executor, sleep_controller, None)
+}
+
+fn serve_rank_with_controllers_inner<E: ParallelRankEngine>(
+    socket: RankStream,
+    rank: usize,
+    world: usize,
+    leases: crate::offload::PeerGraphLeases,
+    executor: E,
+    sleep_controller: Option<Arc<dyn SleepController>>,
+    adapter_controller: Option<Arc<dyn AdapterController>>,
 ) -> Shutdown {
     // Rebind in original serve_rank declaration order so local-variable LIFO drop
     // guarantees executor always drops before leases on return, error, or unwind.
@@ -3601,6 +3802,7 @@ fn serve_rank_with_controller<E: ParallelRankEngine>(
                 &watchdog_state,
                 TIMEOUT,
                 sleep_controller.as_ref(),
+                adapter_controller.as_ref(),
             )
         })();
         if let Err(error) = &result {

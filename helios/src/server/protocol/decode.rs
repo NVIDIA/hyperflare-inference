@@ -764,6 +764,10 @@ fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)>
             options.cache_salt = Some(salt.to_owned());
         }
     }
+    if let Some(object) = body.as_object() {
+        options.adapters = super::super::models::parse_request_adapters(object)
+            .map_err(|err| err.to_string())?;
+    }
     let (has_format, text_format) = if protocol == Protocol::Responses {
         if let Some((constraint, echoed)) = responses_text_format(body)? {
             options.constraint = constraint;

@@ -1259,8 +1259,55 @@ pub struct SignedInitializerSpan {
     pub nbytes: u64,
 }
 
-/// Extract all contiguous signed `Initializer` payload slices from a verified `RankBody`.
-pub fn rank_signed_initializers(rank: &wire::RankBody) -> Result<Vec<SignedInitializerSpan>> {
+/// One signed 2D/3D strided initializer field targeting part of a rank allocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedStridedSpan {
+    pub allocation: String,
+    pub payload_id: [u8; 32],
+    pub slice_offset: u64,
+    pub record_stride: u64,
+    pub record_count: u64,
+    pub destination_offset: u64,
+    pub destination_stride: u64,
+    pub source_offset: u64,
+    pub nbytes: u64,
+    pub inner_count: u64,
+    pub inner_source_stride: u64,
+    pub inner_destination_stride: u64,
+}
+
+/// One allocation relocation range overwritten at load time with runtime-resolved GPU addresses
+/// or tensor-map descriptors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedRelocationSpan {
+    pub allocation: String,
+    pub offset: u64,
+    pub width: u64,
+}
+
+/// Complete signed initializer and relocation metadata for one rank used to authenticate
+/// adapter base weight spans without reading payload files from disk.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RankSignedInitializers {
+    pub spans: Vec<SignedInitializerSpan>,
+    pub strided: Vec<SignedStridedSpan>,
+    pub relocations: Vec<SignedRelocationSpan>,
+}
+
+impl RankSignedInitializers {
+    /// Construct signed rank metadata containing only contiguous initializer spans.
+    pub fn from_spans(spans: Vec<SignedInitializerSpan>) -> Self {
+        Self {
+            spans,
+            strided: Vec::new(),
+            relocations: Vec::new(),
+        }
+    }
+}
+
+/// Extract all signed contiguous initializers, strided initializers, and allocation relocations
+/// from a verified `RankBody`.
+pub fn rank_signed_initializers(rank: &wire::RankBody) -> Result<RankSignedInitializers> {
     let mut spans = Vec::with_capacity(rank.initializers.len());
     for init in &rank.initializers {
         let Some(slice) = init.source.as_ref().and_then(|s| s.slice.as_ref()) else {
@@ -1282,7 +1329,201 @@ pub fn rank_signed_initializers(rank: &wire::RankBody) -> Result<Vec<SignedIniti
             nbytes: slice.nbytes,
         });
     }
-    Ok(spans)
+    let mut strided = Vec::new();
+    for init in &rank.strided_initializers {
+        let Some(slice) = init.source.as_ref().and_then(|s| s.slice.as_ref()) else {
+            continue;
+        };
+        if slice.nbytes == 0 || init.record_count == 0 {
+            continue;
+        }
+        let payload_id: [u8; 32] = slice
+            .payload_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("strided initializer payload_id must be 32 bytes"))?;
+        for field in &init.fields {
+            if field.nbytes == 0 {
+                continue;
+            }
+            let (inner_count, inner_source_stride, inner_destination_stride) =
+                normalize_strided_inner(
+                    field.nbytes,
+                    field.inner_count,
+                    field.inner_source_stride,
+                    field.inner_destination_stride,
+                )
+                .ok_or_else(|| invalid("strided initializer inner geometry is invalid"))?;
+            strided.push(SignedStridedSpan {
+                allocation: field.allocation.clone(),
+                payload_id,
+                slice_offset: slice.offset,
+                record_stride: init.record_stride,
+                record_count: init.record_count,
+                destination_offset: field.destination_offset,
+                destination_stride: field.destination_stride,
+                source_offset: field.source_offset,
+                nbytes: field.nbytes,
+                inner_count,
+                inner_source_stride,
+                inner_destination_stride,
+            });
+        }
+    }
+    let mut relocations = Vec::new();
+    for alloc in &rank.allocations {
+        for rel in &alloc.relocations {
+            let width = match runtime::RelocationKind::try_from(rel.kind) {
+                Ok(runtime::RelocationKind::Pointer) => 8,
+                Ok(runtime::RelocationKind::TensorMap) => 128,
+                Err(_) => return Err(invalid("unknown relocation kind")),
+            };
+            relocations.push(SignedRelocationSpan {
+                allocation: alloc.name.clone(),
+                offset: rel.offset,
+                width,
+            });
+        }
+    }
+    Ok(RankSignedInitializers {
+        spans,
+        strided,
+        relocations,
+    })
+}
+
+/// Compute the half-open index range `[start, end_excl)` of periodic intervals
+/// `[origin + k * stride, origin + k * stride + item_span)` (`0 <= k < count`) that overlap
+/// `[win_start, win_end)`.
+///
+/// Returns `None` on invalid geometry (`count == 0`, `item_span == 0`, `win_start >= win_end`,
+/// `count > 1 && stride == 0`) or `u64` arithmetic overflow.
+fn overlapping_periodic_range(
+    origin: u64,
+    stride: u64,
+    count: u64,
+    item_span: u64,
+    win_start: u64,
+    win_end: u64,
+) -> Option<(u64, u64)> {
+    if count == 0 || item_span == 0 || win_start >= win_end {
+        return None;
+    }
+    if count > 1 && stride == 0 {
+        return None;
+    }
+    let first_end = origin.checked_add(item_span)?;
+    let last_start = if count == 1 {
+        origin
+    } else {
+        (count - 1).checked_mul(stride)?.checked_add(origin)?
+    };
+    last_start.checked_add(item_span)?;
+    if win_end <= origin {
+        return Some((0, 0));
+    }
+    if count == 1 {
+        return Some(if win_start < first_end {
+            (0, 1)
+        } else {
+            (0, 0)
+        });
+    }
+    let end_excl = ((win_end - 1 - origin) / stride)
+        .checked_add(1)?
+        .min(count);
+    let start = if win_start < first_end {
+        0
+    } else {
+        ((win_start - first_end) / stride).checked_add(1)?
+    };
+    if start >= end_excl {
+        Some((0, 0))
+    } else {
+        Some((start, end_excl))
+    }
+}
+
+/// Check whether a half-open relocation range `[rel_offset, rel_offset + rel_width)` overlaps
+/// `[byte_offset, byte_offset + byte_length)`, returning `None` on zero-length/overflowing bounds.
+fn relocation_overlaps_range(
+    rel_offset: u64,
+    rel_width: u64,
+    byte_offset: u64,
+    byte_length: u64,
+) -> Option<bool> {
+    if byte_length == 0 || rel_width == 0 {
+        return None;
+    }
+    let span_end = byte_offset.checked_add(byte_length)?;
+    let rel_end = rel_offset.checked_add(rel_width)?;
+    Some(rel_offset < span_end && byte_offset < rel_end)
+}
+
+/// Project only the overlapping slices of one `SignedStridedSpan` into
+/// `[byte_offset, byte_offset + byte_length)` using O(1) index clamping, collapsing contiguous
+/// inner or outer runs into a single slice before expansion.
+fn project_strided_span_into(
+    span: &SignedStridedSpan,
+    byte_offset: u64,
+    span_end: u64,
+    out: &mut Vec<(u64, u64, [u8; 32], u64)>,
+) -> Option<()> {
+    let mut nbytes = span.nbytes;
+    let mut inner_count = span.inner_count;
+    let mut inner_src_stride = span.inner_source_stride;
+    let mut inner_dst_stride = span.inner_destination_stride;
+    let mut outer_count = span.record_count;
+    let mut outer_src_stride = span.record_stride;
+    let mut outer_dst_stride = span.destination_stride;
+    if nbytes == 0 || inner_count == 0 || outer_count == 0 {
+        return None;
+    }
+    if inner_count > 1 && inner_dst_stride == nbytes && inner_src_stride == nbytes {
+        nbytes = nbytes.checked_mul(inner_count)?;
+        inner_count = 1;
+        inner_dst_stride = nbytes;
+        inner_src_stride = nbytes;
+    }
+    if inner_count == 1 && outer_count > 1 && outer_dst_stride == nbytes && outer_src_stride == nbytes
+    {
+        nbytes = nbytes.checked_mul(outer_count)?;
+        outer_count = 1;
+        outer_dst_stride = nbytes;
+        outer_src_stride = nbytes;
+    }
+    let inner_span = checked_strided_span(inner_count, inner_dst_stride, nbytes)?;
+    let base_src = span.slice_offset.checked_add(span.source_offset)?;
+    let (r_start, r_end) = overlapping_periodic_range(
+        span.destination_offset,
+        outer_dst_stride,
+        outer_count,
+        inner_span,
+        byte_offset,
+        span_end,
+    )?;
+    for r in r_start..r_end {
+        let r_dst = span
+            .destination_offset
+            .checked_add(r.checked_mul(outer_dst_stride)?)?;
+        let r_src = base_src.checked_add(r.checked_mul(outer_src_stride)?)?;
+        let (i_start, i_end) = overlapping_periodic_range(
+            r_dst,
+            inner_dst_stride,
+            inner_count,
+            nbytes,
+            byte_offset,
+            span_end,
+        )?;
+        for i in i_start..i_end {
+            let i_dst = r_dst.checked_add(i.checked_mul(inner_dst_stride)?)?;
+            let i_src = r_src.checked_add(i.checked_mul(inner_src_stride)?)?;
+            i_dst.checked_add(nbytes)?;
+            i_src.checked_add(nbytes)?;
+            out.push((i_dst, nbytes, span.payload_id, i_src));
+        }
+    }
+    Some(())
 }
 
 /// One coalesced run covering a contiguous slice of an adapter base weight span.
@@ -1419,24 +1660,58 @@ fn resolve_base_span_runs_into<P: Copy + PartialEq>(
     Some(run_len)
 }
 
-/// Compute a deterministic SHA-256 commitment over the signed payload slices and implicit
-/// zero-filled gaps covering `[byte_offset, byte_offset + byte_length)` of `allocation`, using
-/// only signed metadata (zero weight-payload disk I/O).
+/// Compute a deterministic SHA-256 commitment over the signed contiguous and strided payload
+/// slices and implicit zero-filled gaps covering `[byte_offset, byte_offset + byte_length)` of
+/// `allocation`, using only signed metadata (zero weight-payload disk I/O).
 ///
 /// Callers must validate that `allocation` exists and `byte_offset + byte_length <= alloc.nbytes`
-/// before calling this function. Adjacent payload slices contiguous within the same
-/// content-addressed `payload_id` are coalesced so chunk-splitting differences over identical
-/// weight blobs produce the same digest. Sparse zero runs omitted from `RankBody.initializers`
-/// are hashed with the sentinel `(payload_id = [0; 32], source_offset = u64::MAX, length)`,
-/// which is unreachable by any valid payload slice (`source_offset + length <= u64::MAX`,
-/// `length >= 1`), preserving bit-exact v1 commitments for gap-free spans.
+/// before calling this function. Any span overlapping a load-time allocation relocation
+/// (`Pointer` or `TensorMap`) is rejected because relocated bytes depend on runtime addresses
+/// rather than immutable signed payload contents. Adjacent payload slices contiguous within the
+/// same content-addressed `payload_id` are coalesced so chunk-splitting and contiguous-vs-dense
+/// strided layout differences over identical weight blobs produce the same digest. Sparse zero
+/// runs omitted from `RankBody.initializers` and `RankBody.strided_initializers` are hashed with
+/// the sentinel `(payload_id = [0; 32], source_offset = u64::MAX, length)`, which is unreachable
+/// by any valid payload slice (`source_offset + length <= u64::MAX`, `length >= 1`), preserving
+/// bit-exact v1 commitments for gap-free spans.
 pub fn base_span_metadata_commitment(
-    initializers: &[SignedInitializerSpan],
+    initializers: &RankSignedInitializers,
     allocation: &str,
     byte_offset: u64,
     byte_length: u64,
 ) -> Result<[u8; 32]> {
-    let matching: Vec<(u64, u64, [u8; 32], u64)> = initializers
+    if byte_length == 0 {
+        return Err(invalid(format!(
+            "adapter base span {allocation:?}+0x{byte_offset:x} has zero byte length"
+        )));
+    }
+    let span_end = byte_offset.checked_add(byte_length).ok_or_else(|| {
+        invalid(format!(
+            "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) overflows u64"
+        ))
+    })?;
+    for rel in &initializers.relocations {
+        if rel.allocation != allocation {
+            continue;
+        }
+        let overlaps =
+            relocation_overlaps_range(rel.offset, rel.width, byte_offset, byte_length).ok_or_else(
+                || {
+                    invalid(format!(
+                        "allocation relocation at {allocation:?}+0x{:x} ({} bytes) has invalid bounds",
+                        rel.offset, rel.width
+                    ))
+                },
+            )?;
+        if overlaps {
+            return Err(invalid(format!(
+                "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) overlaps load-time relocation at +0x{:x} ({} bytes)",
+                rel.offset, rel.width
+            )));
+        }
+    }
+    let mut matching: Vec<(u64, u64, [u8; 32], u64)> = initializers
+        .spans
         .iter()
         .filter(|init| init.allocation == allocation)
         .map(|init| {
@@ -1448,6 +1723,18 @@ pub fn base_span_metadata_commitment(
             )
         })
         .collect();
+    for strided in &initializers.strided {
+        if strided.allocation != allocation {
+            continue;
+        }
+        project_strided_span_into(strided, byte_offset, span_end, &mut matching).ok_or_else(
+            || {
+                invalid(format!(
+                    "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) has invalid strided initializer geometry"
+                ))
+            },
+        )?;
+    }
     let runs_cap = matching
         .len()
         .checked_mul(2)
@@ -4753,6 +5040,9 @@ mod tests {
             },
         ];
 
+        let split_inits = RankSignedInitializers::from_spans(split_inits);
+        let merged_inits = RankSignedInitializers::from_spans(merged_inits);
+
         // Coalescing adjacent same-payload slices yields identical commitment.
         let c_split = base_span_metadata_commitment(&split_inits, "device-0", 1024, 5000).unwrap();
         let c_merged =
@@ -4761,7 +5051,7 @@ mod tests {
 
         // Changing a payload_id or source_offset changes the commitment.
         let mut altered = merged_inits.clone();
-        altered[1].payload_id = [0xcc; 32];
+        altered.spans[1].payload_id = [0xcc; 32];
         let c_altered = base_span_metadata_commitment(&altered, "device-0", 1024, 5000).unwrap();
         assert_ne!(c_split, c_altered);
 
@@ -4785,14 +5075,159 @@ mod tests {
         assert!(base_span_metadata_commitment(&split_inits, "device-0", 0, 0).is_err());
         assert!(base_span_metadata_commitment(&split_inits, "device-0", u64::MAX, 1).is_err());
     }
+
+    #[test]
+    fn base_span_metadata_commitment_handles_strided_initializers_and_rejects_relocations() {
+        let blob = [0xdd; 32];
+        let mut rank = wire::RankBody::default();
+        rank.allocations.push(wire::Allocation {
+            name: "weights".into(),
+            nbytes: 4096,
+            relocations: vec![
+                runtime::Relocation {
+                    offset: 2048,
+                    kind: runtime::RelocationKind::Pointer as i32,
+                    target: None,
+                },
+                runtime::Relocation {
+                    offset: 3072,
+                    kind: runtime::RelocationKind::TensorMap as i32,
+                    target: None,
+                },
+            ],
+            ..Default::default()
+        });
+        // Dense 2D strided initializer over [0..512): 4 records x 128 bytes.
+        rank.strided_initializers.push(wire::StridedInitializer {
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: blob.to_vec(),
+                    offset: 64,
+                    nbytes: 512,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            record_stride: 128,
+            record_count: 4,
+            fields: vec![wire::StridedField {
+                allocation: "weights".into(),
+                destination_offset: 0,
+                destination_stride: 128,
+                source_offset: 0,
+                nbytes: 128,
+                inner_count: 0,
+                inner_source_stride: 0,
+                inner_destination_stride: 0,
+            }],
+        });
+        // Sparse 3D strided initializer over [512..1024): 2 outer records (stride 256), each with
+        // 2 inner chunks of 32 bytes (dst stride 64, leaving 32-byte zero gaps between chunks).
+        rank.strided_initializers.push(wire::StridedInitializer {
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: blob.to_vec(),
+                    offset: 1024,
+                    nbytes: 512,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            record_stride: 256,
+            record_count: 2,
+            fields: vec![wire::StridedField {
+                allocation: "weights".into(),
+                destination_offset: 512,
+                destination_stride: 256,
+                source_offset: 16,
+                nbytes: 32,
+                inner_count: 2,
+                inner_source_stride: 64,
+                inner_destination_stride: 64,
+            }],
+        });
+
+        let extracted = rank_signed_initializers(&rank).unwrap();
+        assert_eq!(extracted.strided.len(), 2);
+        assert_eq!(extracted.relocations.len(), 2);
+
+        // Dense strided initializer produces the exact same commitment as an equivalent contiguous
+        // initializer over the same payload slice.
+        let contiguous = RankSignedInitializers::from_spans(vec![SignedInitializerSpan {
+            allocation: "weights".into(),
+            destination_offset: 0,
+            payload_id: blob,
+            source_offset: 64,
+            nbytes: 512,
+        }]);
+        let c_strided = base_span_metadata_commitment(&extracted, "weights", 32, 400).unwrap();
+        let c_contig = base_span_metadata_commitment(&contiguous, "weights", 32, 400).unwrap();
+        assert_eq!(c_strided, c_contig);
+
+        // Sparse 3D strided initializer differs from all-zero commitment and matches explicit
+        // expansion of its 4 payload chunks + implicit zero gaps.
+        let c_sparse = base_span_metadata_commitment(&extracted, "weights", 512, 512).unwrap();
+        let c_empty = base_span_metadata_commitment(
+            &RankSignedInitializers::default(),
+            "weights",
+            512,
+            512,
+        )
+        .unwrap();
+        assert_ne!(c_sparse, c_empty);
+        let explicit_3d = RankSignedInitializers::from_spans(vec![
+            SignedInitializerSpan {
+                allocation: "weights".into(),
+                destination_offset: 512,
+                payload_id: blob,
+                source_offset: 1024 + 16,
+                nbytes: 32,
+            },
+            SignedInitializerSpan {
+                allocation: "weights".into(),
+                destination_offset: 512 + 64,
+                payload_id: blob,
+                source_offset: 1024 + 16 + 64,
+                nbytes: 32,
+            },
+            SignedInitializerSpan {
+                allocation: "weights".into(),
+                destination_offset: 512 + 256,
+                payload_id: blob,
+                source_offset: 1024 + 256 + 16,
+                nbytes: 32,
+            },
+            SignedInitializerSpan {
+                allocation: "weights".into(),
+                destination_offset: 512 + 256 + 64,
+                payload_id: blob,
+                source_offset: 1024 + 256 + 16 + 64,
+                nbytes: 32,
+            },
+        ]);
+        assert_eq!(
+            c_sparse,
+            base_span_metadata_commitment(&explicit_3d, "weights", 512, 512).unwrap()
+        );
+
+        // Relocations reject overlapping base spans (both 8-byte Pointer and 128-byte TensorMap),
+        // while adjacent non-overlapping spans succeed.
+        assert!(base_span_metadata_commitment(&extracted, "weights", 2040, 8).is_ok());
+        assert!(base_span_metadata_commitment(&extracted, "weights", 2056, 8).is_ok());
+        assert!(base_span_metadata_commitment(&extracted, "weights", 2047, 2).is_err());
+        assert!(base_span_metadata_commitment(&extracted, "weights", 2048, 8).is_err());
+        assert!(base_span_metadata_commitment(&extracted, "weights", 2055, 8).is_err());
+        assert!(base_span_metadata_commitment(&extracted, "weights", 3072 - 16, 16).is_ok());
+        assert!(base_span_metadata_commitment(&extracted, "weights", 3072 + 128, 16).is_ok());
+        assert!(base_span_metadata_commitment(&extracted, "weights", 3072 + 127, 4).is_err());
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
         BaseSpanRun, align_up_product, checked_strided_span, collapse_periodic_cluster,
-        resolve_base_span_runs_into, validate_adapter_base_span_range, validate_strided_field,
-        validate_strided_field_3d, validate_strided_source,
+        overlapping_periodic_range, relocation_overlaps_range, resolve_base_span_runs_into,
+        validate_adapter_base_span_range, validate_strided_field, validate_strided_field_3d,
+        validate_strided_source,
     };
 
     #[kani::proof]
@@ -5412,5 +5847,61 @@ mod kani_proofs {
 
         assert_eq!(count_a, count_b);
         assert_eq!(&runs_a[..count_a], &runs_b[..count_b]);
+    }
+
+    /// Prove `overlapping_periodic_range` matches exact `u128` overlap for every index `k < count`.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn overlapping_periodic_range_matches_oracle() {
+        let origin = u64::from(kani::any::<u8>());
+        let stride = u64::from(kani::any::<u8>());
+        let count = u64::from(kani::any::<u8>() % 8);
+        let item_span = u64::from(kani::any::<u8>());
+        let win_start = u64::from(kani::any::<u8>());
+        let win_end = u64::from(kani::any::<u8>());
+
+        let got =
+            overlapping_periodic_range(origin, stride, count, item_span, win_start, win_end);
+        let valid = count > 0 && item_span > 0 && win_start < win_end && (count == 1 || stride > 0);
+        if !valid {
+            assert!(got.is_none());
+            return;
+        }
+        let (start, end_excl) = got.unwrap();
+        assert!(start <= end_excl && end_excl <= count);
+        for k in 0..count {
+            let k_start = (origin as u128) + (k as u128) * (stride as u128);
+            let k_end = k_start + (item_span as u128);
+            let expected_overlap = k_start < (win_end as u128) && (win_start as u128) < k_end;
+            let in_range = k >= start && k < end_excl;
+            assert_eq!(in_range, expected_overlap);
+        }
+    }
+
+    /// Prove `relocation_overlaps_range` matches `u128` interval intersection and overflow checks.
+    #[kani::proof]
+    fn relocation_overlaps_range_matches_u128_oracle() {
+        let rel_offset: u64 = kani::any();
+        let rel_width: u64 = kani::any();
+        let byte_offset: u64 = kani::any();
+        let byte_length: u64 = kani::any();
+
+        let got = relocation_overlaps_range(rel_offset, rel_width, byte_offset, byte_length);
+        let span_end = (byte_offset as u128) + (byte_length as u128);
+        let rel_end = (rel_offset as u128) + (rel_width as u128);
+        let valid = rel_width > 0
+            && byte_length > 0
+            && span_end <= u64::MAX as u128
+            && rel_end <= u64::MAX as u128;
+        match got {
+            Some(overlaps) => {
+                assert!(valid);
+                assert_eq!(
+                    overlaps,
+                    (rel_offset as u128) < span_end && (byte_offset as u128) < rel_end
+                );
+            }
+            None => assert!(!valid),
+        }
     }
 }

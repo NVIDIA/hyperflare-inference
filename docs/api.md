@@ -1441,25 +1441,32 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   OpenAI Images fields (`quality`, `style`, `background`, `moderation`,
   `input_fidelity`) return HTTP 400 `unsupported_feature`.
 - **Dynamic adapters (`GET /v1/adapters` and per-request `adapters`).**
-  Diffusion servers attach an adapter controller scanning explicit
-  `--adapter-dir` paths, configured `[paths].adapter_dirs`, and
-  `<core_cache>/adapters` in priority order. `GET /v1/adapters` returns the
-  compatible signed adapters (`id`, `adapter_name`, `core_id`,
-  `base_model_identity`, `default_scale`, `phases`, `touched_bytes`,
-  `weight_bytes`, `loaded`, `active`, `active_scale`) together with the active
-  cohort (`active_cohort`). `POST /v1/images/generations`,
-  `POST /v1/images/edits`, and `POST /v1/videos` (JSON array or
-  multipart JSON-encoded `adapters` field) accept an optional `adapters` list of
-  `{"id": "<id-or-name-or-core-id>", "scale": <finite float>}` objects (omitted
-  `scale` uses the adapter's `default_scale`; an omitted or empty list selects
-  the unpatched base core). Duplicate adapter IDs, non-finite scales, unknown
-  adapters, or requests targeting a server without an attached adapter
-  controller return HTTP 400. When a request requires a cohort different from
-  the active cohort, the diffusion runtime quiesces in-flight work, selectively
-  restores only the union of dirtied base-weight virtual-address ranges from
-  core storage when leaving a non-base cohort, and executes the target cohort's
-  captured patch graphs while holding adapter VMM allocations transiently only
-  for the switch.
+  Text, encode, and diffusion servers (single-host and multi-host tensor
+  parallel) attach an adapter controller scanning explicit `--adapter-dir`
+  paths, configured `[paths].adapter_dirs`, and `<core_cache>/adapters` in
+  priority order. `GET /v1/adapters` returns the compatible signed adapters
+  (`id`, `adapter_name`, `core_id`, `base_model_identity`, `default_scale`,
+  `phases`, `touched_bytes`, `weight_bytes`, `loaded`, `active`,
+  `active_scale`) together with the active cohort (`active_cohort`).
+  `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`,
+  `POST /v1/messages`, `POST /v1/embeddings`, `POST /v1/rerank`,
+  `POST /v1/images/generations`, `POST /v1/images/edits`, and `POST /v1/videos`
+  (JSON array or multipart JSON-encoded `adapters` field) accept an optional
+  `adapters` list of `{"id": "<id-or-name-or-core-id>", "scale": <finite float>}`
+  objects (omitted `scale` uses the adapter's `default_scale`; an omitted or
+  empty list selects the unpatched base core). Duplicate adapter IDs,
+  non-finite scales, unknown adapters, or requests targeting a server without
+  an attached adapter controller return HTTP 400. On text cores, non-base
+  cohorts fold `AdapterCohort::digest()` into prefix-cache salt derivation
+  under `flare.adapter.prefix.v1:` so GPU and Selene KV caches remain warm and
+  isolated across cohorts. When a request requires a cohort different from the
+  active cohort, the runtime quiesces in-flight work, coordinates multi-host
+  peer ranks via the idle `APPLY_ADAPTER` RPC when tensor parallel spans hosts,
+  pauses persistent workers and async-transfer channels during weight mutation,
+  selectively restores only the union of dirtied base-weight virtual-address
+  ranges from core storage when leaving a non-base cohort, and executes the
+  target cohort's captured patch graphs while holding adapter VMM allocations
+  transiently only for the switch.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a

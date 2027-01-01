@@ -4068,6 +4068,7 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+            cohort: crate::execution::AdapterCohort::base(),
         }
     };
 

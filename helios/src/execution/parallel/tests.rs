@@ -1898,6 +1898,7 @@ mod coordinator_tests {
                 &watchdog_state,
                 timeout,
                 sleep_controller.as_ref(),
+                None,
             );
             if let Err(error) = &result {
                 watchdog_state.begin_close();

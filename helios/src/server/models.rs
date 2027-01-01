@@ -506,6 +506,24 @@ pub(super) fn parse_request_adapters(
     Ok(specs)
 }
 
+pub(super) const ADAPTER_SWITCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub(super) fn resolve_request_cohort_sync(
+    controller: Option<&Arc<dyn crate::execution::AdapterController>>,
+    specs: &[AdapterSpec],
+) -> Result<AdapterCohort> {
+    if specs.is_empty() {
+        return Ok(AdapterCohort::base());
+    }
+    let Some(ctrl) = controller else {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "dynamic adapters are not configured for this server",
+        ));
+    };
+    ctrl.resolve_cohort(specs)
+}
+
 pub(super) async fn resolve_request_cohort(
     controller: Option<&Arc<dyn crate::execution::AdapterController>>,
     specs: &[AdapterSpec],
@@ -529,6 +547,79 @@ pub(super) async fn resolve_request_cohort(
                 format!("adapter cohort resolution task failed: {error}"),
             )
         })?
+}
+
+/// Apply `target` across peer ranks (when multi-host) and local ranks with symmetric rollback to
+/// `AdapterCohort::base()` on recoverable failure so all ranks stay on the same cohort.
+///
+/// On error, returns `(error, recoverable)` where `recoverable == true` guarantees every rank
+/// remains drained, unpoisoned, and synchronized on `controller.active_cohort()`.
+pub(super) fn apply_cohort_coordinated(
+    controller: &dyn crate::execution::AdapterController,
+    target: &AdapterCohort,
+    mut apply_peers: impl FnMut(
+        &AdapterCohort,
+        std::time::Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>>,
+) -> std::result::Result<crate::execution::AdapterSwitchOutcome, (Error, bool)> {
+    let peer_outcome = match apply_peers(target, ADAPTER_SWITCH_TIMEOUT) {
+        Ok(outcome) => outcome,
+        Err(peer_err) => {
+            if matches!(peer_err, Error::Admission(_)) {
+                if !controller.active_cohort().is_base() {
+                    if let Err(local_rb_err) = controller.apply_cohort(&AdapterCohort::base()) {
+                        return Err((
+                            Error::execution(
+                                crate::ExecutionError::Worker,
+                                format!(
+                                    "local base-weight rollback failed after peer adapter rejection ({peer_err}): {local_rb_err}"
+                                ),
+                            ),
+                            false,
+                        ));
+                    }
+                }
+                return Err((peer_err, true));
+            }
+            return Err((peer_err, false));
+        }
+    };
+    match controller.apply_cohort(target) {
+        Ok(mut local_out) => {
+            if let Some(peer_out) = peer_outcome {
+                local_out.switched |= peer_out.switched;
+                local_out.restored_base |= peer_out.restored_base;
+                local_out.reloaded_bytes = local_out
+                    .reloaded_bytes
+                    .saturating_add(peer_out.reloaded_bytes);
+                local_out.phases_executed = local_out
+                    .phases_executed
+                    .saturating_add(peer_out.phases_executed);
+            }
+            Ok(local_out)
+        }
+        Err(local_err) => {
+            if controller.is_poisoned() || controller.has_undrained_work() {
+                return Err((local_err, false));
+            }
+            if peer_outcome.is_some() && !target.is_base() {
+                if let Err(peer_rb_err) =
+                    apply_peers(&AdapterCohort::base(), ADAPTER_SWITCH_TIMEOUT)
+                {
+                    return Err((
+                        Error::execution(
+                            crate::ExecutionError::Worker,
+                            format!(
+                                "peer base-weight rollback failed after rank-0 adapter rejection ({local_err}): {peer_rb_err}"
+                            ),
+                        ),
+                        false,
+                    ));
+                }
+            }
+            Err((local_err, true))
+        }
+    }
 }
 
 pub(super) async fn list_adapters(State(state): State<Arc<super::HttpState>>) -> Response {

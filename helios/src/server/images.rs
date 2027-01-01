@@ -4131,6 +4131,7 @@ pub(crate) mod tests {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+            cohort: crate::execution::AdapterCohort::base(),
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])

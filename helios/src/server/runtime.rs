@@ -73,6 +73,8 @@ pub struct Prompt {
     /// boundary so Prefill computes the exact `PrefixHistory` prepared by Decode without
     /// double-escaping reserved namespace prefixes.
     pub(crate) prederived_cache_salt: Option<String>,
+    /// Canonical dynamic weight-patching adapter cohort requested for this prompt.
+    pub cohort: crate::execution::AdapterCohort,
 }
 
 /// Disaggregated prefill handoff publication options attached to a `prefill_only`
@@ -164,6 +166,7 @@ pub struct ReasoningCut {
 const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
 pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
+const ADAPTER_CACHE_SALT_PREFIX: &str = "flare.adapter.prefix.v1:";
 
 fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -196,6 +199,7 @@ pub(crate) fn escape_raw_cache_salt(salt: Option<&str>) -> Option<std::borrow::C
     if salt.starts_with(SPEECH_CACHE_SALT_PREFIX)
         || salt.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX)
         || salt.starts_with(EPHEMERAL_HANDOFF_SALT_PREFIX)
+        || salt.starts_with(ADAPTER_CACHE_SALT_PREFIX)
     {
         Some(std::borrow::Cow::Owned(format!(
             "{RAW_CACHE_SALT_ESCAPE_PREFIX}{salt}"
@@ -210,11 +214,12 @@ impl Prompt {
         self.cache_salt.as_deref().filter(|s| !s.is_empty())
     }
 
-    /// Precomputes an owned, namespace-separated cache salt when speech
-    /// conditioning fields are set or when a raw caller `cache_salt` collides
-    /// with a reserved namespace prefix. Returns `None` for ordinary non-speech
-    /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
-    /// without allocating.
+    /// Precomputes an owned, namespace-separated cache salt when a non-base
+    /// adapter cohort is requested, speech conditioning fields are set, or a
+    /// raw caller `cache_salt` collides with a reserved namespace prefix.
+    /// Returns `None` for ordinary base-model non-speech prompts so
+    /// `Incoming::effective_cache_salt` borrows `self.cache_salt` without
+    /// allocating.
     pub(crate) fn derive_cache_salt(&self) -> Option<String> {
         if let Some(salt) = self
             .prederived_cache_salt
@@ -231,16 +236,76 @@ impl Prompt {
         {
             return Some(salt.to_owned());
         }
-        if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
-            return match escape_raw_cache_salt(self.cache_salt()) {
+        let base_derived = if self.data.language_index.is_none()
+            && self.data.audio_reference.is_none()
+        {
+            match escape_raw_cache_salt(self.cache_salt()) {
                 Some(std::borrow::Cow::Owned(escaped)) => Some(escaped),
                 _ => None,
-            };
+            }
+        } else {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(b"flare.speech.prefix.v1\0");
+            match self.cache_salt() {
+                Some(salt) => {
+                    hasher.update([1u8]);
+                    hasher.update((salt.len() as u64).to_le_bytes());
+                    hasher.update(salt.as_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+            match self.data.language_index {
+                Some(lang) => {
+                    hasher.update([1u8]);
+                    hasher.update(lang.to_le_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+            match &self.data.audio_reference {
+                Some(audio) => {
+                    hasher.update([1u8]);
+                    hasher.update(audio.sample_rate.to_le_bytes());
+                    hasher.update([audio.channels]);
+                    hasher.update((audio.samples_per_channel as u64).to_le_bytes());
+                    hasher.update((audio.planar.len() as u64).to_le_bytes());
+                    let mut chunk = [0u8; 4096];
+                    for samples in audio.planar.chunks(chunk.len() / 4) {
+                        let mut offset = 0usize;
+                        for &sample in samples {
+                            let bits = if sample == 0.0 {
+                                0.0f32.to_bits()
+                            } else if sample.is_nan() {
+                                f32::NAN.to_bits()
+                            } else {
+                                sample.to_bits()
+                            };
+                            chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                            offset += 4;
+                        }
+                        hasher.update(&chunk[..offset]);
+                    }
+                }
+                None => hasher.update([0u8]),
+            }
+            let digest = hasher.finalize();
+            let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
+            out.push_str(SPEECH_CACHE_SALT_PREFIX);
+            for byte in digest {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "{byte:02x}");
+            }
+            Some(out)
+        };
+        if self.cohort.is_base() {
+            return base_derived;
         }
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
-        hasher.update(b"flare.speech.prefix.v1\0");
-        match self.cache_salt() {
+        hasher.update(b"flare.adapter.prefix.v1\0");
+        hasher.update(self.cohort.digest());
+        let underlying = base_derived.as_deref().or_else(|| self.cache_salt());
+        match underlying {
             Some(salt) => {
                 hasher.update([1u8]);
                 hasher.update((salt.len() as u64).to_le_bytes());
@@ -248,42 +313,9 @@ impl Prompt {
             }
             None => hasher.update([0u8]),
         }
-        match self.data.language_index {
-            Some(lang) => {
-                hasher.update([1u8]);
-                hasher.update(lang.to_le_bytes());
-            }
-            None => hasher.update([0u8]),
-        }
-        match &self.data.audio_reference {
-            Some(audio) => {
-                hasher.update([1u8]);
-                hasher.update(audio.sample_rate.to_le_bytes());
-                hasher.update([audio.channels]);
-                hasher.update((audio.samples_per_channel as u64).to_le_bytes());
-                hasher.update((audio.planar.len() as u64).to_le_bytes());
-                let mut chunk = [0u8; 4096];
-                for samples in audio.planar.chunks(chunk.len() / 4) {
-                    let mut offset = 0usize;
-                    for &sample in samples {
-                        let bits = if sample == 0.0 {
-                            0.0f32.to_bits()
-                        } else if sample.is_nan() {
-                            f32::NAN.to_bits()
-                        } else {
-                            sample.to_bits()
-                        };
-                        chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
-                        offset += 4;
-                    }
-                    hasher.update(&chunk[..offset]);
-                }
-            }
-            None => hasher.update([0u8]),
-        }
         let digest = hasher.finalize();
-        let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
-        out.push_str(SPEECH_CACHE_SALT_PREFIX);
+        let mut out = String::with_capacity(ADAPTER_CACHE_SALT_PREFIX.len() + 64);
+        out.push_str(ADAPTER_CACHE_SALT_PREFIX);
         for byte in digest {
             use std::fmt::Write as _;
             let _ = write!(&mut out, "{byte:02x}");
@@ -1778,6 +1810,13 @@ pub(crate) trait RuntimeExecutor: 'static {
     ) -> Result<()> {
         Ok(())
     }
+    fn apply_adapter_peers(
+        &mut self,
+        _target: &crate::execution::AdapterCohort,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        Ok(None)
+    }
     fn poison_peer_state(&mut self, _error: Error) {}
     fn close(&mut self) -> Shutdown;
 }
@@ -1895,6 +1934,13 @@ impl RuntimeExecutor for RankExecutor {
     ) -> Result<()> {
         RankExecutor::rollback_kv_peers(self, previous_pages, timeout)
     }
+    fn apply_adapter_peers(
+        &mut self,
+        target: &crate::execution::AdapterCohort,
+        timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        RankExecutor::apply_adapter_peers(self, target, timeout)
+    }
     fn poison_peer_state(&mut self, error: Error) {
         RankExecutor::poison_peer_state(self, error);
     }
@@ -1919,6 +1965,7 @@ pub struct ModelRuntime {
     input_store: Option<flare_selene::input::InputStore>,
     has_grammar_delivery: bool,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
+    adapter_controller: Arc<std::sync::OnceLock<Arc<dyn crate::execution::AdapterController>>>,
     sleep_state: Arc<Mutex<SleepRuntimeState>>,
     balloon_cancel: Arc<AtomicBool>,
     balloon_transitioning: Arc<AtomicBool>,
@@ -2398,6 +2445,9 @@ impl ModelRuntime {
         let healthy = Arc::new(AtomicBool::new(false));
         let sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>> =
             Arc::new(Mutex::new(None));
+        let adapter_controller: Arc<
+            std::sync::OnceLock<Arc<dyn crate::execution::AdapterController>>,
+        > = Arc::new(std::sync::OnceLock::new());
         let sleep_state = Arc::new(Mutex::new(SleepRuntimeState::default()));
         let balloon_cancel = Arc::new(AtomicBool::new(false));
         let balloon_transitioning = Arc::new(AtomicBool::new(false));
@@ -2407,6 +2457,7 @@ impl ModelRuntime {
         let worker_health = healthy.clone();
         let worker_config = config.clone();
         let worker_sleep_controller = sleep_controller.clone();
+        let worker_adapter_controller = adapter_controller.clone();
         let worker_sleep_state = sleep_state.clone();
         let worker_balloon_cancel = balloon_cancel.clone();
         let worker_balloon_transitioning = balloon_transitioning.clone();
@@ -2629,6 +2680,7 @@ impl ModelRuntime {
                     worker_sleep_state,
                     queue_capacity,
                 );
+                worker.adapter_controller = worker_adapter_controller;
                 worker.omni = omni_diffusion;
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                 if let Some((cache, _restored)) = graph_cost_cache {
@@ -2685,6 +2737,13 @@ impl ModelRuntime {
                         .unwrap_or_else(|e| e.into_inner())
                         .as_ref(),
                 );
+                if worker
+                    .adapter_controller
+                    .get()
+                    .is_some_and(|ctrl| ctrl.has_undrained_work())
+                {
+                    shutdown.drained = false;
+                }
                 worker.close_store(&mut shutdown);
                 if shutdown.drained {
                     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -2730,6 +2789,7 @@ impl ModelRuntime {
                 finished,
                 metrics,
                 sleep_controller,
+                adapter_controller,
                 sleep_state,
                 balloon_cancel,
                 balloon_transitioning,
@@ -2896,6 +2956,21 @@ impl ModelRuntime {
             let _ = self.metrics.async_transfers.set(channels);
         }
     }
+    /// Attach a dynamic weight-patching adapter controller owned by the model loader.
+    pub fn attach_adapter_controller(
+        &self,
+        controller: Arc<dyn crate::execution::AdapterController>,
+    ) {
+        let _ = self.adapter_controller.set(controller);
+    }
+
+    /// Return the attached dynamic weight-patching adapter controller, if configured.
+    pub fn adapter_controller(
+        &self,
+    ) -> Option<Arc<dyn crate::execution::AdapterController>> {
+        self.adapter_controller.get().cloned()
+    }
+
     /// Attach a VMM sleep/wake controller owned by the model loader.
     pub fn attach_sleep_controller(&self, controller: Arc<dyn crate::execution::SleepController>) {
         let is_multi_host = {
@@ -3665,6 +3740,8 @@ struct Worker<'a> {
     receiver: mpsc::Receiver<WorkerMessage>,
     admin_rx: mpsc::Receiver<AdminCommand>,
     sleep_controller: Arc<Mutex<Option<Arc<dyn crate::execution::SleepController>>>>,
+    adapter_controller: Arc<std::sync::OnceLock<Arc<dyn crate::execution::AdapterController>>>,
+    active_cohort: crate::execution::AdapterCohort,
     sleep_state: Arc<Mutex<SleepRuntimeState>>,
     sleeping_level1_host_vmm: Option<bool>,
     progressive_promotion_active: bool,
@@ -3871,6 +3948,8 @@ impl<'a> Worker<'a> {
             receiver,
             admin_rx,
             sleep_controller,
+            adapter_controller: Arc::new(std::sync::OnceLock::new()),
+            active_cohort: crate::execution::AdapterCohort::base(),
             sleep_state,
             sleeping_level1_host_vmm: None,
             progressive_promotion_active: false,
@@ -5297,6 +5376,12 @@ impl<'a> Worker<'a> {
             }
         };
         self.invalidate_wake_device_caches();
+        if current_level == crate::execution::SleepLevel::Level2 {
+            self.active_cohort = crate::execution::AdapterCohort::base();
+            if let Some(adapter_ctrl) = self.adapter_controller.get() {
+                adapter_ctrl.note_base_weights_restored();
+            }
+        }
         // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
         // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
         // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
@@ -7009,7 +7094,65 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
+    fn is_quiesced_for_adapter_switch(&self, executor: &impl RuntimeExecutor) -> bool {
+        self.active.iter().all(Option::is_none)
+            && self.scheduler.active_request_count() == 0
+            && self
+                .omni
+                .as_ref()
+                .is_none_or(|omni| omni.active.iter().all(Option::is_none))
+            && self.scheduler.diffusion_active_count() == 0
+            && self.scheduler.diffusion_retiring_count() == 0
+            && self.preparing_image.is_none()
+            && executor.outstanding() == 0
+            && self.kv_migration.is_none()
+    }
+
+    fn fail_waiting_cohort(&mut self, cohort: &crate::execution::AdapterCohort, error: &Error) {
+        let mut idx = 0;
+        while idx < self.parked.len() {
+            if &self.parked[idx].0.prompt.cohort == cohort {
+                let (mut request, mut parked) = self.parked.remove(idx).unwrap();
+                parked.parked = None;
+                self.release_ephemeral_branch(request.ephemeral_branch_salt.take());
+                if !request.cancelled.load(Ordering::Acquire) {
+                    request.fail(error.clone());
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        let mut idx = 0;
+        while idx < self.pending.len() {
+            if &self.pending[idx].prompt.cohort == cohort {
+                let mut request = self.pending.remove(idx).unwrap();
+                self.release_ephemeral_branch(request.ephemeral_branch_salt.take());
+                if !request.cancelled.load(Ordering::Acquire) {
+                    request.fail(error.clone());
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        if let Some(omni) = self.omni.as_mut() {
+            let mut idx = 0;
+            while idx < omni.waiting.len() {
+                if &omni.waiting[idx].request.cohort == cohort {
+                    let item = omni.waiting.remove(idx).unwrap();
+                    if !item.is_cancelled() {
+                        item.fail(self.metrics, error.clone());
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    fn admit_matching_active_cohort<E: RuntimeExecutor>(
+        &mut self,
+        mut executor: Option<&mut E>,
+    ) -> Result<bool> {
         let mut progress = false;
         if self.omni.is_none() {
             loop {
@@ -7048,6 +7191,99 @@ impl<'a> Worker<'a> {
                 break;
             }
         }
+        Ok(progress)
+    }
+
+    fn maybe_switch_adapter_cohort<E: RuntimeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
+        let has_waiting = !self.parked.is_empty()
+            || !self.pending.is_empty()
+            || self.omni.as_ref().is_some_and(|o| !o.waiting.is_empty());
+        if !has_waiting || !self.is_quiesced_for_adapter_switch(executor) {
+            return Ok(false);
+        }
+        // Drop cancelled leading items before selecting the next cohort.
+        let mut reaped = false;
+        while self
+            .parked
+            .front()
+            .is_some_and(|(inc, _)| inc.cancelled.load(Ordering::Acquire))
+        {
+            let (mut inc, parked) = self.parked.pop_front().unwrap();
+            inc.finish_cancelled(parked.carried);
+            self.release_ephemeral_branch(inc.ephemeral_branch_salt.take());
+            reaped = true;
+        }
+        while self
+            .pending
+            .front()
+            .is_some_and(|inc| inc.cancelled.load(Ordering::Acquire))
+        {
+            let mut inc = self.pending.pop_front().unwrap();
+            inc.record_cancelled();
+            self.release_ephemeral_branch(inc.ephemeral_branch_salt.take());
+            reaped = true;
+        }
+        if let Some(omni) = self.omni.as_mut() {
+            while omni.waiting.front().is_some_and(|item| item.is_cancelled()) {
+                self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                omni.waiting.pop_front();
+                reaped = true;
+            }
+        }
+        let target = self
+            .parked
+            .front()
+            .map(|(inc, _)| inc.prompt.cohort.clone())
+            .or_else(|| self.pending.front().map(|inc| inc.prompt.cohort.clone()))
+            .or_else(|| {
+                self.omni
+                    .as_ref()
+                    .and_then(|o| o.waiting.front().map(|item| item.request.cohort.clone()))
+            });
+        let Some(target) = target else {
+            return Ok(reaped);
+        };
+        if target == self.active_cohort {
+            return Ok(reaped);
+        }
+        let Some(controller) = self.adapter_controller.get().cloned() else {
+            let err = Error::admission(
+                AdmissionError::Feature,
+                "dynamic adapters are not configured for this runtime",
+            );
+            self.fail_waiting_cohort(&target, &err);
+            return Ok(true);
+        };
+        executor.synchronize_idle()?;
+        match super::models::apply_cohort_coordinated(
+            controller.as_ref(),
+            &target,
+            |cohort, timeout| executor.apply_adapter_peers(cohort, timeout),
+        ) {
+            Ok(_outcome) => {
+                self.active_cohort = target;
+                Ok(true)
+            }
+            Err((err, true)) => {
+                self.active_cohort = controller.active_cohort();
+                self.fail_waiting_cohort(&target, &err);
+                Ok(true)
+            }
+            Err((err, false)) => {
+                self.fail_waiting_cohort(&target, &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
+        let mut progress = self.admit_matching_active_cohort(executor.as_deref_mut())?;
+        if let Some(exec) = executor.as_deref_mut()
+            && self.maybe_switch_adapter_cohort(exec)?
+        {
+            progress = true;
+            progress |= self.admit_matching_active_cohort(Some(exec))?;
+        }
         progress |= self.start_image_preparation()?;
         Ok(progress)
     }
@@ -7057,12 +7293,13 @@ impl<'a> Worker<'a> {
             return Ok(false);
         };
         let now_ns = super::observation::monotonic_ns();
-        super::diffusion_runtime::admit_one_diffusion(
+        super::diffusion_runtime::admit_one_diffusion_for_cohort(
             &mut self.scheduler,
             &mut omni.waiting,
             &mut omni.active,
             self.metrics,
             now_ns,
+            Some(&self.active_cohort),
         )
     }
 
@@ -7127,10 +7364,12 @@ impl<'a> Worker<'a> {
             }
             let resources = AdmissionResources::snapshot(&self.scheduler);
             let now = std::time::Instant::now();
+            let active_cohort = &self.active_cohort;
             let eligible = |incoming: &Incoming| {
-                !incoming
-                    .blocked
-                    .is_some_and(|block| block.is_blocked(resources))
+                &incoming.prompt.cohort == active_cohort
+                    && !incoming
+                        .blocked
+                        .is_some_and(|block| block.is_blocked(resources))
                     && !incoming.awaits_pool(now)
             };
             let parked = self
@@ -11543,6 +11782,7 @@ mod tests {
                 handoff_put: None,
                 prefix_handoff: None,
                 prederived_cache_salt: None,
+                cohort: crate::execution::AdapterCohort::base(),
             },
             derived_cache_salt: None,
             events,
@@ -13010,6 +13250,79 @@ mod tests {
         assert_eq!(async_grammar_lane_rows(GraphKind::ScoredPrefill, 64), 1);
         assert_eq!(async_grammar_lane_rows(GraphKind::Decode, 1), 1);
         assert_eq!(async_grammar_lane_rows(GraphKind::Speculative, 6), 6);
+    }
+
+    #[test]
+    fn prompt_derive_cache_salt_isolates_adapter_cohorts_and_escapes_prefix() {
+        use crate::execution::{AdapterCohort, ResolvedAdapter};
+
+        let make_prompt = |cache_salt: Option<&str>, cohort: AdapterCohort| Prompt {
+            tokens: vec![1, 2, 3],
+            message_boundaries: Vec::new(),
+            data: crate::model::PromptData::default(),
+            conditioned_inputs: Vec::new(),
+            conditioning: Vec::new(),
+            sampling: crate::model::SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            reasoning_cut: None,
+            stop_sequences: Vec::new(),
+            stop_strings: Vec::new(),
+            grammar: None,
+            tml_guard: None,
+            ignore_eos: false,
+            cache_salt: cache_salt.map(str::to_owned),
+            cache_write_policy: Default::default(),
+            logprobs: false,
+            logprob_token_ids: Vec::new(),
+            prompt_logprobs: false,
+            prefill_only: false,
+            preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
+            cohort,
+        };
+
+        let base = make_prompt(None, AdapterCohort::base());
+        assert_eq!(base.derive_cache_salt(), None);
+
+        let cohort_a1 = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "lora-a".into(),
+            adapter_name: "lora-a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_a_half = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "lora-a".into(),
+            adapter_name: "lora-a".into(),
+            core_id: [0x11; 32],
+            scale: 0.5,
+        }])
+        .unwrap();
+
+        let s_a1 = make_prompt(None, cohort_a1.clone())
+            .derive_cache_salt()
+            .expect("non-base cohort must derive cache salt");
+        assert!(s_a1.starts_with(ADAPTER_CACHE_SALT_PREFIX), "{s_a1}");
+        let s_a_half = make_prompt(None, cohort_a_half)
+            .derive_cache_salt()
+            .expect("scaled cohort must derive cache salt");
+        assert_ne!(s_a1, s_a_half);
+
+        let s_a1_salted = make_prompt(Some("tenant-1"), cohort_a1)
+            .derive_cache_salt()
+            .unwrap();
+        assert_ne!(s_a1, s_a1_salted);
+
+        // A raw caller salt attempting to spoof the adapter namespace prefix must be escaped.
+        let spoof = make_prompt(Some(&s_a1), AdapterCohort::base())
+            .derive_cache_salt()
+            .expect("spoofed prefix must be escaped");
+        assert!(spoof.starts_with(RAW_CACHE_SALT_ESCAPE_PREFIX), "{spoof}");
+        assert_ne!(spoof, s_a1);
     }
 }
 

@@ -422,6 +422,7 @@ impl PrefillService for PrefillGrpc {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt,
+            cohort: crate::execution::AdapterCohort::base(),
         };
 
         let waiter = model

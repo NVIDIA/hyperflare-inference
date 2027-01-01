@@ -20,6 +20,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub struct Settings {
     pub runtime: RuntimeSettings,
     pub model_directory: PathBuf,
+    pub adapter_directories: Vec<PathBuf>,
     pub video_directory: PathBuf,
     pub audio_voices_directory: PathBuf,
     pub state_file: PathBuf,
@@ -56,10 +57,14 @@ mod tests {
     use super::*;
     #[test]
     fn settings_keep_shared_paths_and_model_override_precedence() {
-        let config=Configuration::parse("[paths]\ncore_cache='~/models'\nprefix_cache='~/prefix'\nvideo_dir='~/videos'\nembedding_table_share='~/tables'\n[defaults]\nmax_concurrency=2\n[models.example]\nmax_concurrency=3\n[memory]\nreserve='8G'\n[prefix_cache]\nmemory='1GiB'\n").unwrap();
+        let config=Configuration::parse("[paths]\ncore_cache='~/models'\nprefix_cache='~/prefix'\nvideo_dir='~/videos'\nadapter_dirs=['~/adapters', '/opt/adapters']\nembedding_table_share='~/tables'\n[defaults]\nmax_concurrency=2\n[models.example]\nmax_concurrency=3\n[memory]\nreserve='8G'\n[prefix_cache]\nmemory='1GiB'\n").unwrap();
         let mut settings =
             Settings::resolve(config, Path::new("user"), Path::new("custom/config.toml")).unwrap();
         assert_eq!(settings.model_directory, Path::new("user/models"));
+        assert_eq!(
+            settings.adapter_directories,
+            vec![PathBuf::from("user/adapters"), PathBuf::from("/opt/adapters")]
+        );
         assert_eq!(settings.video_directory, Path::new("user/videos"));
         // A host share key is advisory: with the desktop storage dropdown on `auto` the share
         // stays inert instead of failing the load, and only attaches when the dropdown is `ram`.
@@ -218,6 +223,7 @@ impl Settings {
         let model_directory = configuration
             .core_cache(home)
             .unwrap_or_else(|| crate::cache_support::default_core_root(home));
+        let adapter_directories = configuration.adapter_dirs(home)?;
         let video_directory = configuration
             .video_dir(home)
             .unwrap_or_else(|| crate::cache_support::default_video_root(home));
@@ -344,6 +350,7 @@ impl Settings {
         Ok(Self {
             runtime,
             model_directory,
+            adapter_directories,
             video_directory,
             audio_voices_directory,
             state_file: selected.with_file_name("desktop-state.json"),

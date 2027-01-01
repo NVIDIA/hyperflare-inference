@@ -20,7 +20,7 @@ use std::{
 use std::os::unix::fs::MetadataExt;
 
 use super::{
-    ResolvedAllocation,
+    PartitionClusterContext, ResolvedAllocation,
     driver::{
         Access, AllocationProperties, CU_STREAM_NON_BLOCKING, Driver, Handle, Location,
     },
@@ -34,7 +34,7 @@ use crate::{
     core::{
         cache,
         schema::{
-            ContractMode, SignedInitializerSpan, base_span_metadata_commitment,
+            ContractMode, RankSignedInitializers, base_span_metadata_commitment,
             validate_contract_mode,
         },
     },
@@ -124,6 +124,7 @@ struct LoadedAdapterRank {
     device: i32,
     rank: usize,
     host_vmm: bool,
+    partition_cluster: Option<PartitionClusterContext>,
     source_path: PathBuf,
     base_va_spans: Vec<(u64, u64)>,
     allocations: Vec<AdapterAllocationSpec>,
@@ -710,11 +711,14 @@ pub struct NativeAdapterController {
     base_model_identity: String,
     base_architecture: [i32; 2],
     base_tensor_parallel: u32,
+    /// Global TP rank ordinals owned by this process (e.g. `[0, 1]` for single-host TP=2,
+    /// `[0]` on host 0 and `[1]` on host 1 for multi-host TP=2).
+    local_rank_ordinals: Vec<usize>,
     ranks: Vec<Weak<Mutex<RankVmmState>>>,
     /// Per-rank mapped non-pinned fixed allocations sorted by ascending base virtual address.
     base_allocations: Vec<Vec<(String, u64, usize)>>,
     base_reservations: Vec<Vec<(u64, u64)>>,
-    base_initializers: Vec<Vec<SignedInitializerSpan>>,
+    base_initializers: Vec<RankSignedInitializers>,
     adapter_roots: Vec<PathBuf>,
     trust: AdapterTrustPolicy,
     discovery_cache: Mutex<Option<DiscoveryCache>>,
@@ -727,14 +731,20 @@ impl NativeAdapterController {
         base_model_identity: String,
         base_architecture: [i32; 2],
         base_tensor_parallel: u32,
+        local_rank_ordinals: Vec<usize>,
         ranks: Vec<Weak<Mutex<RankVmmState>>>,
         base_allocations: Vec<HashMap<String, (u64, usize)>>,
         base_reservations: Vec<Vec<(u64, u64)>>,
-        base_initializers: Vec<Vec<SignedInitializerSpan>>,
+        base_initializers: Vec<RankSignedInitializers>,
         adapter_roots: Vec<PathBuf>,
         trust: AdapterTrustPolicy,
     ) -> Arc<Self> {
         let rank_count = ranks.len();
+        let local_rank_ordinals = if local_rank_ordinals.len() == rank_count {
+            local_rank_ordinals
+        } else {
+            (0..rank_count).collect()
+        };
         let base_allocations: Vec<Vec<(String, u64, usize)>> = base_allocations
             .into_iter()
             .map(|rank_map| {
@@ -751,6 +761,7 @@ impl NativeAdapterController {
             base_model_identity,
             base_architecture,
             base_tensor_parallel,
+            local_rank_ordinals,
             ranks,
             base_allocations,
             base_reservations,
@@ -916,18 +927,20 @@ impl NativeAdapterController {
             return None;
         }
         let ranks = verified_core.ranks();
-        if ranks.len() != self.ranks.len() {
+        if ranks.len() < self.local_rank_ordinals.len() {
             return None;
         }
-        // Verify base weight spans against this loaded base core's signed metadata so
-        // incompatible builds (e.g. BF16 vs MXFP8 sharing base_model_identity) are filtered out.
-        for (rank_idx, rank_body) in ranks.iter().enumerate() {
-            let base_alloc_owned = self.base_allocations.get(rank_idx)?;
+        // Verify base weight spans for each local TP rank against this loaded base core's signed
+        // metadata so incompatible builds (e.g. BF16 vs MXFP8 sharing base_model_identity) are
+        // filtered out on both single-host and multi-host TP deployments.
+        for (local_idx, &global_rank) in self.local_rank_ordinals.iter().enumerate() {
+            let rank_body = ranks.iter().find(|r| r.rank as usize == global_rank)?;
+            let base_alloc_owned = self.base_allocations.get(local_idx)?;
             let base_allocs: Vec<(&str, u64, usize)> = base_alloc_owned
                 .iter()
                 .map(|(name, addr, nbytes)| (name.as_str(), *addr, *nbytes))
                 .collect();
-            self.verify_rank_base_spans(&id, rank_idx, &rank_body.adapter_base_spans, &base_allocs)
+            self.verify_rank_base_spans(&id, local_idx, &rank_body.adapter_base_spans, &base_allocs)
                 .ok()?;
         }
         let model_contract = deployment
@@ -1080,16 +1093,32 @@ impl NativeAdapterController {
             ));
         }
         let rank_bodies = verified_core.ranks();
-        if rank_bodies.len() != rank_locks.len() {
+        if rank_bodies.len() < self.local_rank_ordinals.len() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 format!(
-                    "adapter '{}' rank count {} does not match base rank count {}",
+                    "adapter '{}' rank count {} is smaller than local rank count {}",
                     info.id,
                     rank_bodies.len(),
-                    rank_locks.len()
+                    self.local_rank_ordinals.len()
                 ),
             ));
+        }
+        let mut selected_indices = Vec::with_capacity(self.local_rank_ordinals.len());
+        for &global_rank in &self.local_rank_ordinals {
+            let pos = rank_bodies
+                .iter()
+                .position(|r| r.rank as usize == global_rank)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "adapter '{}' is missing rank {global_rank} required by this host",
+                            info.id
+                        ),
+                    )
+                })?;
+            selected_indices.push(pos);
         }
         let model_contract = deployment
             .contract
@@ -1102,18 +1131,28 @@ impl NativeAdapterController {
 
         // Capture base spans and staging buffer name before consuming `payload_core`.
         let staging_buffer_name = adapter_info.staging_buffer.clone();
-        let rank_base_spans: Vec<Vec<super::protobuf::wire::AdapterBaseSpan>> = rank_bodies
+        let rank_base_spans: Vec<Vec<super::protobuf::wire::AdapterBaseSpan>> = selected_indices
             .iter()
-            .map(|r| r.adapter_base_spans.clone())
+            .map(|&idx| rank_bodies[idx].adapter_base_spans.clone())
             .collect();
         let model_graphs = model_contract.graphs.clone();
 
-        let (source, rank_cores) = payload_core.into_parts();
+        let (source, mut all_rank_cores) = payload_core.into_parts();
         let retained_files = source.retained_files()?;
+        let mut rank_core_slots: Vec<Option<super::format::Core>> =
+            all_rank_cores.drain(..).map(Some).collect();
+        let mut local_rank_cores = Vec::with_capacity(selected_indices.len());
+        for idx in selected_indices {
+            local_rank_cores.push(
+                rank_core_slots[idx]
+                    .take()
+                    .ok_or_else(|| invalid("duplicate local rank ordinal in adapter controller"))?,
+            );
+        }
 
-        let mut loaded_ranks = Vec::with_capacity(rank_cores.len());
+        let mut loaded_ranks = Vec::with_capacity(local_rank_cores.len());
         for (rank_idx, (rank_core, base_spans)) in
-            rank_cores.into_iter().zip(rank_base_spans).enumerate()
+            local_rank_cores.into_iter().zip(rank_base_spans).enumerate()
         {
             let vmm = rank_locks[rank_idx].lock().unwrap_or_else(|e| e.into_inner());
             let view = vmm.adapter_view();
@@ -1418,6 +1457,8 @@ impl NativeAdapterController {
             let execution_context = view.execution_context;
             let device = view.device;
             let rank = view.rank;
+            let host_vmm = view.host_vmm;
+            let partition_cluster = view.compute_partition;
             let (modules, functions, function_symbols) = unsafe {
                 super::load_adapter_rank_modules(
                     &driver,
@@ -1436,7 +1477,8 @@ impl NativeAdapterController {
                 execution_context,
                 device,
                 rank,
-                host_vmm: false,
+                host_vmm,
+                partition_cluster,
                 source_path: info.path.clone(),
                 base_va_spans,
                 allocations: adapter_allocs,
@@ -1463,6 +1505,7 @@ impl NativeAdapterController {
 impl LoadedAdapterRank {
     /// Lazily instantiate one cached `PhaseGraphState` on `execution_context` while this rank's
     /// VMM allocations are mapped, returning its `CUgraphExec` handle.
+    #[allow(clippy::too_many_arguments)]
     unsafe fn ensure_executable(
         driver: &Driver,
         execution_context: Handle,
@@ -1471,6 +1514,7 @@ impl LoadedAdapterRank {
         functions: &HashMap<usize, Handle>,
         function_symbols: &HashMap<usize, String>,
         reference_allocations: &HashMap<String, ResolvedAllocation>,
+        partition_cluster: Option<PartitionClusterContext>,
         host_vmm: bool,
         phase_state: &mut PhaseGraphState,
     ) -> Result<Handle> {
@@ -1488,6 +1532,7 @@ impl LoadedAdapterRank {
                 functions,
                 function_symbols,
                 reference_allocations,
+                partition_cluster,
                 host_vmm,
             )?
         };
@@ -1508,6 +1553,7 @@ impl LoadedAdapterRank {
                 &self.functions,
                 &self.function_symbols,
                 &self.reference_allocations,
+                self.partition_cluster,
                 self.host_vmm,
                 phase_state,
             )?
@@ -1532,6 +1578,7 @@ impl LoadedAdapterRank {
                 &self.functions,
                 &self.function_symbols,
                 &self.reference_allocations,
+                self.partition_cluster,
                 self.host_vmm,
                 target.phase_mut(phase),
             )
@@ -1863,6 +1910,43 @@ impl AdapterController for NativeAdapterController {
             }
         }
 
+        // Pause persistent workers and async-transfer channels across every rank before any
+        // `cuCtxSynchronize`, in-place base weight reload, or adapter VMM mapping runs.
+        for (paused_count, rank) in rank_locks.iter().enumerate() {
+            let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = vmm.pause_workers() {
+                drop(vmm);
+                let mut resume_failed = false;
+                for prev in &rank_locks[..paused_count] {
+                    let prev_vmm = prev.lock().unwrap_or_else(|e| e.into_inner());
+                    if prev_vmm.resume_workers().is_err() {
+                        resume_failed = true;
+                    }
+                }
+                if resume_failed {
+                    state.poisoned = true;
+                }
+                return Err(err);
+            }
+        }
+
+        let resume_all_workers = |state: &mut AdapterControllerState| -> Result<()> {
+            let mut first_err: Option<Error> = None;
+            for rank in &rank_locks {
+                let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = vmm.resume_workers() {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                state.poisoned = true;
+                return Err(err);
+            }
+            Ok(())
+        };
+
         let mut restored_base = false;
         let mut reloaded_bytes = 0u64;
         let needs_restore = !state.active.is_base()
@@ -1877,10 +1961,10 @@ impl AdapterController for NativeAdapterController {
                     .dirty_va_ranges
                     .get(rank_idx)
                     .and_then(Option::as_deref);
-                let reload_res = match vmm.reload_base_weights_in_place(dirty_slice) {
+                let reload_res = match vmm.reload_base_weights_in_place_paused(dirty_slice) {
                     Ok(bytes) => Ok(bytes),
                     Err(_selective_err) if dirty_slice.is_some() => {
-                        vmm.reload_base_weights_in_place(None)
+                        vmm.reload_base_weights_in_place_paused(None)
                     }
                     Err(err) => Err(err),
                 };
@@ -1902,6 +1986,7 @@ impl AdapterController for NativeAdapterController {
         }
 
         if target.is_base() {
+            resume_all_workers(&mut state)?;
             return Ok(AdapterSwitchOutcome {
                 switched: true,
                 restored_base,
@@ -1916,9 +2001,13 @@ impl AdapterController for NativeAdapterController {
         {
             let state = &mut *state;
             for entry in target.entries() {
-                let adapter = state.loaded.get(&entry.core_id).ok_or_else(|| {
-                    invalid(format!("loaded adapter '{}' missing from cache", entry.id))
-                })?;
+                let Some(adapter) = state.loaded.get(&entry.core_id) else {
+                    let _ = resume_all_workers(state);
+                    return Err(invalid(format!(
+                        "loaded adapter '{}' missing from cache",
+                        entry.id
+                    )));
+                };
                 for (rank_idx, rank) in adapter.ranks.iter().enumerate() {
                     if let Some(Some(dirty)) = state.dirty_va_ranges.get_mut(rank_idx) {
                         union_va_ranges(dirty, &rank.base_va_spans);
@@ -1960,6 +2049,7 @@ impl AdapterController for NativeAdapterController {
         match apply_result {
             Ok(()) => {
                 state.active = target.clone();
+                resume_all_workers(&mut state)?;
                 Ok(AdapterSwitchOutcome {
                     switched: true,
                     restored_base,
@@ -1982,7 +2072,7 @@ impl AdapterController for NativeAdapterController {
                 // error so no out-of-span or partial write can survive.
                 for (rank_idx, rank) in rank_locks.iter().enumerate() {
                     let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-                    if vmm.reload_base_weights_in_place(None).is_err() {
+                    if vmm.reload_base_weights_in_place_paused(None).is_err() {
                         state.poisoned = true;
                         return Err(err);
                     }
@@ -1991,6 +2081,7 @@ impl AdapterController for NativeAdapterController {
                     }
                 }
                 state.active = AdapterCohort::base();
+                let _ = resume_all_workers(&mut state);
                 Err(err)
             }
         }
@@ -2625,6 +2716,7 @@ mod tests {
                 device: 0,
                 rank: 0,
                 host_vmm: false,
+                partition_cluster: None,
                 source_path: PathBuf::new(),
                 base_va_spans: Vec::new(),
                 allocations: Vec::new(),
@@ -2769,6 +2861,7 @@ mod tests {
             device: 0,
             rank: 0,
             host_vmm: false,
+            partition_cluster: None,
             source_path: PathBuf::new(),
             base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
             allocations: vec![AdapterAllocationSpec {
@@ -2894,6 +2987,7 @@ mod tests {
                 device: 0,
                 rank: 0,
                 host_vmm: false,
+                partition_cluster: None,
                 source_path: PathBuf::new(),
                 base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
                 allocations: vec![AdapterAllocationSpec {
@@ -2935,10 +3029,11 @@ mod tests {
             "test-model".into(),
             [12, 0],
             1,
+            vec![0],
             vec![Arc::downgrade(&rank_vmm)],
             vec![HashMap::new()],
             vec![Vec::new()],
-            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
             Vec::new(),
             AdapterTrustPolicy::new(Vec::new(), Vec::new()),
         );
@@ -2995,10 +3090,11 @@ mod tests {
             "test-model".into(),
             [12, 0],
             1,
+            vec![0],
             vec![Arc::downgrade(&rank_no_reload)],
             vec![HashMap::new()],
             vec![Vec::new()],
-            vec![Vec::new()],
+            vec![RankSignedInitializers::default()],
             Vec::new(),
             AdapterTrustPolicy::new(Vec::new(), Vec::new()),
         );
@@ -3043,6 +3139,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             vec![tmp.0.clone()],
             AdapterTrustPolicy::new(Vec::new(), Vec::new()),
         );
@@ -3081,17 +3178,20 @@ mod tests {
         let payload_id = [0xab; 32];
         // Base rank stores weights at 0x880_0000_0000 under `device-124`, while the adapter's old
         // export-time allocation name `device-109` now belongs to a scratch buffer at another VA.
-        let inits = vec![SignedInitializerSpan {
-            allocation: "device-124".into(),
-            destination_offset: 0,
-            payload_id,
-            source_offset: 4096,
-            nbytes: 16384,
-        }];
+        let inits = RankSignedInitializers::from_spans(vec![
+            crate::core::schema::SignedInitializerSpan {
+                allocation: "device-124".into(),
+                destination_offset: 0,
+                payload_id,
+                source_offset: 4096,
+                nbytes: 16384,
+            },
+        ]);
         let ctrl = NativeAdapterController::new(
             "org/model".into(),
             [12, 0],
             1,
+            vec![0],
             Vec::new(),
             vec![HashMap::from([
                 ("device-109".to_owned(), (0x802_cb40_0000, 0x20_0000)),

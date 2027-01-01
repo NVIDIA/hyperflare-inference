@@ -24,7 +24,7 @@ pub struct NativeModel {
     model_identity: String,
     architecture: [i32; 2],
     tensor_parallel: u32,
-    rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
+    rank_initializers: Vec<crate::core::schema::RankSignedInitializers>,
     pub(super) ranks: Vec<NativeResources>,
     _core_files: Vec<std::sync::Arc<std::fs::File>>,
     pub(super) server_config: serde_json::Value,
@@ -65,7 +65,7 @@ fn highest_fitting_slots(
 struct LoadCatalog {
     core_envelope_digest: [u8; 32],
     model_identity: String,
-    rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
+    rank_initializers: Vec<crate::core::schema::RankSignedInitializers>,
     cores: Vec<Core>,
     files: FilesRef,
     config: serde_json::Value,
@@ -3892,10 +3892,12 @@ impl NativeModel {
                     .unwrap_or_default()
             })
             .collect();
+        let local_rank_ordinals: Vec<usize> = self.ranks.iter().map(|r| r.rank).collect();
         super::adapter::NativeAdapterController::new(
             self.model_identity.clone(),
             self.architecture,
             self.tensor_parallel,
+            local_rank_ordinals,
             ranks,
             base_allocations,
             base_reservations,

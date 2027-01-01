@@ -257,6 +257,7 @@ impl Fixture {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+        cohort: crate::execution::AdapterCohort::base(),
         }
     }
 
@@ -5138,6 +5139,7 @@ fn group_runtime(
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller: Arc::new(Mutex::new(None)),
+            adapter_controller: Arc::new(std::sync::OnceLock::new()),
             sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
             balloon_cancel: Arc::new(AtomicBool::new(false)),
             balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -5732,6 +5734,7 @@ fn http_state_for_manifest(
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -8596,6 +8599,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        cohort: crate::execution::AdapterCohort::base(),
     };
     let _generation = runtime.generate(prompt).unwrap();
 
@@ -16675,6 +16679,7 @@ fn async_transfer_health_during_sleep_transition_allows_draining_and_idle_but_fa
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(None)),
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state: sleep_state.clone(),
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -16997,6 +17002,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state,
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -17371,6 +17377,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state,
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -17874,6 +17881,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state,
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -18278,6 +18286,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state,
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -18459,6 +18468,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -19693,6 +19703,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller: Arc::new(Mutex::new(Some(mock.clone()))),
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state: Arc::new(Mutex::new(SleepRuntimeState::default())),
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -20346,6 +20357,7 @@ impl ControlledWakeHarness {
             stop: Arc::new(AtomicBool::new(false)),
             healthy: Arc::new(AtomicBool::new(true)),
             sleep_controller,
+            adapter_controller: Arc::new(std::sync::OnceLock::new()),
             sleep_state,
             balloon_cancel: Arc::new(AtomicBool::new(false)),
             balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -23530,6 +23542,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        cohort: crate::execution::AdapterCohort::base(),
     };
 
     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();
@@ -25953,6 +25966,7 @@ async fn http_cache_capacity_endpoint_enforces_auth_validation_and_round_trip() 
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state,
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),
@@ -28485,6 +28499,7 @@ async fn http_progressive_host_vmm_sleep_wake_and_status_lifecycle() {
         stop: Arc::new(AtomicBool::new(false)),
         healthy: Arc::new(AtomicBool::new(true)),
         sleep_controller,
+        adapter_controller: Arc::new(std::sync::OnceLock::new()),
         sleep_state: sleep_state.clone(),
         balloon_cancel: Arc::new(AtomicBool::new(false)),
         balloon_transitioning: Arc::new(AtomicBool::new(false)),

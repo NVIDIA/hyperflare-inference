@@ -188,6 +188,7 @@ pub struct Options {
     pub compaction: bool,
     pub cache_salt: Option<String>,
     pub cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    pub adapters: Vec<crate::execution::AdapterSpec>,
     pub template: Map<String, Value>,
 }
 #[derive(Clone, Debug, PartialEq)]

@@ -1487,16 +1487,60 @@ def choose_disjoint_device_window(
     occupied_allocations,
     occupied_reservations,
     *,
-    extent: int = CoreStorage.RESERVATION_BYTES,
+    extent: int | None = None,
+    world: int = 1,
+    device: int | None = None,
+    sm: tuple[int, int] | None = None,
+    integrated: bool | None = None,
+    host_base: int | None = None,
+    host_extent: int | None = None,
 ) -> tuple[int, int]:
-    """Choose a fixed device VA window strictly disjoint from occupied ranges and host VMM."""
+    """Choose a fixed device VA window strictly disjoint from occupied ranges and host VMM.
+
+    ``world`` reserves ``world * extent`` consecutive bytes so rank ``r``'s window
+    ``[base + r * extent, base + (r + 1) * extent)`` stays disjoint from every base allocation,
+    base reservation, and rank host-VMM reservation. On integrated Jetson Orin (SM 8.7) GPUs
+    whose VMM address space ends below 10 TiB, selects a disjoint window inside the Orin
+    ``[48 GiB, 96 GiB)`` device range instead of the 10 TiB discrete/Spark window.
+    """
     from ignition.errors import PreparationError
 
-    extent = int(extent)
-    if extent <= 0:
-        raise ValueError(f"device window extent must be positive, got {extent}")
+    if type(world) is not int or world < 1:
+        raise ValueError(f"world size must be a positive integer, got {world!r}")
+
+    if (sm is None or integrated is None) and device is not None:
+        import torch
+
+        props = torch.cuda.get_device_properties(int(device))
+        if sm is None:
+            sm = (int(props.major), int(props.minor))
+        if integrated is None:
+            integrated = bool(props.is_integrated)
+
+    is_sm87_integrated = bool(integrated) and sm == (8, 7)
+
+    if is_sm87_integrated:
+        # Jetson Orin (GA10B) exposes ~96.5 GiB VMM on 8 GiB Nano and 128 GiB on 64 GiB AGX:
+        # host VMM occupies [40 GiB, 48 GiB) and device reservations occupy [48 GiB, 96 GiB).
+        default_extent = 1 << 30
+        eff_extent = default_extent if extent is None else int(extent)
+        eff_host_base = 0x0A00000000 if host_base is None else int(host_base)
+        eff_host_extent = (8 << 30) if host_extent is None else int(host_extent)
+        orin_floor = 0x0C00000000
+        orin_limit = 0x1800000000
+    else:
+        eff_extent = CoreStorage.RESERVATION_BYTES if extent is None else int(extent)
+        eff_host_base = CoreStorage.HOST_BASE if host_base is None else int(host_base)
+        eff_host_extent = (
+            CoreStorage.HOST_RESERVATION_BYTES if host_extent is None else int(host_extent)
+        )
+
+    if eff_extent <= 0:
+        raise ValueError(f"device window extent must be positive, got {eff_extent}")
+    total_extent = eff_extent * world
+
     forbidden = [
-        (CoreStorage.HOST_BASE, CoreStorage.HOST_BASE + CoreStorage.HOST_RESERVATION_BYTES)
+        (eff_host_base, eff_host_base + eff_host_extent * world),
     ]
     for alloc in occupied_allocations:
         addr = alloc.get("address")
@@ -1509,21 +1553,25 @@ def choose_disjoint_device_window(
         if nbytes > 0:
             forbidden.append((addr, addr + nbytes))
 
-    # Prefer 10 TiB (`0xA00_0000_0000`) inside the 16 TiB WDDM portable window, then scan upward.
-    candidates = [
-        0xA00_0000_0000,
-        0x900_0000_0000,
-        0xB00_0000_0000,
-        0xD00_0000_0000,
-        0xE00_0000_0000,
-        0xF00_0000_0000,
-    ]
-    for base in range(0x1000_0000_0000, 0x4000_0000_0000, extent):
-        candidates.append(base)
+    if is_sm87_integrated:
+        step = max(eff_extent, 1 << 30)
+        candidates = list(range(orin_floor, orin_limit - total_extent + 1, step))
+    else:
+        # Prefer 10 TiB (`0xA00_0000_0000`) inside the 16 TiB WDDM portable window, then scan upward.
+        candidates = [
+            0xA00_0000_0000,
+            0x900_0000_0000,
+            0xB00_0000_0000,
+            0xD00_0000_0000,
+            0xE00_0000_0000,
+            0xF00_0000_0000,
+        ]
+        for base in range(0x1000_0000_0000, 0x4000_0000_0000, eff_extent):
+            candidates.append(base)
     for base in candidates:
-        end = base + extent
+        end = base + total_extent
         if not any(base < f_end and f_start < end for f_start, f_end in forbidden):
-            return (base, extent)
+            return (base, eff_extent)
     raise PreparationError("could not find a disjoint fixed device VA window")
 
 
@@ -1540,6 +1588,7 @@ class AliasedFixedVaGuard:
 
         self._cuda = _Cuda()
         self._device = int(device)
+        self._primary_ctx = None
         self._physical = 0
         self._mapped = []
         self._reserved = []
@@ -1547,35 +1596,43 @@ class AliasedFixedVaGuard:
 
         prop = _Properties(1, 0, _Location(1, self._device), None, (C.c_ubyte * 8)())
         gran = C.c_size_t()
-        self._cuda.call(
-            "cuMemGetAllocationGranularity",
-            C.byref(gran),
-            C.byref(prop),
-            C.c_int(0),
-        )
-        granule = max(4096, int(gran.value))
-        res_granule = max(granule, 1 << 30)
-        aligned = [
-            ((int(start) // granule) * granule, ((int(end) + granule - 1) // granule) * granule)
-            for start, end in spans
-            if int(start) < int(end)
-        ]
-        self.merged_ranges: tuple[tuple[int, int], ...] = tuple(_merge_va_intervals(aligned))
-        if not self.merged_ranges:
-            self.reservation_ranges: tuple[tuple[int, int], ...] = ()
-            return
-        # NVIDIA CUDA VMM honors fixed addresses below the mmap arena only for >= 1 GiB
-        # reservations (matching Helios's 1 GiB device_reservation_range). Reserve 1 GiB-aligned
-        # VA windows while physically mapping only the granule-aligned touched pages.
-        res_aligned = [
-            ((start // res_granule) * res_granule, ((end + res_granule - 1) // res_granule) * res_granule)
-            for start, end in self.merged_ranges
-        ]
-        self.reservation_ranges = tuple(_merge_va_intervals(res_aligned))
-
-        access = _Access(_Location(1, self._device), 3)
-        phys = C.c_uint64()
+        ctx = C.c_void_p()
+        self._cuda.call("cuDevicePrimaryCtxRetain", C.byref(ctx), C.c_int(self._device))
+        self._primary_ctx = ctx
+        self._cuda.call("cuCtxPushCurrent_v2", self._primary_ctx)
+        popped = False
         try:
+            self._cuda.call(
+                "cuMemGetAllocationGranularity",
+                C.byref(gran),
+                C.byref(prop),
+                C.c_int(0),
+            )
+            granule = max(4096, int(gran.value))
+            res_granule = max(granule, 1 << 30)
+            aligned = [
+                ((int(start) // granule) * granule, ((int(end) + granule - 1) // granule) * granule)
+                for start, end in spans
+                if int(start) < int(end)
+            ]
+            self.merged_ranges: tuple[tuple[int, int], ...] = tuple(_merge_va_intervals(aligned))
+            if not self.merged_ranges:
+                self.reservation_ranges: tuple[tuple[int, int], ...] = ()
+                return
+            # NVIDIA CUDA VMM honors fixed addresses below the mmap arena only for >= 1 GiB
+            # reservations (matching Helios's 1 GiB device_reservation_range). Reserve 1 GiB-aligned
+            # VA windows while physically mapping only the granule-aligned touched pages.
+            res_aligned = [
+                (
+                    (start // res_granule) * res_granule,
+                    ((end + res_granule - 1) // res_granule) * res_granule,
+                )
+                for start, end in self.merged_ranges
+            ]
+            self.reservation_ranges = tuple(_merge_va_intervals(res_aligned))
+
+            access = _Access(_Location(1, self._device), 3)
+            phys = C.c_uint64()
             self._cuda.call(
                 "cuMemCreate",
                 C.byref(phys),
@@ -1622,8 +1679,18 @@ class AliasedFixedVaGuard:
                     C.c_size_t(1),
                 )
         except BaseException:
+            pop_ctx = C.c_void_p()
+            try:
+                self._cuda.call("cuCtxPopCurrent_v2", C.byref(pop_ctx))
+            except Exception:
+                pass
+            popped = True
             self.close()
             raise
+        finally:
+            if not popped:
+                pop_ctx = C.c_void_p()
+                self._cuda.call("cuCtxPopCurrent_v2", C.byref(pop_ctx))
 
     def __enter__(self):
         return self
@@ -1635,25 +1702,52 @@ class AliasedFixedVaGuard:
         if self._closed:
             return
         self._closed = True
+        pushed = False
+        drained = False
         try:
-            self._cuda.call("cuCtxSynchronize")
+            if self._primary_ctx is not None:
+                self._cuda.call("cuCtxPushCurrent_v2", self._primary_ctx)
+                pushed = True
+                self._cuda.call("cuCtxSynchronize")
+                drained = True
         except Exception:
-            pass
-        for va_start, length in reversed(self._mapped):
-            try:
-                self._cuda.call("cuMemUnmap", C.c_uint64(va_start), C.c_size_t(length))
-            except Exception:
-                pass
-        self._mapped.clear()
-        if self._physical:
-            try:
-                self._cuda.call("cuMemRelease", C.c_uint64(self._physical))
-            except Exception:
-                pass
-            self._physical = 0
-        for va_start, length in reversed(self._reserved):
-            try:
-                self._cuda.call("cuMemAddressFree", C.c_uint64(va_start), C.c_size_t(length))
-            except Exception:
-                pass
-        self._reserved.clear()
+            drained = False
+        try:
+            # Only unmap/release VMM handles after confirming this device's context drained.
+            if drained:
+                for va_start, length in reversed(self._mapped):
+                    try:
+                        self._cuda.call("cuMemUnmap", C.c_uint64(va_start), C.c_size_t(length))
+                    except Exception:
+                        pass
+                self._mapped.clear()
+                if self._physical:
+                    try:
+                        self._cuda.call("cuMemRelease", C.c_uint64(self._physical))
+                    except Exception:
+                        pass
+                    self._physical = 0
+                for va_start, length in reversed(self._reserved):
+                    try:
+                        self._cuda.call(
+                            "cuMemAddressFree", C.c_uint64(va_start), C.c_size_t(length)
+                        )
+                    except Exception:
+                        pass
+                self._reserved.clear()
+        finally:
+            if pushed:
+                pop_ctx = C.c_void_p()
+                try:
+                    self._cuda.call("cuCtxPopCurrent_v2", C.byref(pop_ctx))
+                except Exception:
+                    pass
+            if self._primary_ctx is not None:
+                self._primary_ctx = None
+                try:
+                    self._cuda.call("cuDevicePrimaryCtxRelease_v2", C.c_int(self._device))
+                except Exception:
+                    try:
+                        self._cuda.call("cuDevicePrimaryCtxRelease", C.c_int(self._device))
+                    except Exception:
+                        pass

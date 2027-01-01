@@ -4555,13 +4555,13 @@ mod tests {
             true,
         )
         .unwrap();
-        let inits = [schema::SignedInitializerSpan {
+        let inits = schema::RankSignedInitializers::from_spans(vec![schema::SignedInitializerSpan {
             allocation: "device-0".into(),
             destination_offset: 0,
             payload_id: *weight_id.as_bytes(),
             source_offset: 0,
             nbytes: 4096,
-        }];
+        }]);
         let got = opened.adapter_span_commitment(0, "device-0", 512, 2048).unwrap();
         let expected =
             schema::base_span_metadata_commitment(&inits, "device-0", 512, 2048).unwrap();

@@ -49,6 +49,7 @@ struct DecodedEmbeddingRequest {
     encoding_format: EncodingFormat,
     dimensions: Option<usize>,
     core_parameters: CoreParameters,
+    adapters: Vec<crate::execution::AdapterSpec>,
 }
 
 fn decode_token_list(value: &Value) -> Result<Vec<u32>> {
@@ -194,7 +195,13 @@ fn decode_request(
     for key in object.keys() {
         if !matches!(
             key.as_str(),
-            "model" | "input" | "encoding_format" | "dimensions" | "user" | "core_parameters"
+            "model"
+                | "input"
+                | "encoding_format"
+                | "dimensions"
+                | "user"
+                | "core_parameters"
+                | "adapters"
         ) {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -277,11 +284,13 @@ fn decode_request(
         }
     };
     let core_parameters = decode_core_parameters(state, object.get("core_parameters"))?;
+    let adapters = super::models::parse_request_adapters(object)?;
     Ok(DecodedEmbeddingRequest {
         input,
         encoding_format,
         dimensions,
         core_parameters,
+        adapters,
     })
 }
 
@@ -398,6 +407,16 @@ pub(super) async fn create(
     let decoded = match decode_request(&state, &payload, embedding_dim) {
         Ok(decoded) => decoded,
         Err(error) => return rejection(&state, &id, "decode", error),
+    };
+    let adapter_controller = state.runtime.adapter_controller();
+    let cohort = match super::models::resolve_request_cohort(
+        adapter_controller.as_ref(),
+        &decoded.adapters,
+    )
+    .await
+    {
+        Ok(cohort) => cohort,
+        Err(error) => return rejection(&state, &id, "admission", error),
     };
 
     let encode_frontend = state.runtime.config().contract.frontend.encode.as_ref();
@@ -540,6 +559,7 @@ pub(super) async fn create(
         items,
         output: EncodeOutputSelection::Embedding,
         core_parameters: decoded.core_parameters,
+        cohort,
     }) {
         Ok(ticket) => ticket,
         Err(error) => return rejection(&state, &id, "submit", error),
@@ -910,5 +930,134 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn embeddings_route_supports_dynamic_adapters_and_rejects_unknown() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+            ResolvedAdapter,
+        };
+        use std::sync::Mutex;
+
+        struct FakeEmbedAdapterController {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+        }
+
+        impl AdapterController for FakeEmbedAdapterController {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                let active = self.active.lock().unwrap().clone();
+                let active_scale = active
+                    .entries()
+                    .iter()
+                    .find(|a| a.id == "domain-embed")
+                    .map(|a| a.scale);
+                Ok(vec![AdapterDescriptor {
+                    id: "domain-embed".into(),
+                    adapter_name: "domain-embed".into(),
+                    core_id: "ab".repeat(32),
+                    base_model_identity: "org/test-embed".into(),
+                    default_scale: 0.75,
+                    phases: vec!["patch_accumulate".into()],
+                    touched_bytes: 512,
+                    weight_bytes: 128,
+                    loaded: true,
+                    active: active_scale.is_some(),
+                    active_scale,
+                }])
+            }
+
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+
+            fn resolve_cohort(&self, specs: &[AdapterSpec]) -> Result<AdapterCohort> {
+                let mut entries = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    if spec.id != "domain-embed" {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("adapter '{}' not found", spec.id),
+                        ));
+                    }
+                    entries.push(ResolvedAdapter {
+                        id: "domain-embed".into(),
+                        adapter_name: "domain-embed".into(),
+                        core_id: [0xab; 32],
+                        scale: spec.scale.unwrap_or(0.75),
+                    });
+                }
+                AdapterCohort::from_resolved(entries)
+            }
+
+            fn apply_cohort(&self, cohort: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                let mut active = self.active.lock().unwrap();
+                let switched = *active != *cohort;
+                if switched {
+                    self.switches.lock().unwrap().push(cohort.clone());
+                    *active = cohort.clone();
+                }
+                Ok(AdapterSwitchOutcome {
+                    switched,
+                    restored_base: switched,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(switched && !cohort.is_base()),
+                    elapsed_ms: 0.2,
+                })
+            }
+
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        let (addr, serving, runtime) = spawn_test_server(false, OutputKind::EmbeddingF32, 4).await;
+        let controller = Arc::new(FakeEmbedAdapterController {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+        });
+        runtime.attach_adapter_controller(controller.clone());
+
+        let (status, _, _) = http_json(
+            addr,
+            "POST",
+            "/v1/embeddings",
+            Some(json!({ "input": "hello", "adapters": [{"id": "missing"}] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, _, _) = http_json(
+            addr,
+            "POST",
+            "/v1/embeddings",
+            Some(json!({ "input": "hello", "adapters": [{"id": "domain-embed"}] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let (status, _, listed) = http_json(addr, "GET", "/v1/adapters", None).await;
+        assert_eq!(status, 200);
+        assert_eq!(listed["data"][0]["active"], true);
+        assert_eq!(listed["active_cohort"][0]["id"], "domain-embed");
+
+        let (status, _, _) = http_json(
+            addr,
+            "POST",
+            "/v1/embeddings",
+            Some(json!({ "input": "hello" }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let switches = controller.switches.lock().unwrap();
+        assert_eq!(switches.len(), 2);
+        assert_eq!(switches[0].entries().len(), 1);
+        assert!(switches[1].is_base());
+        drop(switches);
+
+        serving.abort();
+        runtime.close();
     }
 }

@@ -1120,6 +1120,8 @@ pub(super) struct AdapterRankView<'a> {
     pub(super) device: i32,
     pub(super) rank: usize,
     pub(super) integrated: bool,
+    pub(super) host_vmm: bool,
+    pub(super) compute_partition: Option<super::PartitionClusterContext>,
     pub(super) sleeping: bool,
     pub(super) poisoned: bool,
     pub(super) fixed_allocations: &'a [FixedVmmAllocation],
@@ -1133,6 +1135,8 @@ pub(super) struct RankVmmState {
     device: i32,
     rank: usize,
     integrated: bool,
+    host_vmm: bool,
+    compute_partition: Option<super::PartitionClusterContext>,
     multi_host: bool,
     peer_readers: HashMap<u64, Vec<(usize, i32)>>,
     persistent_worker: Option<Arc<PersistentWorkerRuntime>>,
@@ -1229,6 +1233,8 @@ impl RankVmmState {
             device: rank.device,
             rank: rank.rank,
             integrated: rank.is_unified(),
+            host_vmm: rank.host_vmm,
+            compute_partition: rank.compute_partition_cluster(),
             multi_host,
             peer_readers: rank.peer_readers.clone(),
             persistent_worker: rank.persistent_worker.clone(),
@@ -1714,7 +1720,7 @@ impl RankVmmState {
         planned_level1_backup_bytes(&self.fixed_allocations, spans)
     }
 
-    fn pause_workers(&self) -> Result<()> {
+    pub(super) fn pause_workers(&self) -> Result<()> {
         if let Some(worker) = self.persistent_worker.as_ref() {
             worker.pause()?;
         }
@@ -1724,9 +1730,9 @@ impl RankVmmState {
         Ok(())
     }
 
-    /// Resume workers after a pre-unmap sleep backup rollback where all device pools,
-    /// completion slots, and directory tables stayed live and untouched.
-    fn resume_workers(&self) -> Result<()> {
+    /// Resume workers after a pre-unmap sleep backup rollback or adapter switch where all device
+    /// pools, completion slots, and directory tables stayed live and untouched.
+    pub(super) fn resume_workers(&self) -> Result<()> {
         for channel in &self.async_transfers {
             channel.start()?;
         }
@@ -1873,6 +1879,8 @@ impl RankVmmState {
             device: self.device,
             rank: self.rank,
             integrated: self.integrated,
+            host_vmm: self.host_vmm,
+            compute_partition: self.compute_partition,
             sleeping: self.sleeping_level.is_some(),
             poisoned: self.poisoned,
             fixed_allocations: &self.fixed_allocations,
@@ -1895,6 +1903,8 @@ impl RankVmmState {
             device: 0,
             rank,
             integrated: false,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: None,
@@ -1939,6 +1949,41 @@ impl RankVmmState {
     /// Reload clean base-core weights directly into mapped fixed-VA device allocations without
     /// unmapping or remapping VMM ranges. Callers must quiesce all serving work first.
     ///
+    /// Pauses any persistent worker and async-transfer channels before issuing `cuCtxSynchronize`
+    /// and resumes them before returning so background workers never deadlock or race with
+    /// in-place weight reloads.
+    #[cfg(test)]
+    pub(super) fn reload_base_weights_in_place(
+        &mut self,
+        dirty_ranges: Option<&[(u64, u64)]>,
+    ) -> Result<u64> {
+        if self.poisoned {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot reload base weights on a poisoned rank",
+            ));
+        }
+        if self.sleeping_level.is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot reload base weights while the rank is sleeping",
+            ));
+        }
+        if let Err(err) = self.pause_workers() {
+            self.poisoned = true;
+            return Err(err);
+        }
+        let result = self.reload_base_weights_in_place_paused(dirty_ranges);
+        if let Err(resume_err) = self.resume_workers() {
+            self.poisoned = true;
+            return Err(result.err().unwrap_or(resume_err));
+        }
+        result
+    }
+
+    /// Reload clean base-core weights directly into mapped fixed-VA device allocations while
+    /// persistent workers and async-transfer channels are already paused by the caller.
+    ///
     /// When `dirty_ranges` is `Some(ranges)`, validates that every byte lies inside mapped
     /// non-pinned fixed allocations, zeros any sparse zero-initialized gaps or unwritten strided
     /// holes within `ranges`, and reloads only the overlapping payload slices and relocations
@@ -1946,7 +1991,7 @@ impl RankVmmState {
     /// weight gaps in payload-backed (`!pinned && preserve_in_level1`) allocations while preserving
     /// runtime-published `capacity_target` and `tuning_output_spans`, then reloads every device
     /// payload chunk and relocation. Returns the total base bytes restored (payload plus zeroed).
-    pub(super) fn reload_base_weights_in_place(
+    pub(super) fn reload_base_weights_in_place_paused(
         &mut self,
         dirty_ranges: Option<&[(u64, u64)]>,
     ) -> Result<u64> {
@@ -8192,6 +8237,8 @@ mod tests {
             device,
             rank: 0,
             integrated,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: None,
@@ -9081,6 +9128,8 @@ stamp:
                 device,
                 rank,
                 integrated,
+                host_vmm: false,
+                compute_partition: None,
                 multi_host: true,
                 peer_readers: HashMap::new(),
                 persistent_worker: None,
@@ -10260,6 +10309,8 @@ stamp:
             device,
             rank: 0,
             integrated,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: None,
@@ -10872,6 +10923,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             device,
             rank: 0,
             integrated,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: Some(Arc::clone(&persistent_worker)),
@@ -11291,6 +11344,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             device,
             rank: 0,
             integrated,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: None,
@@ -11682,6 +11737,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             device,
             rank: 0,
             integrated,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: None,
@@ -12306,6 +12363,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             device,
             rank: 0,
             integrated,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: None,
@@ -12520,6 +12579,8 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             device: 0,
             rank,
             integrated: false,
+            host_vmm: false,
+            compute_partition: None,
             multi_host: false,
             peer_readers: HashMap::new(),
             persistent_worker: None,

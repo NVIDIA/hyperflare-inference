@@ -1168,7 +1168,7 @@ fn early_ready_peer_survives_a_disk_renewed_head_while_another_peer_drains_for_o
         let watchdog = Arc::new(WatchdogState::for_ranks([engine.manifest()]));
         watchdog.graph_clock.set(clock.clone()).unwrap();
         let handle = thread::spawn(move || {
-            serve_rank_loop(&mut engine, &mut channel, &mut leases, &watchdog, TIMEOUT, None)
+            serve_rank_loop(&mut engine, &mut channel, &mut leases, &watchdog, TIMEOUT, None, None)
         });
         peers.push((stats, handle));
     }
@@ -5120,4 +5120,201 @@ fn peer_resize_kv_without_sleep_controller_fails_recoverable_without_poison() {
     assert!(shutdown0.drained && shutdown0.error.is_none());
     let shutdown1 = t1.join().unwrap();
     assert!(shutdown1.drained && shutdown1.error.is_none());
+}
+
+#[test]
+fn peer_apply_adapter_aggregates_rolls_back_on_partial_rejection_and_resets_on_level2_wake() {
+    use crate::execution::{
+        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+        ResolvedAdapter, SleepController, SleepLevel, SleepOutcome, WakeOutcome,
+    };
+
+    struct MockPeerAdapter {
+        active: Mutex<AdapterCohort>,
+        reject_core: Option<[u8; 32]>,
+        reloaded: u64,
+        phases: usize,
+        restored_notes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AdapterController for MockPeerAdapter {
+        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+            Ok(Vec::new())
+        }
+        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+            Ok(AdapterCohort::base())
+        }
+        fn active_cohort(&self) -> AdapterCohort {
+            self.active.lock().unwrap().clone()
+        }
+        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+            if let Some(reject) = self.reject_core
+                && target.entries().iter().any(|e| e.core_id == reject)
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "simulated peer missing adapter core",
+                ));
+            }
+            let mut active = self.active.lock().unwrap();
+            let switched = *active != *target;
+            let restored_base = switched && !active.is_base();
+            *active = target.clone();
+            Ok(AdapterSwitchOutcome {
+                switched,
+                restored_base,
+                reloaded_bytes: if restored_base { self.reloaded } else { 0 },
+                phases_executed: if target.is_base() { 0 } else { self.phases },
+                elapsed_ms: 0.1,
+            })
+        }
+        fn note_base_weights_restored(&self) {
+            *self.active.lock().unwrap() = AdapterCohort::base();
+            self.restored_notes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    struct MockPeerSleep;
+    impl SleepController for MockPeerSleep {
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 0,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+    }
+
+    let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "a".into(),
+        adapter_name: "a".into(),
+        core_id: [0x11; 32],
+        scale: 0.75,
+    }])
+    .unwrap();
+    let cohort_b = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "b".into(),
+        adapter_name: "b".into(),
+        core_id: [0x22; 32],
+        scale: 1.0,
+    }])
+    .unwrap();
+
+    let manifest = pipelined_manifest();
+    let local_ctrl = MockControl::new();
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r2, p2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let peer1_adapter = Arc::new(MockPeerAdapter {
+        active: Mutex::new(AdapterCohort::base()),
+        reject_core: None,
+        reloaded: 4096,
+        phases: 3,
+        restored_notes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let peer2_adapter = Arc::new(MockPeerAdapter {
+        active: Mutex::new(AdapterCohort::base()),
+        reject_core: Some([0x22; 32]),
+        reloaded: 8192,
+        phases: 5,
+        restored_notes: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let m1 = manifest.clone();
+    let a1: Arc<dyn AdapterController> = peer1_adapter.clone();
+    let s1: Arc<dyn SleepController> = Arc::new(MockPeerSleep);
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controllers_inner(
+            p1,
+            1,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m1, MockControl::new()),
+            Some(s1),
+            Some(a1),
+        )
+    });
+    let m2 = manifest.clone();
+    let a2: Arc<dyn AdapterController> = peer2_adapter.clone();
+    let s2: Arc<dyn SleepController> = Arc::new(MockPeerSleep);
+    let t2 = thread::spawn(move || {
+        serve_rank_with_controllers_inner(
+            p2,
+            2,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m2, MockControl::new()),
+            Some(s2),
+            Some(a2),
+        )
+    });
+
+    let lc = local_ctrl.clone();
+    let mut coord = ParallelCoordinator::new_with(manifest, vec![r1, r2], move |m| {
+        Ok(MockEngine::new(m, lc))
+    })
+    .unwrap();
+
+    // 1. Applying cohort A across both peers aggregates phases and leaves both on cohort A.
+    let out = coord
+        .apply_adapter_peers(&cohort_a, Duration::from_secs(30))
+        .unwrap();
+    assert!(out.switched);
+    assert_eq!(out.phases_executed, 8);
+    assert_eq!(peer1_adapter.active_cohort(), cohort_a);
+    assert_eq!(peer2_adapter.active_cohort(), cohort_a);
+
+    // 2. Applying cohort B fails recoverably on peer 2 after peer 1 switched -> coordinator rolls
+    //    both peers back to Base without poisoning.
+    let err = coord
+        .apply_adapter_peers(&cohort_b, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))));
+    assert!(coord.poison.is_none());
+    assert_eq!(peer1_adapter.active_cohort(), AdapterCohort::base());
+    assert_eq!(peer2_adapter.active_cohort(), AdapterCohort::base());
+
+    // 3. Switch back to cohort A, then Level-2 sleep + wake notifies peer adapter controllers.
+    coord
+        .apply_adapter_peers(&cohort_a, Duration::from_secs(30))
+        .unwrap();
+    coord
+        .sleep_peers(SleepLevel::Level2, Duration::from_secs(30))
+        .unwrap();
+    coord
+        .wake_peers(SleepLevel::Level2, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(peer1_adapter.active_cohort(), AdapterCohort::base());
+    assert_eq!(peer2_adapter.active_cohort(), AdapterCohort::base());
+    assert_eq!(
+        peer1_adapter
+            .restored_notes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        peer2_adapter
+            .restored_notes
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    let shutdown0 = coord.close();
+    drop(coord);
+    assert!(shutdown0.drained && shutdown0.error.is_none());
+    let shutdown1 = t1.join().unwrap();
+    let shutdown2 = t2.join().unwrap();
+    assert!(shutdown1.drained && shutdown1.error.is_none());
+    assert!(shutdown2.drained && shutdown2.error.is_none());
 }

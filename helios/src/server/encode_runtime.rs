@@ -56,6 +56,7 @@ pub struct EncodeRequest {
     pub items: Vec<EncodeItem>,
     pub output: EncodeOutputSelection,
     pub core_parameters: CoreParameters,
+    pub cohort: crate::execution::AdapterCohort,
 }
 
 /// Dense float32 vectors or scalar scores returned in original request item order.
@@ -812,6 +813,13 @@ pub(crate) trait EncodeExecutor: 'static {
     fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
         Ok(())
     }
+    fn apply_adapter_peers(
+        &mut self,
+        _target: &crate::execution::AdapterCohort,
+        _timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        Ok(None)
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -887,6 +895,14 @@ impl EncodeExecutor for RankExecutor {
         RankExecutor::replay_wake_tuning(self, timeout)
     }
 
+    fn apply_adapter_peers(
+        &mut self,
+        target: &crate::execution::AdapterCohort,
+        timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        RankExecutor::apply_adapter_peers(self, target, timeout)
+    }
+
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
     }
@@ -960,6 +976,7 @@ struct ActiveEncodeRequest {
     dim: usize,
     item_count: usize,
     core_parameters: CoreParameters,
+    cohort: crate::execution::AdapterCohort,
     values: Vec<f32>,
     remaining: usize,
     response: Option<oneshot::Sender<Result<EncodeResponse>>>,
@@ -1011,6 +1028,8 @@ struct EncodeWorker {
     admin_rx: mpsc::Receiver<EncodeAdminCommand>,
     stop: Arc<AtomicBool>,
     sleep_handles: ZeroKvSleepHandles<IncomingEncode>,
+    adapter_controller: Arc<OnceLock<Arc<dyn crate::execution::AdapterController>>>,
+    active_cohort: crate::execution::AdapterCohort,
     next_request_id: u64,
     next_generation: u64,
     active_requests: BTreeMap<u64, ActiveEncodeRequest>,
@@ -1031,6 +1050,7 @@ impl EncodeWorker {
         admin_rx: mpsc::Receiver<EncodeAdminCommand>,
         stop: Arc<AtomicBool>,
         sleep_handles: ZeroKvSleepHandles<IncomingEncode>,
+        adapter_controller: Arc<OnceLock<Arc<dyn crate::execution::AdapterController>>>,
     ) -> Self {
         let max_batch = catalog.max_batch();
         let max_dim = catalog
@@ -1044,6 +1064,8 @@ impl EncodeWorker {
             admin_rx,
             stop,
             sleep_handles,
+            adapter_controller,
+            active_cohort: crate::execution::AdapterCohort::base(),
             next_request_id: 1,
             next_generation: 1,
             active_requests: BTreeMap::new(),
@@ -1125,6 +1147,7 @@ impl EncodeWorker {
                 dim,
                 item_count,
                 core_parameters: incoming.request.core_parameters,
+                cohort: incoming.request.cohort,
                 values: Vec::new(),
                 remaining: item_count,
                 response: Some(incoming.response),
@@ -1408,13 +1431,95 @@ impl EncodeWorker {
         Ok(true)
     }
 
+    fn fail_pending_cohort(&mut self, cohort: &crate::execution::AdapterCohort, error: &Error) {
+        let failed_ids: Vec<u64> = self
+            .active_requests
+            .iter()
+            .filter(|(_, req)| &req.cohort == cohort)
+            .map(|(&id, _)| id)
+            .collect();
+        self.pending_items
+            .retain(|item| !failed_ids.contains(&item.request_id));
+        for id in failed_ids {
+            if let Some(mut req) = self.active_requests.remove(&id) {
+                if !req.terminal_recorded {
+                    req.terminal_recorded = true;
+                    if req.is_cancelled() {
+                        self.sleep_handles
+                            .metrics
+                            .cancelled
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        if let Some(tx) = req.response.take() {
+                            let _ = tx.send(Err(error.clone()));
+                        }
+                        self.sleep_handles
+                            .metrics
+                            .failed
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
     fn dispatch_next<E: EncodeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
         if self.in_flight.is_some() {
             return Ok(false);
         }
         self.reap_cancelled_pending();
-        let Some(first) = self.pending_items.pop_front() else {
-            return Ok(false);
+        let active_pos = self.pending_items.iter().position(|item| {
+            self.active_requests
+                .get(&item.request_id)
+                .is_some_and(|req| req.cohort == self.active_cohort)
+        });
+        let first = match active_pos {
+            Some(pos) => self.pending_items.remove(pos).unwrap(),
+            None => {
+                let Some(front) = self.pending_items.front() else {
+                    return Ok(false);
+                };
+                let Some(target) = self
+                    .active_requests
+                    .get(&front.request_id)
+                    .map(|req| req.cohort.clone())
+                else {
+                    let stale = self.pending_items.pop_front().unwrap();
+                    self.discard_cancelled_item(stale.request_id);
+                    return Ok(true);
+                };
+                if executor.outstanding() > 0 {
+                    return Ok(false);
+                }
+                let Some(controller) = self.adapter_controller.get().cloned() else {
+                    let err = Error::admission(
+                        AdmissionError::Feature,
+                        "dynamic adapters are not configured for this runtime",
+                    );
+                    self.fail_pending_cohort(&target, &err);
+                    return Ok(true);
+                };
+                executor.synchronize_idle()?;
+                match super::models::apply_cohort_coordinated(
+                    controller.as_ref(),
+                    &target,
+                    |cohort, timeout| executor.apply_adapter_peers(cohort, timeout),
+                ) {
+                    Ok(_outcome) => {
+                        self.active_cohort = target;
+                        return Ok(true);
+                    }
+                    Err((err, true)) => {
+                        self.active_cohort = controller.active_cohort();
+                        self.fail_pending_cohort(&target, &err);
+                        return Ok(true);
+                    }
+                    Err((err, false)) => {
+                        self.fail_pending_cohort(&target, &err);
+                        return Err(err);
+                    }
+                }
+            }
         };
         let (first_output, first_params) = match self.active_requests.get(&first.request_id) {
             Some(req) => (req.output, req.core_parameters.clone()),
@@ -1432,7 +1537,8 @@ impl EncodeWorker {
             None
         };
 
-        // Greedily pack consecutive compatible pending items while a prepared bucket fits.
+        // Greedily pack consecutive compatible pending items targeting the active cohort while a
+        // prepared bucket fits.
         while let Some(next) = self.pending_items.front() {
             let Some(next_req) = self.active_requests.get(&next.request_id) else {
                 let stale = self.pending_items.pop_front().unwrap();
@@ -1444,7 +1550,8 @@ impl EncodeWorker {
                 self.discard_cancelled_item(stale.request_id);
                 continue;
             }
-            if next_req.output != first_output
+            if next_req.cohort != self.active_cohort
+                || next_req.output != first_output
                 || !core_parameters_bit_equal(&first_params, &next_req.core_parameters)
             {
                 break;
@@ -1605,11 +1712,22 @@ impl EncodeWorker {
         executor: &mut E,
         command: EncodeAdminCommand,
     ) -> Result<()> {
+        let prev_level = self.sleeping_level();
         let handles = self.sleep_handles.clone();
         let mut adapter = EncodeSleepAdapter(executor);
-        handles.handle_admin_command(&mut adapter, command, "encode", |exec, timeout| {
+        let result = handles.handle_admin_command(&mut adapter, command, "encode", |exec, timeout| {
             self.drain_for_sleep(exec.0, timeout)
-        })
+        });
+        if result.is_ok()
+            && prev_level == Some(SleepLevel::Level2)
+            && self.sleeping_level().is_none()
+        {
+            self.active_cohort = crate::execution::AdapterCohort::base();
+            if let Some(controller) = self.adapter_controller.get() {
+                controller.note_base_weights_restored();
+            }
+        }
+        result
     }
 
     fn poll_admin_command<E: EncodeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
@@ -1773,6 +1891,7 @@ pub struct EncodeRuntime {
     finished: Arc<(Mutex<bool>, Condvar)>,
     metrics: Arc<super::metrics::Metrics>,
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
+    adapter_controller: Arc<OnceLock<Arc<dyn crate::execution::AdapterController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
 }
@@ -1884,6 +2003,8 @@ impl EncodeRuntime {
         let healthy = Arc::new(AtomicBool::new(false));
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>> = Arc::new(OnceLock::new());
+        let adapter_controller: Arc<OnceLock<Arc<dyn crate::execution::AdapterController>>> =
+            Arc::new(OnceLock::new());
         let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
         let sleep_phase = Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE));
 
@@ -1894,6 +2015,7 @@ impl EncodeRuntime {
         let worker_finished = finished.clone();
         let worker_metrics = metrics.clone();
         let worker_sleep_controller = sleep_controller.clone();
+        let worker_adapter_controller = adapter_controller.clone();
         let worker_sleep_state = sleep_state.clone();
         let worker_sleep_phase = sleep_phase.clone();
 
@@ -1928,6 +2050,7 @@ impl EncodeRuntime {
                     admin_rx,
                     worker_stop,
                     worker_sleep_handles,
+                    worker_adapter_controller,
                 );
                 worker.update_metrics();
                 worker_health.store(true, Ordering::Release);
@@ -1957,6 +2080,13 @@ impl EncodeRuntime {
                     &mut shutdown,
                     worker.sleep_handles.sleep_controller.get(),
                 );
+                if worker
+                    .adapter_controller
+                    .get()
+                    .is_some_and(|ctrl| ctrl.has_undrained_work())
+                {
+                    shutdown.drained = false;
+                }
                 worker_metrics.pending.store(0, Ordering::Relaxed);
                 if shutdown.error.is_none() {
                     shutdown.error = error;
@@ -1988,6 +2118,7 @@ impl EncodeRuntime {
                 finished,
                 metrics,
                 sleep_controller,
+                adapter_controller,
                 sleep_state,
                 sleep_phase,
             }),
@@ -2217,6 +2348,19 @@ impl EncodeRuntime {
 
     pub fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
         let _ = self.sleep_controller.set(controller);
+    }
+
+    pub fn attach_adapter_controller(
+        &self,
+        controller: Arc<dyn crate::execution::AdapterController>,
+    ) {
+        let _ = self.adapter_controller.set(controller);
+    }
+
+    pub fn adapter_controller(
+        &self,
+    ) -> Option<Arc<dyn crate::execution::AdapterController>> {
+        self.adapter_controller.get().cloned()
     }
 
     pub fn sleep_status(&self) -> SleepStatus {
@@ -2998,6 +3142,7 @@ pub(crate) mod tests {
                 items,
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap()
             .wait()
@@ -3046,6 +3191,7 @@ pub(crate) mod tests {
                 items,
                 output: EncodeOutputSelection::Score,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap()
             .wait()
@@ -3085,6 +3231,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![1, 2], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap()
             .wait()
@@ -3122,6 +3269,7 @@ pub(crate) mod tests {
                     .collect(),
                 output: EncodeOutputSelection::Score,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         // Wait for A's first 4-item batch to launch and park in-flight so A's 1-item tail
@@ -3145,6 +3293,7 @@ pub(crate) mod tests {
                     .collect(),
                 output: EncodeOutputSelection::Score,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         // Request C has 1 item with shared_prefix_len = 0, followed by D with shared_prefix_len = 2.
@@ -3156,6 +3305,7 @@ pub(crate) mod tests {
                 }],
                 output: EncodeOutputSelection::Score,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         let req_d = runtime
@@ -3168,6 +3318,7 @@ pub(crate) mod tests {
                     .collect(),
                 output: EncodeOutputSelection::Score,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
 
@@ -3221,6 +3372,7 @@ pub(crate) mod tests {
                 items: too_many,
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap_err();
         assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
@@ -3233,6 +3385,7 @@ pub(crate) mod tests {
                 ],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap_err();
         assert!(err.to_string().contains("shared prefix tokens must match"), "{err}");
@@ -3243,6 +3396,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![1, 2], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         for _ in 0..200 {
@@ -3259,6 +3413,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![3, 4], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         let req_c = runtime
@@ -3270,6 +3425,7 @@ pub(crate) mod tests {
                 ],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         // Cancel C while A is still in flight and B is ahead of C in pending_items.
@@ -3317,6 +3473,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![1], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         for _ in 0..200 {
@@ -3331,6 +3488,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![2], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         let req1 = runtime
@@ -3338,6 +3496,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![3], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         hold.store(false, Ordering::Release);
@@ -3432,6 +3591,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![1, 2], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         for _ in 0..200 {
@@ -3471,6 +3631,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![5], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap_err();
         assert!(while_sleeping.to_string().contains("sleeping"), "{while_sleeping}");
@@ -3495,6 +3656,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![9, 10], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap()
             .wait()
@@ -3563,6 +3725,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![1], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         for _ in 0..200 {
@@ -3576,6 +3739,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![2], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         let score_req = runtime
@@ -3583,6 +3747,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![3], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Score,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap();
         hold.store(false, Ordering::Release);
@@ -3639,6 +3804,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![1, 2], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap()
             .wait()
@@ -3708,6 +3874,7 @@ pub(crate) mod tests {
                     }],
                     output: EncodeOutputSelection::Embedding,
                     core_parameters: Default::default(),
+                    cohort: Default::default(),
                 })
                 .unwrap_err();
             assert!(
@@ -3726,6 +3893,7 @@ pub(crate) mod tests {
                 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             })
             .unwrap()
             .wait()
@@ -3906,6 +4074,7 @@ pub(crate) mod tests {
             admin_rx,
             Arc::new(AtomicBool::new(false)),
             sleep_handles,
+            Arc::new(OnceLock::new()),
         );
         let (exec, _, _, _) =
             FakeEncodeExecutor::new(manifest, OutputKind::EmbeddingF32, output_dim);
@@ -3928,6 +4097,7 @@ pub(crate) mod tests {
                 ],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             },
             response: tx1,
             cancelled: cancel1.clone(),
@@ -3943,6 +4113,7 @@ pub(crate) mod tests {
                 ],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             },
             response: tx2,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -3953,6 +4124,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![30], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             },
             response: tx3,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -4016,6 +4188,7 @@ pub(crate) mod tests {
                 ],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             },
             response: tx1,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -4026,6 +4199,7 @@ pub(crate) mod tests {
                 items: vec![EncodeItem { tokens: vec![5], shared_prefix_len: 0 }],
                 output: EncodeOutputSelection::Embedding,
                 core_parameters: Default::default(),
+                cohort: Default::default(),
             },
             response: tx2,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -4054,5 +4228,131 @@ pub(crate) mod tests {
         let r2 = rx2.try_recv().unwrap().unwrap();
         assert_eq!(r2.values.len(), 8);
         assert_eq!(r2.values[0], 5.0);
+    }
+
+    #[test]
+    fn encode_worker_quiesces_before_adapter_switch_and_recovers_on_rejection() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+            ResolvedAdapter,
+        };
+
+        struct MockEncodeAdapter {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+            reject: Option<[u8; 32]>,
+        }
+        impl AdapterController for MockEncodeAdapter {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+            fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                if let Some(rej) = self.reject
+                    && target.entries().iter().any(|e| e.core_id == rej)
+                {
+                    *self.active.lock().unwrap() = AdapterCohort::base();
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "simulated adapter mismatch",
+                    ));
+                }
+                *self.active.lock().unwrap() = target.clone();
+                self.switches.lock().unwrap().push(target.clone());
+                Ok(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: false,
+                    reloaded_bytes: 0,
+                    phases_executed: 1,
+                    elapsed_ms: 0.1,
+                })
+            }
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0xaa; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_bad = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "bad".into(),
+            adapter_name: "bad".into(),
+            core_id: [0xbb; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        let (mut worker, mut exec) = test_worker(&[(2, 16, 16)], 4);
+        let ctrl = Arc::new(MockEncodeAdapter {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+            reject: Some([0xbb; 32]),
+        });
+        let _ = worker.adapter_controller.set(ctrl.clone());
+
+        let (tx_base, mut rx_base) = oneshot::channel();
+        let (tx_a, mut rx_a) = oneshot::channel();
+        let (tx_bad, mut rx_bad) = oneshot::channel();
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![2], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+                cohort: AdapterCohort::base(),
+            },
+            response: tx_base,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![7], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+                cohort: cohort_a.clone(),
+            },
+            response: tx_a,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![9], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+                cohort: cohort_bad,
+            },
+            response: tx_bad,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Base request launches alone (does not coalesce with cohort_a) and holds in-flight.
+        exec.hold_poll.store(true, Ordering::Release);
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert!(ctrl.switches.lock().unwrap().is_empty());
+        assert!(!worker.dispatch_next(&mut exec).unwrap());
+
+        // Drain base request -> next dispatch switches to cohort_a, then launches cohort_a.
+        exec.hold_poll.store(false, Ordering::Release);
+        assert!(worker.poll_completion(&mut exec).unwrap());
+        assert_eq!(rx_base.try_recv().unwrap().unwrap().values[0], 2.0);
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert_eq!(ctrl.active_cohort(), cohort_a);
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert!(worker.poll_completion(&mut exec).unwrap());
+        assert_eq!(rx_a.try_recv().unwrap().unwrap().values[0], 7.0);
+
+        // Next dispatch attempts cohort_bad -> fails recoverably without poisoning worker.
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert!(rx_bad.try_recv().unwrap().is_err());
+        assert_eq!(worker.active_cohort, AdapterCohort::base());
     }
 }

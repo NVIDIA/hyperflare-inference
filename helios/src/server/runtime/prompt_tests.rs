@@ -60,6 +60,7 @@ fn prompt_prefill_gpu_and_native_costs() {
                         handoff_put: None,
                         prefix_handoff: None,
                         prederived_cache_salt: None,
+            cohort: crate::execution::AdapterCohort::base(),
                     };
                     runtime.metrics().scheduler_trace.drain(&mut samples);
                     let started = Instant::now();
@@ -360,6 +361,7 @@ mod retained_cost_qual_tests {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+            cohort: crate::execution::AdapterCohort::base(),
         }
     }
 

@@ -4,9 +4,11 @@
 
 """CPU-only checkpoint validation before b12x weight preparation."""
 
+from .adapter import adapter_server_config
 from .checkpoint import CheckpointError, IndexedCheckpoint, ShardMetadata, TensorMetadata, inspect_indexed_checkpoint
 
 __all__ = [
+    "adapter_server_config",
     "CheckpointError",
     "IndexedCheckpoint",
     "ShardMetadata",

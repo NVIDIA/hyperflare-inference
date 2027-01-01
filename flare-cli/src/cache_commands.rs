@@ -21,7 +21,8 @@ use crate::inspect::{Canvas, bytes, text, thousands};
 use serde_json::Value;
 
 use crate::cli::{
-    CacheArgs, CacheCommand, CacheDownloads, CacheGc, CacheList, CacheRemove, CacheSpec,
+    CacheAdapters, CacheAdaptersCommand, CacheArgs, CacheCommand, CacheDownloads, CacheGc,
+    CacheList, CacheRemove, CacheSpec,
 };
 
 pub fn run(args: CacheArgs) -> Result<(), Box<dyn std::error::Error>> {
@@ -41,6 +42,7 @@ pub fn run(args: CacheArgs) -> Result<(), Box<dyn std::error::Error>> {
         CacheCommand::Downloads(downloads) => show_downloads(&model_root()?, downloads, args.plain),
         CacheCommand::Select(spec) => select(&root()?, spec, args.plain),
         CacheCommand::Remove(remove) => remove_entry(&root()?, remove, args.plain),
+        CacheCommand::Adapters(adapters) => manage_adapters(&model_root()?, adapters, args.plain),
         CacheCommand::Gc(gc) => collect(&root()?, gc, args.plain),
     }
 }
@@ -657,6 +659,269 @@ fn select(root: &Root, spec: CacheSpec, plain: bool) -> Result<(), Box<dyn std::
         .select_default(&model, &version)?;
     entry_result("Default model selected", &identity, &version, plain)?;
     Ok(())
+}
+
+fn is_safe_adapter_component(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part != "refs"
+        && !part.contains(['/', '\\', '\0'])
+}
+
+fn collect_cached_adapters(adapters_root: &Path) -> Result<Vec<(String, PathBuf, Option<String>)>, Box<dyn std::error::Error>> {
+    if !adapters_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    let refs_dir = adapters_root.join("refs");
+    let mut managed_keys = std::collections::BTreeSet::new();
+    if refs_dir.is_dir() {
+        for item in std::fs::read_dir(&refs_dir)? {
+            let item = item?;
+            if !item.file_type()?.is_file() {
+                continue;
+            }
+            let key = item.file_name().to_string_lossy().into_owned();
+            if !is_safe_adapter_component(&key) {
+                continue;
+            }
+            let raw_target = std::fs::read_to_string(item.path())?;
+            let target = raw_target.trim();
+            if !is_safe_adapter_component(target) {
+                continue;
+            }
+            let dir = adapters_root.join(&key).join(target);
+            if dir.join("model.safetensors").is_file() {
+                managed_keys.insert(key.clone());
+                let id = cache::model_identity(&key).unwrap_or_else(|_| key.clone());
+                entries.push((id, dir, Some(key)));
+            }
+        }
+    }
+    for item in std::fs::read_dir(adapters_root)? {
+        let item = item?;
+        if !item.file_type()?.is_dir() {
+            continue;
+        }
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !is_safe_adapter_component(&name) || managed_keys.contains(&name) {
+            continue;
+        }
+        let dir = item.path();
+        if dir.join("model.safetensors").is_file() {
+            entries.push((name, dir, None));
+            continue;
+        }
+        for sub in std::fs::read_dir(&dir)? {
+            let sub = sub?;
+            if !sub.file_type()?.is_dir() {
+                continue;
+            }
+            let sub_name = sub.file_name().to_string_lossy().into_owned();
+            if !is_safe_adapter_component(&sub_name) {
+                continue;
+            }
+            let sub_dir = sub.path();
+            if sub_dir.join("model.safetensors").is_file() {
+                entries.push((format!("{name}/{sub_name}"), sub_dir, None));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(entries)
+}
+
+fn build_adapters_document(model_root: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+    let adapters_root = model_root.join("adapters");
+    let store = flare::application::ModelStore::open(model_root.to_path_buf()).ok();
+    let inspect_opts = flare::application::InspectOptions {
+        unverified: true,
+        memory_map: false,
+        graphs: false,
+        frontend: false,
+        all: false,
+        rank: None,
+        tensor_parallel: None,
+        deployment: None,
+        publisher_keys: Vec::new(),
+        trust_store: None,
+    };
+    let mut items = Vec::new();
+    for (id, path, managed_key) in collect_cached_adapters(&adapters_root)? {
+        let stats = usage(&path)?;
+        let inspected = store.as_ref().and_then(|s| {
+            s.inspect(
+                &flare::application::Source::LocalPath(path.clone()),
+                &inspect_opts,
+            )
+            .ok()
+        });
+        let adapter_meta = inspected
+            .as_ref()
+            .and_then(|doc| doc.get("adapter"))
+            .filter(|v| v.is_object())
+            .cloned();
+        let mut entry = serde_json::json!({
+            "id": id,
+            "path": path.display().to_string(),
+            "logical_bytes": stats.logical_bytes,
+            "physical_bytes": stats.physical_bytes,
+            "files": stats.files,
+        });
+        if let Some(key) = managed_key {
+            entry["managed_key"] = serde_json::json!(key);
+        }
+        if let Some(meta) = adapter_meta {
+            entry["adapter"] = meta;
+        }
+        items.push(entry);
+    }
+    Ok(serde_json::json!({
+        "adapters_dir": adapters_root.display().to_string(),
+        "adapters": items,
+    }))
+}
+
+fn render_adapters_list(document: &Value, mut output: Canvas) -> String {
+    let adapters = document["adapters"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    output.heading("Local adapters");
+    output.row("Storage", &text(&document["adapters_dir"]));
+    if adapters.is_empty() {
+        output.note("No cached adapters found.");
+        return output.finish();
+    }
+    output.row(
+        "Available",
+        &format!(
+            "{} adapter{}",
+            adapters.len(),
+            if adapters.len() == 1 { "" } else { "s" }
+        ),
+    );
+    for item in adapters {
+        output.heading(&text(&item["id"]));
+        output.row("Path", &text(&item["path"]));
+        if let Some(meta) = item.get("adapter").and_then(Value::as_object) {
+            if let Some(base) = meta.get("base_model_identity").and_then(Value::as_str)
+                && !base.is_empty()
+            {
+                output.row("Base model", base);
+            }
+            if let Some(scale) = meta.get("default_scale").and_then(Value::as_f64) {
+                output.row("Default scale", &format!("{scale:.4}").trim_end_matches('0').trim_end_matches('.'));
+            }
+            let spans = meta
+                .get("base_spans_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let span_bytes = meta
+                .get("base_spans_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if spans > 0 || span_bytes > 0 {
+                output.row(
+                    "Patched spans",
+                    &format!("{} spans · {}", thousands(spans), bytes(span_bytes)),
+                );
+            }
+        }
+        output.row(
+            "Disk usage",
+            &format!(
+                "{} physical · {} logical",
+                amount(&item["physical_bytes"]),
+                amount(&item["logical_bytes"]),
+            ),
+        );
+    }
+    output.finish()
+}
+
+fn remove_cached_adapter(
+    model_root: &Path,
+    id: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let adapters_root = model_root.join("adapters");
+    let parts: Vec<&str> = id.split('/').collect();
+    if parts.is_empty() || parts.len() > 2 || !parts.iter().all(|p| is_safe_adapter_component(p)) {
+        return Err(format!("invalid adapter identifier {id:?}").into());
+    }
+    // Check managed key encoding first (e.g. `org/adapter` -> `org--adapter` + `refs/org--adapter`),
+    // then direct relative path under `<core_cache>/adapters`.
+    let encoded_key = cache::model_key(id).ok();
+    if let Some(key) = encoded_key.as_deref()
+        && is_safe_adapter_component(key)
+    {
+        let managed_dir = adapters_root.join(key);
+        let ref_file = adapters_root.join("refs").join(key);
+        if managed_dir.is_dir() || ref_file.is_file() {
+            if ref_file.is_file() {
+                std::fs::remove_file(&ref_file)?;
+            }
+            if managed_dir.is_dir() {
+                std::fs::remove_dir_all(&managed_dir)?;
+            }
+            return Ok(managed_dir);
+        }
+    }
+    let mut target = adapters_root.clone();
+    for part in &parts {
+        target.push(part);
+    }
+    if !target.is_dir() {
+        return Err(format!(
+            "adapter {id:?} not found under {}",
+            adapters_root.display()
+        )
+        .into());
+    }
+    std::fs::remove_dir_all(&target)?;
+    if parts.len() == 1 {
+        let ref_file = adapters_root.join("refs").join(parts[0]);
+        if ref_file.is_file() {
+            std::fs::remove_file(&ref_file)?;
+        }
+    }
+    Ok(target)
+}
+
+fn manage_adapters(
+    model_root: &Path,
+    adapters: CacheAdapters,
+    plain: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match adapters.command {
+        None => {
+            let document = build_adapters_document(model_root)?;
+            if adapters.json {
+                write_stdout_line(&serde_json::to_string_pretty(&document)?)?;
+            } else {
+                write_stdout(&render_adapters_list(&document, Canvas::terminal(plain)))?;
+            }
+            Ok(())
+        }
+        Some(CacheAdaptersCommand::List { json }) => {
+            let document = build_adapters_document(model_root)?;
+            if json || adapters.json {
+                write_stdout_line(&serde_json::to_string_pretty(&document)?)?;
+            } else {
+                write_stdout(&render_adapters_list(&document, Canvas::terminal(plain)))?;
+            }
+            Ok(())
+        }
+        Some(CacheAdaptersCommand::Remove { id }) => {
+            let removed = remove_cached_adapter(model_root, &id)?;
+            let mut output = Canvas::terminal(plain);
+            output.heading("Adapter removed");
+            output.row("Adapter", &id);
+            output.row("Path", &removed.display().to_string());
+            write_stdout(&output.finish())
+        }
+    }
 }
 
 fn remove_entry(
@@ -1757,5 +2022,55 @@ mod tests {
         assert_eq!(usage.shared_logical_bytes, 8 << 20);
         assert_eq!(usage.single_physical_bytes, Some(0));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn cached_adapters_list_and_remove_manage_flat_grouped_and_ref_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "flare-cache-adapters-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let adapters = root.join("adapters");
+        std::fs::create_dir_all(adapters.join("style-flat")).unwrap();
+        std::fs::write(adapters.join("style-flat/model.safetensors"), b"stub").unwrap();
+        std::fs::create_dir_all(adapters.join("group-a/lora-1")).unwrap();
+        std::fs::write(adapters.join("group-a/lora-1/model.safetensors"), b"stub2").unwrap();
+        std::fs::create_dir_all(adapters.join("refs")).unwrap();
+        std::fs::create_dir_all(adapters.join("managed-a/sm120-tp1-20260101")).unwrap();
+        std::fs::write(
+            adapters.join("managed-a/sm120-tp1-20260101/model.safetensors"),
+            b"stub3",
+        )
+        .unwrap();
+        std::fs::write(adapters.join("refs/managed-a"), "sm120-tp1-20260101\n").unwrap();
+
+        let doc = build_adapters_document(&root).unwrap();
+        let ids: Vec<&str> = doc["adapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["group-a/lora-1", "managed-a", "style-flat"]);
+
+        let rendered = render_adapters_list(&doc, Canvas::sized(100, false));
+        assert!(rendered.contains("3 adapters"), "{rendered}");
+        assert!(rendered.contains("style-flat"), "{rendered}");
+
+        // Reject path traversal and reserved `refs`.
+        assert!(remove_cached_adapter(&root, "../models").is_err());
+        assert!(remove_cached_adapter(&root, "refs").is_err());
+
+        // Removing managed adapter clears both directory and ref file.
+        remove_cached_adapter(&root, "managed-a").unwrap();
+        assert!(!adapters.join("managed-a").exists());
+        assert!(!adapters.join("refs/managed-a").exists());
+
+        remove_cached_adapter(&root, "group-a/lora-1").unwrap();
+        assert!(!adapters.join("group-a/lora-1").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

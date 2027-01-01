@@ -281,6 +281,8 @@ pub enum CacheCommand {
     Select(CacheSpec),
     /// Remove a local model version.
     Remove(CacheRemove),
+    /// Manage prepared dynamic weight-patching adapters under `<core_cache>/adapters`.
+    Adapters(CacheAdapters),
     /// Free unused model storage.
     Gc(CacheGc),
 }
@@ -344,6 +346,34 @@ pub struct CacheSpec {
     /// Model and version, as MODEL@VERSION.
     #[arg(value_name = "MODEL@VERSION")]
     pub spec: String,
+}
+
+#[derive(Debug, Args)]
+pub struct CacheAdapters {
+    #[command(subcommand)]
+    pub command: Option<CacheAdaptersCommand>,
+
+    /// Print the listing as JSON (when no subcommand is given).
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CacheAdaptersCommand {
+    /// List prepared adapters under `<core_cache>/adapters`.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Print the listing as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a prepared adapter directory (and matching `refs/` entry) from `<core_cache>/adapters`.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Adapter identifier (directory name or managed key under `<core_cache>/adapters`).
+        #[arg(value_name = "ADAPTER")]
+        id: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -1134,6 +1164,17 @@ pub struct OrbitRun {
     )]
     pub allow_origin: Vec<String>,
 
+    /// Additional directory of prepared adapter cores scanned alongside <core_cache>/adapters
+    /// on every serving rank (also configurable via paths.adapter_dirs). Repeat to include
+    /// multiple directories.
+    #[arg(
+        long = "adapter-dir",
+        value_name = "DIR",
+        action = clap::ArgAction::Append,
+        help_heading = "Serving options"
+    )]
+    pub adapter_dirs: Vec<PathBuf>,
+
     #[command(flatten)]
     pub scheduler: SchedulerOptions,
 
@@ -1157,6 +1198,9 @@ impl OrbitRun {
                 == Some(clap::parser::ValueSource::CommandLine)
         {
             options.extend(["--kv-cache-limit".into(), "auto".into()]);
+        }
+        for dir in &self.adapter_dirs {
+            options.extend(["--adapter-dir".into(), dir.display().to_string()]);
         }
         options
     }
@@ -1234,6 +1278,7 @@ impl OrbitRun {
             transfer_streams: self.transfer_streams,
             api_key_file: self.api_key_file.clone(),
             allow_origin: self.allow_origin.clone(),
+            adapter_dirs: self.adapter_dirs.clone(),
             scheduler: self.scheduler.clone(),
             serving: self.serving.clone(),
             ..Run::orbit_defaults()
@@ -5145,5 +5190,69 @@ mod cache_cli_tests {
             panic!("expected orbit resize");
         };
         assert_eq!(timeout, DEFAULT_SLEEP_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn orbit_run_forwards_repeatable_adapter_dir_and_models_adapters_parses() {
+        use clap::{CommandFactory, FromArgMatches};
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "org/model",
+                "--adapter-dir",
+                "/srv/adapters-a",
+                "--adapter-dir",
+                "/srv/adapters-b",
+            ])
+            .unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Orbit(orbit) = cli.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        assert_eq!(
+            run.adapter_dirs,
+            vec![
+                PathBuf::from("/srv/adapters-a"),
+                PathBuf::from("/srv/adapters-b"),
+            ]
+        );
+        let opts = run.rank_options(run_matches);
+        assert!(opts.windows(2).any(|w| w == ["--adapter-dir", "/srv/adapters-a"]));
+        assert!(opts.windows(2).any(|w| w == ["--adapter-dir", "/srv/adapters-b"]));
+        assert_eq!(run.run_args().adapter_dirs, run.adapter_dirs);
+
+        let parsed_ls = Cli::try_parse_from(["flare", "models", "adapters", "ls", "--json"]).unwrap();
+        let Command::Models(models) = parsed_ls.command else {
+            panic!("expected models");
+        };
+        assert!(matches!(
+            models.command,
+            CacheCommand::Adapters(CacheAdapters {
+                command: Some(CacheAdaptersCommand::List { json: true }),
+                ..
+            })
+        ));
+
+        let parsed_rm = Cli::try_parse_from(["flare", "models", "adapters", "rm", "style-a"]).unwrap();
+        let Command::Models(models) = parsed_rm.command else {
+            panic!("expected models");
+        };
+        assert!(matches!(
+            models.command,
+            CacheCommand::Adapters(CacheAdapters {
+                command: Some(CacheAdaptersCommand::Remove { ref id }),
+                ..
+            }) if id == "style-a"
+        ));
     }
 }

@@ -1118,16 +1118,6 @@ pub(super) fn reap_cancelled_diffusion(
     changed
 }
 
-pub(super) fn admit_one_diffusion(
-    scheduler: &mut RequestScheduler,
-    waiting: &mut VecDeque<IncomingDiffusion>,
-    active: &mut [Option<ActiveDiffusion>],
-    metrics: &super::metrics::Metrics,
-    now_ns: u64,
-) -> Result<bool> {
-    admit_one_diffusion_for_cohort(scheduler, waiting, active, metrics, now_ns, None)
-}
-
 pub(super) fn admit_one_diffusion_for_cohort(
     scheduler: &mut RequestScheduler,
     waiting: &mut VecDeque<IncomingDiffusion>,
@@ -1746,6 +1736,13 @@ pub(crate) trait DiffusionExecutor: 'static {
     fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
         Ok(())
     }
+    fn apply_adapter_peers(
+        &mut self,
+        _target: &AdapterCohort,
+        _timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        Ok(None)
+    }
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1819,6 +1816,14 @@ impl DiffusionExecutor for RankExecutor {
 
     fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()> {
         RankExecutor::replay_wake_tuning(self, timeout)
+    }
+
+    fn apply_adapter_peers(
+        &mut self,
+        target: &AdapterCohort,
+        timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        RankExecutor::apply_adapter_peers(self, target, timeout)
     }
 
     fn close(&mut self) -> Shutdown {
@@ -2174,7 +2179,9 @@ impl DiffusionWorker {
             return Ok(true);
         };
         executor.synchronize_idle()?;
-        match controller.apply_cohort(&target) {
+        match super::models::apply_cohort_coordinated(controller.as_ref(), &target, |cohort, timeout| {
+            executor.apply_adapter_peers(cohort, timeout)
+        }) {
             Ok(_outcome) => {
                 self.active_cohort = target;
                 while admit_one_diffusion_for_cohort(
@@ -2187,8 +2194,8 @@ impl DiffusionWorker {
                 )? {}
                 Ok(true)
             }
-            Err(err) => {
-                if !controller.has_undrained_work() && !controller.is_poisoned() {
+            Err((err, recoverable)) => {
+                if recoverable {
                     self.active_cohort = controller.active_cohort();
                     self.fail_waiting_cohort(&target, &err);
                     Ok(true)

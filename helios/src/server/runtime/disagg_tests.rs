@@ -1480,6 +1480,7 @@ fn make_raw_prompt(
         handoff_put: None,
         prefix_handoff,
         prederived_cache_salt: None,
+        cohort: crate::execution::AdapterCohort::base(),
     }
 }
 

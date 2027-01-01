@@ -5845,17 +5845,27 @@ unsafe fn instantiate_adapter_graph(
     functions: &HashMap<usize, Handle>,
     function_symbols: &HashMap<usize, String>,
     reference_allocations: &HashMap<String, ResolvedAllocation>,
+    partition_cluster: Option<PartitionClusterContext>,
     host_vmm: bool,
 ) -> Result<Handle> {
     let device_sms = unsafe { device_sm_count(driver, device)? };
-    validate_graph_sm_bounds(
-        &graph_header.name,
-        graph_header.min_compute_sms,
-        graph_header.max_cluster_size,
-        device_sms,
-        false,
-        "",
-    )?;
+    if let Some(partition) = partition_cluster {
+        validate_graph_partition_bounds(
+            &graph_header.name,
+            graph_header.min_compute_sms,
+            graph_header.max_cluster_size,
+            partition,
+        )?;
+    } else {
+        validate_graph_sm_bounds(
+            &graph_header.name,
+            graph_header.min_compute_sms,
+            graph_header.max_cluster_size,
+            device_sms,
+            false,
+            "",
+        )?;
+    }
     let mut records = payload::RecordReader::Borrowed {
         bytes: graph_bytes,
         position: 0,
@@ -5879,6 +5889,7 @@ unsafe fn instantiate_adapter_graph(
         )?;
         let mut template = null_mut();
         let mut executable = null_mut();
+        let mut upload_stream = null_mut();
         let mut dynamic_shared: HashMap<usize, u32> = HashMap::new();
         for &fn_handle in functions.values() {
             let mut allowance = 0i32;
@@ -5893,6 +5904,21 @@ unsafe fn instantiate_adapter_graph(
             .map(|(&id, name)| (id, name.as_str()))
             .collect();
         let build_result = (|| -> Result<Handle> {
+            let (avail_sms, partition_sms, scope, effective_hint) =
+                if let Some(partition) = partition_cluster {
+                    driver.check(
+                        "cuStreamCreate(adapter_upload)",
+                        (driver.stream_create)(&mut upload_stream, CU_STREAM_NON_BLOCKING),
+                    )?;
+                    (
+                        partition.avail_sms,
+                        Some(partition.avail_sms),
+                        "partition",
+                        partition.codec_hint,
+                    )
+                } else {
+                    (device_sms, None, "device", "")
+                };
             driver.check(
                 "cuGraphCreate(adapter)",
                 (driver.graph_create)(&mut template, 0),
@@ -5903,12 +5929,12 @@ unsafe fn instantiate_adapter_graph(
                 graph_index: 0,
                 graph_name: &graph_header.name,
                 graph_context: context,
-                upload_stream: null_mut(),
-                avail_sms: device_sms,
-                partition_sms: None,
-                partition_cluster: None,
-                scope: "device",
-                effective_hint: "",
+                upload_stream,
+                avail_sms,
+                partition_sms,
+                partition_cluster,
+                scope,
+                effective_hint,
                 functions,
                 function_symbols: &function_symbol_refs,
                 events: None,
@@ -5938,6 +5964,14 @@ unsafe fn instantiate_adapter_graph(
                 )?;
                 nodes.push(result);
             }
+            if let Some(partition) = partition_cluster {
+                validate_graph_confirmed_cluster_size(
+                    &graph_header.name,
+                    graph_header.max_cluster_size,
+                    confirmed_max_cluster,
+                    partition,
+                )?;
+            }
             let mut edges_iter = decoded_edges.iter().copied();
             let _ = add_graph_edges_from(
                 driver,
@@ -5951,17 +5985,36 @@ unsafe fn instantiate_adapter_graph(
                         .ok_or_else(|| invalid("adapter graph edge count mismatch"))
                 },
             )?;
-            driver.check(
+            let instantiate_status =
+                (driver.graph_instantiate)(&mut executable, template, graph_header.flags);
+            check_partition_cluster_status(
+                driver,
                 "cuGraphInstantiateWithFlags(adapter)",
-                (driver.graph_instantiate)(&mut executable, template, graph_header.flags),
+                &graph_header.name,
+                instantiate_status,
+                partition_cluster,
             )?;
             driver.check(
                 "cuGraphUpload(adapter)",
-                (driver.graph_upload)(executable, null_mut()),
+                (driver.graph_upload)(executable, upload_stream),
             )?;
-            driver.check("cuCtxSynchronize(adapter_upload)", (driver.context_sync)())?;
+            if upload_stream.is_null() {
+                driver.check("cuCtxSynchronize(adapter_upload)", (driver.context_sync)())?;
+            } else {
+                driver.check(
+                    "cuStreamSynchronize(adapter_upload)",
+                    (driver.stream_sync)(upload_stream),
+                )?;
+            }
             driver.check("cuGraphDestroy(adapter)", (driver.graph_destroy)(template))?;
             template = null_mut();
+            if !upload_stream.is_null() {
+                driver.check(
+                    "cuStreamDestroy(adapter_upload)",
+                    (driver.stream_destroy)(upload_stream),
+                )?;
+                upload_stream = null_mut();
+            }
             Ok(executable)
         })();
         if let Err(err) = build_result {
@@ -5970,6 +6023,9 @@ unsafe fn instantiate_adapter_graph(
             }
             if !template.is_null() {
                 let _ = (driver.graph_destroy)(template);
+            }
+            if !upload_stream.is_null() {
+                let _ = (driver.stream_destroy)(upload_stream);
             }
             return Err(err);
         }

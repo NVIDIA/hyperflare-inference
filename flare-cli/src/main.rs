@@ -129,6 +129,11 @@ fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
                 background_update: true,
                 non_run_swap_notice: !g.json,
             },
+            cli::CacheCommand::Adapters(a) => CommandUpdatePolicy {
+                background_update: true,
+                non_run_swap_notice: !a.json
+                    && !matches!(a.command, Some(cli::CacheAdaptersCommand::List { json: true })),
+            },
             cli::CacheCommand::Select(_) | cli::CacheCommand::Remove(_) => CommandUpdatePolicy {
                 background_update: true,
                 non_run_swap_notice: true,
@@ -481,10 +486,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
     args.validate_disaggregated()?;
-    validate_cli_adapter_dirs(
-        &cli_adapter_dirs,
-        !args.hosts.is_empty() || args.rank.is_some() || args.rendezvous.is_some(),
-    )?;
+    validate_cli_adapter_dirs(&cli_adapter_dirs)?;
     let prefill_key = if !args.prefill_server.is_empty() {
         configuration
             .prefill_api_key_with_home(args.prefill_api_key_file.as_deref(), Some(&home))
@@ -528,8 +530,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configuration
             .apply_model(&mut args.serving, None, &received.authorized.model_names()?)
             .map_err(|error| error.to_string())?;
+        let peer_adapter_cfg = received.authorized.publisher().and_then(|publisher| {
+            let root = received
+                .lease
+                .as_ref()
+                .map(|entry| entry.directory().to_path_buf())
+                .unwrap_or_else(|| args.core.clone().unwrap_or_default());
+            build_adapter_config(&root, &args, core_cache_from_cli, publisher)
+        });
         _lease = received.lease;
-        (received.authorized, Some(received.membership), None)
+        (received.authorized, Some(received.membership), peer_adapter_cfg)
     } else {
         let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
@@ -551,12 +561,6 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized) {
-            if !cli_adapter_dirs.is_empty() {
-                return Err(
-                    "--adapter-dir supports single-host serving only (multi-host cores are not supported)"
-                        .into(),
-                );
-            }
             if !args.prefill_server.is_empty() {
                 return Err(
                     "--prefill-server supports single-host serving only (multi-host cores are not supported)"
@@ -744,7 +748,15 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     };
     let cluster = match cluster {
         Some((cluster, cluster::Membership::Peer(stream), address)) => {
-            serve_peer(owner, &cluster, stream, &address, progress, routing)?;
+            serve_peer(
+                owner,
+                &cluster,
+                stream,
+                &address,
+                progress,
+                routing,
+                adapter_config,
+            )?;
             return Ok(std::process::ExitCode::SUCCESS);
         }
         Some((cluster, cluster::Membership::Zero(streams), _)) => Some((cluster, streams)),
@@ -1448,6 +1460,10 @@ fn serve_peer(
     address: &str,
     mut progress: StartupProgress,
     routing: cluster::Routing,
+    adapter_config: Option<(
+        Vec<std::path::PathBuf>,
+        flare_helios::runtime_core::AdapterTrustPolicy,
+    )>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut manifest = owner.manifests()?.remove(0);
     let mut joined = cluster::peer(&owner, cluster, stream, &progress, routing)?;
@@ -1460,15 +1476,18 @@ fn serve_peer(
         cluster.rank, cluster.world
     );
     let sleep_controller = owner.sleep_controller();
+    let adapter_controller = adapter_config
+        .map(|(roots, trust)| owner.adapter_controller(roots, trust));
     // SAFETY: The core owner and the transport stay live until rank zero confirms drain, and
     // are intentionally retained when it does not.
     let shutdown = unsafe {
-        flare_helios::execution::serve_rank_with_sleep(
+        flare_helios::execution::serve_rank_with_controllers(
             manifest,
             joined.streams,
             cluster.rank,
             cluster.world,
             Some(sleep_controller),
+            adapter_controller,
         )
     };
     if !shutdown.drained {
@@ -1501,21 +1520,8 @@ fn serve_peer(
     }
 }
 
-/// Validate explicit CLI `--adapter-dir` entries: reject them on multi-host runs and verify each
-/// path exists as a directory at startup.
-fn validate_cli_adapter_dirs(
-    cli_adapter_dirs: &[std::path::PathBuf],
-    is_multi_host: bool,
-) -> Result<(), String> {
-    if cli_adapter_dirs.is_empty() {
-        return Ok(());
-    }
-    if is_multi_host {
-        return Err(
-            "--adapter-dir supports single-host serving only (multi-host serving is not supported)"
-                .into(),
-        );
-    }
+/// Validate explicit CLI `--adapter-dir` entries: verify each path exists as a directory at startup.
+fn validate_cli_adapter_dirs(cli_adapter_dirs: &[std::path::PathBuf]) -> Result<(), String> {
     for dir in cli_adapter_dirs {
         if !dir.is_dir() {
             return Err(format!(
@@ -1643,6 +1649,11 @@ fn serve(
         Ok(server) => {
             server.attach_async_transfers(owner.async_transfer_handles());
             server.attach_sleep_controller(owner.sleep_controller());
+            if let Some((adapter_roots, adapter_trust)) = adapter_config {
+                server.attach_adapter_controller(
+                    owner.adapter_controller(adapter_roots, adapter_trust),
+                );
+            }
             server
         }
         Err(error) => {
@@ -2498,15 +2509,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_cli_adapter_dirs_rejects_multihost_and_missing_dirs() {
+    fn validate_cli_adapter_dirs_rejects_missing_dirs() {
         let existing = std::env::temp_dir();
         let missing = existing.join(format!("flare-missing-adapter-dir-{}", std::process::id()));
-        assert!(super::validate_cli_adapter_dirs(&[], true).is_ok());
-        assert!(super::validate_cli_adapter_dirs(&[existing.clone()], false).is_ok());
-        let multihost_err =
-            super::validate_cli_adapter_dirs(&[existing.clone()], true).unwrap_err();
-        assert!(multihost_err.contains("single-host"), "{multihost_err}");
-        let missing_err = super::validate_cli_adapter_dirs(&[missing], false).unwrap_err();
+        assert!(super::validate_cli_adapter_dirs(&[]).is_ok());
+        assert!(super::validate_cli_adapter_dirs(&[existing]).is_ok());
+        let missing_err = super::validate_cli_adapter_dirs(&[missing]).unwrap_err();
         assert!(missing_err.contains("does not exist"), "{missing_err}");
     }
 }
