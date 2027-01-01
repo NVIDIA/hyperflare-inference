@@ -617,7 +617,7 @@ pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContra
     contract_mode(model) == ContractMode::DiffusionOnly
 }
 
-/// Whether a validated protobuf `ModelContract` declares stateless encode graphs exclusively.
+/// Whether a validated protobuf `ModelContract` declares stateless encode graphs (optionally paired with output-free vision graphs).
 pub fn is_encode_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     contract_mode(model) == ContractMode::Encode
 }

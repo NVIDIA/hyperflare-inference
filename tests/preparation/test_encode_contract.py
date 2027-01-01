@@ -637,3 +637,109 @@ def test_encode_contract_and_server_config_with_vision_graphs():
                 graphs=graphs,
                 frontend=contract.encode_frontend(),
             )
+
+    # graph_contracts rejects batch_capacity != 1 for encode-core VISION signatures.
+    encode_sig = sigs["encode_b2_t128_p256"]
+    vision_sig = sigs["vision_p64"]
+    bad_batch_vision_sig = execution.GraphSignature(
+        kind="vision",
+        batch_capacity=2,
+        token_capacity=64,
+        inputs=("vision_pixel_values",),
+    )
+    with pytest.raises(ValueError, match="batch_capacity == 1"):
+        contract.graph_contracts(
+            {"encode_b2_t128_p256": encode_sig, "vision_p64": bad_batch_vision_sig},
+            inputs,
+            continuation=None,
+            outputs=outputs,
+        )
+
+    # PreparedModel enforces 1:1 vision.patch_capacities coverage and batch_capacity == 1.
+    from ignition.preparation.model import PreparedModel
+
+    def _make_prepared_model(test_sigs, vision_caps):
+        v_cfg = {**valid_vision, "patch_capacities": list(vision_caps)}
+        g_list = [
+            g for g in graphs if g["kind"] == pb.ENCODE
+        ] + [
+            {
+                "graph": name,
+                "kind": pb.VISION,
+                "inputs": [],
+                "outputs": [],
+                "state": [],
+                "state_rows_per_request": 0,
+                "embedding_tables": [],
+                "tuned_bindings": [],
+            }
+            for name, sig in test_sigs.items()
+            if sig.kind == "vision"
+        ]
+        m = contract.model_contract(
+            vocabulary=0,
+            input_vocabulary=1000,
+            page_tokens=0,
+            vision=v_cfg,
+            graphs=g_list,
+            frontend=mm_frontend,
+        )
+        sc = encode_server_config(
+            model_id="m-mm",
+            identity="0" * 64,
+            model_contract=m,
+            max_sequence_tokens=128,
+            frontend={},
+            assets={},
+        )
+        import torch
+
+        bufs = {
+            "frame_index": torch.zeros((1,), dtype=torch.int32),
+            "submission_sequence": torch.zeros((1,), dtype=torch.int64),
+            "completion_records": torch.zeros((2, 4, 17), dtype=torch.int64),
+            "emb_out": torch.zeros((2, 8), dtype=torch.float32),
+        }
+        for sig in test_sigs.values():
+            for inp in sig.inputs:
+                bufs.setdefault(inp, torch.zeros((1,), dtype=torch.int32))
+        return PreparedModel(
+            graphs={name: object() for name in test_sigs},
+            signatures=test_sigs,
+            buffers=bufs,
+            device=0,
+            server_config=sc,
+            memory_report={},
+            session=None,
+        )
+
+    # Missing declared patch capacity (declared [64, 128], captured only [64]) -> rejected.
+    with pytest.raises(ValueError, match="patch_capacities"):
+        _make_prepared_model({"encode_b2_t128_p256": encode_sig, "vision_p64": vision_sig}, [64, 128])
+
+    # Extra undeclared captured vision graph (declared [64], captured [64, 128]) -> rejected.
+    vision_sig_128 = execution.GraphSignature(
+        kind="vision",
+        batch_capacity=1,
+        token_capacity=128,
+        inputs=("vision_pixel_values",),
+    )
+    with pytest.raises(ValueError, match="patch_capacities"):
+        _make_prepared_model(
+            {"encode_b2_t128_p256": encode_sig, "vision_p64": vision_sig, "vision_p128": vision_sig_128},
+            [64],
+        )
+
+    # batch_capacity != 1 in PreparedModel -> rejected.
+    with pytest.raises(ValueError, match="batch_capacity == 1"):
+        _make_prepared_model(
+            {"encode_b2_t128_p256": encode_sig, "vision_p64": bad_batch_vision_sig},
+            [64],
+        )
+
+    # Exact 1:1 multi-capacity coverage passes.
+    pm = _make_prepared_model(
+        {"encode_b2_t128_p256": encode_sig, "vision_p64": vision_sig, "vision_p128": vision_sig_128},
+        [64, 128],
+    )
+    assert set(pm.signatures) == {"encode_b2_t128_p256", "vision_p64", "vision_p128"}

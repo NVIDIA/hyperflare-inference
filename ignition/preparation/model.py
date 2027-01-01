@@ -111,6 +111,29 @@ class PreparedModel(PreparedExecution):
                         f"packed prefill graph {name!r} packed_token_capacity "
                         f"({signature.packed_token_capacity}) exceeds prefill_chunk_size ({prefill_chunk})"
                     )
+        is_encode_core = any(sig.kind == "encode" for sig in self.signatures.values())
+        if is_encode_core:
+            vision = (self.server_config.get("model_contract") or {}).get("vision") or {}
+            declared_caps = list(vision.get("patch_capacities") or ())
+            vision_sigs = {
+                name: sig for name, sig in self.signatures.items() if sig.kind == "vision"
+            }
+            for name, sig in vision_sigs.items():
+                if sig.batch_capacity != 1:
+                    raise ValueError(
+                        f"encode vision graph {name!r} must have batch_capacity == 1, got {sig.batch_capacity}"
+                    )
+                if sig.token_capacity not in declared_caps:
+                    raise ValueError(
+                        f"encode vision graph {name!r} token_capacity ({sig.token_capacity}) "
+                        f"is not in declared vision.patch_capacities ({declared_caps})"
+                    )
+            covered_caps = {sig.token_capacity for sig in vision_sigs.values()}
+            if len(vision_sigs) != len(declared_caps) or covered_caps != set(declared_caps):
+                raise ValueError(
+                    f"encode vision graphs must cover vision.patch_capacities 1:1 "
+                    f"(declared={declared_caps}, captured={sorted(covered_caps)})"
+                )
         if self.tuned_bindings:
             contract = dict(self.server_config["model_contract"])
             contract["graphs"] = [dict(graph, tuned_bindings=[dict(buffer=value.buffer, tuning_graph=value.tuning_graph)

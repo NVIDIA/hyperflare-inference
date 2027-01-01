@@ -373,6 +373,10 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
     is_encode_core = continuation is None and any(s.kind == "encode" for s in signatures.values())
     for name, signature in signatures.items():
         kind = signature.kind
+        if kind == "vision" and is_encode_core and signature.batch_capacity != 1:
+            raise ValueError(
+                f"encode vision graph {name!r} must have batch_capacity == 1, got {signature.batch_capacity}"
+            )
         selected = dict(inputs[kind])
         if kind == "speculative" and "speculative_prefix_limits" in signature.inputs:
             selected["speculative_prefix_limits"] = binding("speculative_prefix_limits", p.SPECULATIVE_PREFIX_LIMIT)

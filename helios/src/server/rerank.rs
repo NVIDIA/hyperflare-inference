@@ -419,7 +419,6 @@ pub(super) async fn create(
                     &encode_frontend.pair_suffix_tokens,
                     &mut processed_cache,
                 )?;
-                validate_tokens(&tokens)?;
                 total_tokens = total_tokens
                     .checked_add(tokens.len())
                     .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
