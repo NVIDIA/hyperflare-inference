@@ -159,6 +159,7 @@ fn prompts_match_for_handoff(left: &Prompt, right: &Prompt) -> bool {
         || left.data.vision_token_indices != right.data.vision_token_indices
         || left.message_boundaries != right.message_boundaries
         || left.prompt_logprobs != right.prompt_logprobs
+        || left.cohort != right.cohort
         || left.effective_cache_salt() != right.effective_cache_salt()
         || left.conditioned_inputs.len() != right.conditioned_inputs.len()
     {
@@ -656,6 +657,20 @@ impl PrefillPool {
             if prompts[lead_idx].prompt_logprobs || prompts[lead_idx].tokens.is_empty() {
                 continue;
             }
+            if !prompts[lead_idx].cohort.is_base() {
+                if self.policy == HandoffPolicy::Strict {
+                    metrics.handoff_restore(HandoffRestoreOutcome::StrictFailed);
+                    return Err(Error::admission(
+                        AdmissionError::Feature,
+                        "disaggregated prefill handoff does not support dynamic adapter cohorts under strict policy",
+                    ));
+                }
+                for _ in &group {
+                    metrics.handoff_fallback(HandoffFallbackReason::AdapterCohort);
+                    metrics.handoff_restore(HandoffRestoreOutcome::Fallback);
+                }
+                continue;
+            }
             if has_unsupported_media(&prompts[lead_idx]) {
                 for _ in &group {
                     metrics.handoff_fallback(HandoffFallbackReason::UnsupportedMedia);
@@ -786,6 +801,18 @@ impl PrefillPool {
         metrics: &Metrics,
     ) -> Result<Option<u64>> {
         if prompt.tokens.is_empty() || !prompt.cache_write_policy.allows_host_offload() {
+            return Ok(None);
+        }
+        if !prompt.cohort.is_base() {
+            if self.policy == HandoffPolicy::Strict {
+                metrics.handoff_restore(HandoffRestoreOutcome::StrictFailed);
+                return Err(Error::admission(
+                    AdmissionError::Feature,
+                    "disaggregated prefill handoff does not support dynamic adapter cohorts under strict policy",
+                ));
+            }
+            metrics.handoff_fallback(HandoffFallbackReason::AdapterCohort);
+            metrics.handoff_restore(HandoffRestoreOutcome::Fallback);
             return Ok(None);
         }
         if has_unsupported_media(prompt) {
@@ -1236,5 +1263,78 @@ mod tests {
         assert_eq!(c2.load(Ordering::Relaxed), 2);
 
         let _ = (s0.send(()), s1.send(()), s2.send(()));
+    }
+
+    #[tokio::test]
+    async fn non_base_adapter_cohort_never_delegates_to_base_prefill_server() {
+        let (b0, c0, s0) = spawn_mock_backend(MockOutcome::Ok(4)).await;
+        let metrics = Metrics::new(16, 16, 0, 128);
+        let cohort_a = crate::execution::AdapterCohort::from_resolved(vec![
+            crate::execution::ResolvedAdapter {
+                id: "style-a".into(),
+                adapter_name: "style-a".into(),
+                core_id: [0xaa; 32],
+                scale: 1.0,
+            },
+        ])
+        .unwrap();
+        let prompt = Prompt {
+            tokens: vec![1, 2, 3, 4],
+            message_boundaries: Vec::new(),
+            data: Default::default(),
+            conditioned_inputs: Vec::new(),
+            conditioning: Default::default(),
+            sampling: Default::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 4,
+            reasoning_cut: None,
+            stop_sequences: Vec::new(),
+            stop_strings: Vec::new(),
+            grammar: None,
+            tml_guard: None,
+            ignore_eos: false,
+            cache_salt: None,
+            cache_write_policy: crate::cache::PrefixCacheWritePolicy::default(),
+            logprobs: false,
+            logprob_token_ids: Vec::new(),
+            prompt_logprobs: false,
+            prefill_only: false,
+            preserve_message_anchor: false,
+            defer_uneconomical_anchor: false,
+            handoff_put: None,
+            prefix_handoff: None,
+            prederived_cache_salt: None,
+            cohort: cohort_a,
+        };
+        assert!(
+            prompt
+                .effective_cache_salt()
+                .unwrap()
+                .starts_with(crate::server::runtime::ADAPTER_CACHE_SALT_PREFIX)
+        );
+
+        // 1. Fallback policy skips remote handoff cleanly without invoking Prefill gRPC.
+        let fallback_pool = test_pool(vec![b0]);
+        assert!(
+            fallback_pool
+                .delegate_prefill_only(&prompt, &metrics)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(c0.load(Ordering::Relaxed), 0);
+
+        // 2. Strict policy rejects non-base adapter handoff with AdmissionError::Feature.
+        let (b1, c1, s1) = spawn_mock_backend(MockOutcome::Ok(4)).await;
+        let mut strict_pool = test_pool(vec![b1]);
+        strict_pool.policy = HandoffPolicy::Strict;
+        let err = strict_pool
+            .delegate_prefill_only(&prompt, &metrics)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Feature(_))));
+        assert_eq!(c1.load(Ordering::Relaxed), 0);
+
+        let _ = (s0.send(()), s1.send(()));
     }
 }

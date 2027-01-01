@@ -2340,13 +2340,14 @@ fn sleep_and_wake_peers_round_trip_and_resume_steps() {
     });
     let pc = peer_ctrl.clone();
     let peer_thread = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             peer_stream,
             1,
             2,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm, pc),
             Some(peer_sleep_for_thread),
+            None,
         )
     });
     let lc = local_ctrl.clone();
@@ -2494,13 +2495,14 @@ fn peer_sleep_recoverable_rejection_does_not_poison_coordinator() {
     let pm = manifest.clone();
     let pc = peer_ctrl.clone();
     let peer_thread = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             peer_stream,
             1,
             2,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm, pc),
             Some(peer_sleep_for_thread),
+            None,
         )
     });
     let lc = local_ctrl.clone();
@@ -2620,13 +2622,14 @@ fn peer_downgrade_partial_failure_does_not_wake_peers_and_poisons_coordinator() 
         let pc = peer1_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep1.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer1,
                 1,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -2635,13 +2638,14 @@ fn peer_downgrade_partial_failure_does_not_wake_peers_and_poisons_coordinator() 
         let pc = peer2_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep2.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer2,
                 2,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -2842,13 +2846,14 @@ fn peer_wake_partial_oom_rolls_back_woken_peers_and_poisons_on_failed_resleep() 
         let pc = peer1_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep1.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer1,
                 1,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -2857,13 +2862,14 @@ fn peer_wake_partial_oom_rolls_back_woken_peers_and_poisons_on_failed_resleep() 
         let pc = peer2_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep2.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer2,
                 2,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -3603,13 +3609,14 @@ fn multi_host_async_transfers_wake_splits_vmm_barrier_and_concurrent_tune_replay
         let pc = peer1_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep1.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer1,
                 1,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -3618,13 +3625,14 @@ fn multi_host_async_transfers_wake_splits_vmm_barrier_and_concurrent_tune_replay
         let pc = peer2_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep2.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer2,
                 2,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -3785,13 +3793,14 @@ fn multi_host_async_transfers_wake_tuning_failure_propagates_and_handles_drained
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(NoopSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -3867,13 +3876,14 @@ fn multi_host_async_transfers_wake_tuning_failure_propagates_and_handles_drained
     let pc = peer_ctrl.clone();
     let sc: Arc<dyn SleepController> = Arc::new(NoopSleep(Mutex::new(SleepStatus::default())));
     let peer_thread = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             peer_stream,
             1,
             2,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm, pc),
             Some(sc),
+            None,
         )
     });
     let lc = local_ctrl.clone();
@@ -3972,13 +3982,14 @@ fn multi_host_async_transfers_partial_sleep_fails_closed_without_waking_subset()
         let pc = peer1_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep1.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer1,
                 1,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -3987,13 +3998,14 @@ fn multi_host_async_transfers_partial_sleep_fails_closed_without_waking_subset()
         let pc = peer2_ctrl.clone();
         let sc: Arc<dyn SleepController> = sleep2.clone();
         thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer2,
                 2,
                 3,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         })
     };
@@ -4066,13 +4078,14 @@ fn peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune()
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4111,13 +4124,14 @@ fn peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune()
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4159,13 +4173,14 @@ fn peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune()
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4247,13 +4262,14 @@ fn peer_wake_tuning_deadline_starts_at_first_tune_and_rejects_unsolicited_tune()
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4359,13 +4375,14 @@ fn replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(peer_manifest, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4422,13 +4439,14 @@ fn replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(peer_manifest, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4474,13 +4492,14 @@ fn replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4524,13 +4543,14 @@ fn replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4570,13 +4590,14 @@ fn replay_wake_tuning_pre_broadcast_checks_prevent_stranding_peers_in_collective
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn SleepController> = Arc::new(DeferredSleep(Mutex::new(SleepStatus::default())));
         let peer_thread = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 peer_stream,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -4700,13 +4721,14 @@ fn wire_layout_and_peer_sleep_enforce_async_transfers_agreement() {
     let pc = peer_ctrl.clone();
     let sc: Arc<dyn SleepController> = Arc::new(NonDeferredSleep);
     let peer_thread = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             peer_stream,
             1,
             2,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm, pc),
             Some(sc),
+            None,
         )
     });
     let lc = local_ctrl.clone();
@@ -4852,26 +4874,28 @@ fn peer_resize_kv_query_align_shrink_grow_and_resumes_steps() {
     let pc1 = peer1_ctrl.clone();
     let sc1: Arc<dyn crate::execution::SleepController> = resize1.clone();
     let t1 = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             p1,
             1,
             3,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm1, pc1),
             Some(sc1),
+            None,
         )
     });
     let pm2 = manifest.clone();
     let pc2 = peer2_ctrl.clone();
     let sc2: Arc<dyn crate::execution::SleepController> = resize2.clone();
     let t2 = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             p2,
             2,
             3,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm2, pc2),
             Some(sc2),
+            None,
         )
     });
     let lc = local_ctrl.clone();
@@ -4961,26 +4985,28 @@ fn peer_resize_kv_partial_grow_oom_rolls_back_and_keeps_coordinator_healthy() {
     let pc1 = peer1_ctrl.clone();
     let sc1: Arc<dyn crate::execution::SleepController> = resize1.clone();
     let t1 = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             p1,
             1,
             3,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm1, pc1),
             Some(sc1),
+            None,
         )
     });
     let pm2 = manifest.clone();
     let pc2 = peer2_ctrl.clone();
     let sc2: Arc<dyn crate::execution::SleepController> = resize2.clone();
     let t2 = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             p2,
             2,
             3,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm2, pc2),
             Some(sc2),
+            None,
         )
     });
     let lc = local_ctrl.clone();
@@ -5039,13 +5065,14 @@ fn peer_resize_kv_mismatched_reply_or_downward_align_poisons_coordinator() {
         let pc = peer_ctrl.clone();
         let sc: Arc<dyn crate::execution::SleepController> = resize.clone();
         let t1 = thread::spawn(move || {
-            serve_rank_with_controller(
+            serve_rank_with_controllers_inner(
                 p1,
                 1,
                 2,
                 PeerGraphLeases::new(None, Vec::new()),
                 MockEngine::new(pm, pc),
                 Some(sc),
+                None,
             )
         });
         let lc = local_ctrl.clone();
@@ -5085,12 +5112,13 @@ fn peer_resize_kv_without_sleep_controller_fails_recoverable_without_poison() {
     let pm = manifest.clone();
     let pc = peer_ctrl.clone();
     let t1 = thread::spawn(move || {
-        serve_rank_with_controller(
+        serve_rank_with_controllers_inner(
             p1,
             1,
             2,
             PeerGraphLeases::new(None, Vec::new()),
             MockEngine::new(pm, pc),
+            None,
             None,
         )
     });
@@ -5317,4 +5345,140 @@ fn peer_apply_adapter_aggregates_rolls_back_on_partial_rejection_and_resets_on_l
     let shutdown2 = t2.join().unwrap();
     assert!(shutdown1.drained && shutdown1.error.is_none());
     assert!(shutdown2.drained && shutdown2.error.is_none());
+}
+
+#[test]
+fn peer_apply_adapter_non_base_all_reject_rolls_peers_back_to_base_and_drain_poisons() {
+    use crate::execution::{
+        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+        ResolvedAdapter,
+    };
+
+    struct RejectingPeerAdapter {
+        active: Mutex<AdapterCohort>,
+        reject_core: Mutex<Option<[u8; 32]>>,
+        fail_drain: std::sync::atomic::AtomicBool,
+    }
+
+    impl AdapterController for RejectingPeerAdapter {
+        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+            Ok(Vec::new())
+        }
+        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+            Ok(AdapterCohort::base())
+        }
+        fn active_cohort(&self) -> AdapterCohort {
+            self.active.lock().unwrap().clone()
+        }
+        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+            if self
+                .fail_drain
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return Err(Error::execution(
+                    crate::ExecutionError::Drain,
+                    "simulated unpoisoned drain error",
+                ));
+            }
+            if let Some(reject) = *self.reject_core.lock().unwrap()
+                && target.entries().iter().any(|e| e.core_id == reject)
+            {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "simulated missing adapter core",
+                ));
+            }
+            let mut active = self.active.lock().unwrap();
+            let switched = *active != *target;
+            let restored_base = switched && !active.is_base();
+            *active = target.clone();
+            Ok(AdapterSwitchOutcome {
+                switched,
+                restored_base,
+                reloaded_bytes: 0,
+                phases_executed: usize::from(!target.is_base()),
+                elapsed_ms: 0.1,
+            })
+        }
+        fn note_base_weights_restored(&self) {
+            *self.active.lock().unwrap() = AdapterCohort::base();
+        }
+    }
+
+    let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "a".into(),
+        adapter_name: "a".into(),
+        core_id: [0x11; 32],
+        scale: 1.0,
+    }])
+    .unwrap();
+    let cohort_b = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "b".into(),
+        adapter_name: "b".into(),
+        core_id: [0x22; 32],
+        scale: 1.0,
+    }])
+    .unwrap();
+
+    // 1. 2-host cluster on cohort_a: peer 1 rejects cohort_b pre-load (any_applied == false).
+    //    Coordinator must still send APPLY_ADAPTER(Base) so peer 1 converges to Base with rank 0.
+    let manifest = pipelined_manifest();
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let peer1_adapter = Arc::new(RejectingPeerAdapter {
+        active: Mutex::new(AdapterCohort::base()),
+        reject_core: Mutex::new(Some([0x22; 32])),
+        fail_drain: std::sync::atomic::AtomicBool::new(false),
+    });
+    let m1 = manifest.clone();
+    let a1: Arc<dyn AdapterController> = peer1_adapter.clone();
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controllers_inner(
+            p1,
+            1,
+            2,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m1, MockControl::new()),
+            None,
+            Some(a1),
+        )
+    });
+    let mut coord = ParallelCoordinator::new_with(manifest.clone(), vec![r1], move |m| {
+        Ok(MockEngine::new(m, MockControl::new()))
+    })
+    .unwrap();
+
+    coord
+        .apply_adapter_peers(&cohort_a, Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(peer1_adapter.active_cohort(), cohort_a);
+
+    let err = coord
+        .apply_adapter_peers(&cohort_b, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))));
+    assert!(coord.poison.is_none());
+    assert_eq!(
+        peer1_adapter.active_cohort(),
+        AdapterCohort::base(),
+        "peer must roll back to Base even when no peer applied cohort_b"
+    );
+
+    // 2. Peer ExecutionError::Drain is NEVER downgraded into recoverable AdmissionError::Capacity
+    //    and poisons the coordinator immediately.
+    peer1_adapter
+        .fail_drain
+        .store(true, std::sync::atomic::Ordering::Release);
+    let fatal_err = coord
+        .apply_adapter_peers(&cohort_a, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        matches!(fatal_err, Error::Execution(_)),
+        "expected fatal execution error on peer drain failure, got {fatal_err:?}"
+    );
+    assert!(coord.poison.is_some());
+
+    let _ = coord.close();
+    drop(coord);
+    let shutdown1 = t1.join().unwrap();
+    assert!(shutdown1.error.is_some());
 }

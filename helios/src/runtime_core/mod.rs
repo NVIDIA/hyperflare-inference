@@ -16307,4 +16307,209 @@ mod early_tuning_tests {
             reloc,
         )]));
     }
+
+    #[test]
+    fn instantiate_adapter_graph_enforces_partition_bounds_and_upload_stream_lifecycle() {
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        const MULTIPROCESSOR_COUNT_ATTR: c_int = 16;
+
+        static STREAM_CREATES: AtomicUsize = AtomicUsize::new(0);
+        static STREAM_SYNCS: AtomicUsize = AtomicUsize::new(0);
+        static STREAM_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static CTX_SYNCS: AtomicUsize = AtomicUsize::new(0);
+        static GRAPH_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static EXEC_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+        static LAST_UPLOAD_STREAM_NONNULL: AtomicBool = AtomicBool::new(false);
+        static FAIL_UPLOAD: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn stub_device_attr(
+            value: *mut c_int,
+            attr: c_int,
+            _dev: c_int,
+        ) -> c_int {
+            if attr == MULTIPROCESSOR_COUNT_ATTR {
+                unsafe { *value = 128 };
+            } else {
+                unsafe { *value = 0 };
+            }
+            0
+        }
+        unsafe extern "C" fn stub_stream_create(out: *mut Handle, _flags: c_uint) -> c_int {
+            STREAM_CREATES.fetch_add(1, Ordering::SeqCst);
+            unsafe { *out = 0x5500usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_stream_sync(_stream: Handle) -> c_int {
+            STREAM_SYNCS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_stream_destroy(_stream: Handle) -> c_int {
+            STREAM_DESTROYS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_ctx_sync() -> c_int {
+            CTX_SYNCS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_graph_create(out: *mut Handle, _flags: c_uint) -> c_int {
+            unsafe { *out = 0x6600usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_graph_destroy(_g: Handle) -> c_int {
+            GRAPH_DESTROYS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_graph_instantiate(
+            out: *mut Handle,
+            _template: Handle,
+            _flags: u64,
+        ) -> c_int {
+            unsafe { *out = 0x7700usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_graph_upload(_exec: Handle, stream: Handle) -> c_int {
+            LAST_UPLOAD_STREAM_NONNULL.store(!stream.is_null(), Ordering::SeqCst);
+            if FAIL_UPLOAD.load(Ordering::SeqCst) {
+                700
+            } else {
+                0
+            }
+        }
+        unsafe extern "C" fn stub_exec_destroy(_exec: Handle) -> c_int {
+            EXEC_DESTROYS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.device_attribute = stub_device_attr;
+        stub.stream_create = stub_stream_create;
+        stub.stream_sync = stub_stream_sync;
+        stub.stream_destroy = stub_stream_destroy;
+        stub.context_sync = stub_ctx_sync;
+        stub.graph_create = stub_graph_create;
+        stub.graph_destroy = stub_graph_destroy;
+        stub.graph_instantiate = stub_graph_instantiate;
+        stub.graph_upload = stub_graph_upload;
+        stub.executable_destroy = stub_exec_destroy;
+
+        let empty_header = |min_sms: u32| format::Graph {
+            name: "adapter_patch_test".into(),
+            flags: 0,
+            resource: String::new(),
+            node_count: 0,
+            edge_count: 0,
+            functions: Vec::new(),
+            min_compute_sms: min_sms,
+            max_cluster_size: 1,
+        };
+        let partition = PartitionClusterContext {
+            avail_sms: 40,
+            compute_coscheduled: Some(8),
+            structured_split: true,
+            codec_hint: "",
+        };
+
+        // 1. Partition SM floor violation fails before creating any CUDA stream or graph.
+        STREAM_CREATES.store(0, Ordering::SeqCst);
+        let err = unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(64),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(partition),
+                false,
+            )
+        }
+        .unwrap_err();
+        assert!(err.to_string().contains("40"));
+        assert_eq!(STREAM_CREATES.load(Ordering::SeqCst), 0);
+
+        // 2. Partitioned instantiation creates, uploads on, syncs, and destroys a temporary stream.
+        STREAM_CREATES.store(0, Ordering::SeqCst);
+        STREAM_SYNCS.store(0, Ordering::SeqCst);
+        STREAM_DESTROYS.store(0, Ordering::SeqCst);
+        CTX_SYNCS.store(0, Ordering::SeqCst);
+        GRAPH_DESTROYS.store(0, Ordering::SeqCst);
+        FAIL_UPLOAD.store(false, Ordering::SeqCst);
+        let exec = unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(32),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(partition),
+                false,
+            )
+        }
+        .unwrap();
+        assert_eq!(exec, 0x7700usize as Handle);
+        assert!(LAST_UPLOAD_STREAM_NONNULL.load(Ordering::SeqCst));
+        assert_eq!(STREAM_CREATES.load(Ordering::SeqCst), 1);
+        assert_eq!(STREAM_SYNCS.load(Ordering::SeqCst), 1);
+        assert_eq!(STREAM_DESTROYS.load(Ordering::SeqCst), 1);
+        assert_eq!(CTX_SYNCS.load(Ordering::SeqCst), 0);
+        assert_eq!(GRAPH_DESTROYS.load(Ordering::SeqCst), 1);
+
+        // 3. Upload error cleans up executable, template, and temporary upload stream.
+        STREAM_DESTROYS.store(0, Ordering::SeqCst);
+        GRAPH_DESTROYS.store(0, Ordering::SeqCst);
+        EXEC_DESTROYS.store(0, Ordering::SeqCst);
+        FAIL_UPLOAD.store(true, Ordering::SeqCst);
+        assert!(unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(32),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                Some(partition),
+                false,
+            )
+        }
+        .is_err());
+        assert_eq!(EXEC_DESTROYS.load(Ordering::SeqCst), 1);
+        assert_eq!(GRAPH_DESTROYS.load(Ordering::SeqCst), 1);
+        assert_eq!(STREAM_DESTROYS.load(Ordering::SeqCst), 1);
+
+        // 4. Unpartitioned instantiation uses null stream and cuCtxSynchronize.
+        STREAM_CREATES.store(0, Ordering::SeqCst);
+        CTX_SYNCS.store(0, Ordering::SeqCst);
+        FAIL_UPLOAD.store(false, Ordering::SeqCst);
+        let exec = unsafe {
+            instantiate_adapter_graph(
+                &stub,
+                0x1000usize as Handle,
+                0,
+                0,
+                &empty_header(32),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                None,
+                false,
+            )
+        }
+        .unwrap();
+        assert_eq!(exec, 0x7700usize as Handle);
+        assert!(!LAST_UPLOAD_STREAM_NONNULL.load(Ordering::SeqCst));
+        assert_eq!(STREAM_CREATES.load(Ordering::SeqCst), 0);
+        assert_eq!(CTX_SYNCS.load(Ordering::SeqCst), 1);
+    }
 }

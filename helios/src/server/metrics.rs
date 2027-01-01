@@ -543,14 +543,16 @@ pub(super) enum HandoffFallbackReason {
     ClaimFailed,
     ScopeMismatch,
     UnsupportedMedia,
+    AdapterCohort,
 }
 
 impl HandoffFallbackReason {
-    const LABELS: [(Self, &'static str); 4] = [
+    const LABELS: [(Self, &'static str); 5] = [
         (Self::RpcFailed, "rpc_failed"),
         (Self::ClaimFailed, "claim_failed"),
         (Self::ScopeMismatch, "scope_mismatch"),
         (Self::UnsupportedMedia, "unsupported_media"),
+        (Self::AdapterCohort, "adapter_cohort"),
     ];
 }
 
@@ -711,7 +713,7 @@ pub(super) struct Metrics {
     handoff_store_wait_ns: Histogram<21>,
     handoff_rpc_ns: Histogram<21>,
     handoff_restore: [AtomicU64; 4],
-    handoff_fallback: [AtomicU64; 4],
+    handoff_fallback: [AtomicU64; 5],
     learned_draft_steps: AtomicU64,
     pub sampling_clamps: super::request::clamps::SamplingClampCounts,
 }

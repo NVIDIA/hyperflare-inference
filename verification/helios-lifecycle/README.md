@@ -260,7 +260,13 @@ error or timeout), coordinator migration timeout, idle `SLEEP`/`SLEPT`
 idle live VMM KV cache resizing over `RESIZE_KV`/`RESIZED_KV` (`CoordResizeKvOk`,
 `CoordResizeKvPartialCommit`, `CoordResizeKvRollbackSubset`,
 `CoordResizeKvPoison`) tracking per-rank active page state (`coordPages`,
-`peerPages`, `resizeActive`), and `DRAIN`/`DRAINED` teardown. Invariants verify
+`peerPages`, `resizeActive`), idle dynamic adapter cohort switching over
+`APPLY_ADAPTER`/`APPLIED_ADAPTER` (`CoordApplyAdapterOk`,
+`CoordApplyAdapterPartialCommit`, `CoordApplyAdapterNonBaseReject`,
+`CoordApplyAdapterRollbackBase`, `CoordApplyAdapterPoison`) plus Level-2 wake
+cohort reset (`CoordWakePeersOk(..., isLevel2 = TRUE)`) tracking per-rank active
+cohort state (`coordCohort`, `peerCohort`, `adapterActive`), and `DRAIN`/`DRAINED`
+teardown. Invariants verify
 every-peer readiness before commit (`CommitRequiresEveryPeer`), resolution of
 already-`READY` frames before exiting after an undrained peer migration error or
 timeout so collectives never strand (`NoStrandedCollective`), immediate
@@ -274,7 +280,9 @@ tuning windows before resuming forward steps (`WakeTuningRequiresPriorWake`),
 fail-closed partial sleep and immediate peer abandonment on undrained wake tuning
 failure (`UndrainedTuningAbandonsPeer`), cross-rank active KV page agreement
 whenever unpoisoned and not mid-rollback with no step submissions while pages
-are split (`ResizeKeepsRanksAligned`), and bounded ordered execution windows
+are split (`ResizeKeepsRanksAligned`), cross-rank active adapter cohort agreement
+whenever unpoisoned and not mid-rollback with no step submissions while cohorts
+are split (`AdapterKeepsRanksAligned`), and bounded ordered execution windows
 (`WindowAndOrder`).
 `execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges`
 drives production `ParallelCoordinator` and `serve_rank_loop` instances over
@@ -286,12 +294,17 @@ sleep/wake/two-graph tuning/step round-trip (Trace 5), drained versus undrained
 peer wake tuning failure (Trace 6), fail-closed partial peer sleep on an
 `Execution.async_transfers` core (Trace 7), idle `RESIZE_KV` query/align/shrink
 and partial peer grow commit followed by subset rollback and normal step
-execution (Trace 8), and fail-closed poisoning on a mismatched `RESIZE_KV` reply
-blocking subsequent submissions (Trace 9), emitting a 35-integer projection
-checked against `ParallelProtocol.AllowedEdge`. Model and Rust source mutations
-in `check.py --mutations` verify each guard (including `ParallelProtocol.tla`
-resize/rollback invariants, `parallel.rs` resize/rollback/poison checks, and
-`server/runtime.rs` multi-host divergence/rollback/health guards) fails when
+execution (Trace 8), fail-closed poisoning on a mismatched `RESIZE_KV` reply
+blocking subsequent submissions (Trace 9), idle `APPLY_ADAPTER` switches with
+partial-commit rollback, all-peer non-base pre-load rejection rollback to Base,
+and Level-2 wake cohort reset followed by normal step execution (Trace 10), and
+fail-closed poisoning on a fatal peer `APPLY_ADAPTER` drain error (Trace 11),
+emitting a 39-integer projection checked against `ParallelProtocol.AllowedEdge`.
+Model and Rust source mutations in `check.py --mutations` verify each guard
+(including `ParallelProtocol.tla` resize/adapter rollback invariants,
+`parallel.rs` resize/adapter rollback and poison checks, `core/schema.rs`
+relocation-overlap rejection, `runtime_core/adapter.rs` pause-failure poisoning,
+and `server/runtime.rs` multi-host divergence/rollback/health guards) fails when
 bypassed.
 
 The commitment transition represents the marker set after successful peer

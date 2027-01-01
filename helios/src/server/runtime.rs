@@ -166,7 +166,7 @@ pub struct ReasoningCut {
 const SPEECH_CACHE_SALT_PREFIX: &str = "flare-speech-v1:";
 const RAW_CACHE_SALT_ESCAPE_PREFIX: &str = "flare-raw-v1:";
 pub(crate) const EPHEMERAL_HANDOFF_SALT_PREFIX: &str = "flare-ephemeral-v1:";
-const ADAPTER_CACHE_SALT_PREFIX: &str = "flare.adapter.prefix.v1:";
+pub(super) const ADAPTER_CACHE_SALT_PREFIX: &str = "flare.adapter.prefix.v1:";
 
 fn fanout_prompt_hash(incoming: &Incoming) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -2908,7 +2908,13 @@ impl ModelRuntime {
     }
 
     pub(super) fn healthy_sleep_snapshot(&self) -> Option<SleepRuntimeState> {
-        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+        if !self.healthy.load(Ordering::Acquire)
+            || self.stop.load(Ordering::Acquire)
+            || self
+                .adapter_controller
+                .get()
+                .is_some_and(|ctrl| ctrl.has_undrained_work() || ctrl.is_poisoned())
+        {
             return None;
         }
         let state = self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
@@ -4998,8 +5004,10 @@ impl<'a> Worker<'a> {
             progress |= self.poll_kv_migration(executor)?;
             progress |= self.publish()?;
             progress |= self.service_store()?;
-            // Skip tier migration while draining requests right before unmapping the KV cache.
-            progress |= self.admit_waiting::<E>(None)?;
+            // Skip tier migration while draining requests right before unmapping the KV cache,
+            // while still passing `executor` so queued non-active-cohort requests can switch
+            // adapter cohorts and drain cleanly instead of timing out sleep.
+            progress |= self.admit_waiting_with_kv_migration(Some(executor), false)?;
             progress |= self.drive_drain_step(executor)?;
             if !progress {
                 if executor.outstanding() > 0 {
@@ -7115,7 +7123,9 @@ impl<'a> Worker<'a> {
                 let (mut request, mut parked) = self.parked.remove(idx).unwrap();
                 parked.parked = None;
                 self.release_ephemeral_branch(request.ephemeral_branch_salt.take());
-                if !request.cancelled.load(Ordering::Acquire) {
+                if request.cancelled.load(Ordering::Acquire) {
+                    request.finish_cancelled(parked.carried);
+                } else {
                     request.fail(error.clone());
                 }
             } else {
@@ -7127,7 +7137,9 @@ impl<'a> Worker<'a> {
             if &self.pending[idx].prompt.cohort == cohort {
                 let mut request = self.pending.remove(idx).unwrap();
                 self.release_ephemeral_branch(request.ephemeral_branch_salt.take());
-                if !request.cancelled.load(Ordering::Acquire) {
+                if request.cancelled.load(Ordering::Acquire) {
+                    request.record_cancelled();
+                } else {
                     request.fail(error.clone());
                 }
             } else {
@@ -7139,7 +7151,9 @@ impl<'a> Worker<'a> {
             while idx < omni.waiting.len() {
                 if &omni.waiting[idx].request.cohort == cohort {
                     let item = omni.waiting.remove(idx).unwrap();
-                    if !item.is_cancelled() {
+                    if item.is_cancelled() {
+                        self.metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+                    } else {
                         item.fail(self.metrics, error.clone());
                     }
                 } else {
@@ -7152,12 +7166,13 @@ impl<'a> Worker<'a> {
     fn admit_matching_active_cohort<E: RuntimeExecutor>(
         &mut self,
         mut executor: Option<&mut E>,
+        allow_kv_migration: bool,
     ) -> Result<bool> {
         let mut progress = false;
         if self.omni.is_none() {
             loop {
                 let (admitted, step_progress) =
-                    self.try_admit_one_text(executor.as_deref_mut())?;
+                    self.try_admit_one_text(executor.as_deref_mut(), allow_kv_migration)?;
                 progress |= step_progress;
                 if !admitted {
                     break;
@@ -7170,7 +7185,7 @@ impl<'a> Worker<'a> {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
                 } else {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text(executor.as_deref_mut(), allow_kv_migration)?
                 };
                 progress |= first_progress;
                 if first_admitted {
@@ -7178,7 +7193,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let (second_admitted, second_progress) = if prefer_diffusion {
-                    self.try_admit_one_text(executor.as_deref_mut())?
+                    self.try_admit_one_text(executor.as_deref_mut(), allow_kv_migration)?
                 } else {
                     let ok = self.try_admit_one_diffusion()?;
                     (ok, ok)
@@ -7255,6 +7270,7 @@ impl<'a> Worker<'a> {
             return Ok(true);
         };
         executor.synchronize_idle()?;
+        let _channel_pause = PromotionEpochGuard::new(self.promotion_epoch);
         match super::models::apply_cohort_coordinated(
             controller.as_ref(),
             &target,
@@ -7276,13 +7292,22 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn admit_waiting<E: RuntimeExecutor>(&mut self, mut executor: Option<&mut E>) -> Result<bool> {
-        let mut progress = self.admit_matching_active_cohort(executor.as_deref_mut())?;
+    fn admit_waiting<E: RuntimeExecutor>(&mut self, executor: Option<&mut E>) -> Result<bool> {
+        self.admit_waiting_with_kv_migration(executor, true)
+    }
+
+    fn admit_waiting_with_kv_migration<E: RuntimeExecutor>(
+        &mut self,
+        mut executor: Option<&mut E>,
+        allow_kv_migration: bool,
+    ) -> Result<bool> {
+        let mut progress =
+            self.admit_matching_active_cohort(executor.as_deref_mut(), allow_kv_migration)?;
         if let Some(exec) = executor.as_deref_mut()
             && self.maybe_switch_adapter_cohort(exec)?
         {
             progress = true;
-            progress |= self.admit_matching_active_cohort(Some(exec))?;
+            progress |= self.admit_matching_active_cohort(Some(exec), allow_kv_migration)?;
         }
         progress |= self.start_image_preparation()?;
         Ok(progress)
@@ -7308,7 +7333,7 @@ impl<'a> Worker<'a> {
         let std::ops::ControlFlow::Continue((mut progress, _)) = self.drain_and_reap()? else {
             return Ok(std::ops::ControlFlow::Break(()));
         };
-        progress |= self.admit_waiting::<RankExecutor>(None)?;
+        progress |= self.admit_waiting_with_kv_migration::<RankExecutor>(None, false)?;
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
@@ -7344,6 +7369,7 @@ impl<'a> Worker<'a> {
     fn try_admit_one_text<E: RuntimeExecutor>(
         &mut self,
         mut executor: Option<&mut E>,
+        allow_kv_migration: bool,
     ) -> Result<(bool, bool)> {
         self.reconcile_fanout_groups();
         let mut progress = false;
@@ -7453,9 +7479,10 @@ impl<'a> Worker<'a> {
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
-            if let Some(exec) = executor
-                .as_deref_mut()
-                .filter(|e| e.supports_kv_page_migration())
+            if allow_kv_migration
+                && let Some(exec) = executor
+                    .as_deref_mut()
+                    .filter(|e| e.supports_kv_page_migration())
                 && self.scheduler.has_host_kv_tier()
             {
                 match self.prepare_async_kv_migration_for_admission(

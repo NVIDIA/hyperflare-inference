@@ -2056,7 +2056,17 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
         }
         if let Some(err) = recoverable_err {
-            if any_applied && allow_rollback && !target.is_base() {
+            if target.is_base() {
+                if any_applied {
+                    let fatal = invalid(format!(
+                        "peer ranks diverged while restoring base weights ({err})"
+                    ));
+                    self.poison = Some(fatal.clone());
+                    return Err(fatal);
+                }
+                return Err(err);
+            }
+            if allow_rollback {
                 let base = AdapterCohort::base();
                 if let Err(rb_err) = self.apply_adapter_peers_inner(&base, timeout, false) {
                     let fatal = invalid(format!(
@@ -3192,7 +3202,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                                 }
                                 Err(err)
                                     if !controller.is_poisoned()
-                                        && !controller.has_undrained_work() =>
+                                        && !controller.has_undrained_work()
+                                        && !matches!(
+                                            err,
+                                            Error::Execution(crate::ExecutionError::Drain(_))
+                                        ) =>
                                 {
                                     if matches!(err, Error::Admission(_)) {
                                         encode_recoverable_error(&err)
@@ -3716,18 +3730,6 @@ fn serve_rank_with<E: ParallelRankEngine>(
     executor: E,
 ) -> Shutdown {
     serve_rank_with_controllers_inner(socket, rank, world, leases, executor, None, None)
-}
-
-#[cfg(test)]
-fn serve_rank_with_controller<E: ParallelRankEngine>(
-    socket: RankStream,
-    rank: usize,
-    world: usize,
-    leases: crate::offload::PeerGraphLeases,
-    executor: E,
-    sleep_controller: Option<Arc<dyn SleepController>>,
-) -> Shutdown {
-    serve_rank_with_controllers_inner(socket, rank, world, leases, executor, sleep_controller, None)
 }
 
 fn serve_rank_with_controllers_inner<E: ParallelRankEngine>(

@@ -1946,6 +1946,14 @@ impl RankVmmState {
         self.poisoned = poisoned;
     }
 
+    #[cfg(test)]
+    pub(super) fn test_set_persistent_worker(
+        &mut self,
+        worker: Option<Arc<PersistentWorkerRuntime>>,
+    ) {
+        self.persistent_worker = worker;
+    }
+
     /// Reload clean base-core weights directly into mapped fixed-VA device allocations without
     /// unmapping or remapping VMM ranges. Callers must quiesce all serving work first.
     ///
@@ -1957,17 +1965,8 @@ impl RankVmmState {
         &mut self,
         dirty_ranges: Option<&[(u64, u64)]>,
     ) -> Result<u64> {
-        if self.poisoned {
-            return Err(Error::execution(
-                ExecutionError::Drain,
-                "cannot reload base weights on a poisoned rank",
-            ));
-        }
-        if self.sleeping_level.is_some() {
-            return Err(Error::admission(
-                AdmissionError::Conflict,
-                "cannot reload base weights while the rank is sleeping",
-            ));
+        if self.poisoned || self.sleeping_level.is_some() {
+            return self.reload_base_weights_in_place_paused(dirty_ranges);
         }
         if let Err(err) = self.pause_workers() {
             self.poisoned = true;

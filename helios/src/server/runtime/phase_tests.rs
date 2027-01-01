@@ -28966,3 +28966,267 @@ fn queued_vision_request_readmits_after_a_successful_handoff_store() {
             });
     });
 }
+
+#[test]
+fn handle_sleep_drains_queued_non_active_cohort_request_and_counts_cancelled_waiting() {
+    use crate::execution::{
+        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+        ResolvedAdapter, SleepLevel,
+    };
+    use std::time::Duration;
+
+    struct SwitchingAdapter {
+        active: Mutex<AdapterCohort>,
+        switches: Mutex<Vec<AdapterCohort>>,
+    }
+    impl AdapterController for SwitchingAdapter {
+        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+            Ok(Vec::new())
+        }
+        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+            Ok(AdapterCohort::base())
+        }
+        fn active_cohort(&self) -> AdapterCohort {
+            self.active.lock().unwrap().clone()
+        }
+        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+            *self.active.lock().unwrap() = target.clone();
+            self.switches.lock().unwrap().push(target.clone());
+            Ok(AdapterSwitchOutcome {
+                switched: true,
+                restored_base: false,
+                reloaded_bytes: 0,
+                phases_executed: 1,
+                elapsed_ms: 0.1,
+            })
+        }
+        fn note_base_weights_restored(&self) {
+            *self.active.lock().unwrap() = AdapterCohort::base();
+        }
+    }
+
+    let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "style-a".into(),
+        adapter_name: "style-a".into(),
+        core_id: [0x11; 32],
+        scale: 1.0,
+    }])
+    .unwrap();
+
+    // 1. A queued non-active-cohort request at sleep onset switches cohorts and drains cleanly
+    //    instead of spinning until timeout.
+    struct DrainingAdapterExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        pending: VecDeque<FrameCompletion>,
+        slots: Vec<(i64, i64, i64, i64)>,
+        eos: u32,
+    }
+    impl RuntimeExecutor for DrainingAdapterExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            self.pending.is_empty()
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence + 1))
+        }
+        fn submit_step(
+            &mut self,
+            graph_index: usize,
+            uploads: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            self.next_fence += 1;
+            let fence = Fence(self.next_fence);
+            let kind = self.manifest.graphs[graph_index].kind;
+            let read_i32 = |name: &str| -> Vec<i32> {
+                uploads
+                    .iter()
+                    .find(|u| u.buffer == name)
+                    .map(|u| {
+                        u.bytes
+                            .chunks_exact(4)
+                            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let read_i64 = |name: &str| -> Vec<i64> {
+                uploads
+                    .iter()
+                    .find(|u| u.buffer == name)
+                    .map(|u| {
+                        u.bytes
+                            .chunks_exact(8)
+                            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let mut records = vec![CompletionRecord::default(); self.slots.len()];
+            match kind {
+                GraphKind::Init | GraphKind::Restore => {
+                    let slots = read_i32("admission_slots");
+                    let gens = read_i64("admission_generations");
+                    let budgets = read_i64("admission_max_new_tokens");
+                    let count = read_i32("admission_count").first().copied().unwrap_or(1) as usize;
+                    for row in 0..count.min(slots.len()) {
+                        let slot = slots[row] as usize;
+                        self.slots[slot] = (gens[row], 0, 0, budgets[row]);
+                        records[slot] = CompletionRecord {
+                            generation: gens[row],
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: 0,
+                            generated_tokens: 0,
+                            token_id: -1,
+                            status: 1,
+                            error_code: 0,
+                            reserved: 0,
+                            vector: None,
+                        };
+                    }
+                }
+                GraphKind::Prefill
+                | GraphKind::TerminalPrefill
+                | GraphKind::Resume
+                | GraphKind::Decode => {
+                    let slots = read_i32("row_slot_ids");
+                    let gens = read_i64("row_generations");
+                    let lengths = read_i32("query_lengths");
+                    let samples = read_i32("sample_enabled");
+                    let live = read_i32("live_rows").first().copied().unwrap_or(1) as usize;
+                    for row in 0..live.min(slots.len()) {
+                        let slot = slots[row] as usize;
+                        let (_, ref mut consumed, ref mut generated, budget) = self.slots[slot];
+                        if kind.is_prefill() {
+                            *consumed += i64::from(lengths.get(row).copied().unwrap_or(1));
+                        } else if kind == GraphKind::Decode {
+                            *consumed += 1;
+                        }
+                        let should_sample = budget > 0
+                            && *generated < budget
+                            && (!kind.is_prefill()
+                                || samples.get(row).copied().unwrap_or(0) != 0);
+                        let (token_id, status) = if should_sample {
+                            *generated += 1;
+                            (i64::from(self.eos), 2)
+                        } else {
+                            (-1, 1)
+                        };
+                        records[slot] = CompletionRecord {
+                            generation: gens[row],
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: *consumed,
+                            generated_tokens: *generated,
+                            token_id,
+                            status,
+                            error_code: 0,
+                            reserved: 0,
+                            vector: None,
+                        };
+                    }
+                }
+                GraphKind::Snapshot => {
+                    let slots = read_i32("row_slot_ids");
+                    let gens = read_i64("row_generations");
+                    let slot = slots[0] as usize;
+                    let (_, consumed, generated, budget) = self.slots[slot];
+                    records[slot] = CompletionRecord {
+                        generation: gens[0],
+                        submission_sequence: fence.0 as i64,
+                        consumed_tokens: consumed,
+                        generated_tokens: generated,
+                        token_id: -1,
+                        status: if budget > 0 && generated < budget { 1 } else { 2 },
+                        error_code: 0,
+                        reserved: 0,
+                        vector: None,
+                    };
+                }
+                _ => {}
+            }
+            self.pending.push_back(FrameCompletion {
+                fence,
+                graph_index,
+                records: records.into(),
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+                timing: Default::default(),
+            });
+            Ok(Some(fence))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(self.pending.pop_front())
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.pending.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (_tx, rx) = mpsc::sync_channel(4);
+    let mut worker = fixture.worker(rx);
+    let mut exec = DrainingAdapterExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        next_fence: 0,
+        pending: VecDeque::new(),
+        slots: vec![(0, 0, 0, 0); fixture.config.limits.max_active],
+        eos: fixture.config.eos_token_ids[0],
+    };
+    let sleep_ctrl = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(sleep_ctrl);
+    let adapter_ctrl = Arc::new(SwitchingAdapter {
+        active: Mutex::new(AdapterCohort::base()),
+        switches: Mutex::new(Vec::new()),
+    });
+    let _ = worker.adapter_controller.set(adapter_ctrl.clone());
+
+    let (mut incoming, _stream) = fixture.incoming(vec![1, 2, 3], 1);
+    incoming.prompt.cohort = cohort_a.clone();
+    worker.enqueue(vec![incoming]);
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(worker.active_cohort, AdapterCohort::base());
+
+    worker
+        .handle_sleep(&mut exec, SleepLevel::Level1, Duration::from_secs(2), None, Some(false))
+        .expect("sleep drain must switch cohorts and finish queued non-active-cohort request");
+    assert!(worker.pending.is_empty());
+    assert_eq!(*adapter_ctrl.switches.lock().unwrap(), vec![cohort_a.clone()]);
+    assert_eq!(worker.active_cohort, cohort_a);
+
+    // 2. fail_waiting_cohort records cancelled metrics when dropping already-cancelled requests.
+    let cancelled_before = fixture.metrics.cancelled.load(Ordering::Relaxed);
+    let (mut cancelled_inc, cancelled_stream) = fixture.incoming(vec![4, 5], 1);
+    cancelled_inc.prompt.cohort = cohort_a.clone();
+    drop(cancelled_stream);
+    cancelled_inc.cancelled.store(true, Ordering::Release);
+    worker.enqueue(vec![cancelled_inc]);
+    worker.fail_waiting_cohort(
+        &cohort_a,
+        &Error::admission(AdmissionError::Invalid, "simulated rejection"),
+    );
+    assert_eq!(
+        fixture.metrics.cancelled.load(Ordering::Relaxed),
+        cancelled_before + 1
+    );
+}

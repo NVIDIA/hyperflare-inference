@@ -1463,7 +1463,7 @@ impl PersistentWorkerRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new_with_timeout(
+    pub(super) fn new_with_timeout(
         name: String,
         worker_sm_count: u32,
         driver: Arc<Driver>,

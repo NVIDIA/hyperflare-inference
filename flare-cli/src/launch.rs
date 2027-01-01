@@ -65,6 +65,21 @@ pub struct Peers {
     remaining: usize,
     rendezvous_token: Option<[u8; 32]>,
 }
+fn peer_serving_options(args: &Run) -> Vec<String> {
+    let mut serving = args.serving.rank_options(Shape::Mesh);
+    for dir in &args.adapter_dirs {
+        serving.push("--adapter-dir".into());
+        serving.push(dir.display().to_string());
+    }
+    if args.hub.offline {
+        serving.push("--offline".into());
+    }
+    if args.stage_only {
+        serving.push("--stage-only".into());
+    }
+    serving
+}
+
 impl Peers {
     /// Return the ephemeral rendezvous authentication token shared with peer agents, if every
     /// peer advertised `rendezvous_auth`.
@@ -148,13 +163,7 @@ impl Peers {
         args.rank = Some(0);
         let issued = orbit::now();
         let group = format!("manual-{}-{}", issued, orbit::hex(&orbit::random(4)?));
-        let mut serving = args.serving.rank_options(Shape::Mesh);
-        if args.hub.offline {
-            serving.push("--offline".into());
-        }
-        if args.stage_only {
-            serving.push("--stage-only".into());
-        }
+        let serving = peer_serving_options(args);
         let rendezvous_token: Option<[u8; 32]> = if all_rendezvous_auth {
             let bytes = orbit::random(32)?;
             Some(bytes.try_into().expect("32 random bytes"))
@@ -832,5 +841,40 @@ mod tests {
         drop_thread.join().unwrap();
         stalled_thread.join().unwrap();
         healthy_thread.join().unwrap();
+    }
+
+    #[test]
+    fn peer_serving_options_forwards_repeatable_adapter_dirs() {
+        use clap::Parser;
+        use crate::cli::{Cli, Command};
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.core",
+            "--hosts",
+            "peer1",
+            "--adapter-dir",
+            "/tmp/adapters-a",
+            "--adapter-dir",
+            "/tmp/adapters-b",
+        ])
+        .unwrap();
+        let Command::Run(args) = cli.command else {
+            panic!("expected Run command");
+        };
+        let serving = peer_serving_options(&args);
+        let pairs: Vec<(&str, &str)> = serving
+            .windows(2)
+            .filter(|w| w[0] == "--adapter-dir")
+            .map(|w| (w[0].as_str(), w[1].as_str()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("--adapter-dir", "/tmp/adapters-a"),
+                ("--adapter-dir", "/tmp/adapters-b"),
+            ]
+        );
     }
 }

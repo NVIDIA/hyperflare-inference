@@ -13,6 +13,7 @@ MigStates == {"None", "InFlight", "RepliedOk", "RepliedDrainedErr", "RepliedUndr
 MigReplies == {"None", "Ok", "DrainedErr", "UndrainedErr"}
 SleepStates == {"Awake", "Sleeping", "WakeTuning"}
 WakeTuneStates == {"Closed", "Ready", "Active"}
+Cohorts == {0, 1, 2}
 
 Initial == [
     coordPhase |-> "Idle",
@@ -42,6 +43,9 @@ Initial == [
     coordPages |-> 1,
     peerPages |-> [p \in Peers |-> 1],
     resizeActive |-> FALSE,
+    coordCohort |-> 0,
+    peerCohort |-> [p \in Peers |-> 0],
+    adapterActive |-> FALSE,
     strandedCollective |-> FALSE,
     committedAfterUndrained |-> FALSE,
     submittedAfterPoison |-> FALSE,
@@ -49,7 +53,8 @@ Initial == [
     tunedWithoutWake |-> FALSE,
     servedWhileUntuned |-> FALSE,
     partialSleepWithoutPoison |-> FALSE,
-    servedWithSplitPages |-> FALSE
+    servedWithSplitPages |-> FALSE,
+    servedWithSplitCohort |-> FALSE
 ]
 
 Init == state = Initial
@@ -62,6 +67,8 @@ CoordPrepare(before, after) ==
     /\ before.sleepState = "Awake"
     /\ ~before.resizeActive
     /\ \A p \in Peers : before.peerPages[p] = before.coordPages
+    /\ ~before.adapterActive
+    /\ \A p \in Peers : before.peerCohort[p] = before.coordCohort
     /\ before.coordEpoch <= MaxEpochs
     /\ Cardinality(before.pending) < 2
     /\ (before.pending = {} \/ before.pending \subseteq before.committed)
@@ -70,7 +77,8 @@ CoordPrepare(before, after) ==
         !.coordEpoch = @ + 1,
         !.submittedAfterPoison = @ \/ before.poisoned,
         !.servedWhileUntuned = @ \/ (before.sleepState # "Awake"),
-        !.servedWithSplitPages = @ \/ before.resizeActive \/ (\E p \in Peers : before.peerPages[p] # before.coordPages)]
+        !.servedWithSplitPages = @ \/ before.resizeActive \/ (\E p \in Peers : before.peerPages[p] # before.coordPages),
+        !.servedWithSplitCohort = @ \/ before.adapterActive \/ (\E p \in Peers : before.peerCohort[p] # before.coordCohort)]
 
 \* Peer validates PREPARE(e) and sends READY(e) immediately when offload leases do not defer it.
 PeerPrepareReady(before, after, p, e) ==
@@ -169,6 +177,7 @@ CoordStartMigration(before, after) ==
     /\ ~before.poisoned
     /\ before.sleepState = "Awake"
     /\ ~before.resizeActive
+    /\ ~before.adapterActive
     /\ ~before.coordMigActive
     /\ before.migEpoch < MaxMigrations
     /\ \A p \in Peers : before.peerMigState[p] # "InFlight" /\ before.peerMigReplyPending[p] = "None"
@@ -259,7 +268,7 @@ CoordMigrationTimeout(before, after) ==
 \* abandons and closes sockets so peers observe EOF.
 CoordBeginClose(before, after) ==
     /\ before.coordPhase = "Idle"
-    /\ ((before.pending = {} /\ ~before.coordMigActive /\ ~before.resizeActive /\ before.sleepState # "WakeTuning") \/ before.poisoned)
+    /\ ((before.pending = {} /\ ~before.coordMigActive /\ ~before.resizeActive /\ ~before.adapterActive /\ before.sleepState # "WakeTuning") \/ before.poisoned)
     /\ IF before.pending = {} /\ ~before.coordMigActive
        THEN after = [before EXCEPT
            !.coordPhase = "Draining",
@@ -355,6 +364,7 @@ ClusterIdle(st) ==
 CoordSleepPeersOk(before, after) ==
     /\ ClusterIdle(before)
     /\ ~before.resizeActive
+    /\ ~before.adapterActive
     /\ before.sleepState = "Awake"
     /\ before.sleepCycle < MaxSleepCycles
     /\ after = [before EXCEPT
@@ -368,6 +378,7 @@ CoordSleepPeersOk(before, after) ==
 CoordSleepPeersPartialFail(before, after) ==
     /\ ClusterIdle(before)
     /\ ~before.resizeActive
+    /\ ~before.adapterActive
     /\ before.sleepState = "Awake"
     /\ before.sleepCycle < MaxSleepCycles
     /\ after = [before EXCEPT
@@ -378,13 +389,18 @@ CoordSleepPeersPartialFail(before, after) ==
 
 \* All peers complete WAKE (VMM remap + async_transfers channel restart) and enter WakeTuning
 \* Ready state without starting their tuning deadline clock until the first TUNE packet.
-CoordWakePeersOk(before, after) ==
+\* Level-2 wake (`isLevel2 = TRUE`) reloads clean base weights on every rank and resets the
+\* active adapter cohort to Base (0) on both rank zero and every peer.
+CoordWakePeersOk(before, after, isLevel2) ==
     /\ ClusterIdle(before)
     /\ before.sleepState = "Sleeping"
+    /\ isLevel2 \in BOOLEAN
     /\ after = [before EXCEPT
         !.sleepState = "WakeTuning",
         !.tuneNext = 1,
-        !.peerWakeTuneState = [p \in Peers |-> "Ready"]]
+        !.peerWakeTuneState = [p \in Peers |-> "Ready"],
+        !.coordCohort = IF isLevel2 THEN 0 ELSE @,
+        !.peerCohort = IF isLevel2 THEN [p \in Peers |-> 0] ELSE @]
 
 \* Coordinator dispatches TUNE(g) to all peers before launching locally; every peer must have
 \* completed WAKE (Ready -> Active on first TUNE, Active -> Active on intermediate graphs, and
@@ -436,6 +452,7 @@ CoordTuneGraphFailUndrained(before, after, g, p) ==
 CoordResizeKvOk(before, after, target) ==
     /\ ClusterIdle(before)
     /\ ~before.resizeActive
+    /\ ~before.adapterActive
     /\ before.sleepState = "Awake"
     /\ target \in {0, 1}
     /\ target # before.coordPages
@@ -448,6 +465,7 @@ CoordResizeKvOk(before, after, target) ==
 CoordResizeKvPartialCommit(before, after, p, target) ==
     /\ ClusterIdle(before)
     /\ ~before.resizeActive
+    /\ ~before.adapterActive
     /\ before.sleepState = "Awake"
     /\ p \in Peers
     /\ target \in {0, 1}
@@ -471,10 +489,72 @@ CoordResizeKvRollbackSubset(before, after) ==
 \* or failed rollback) poisons the coordinator immediately so no new step can commit or launch.
 CoordResizeKvPoison(before, after) ==
     /\ ClusterIdle(before)
+    /\ ~before.adapterActive
     /\ before.sleepState = "Awake"
     /\ after = [before EXCEPT
         !.poisoned = TRUE,
         !.resizeActive = FALSE]
+
+\* All peers and rank zero complete an idle APPLY_ADAPTER transition to `target` while awake,
+\* updating both rank zero and every peer to the same active adapter cohort.
+CoordApplyAdapterOk(before, after, target) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ ~before.adapterActive
+    /\ before.sleepState = "Awake"
+    /\ target \in Cohorts
+    /\ target # before.coordCohort
+    /\ after = [before EXCEPT
+        !.coordCohort = target,
+        !.peerCohort = [p \in Peers |-> target]]
+
+\* Peer `p` applied non-base `target` while another peer rejected recoverably; the cluster enters
+\* `adapterActive` with split peer cohort state until symmetric rollback to Base or poison finishes.
+CoordApplyAdapterPartialCommit(before, after, p, target) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ ~before.adapterActive
+    /\ before.sleepState = "Awake"
+    /\ p \in Peers
+    /\ target \in {1, 2}
+    /\ target # before.coordCohort
+    /\ after = [before EXCEPT
+        !.adapterActive = TRUE,
+        !.peerCohort[p] = target]
+
+\* Starting from a non-base cohort, all peers reject a non-base `target` pre-load (keeping their
+\* previous non-base cohort) and rank zero enters `adapterActive` rollback so both peers and
+\* rank zero converge to Base (0) before serving resumes.
+CoordApplyAdapterNonBaseReject(before, after) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ ~before.adapterActive
+    /\ before.sleepState = "Awake"
+    /\ before.coordCohort \in {1, 2}
+    /\ after = [before EXCEPT
+        !.adapterActive = TRUE,
+        !.coordCohort = 0]
+
+\* Symmetric recoverable adapter rollback restores both rank zero and every peer unconditionally
+\* to Base (0) and clears `adapterActive` without poisoning the coordinator.
+CoordApplyAdapterRollbackBase(before, after) ==
+    /\ ClusterIdle(before)
+    /\ before.adapterActive
+    /\ before.sleepState = "Awake"
+    /\ after = [before EXCEPT
+        !.adapterActive = FALSE,
+        !.coordCohort = 0,
+        !.peerCohort = [p \in Peers |-> 0]]
+
+\* Non-recoverable APPLY_ADAPTER failure (failed pause_workers/drain, fatal peer error, failed
+\* rollback, or split Base restore) poisons the coordinator immediately so no new step can launch.
+CoordApplyAdapterPoison(before, after) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ before.sleepState = "Awake"
+    /\ after = [before EXCEPT
+        !.poisoned = TRUE,
+        !.adapterActive = FALSE]
 
 Next ==
     \/ CoordPrepare(state, state')
@@ -502,7 +582,7 @@ Next ==
     \/ CoordFinishClose(state, state')
     \/ CoordSleepPeersOk(state, state')
     \/ CoordSleepPeersPartialFail(state, state')
-    \/ CoordWakePeersOk(state, state')
+    \/ (\E isLevel2 \in BOOLEAN : CoordWakePeersOk(state, state', isLevel2))
     \/ (\E g \in TuningGraphs : CoordTuneGraphOk(state, state', g))
     \/ (\E g \in TuningGraphs, p \in Peers : CoordTuneGraphFailDrained(state, state', g, p))
     \/ (\E g \in TuningGraphs, p \in Peers : CoordTuneGraphFailUndrained(state, state', g, p))
@@ -510,6 +590,11 @@ Next ==
     \/ (\E p \in Peers, target \in {0, 1} : CoordResizeKvPartialCommit(state, state', p, target))
     \/ CoordResizeKvRollbackSubset(state, state')
     \/ CoordResizeKvPoison(state, state')
+    \/ (\E target \in Cohorts : CoordApplyAdapterOk(state, state', target))
+    \/ (\E p \in Peers, target \in {1, 2} : CoordApplyAdapterPartialCommit(state, state', p, target))
+    \/ CoordApplyAdapterNonBaseReject(state, state')
+    \/ CoordApplyAdapterRollbackBase(state, state')
+    \/ CoordApplyAdapterPoison(state, state')
     \/ UNCHANGED state
 
 WellTyped(st) ==
@@ -540,6 +625,9 @@ WellTyped(st) ==
     /\ st.coordPages \in {0, 1}
     /\ st.peerPages \in [Peers -> {0, 1}]
     /\ st.resizeActive \in BOOLEAN
+    /\ st.coordCohort \in Cohorts
+    /\ st.peerCohort \in [Peers -> Cohorts]
+    /\ st.adapterActive \in BOOLEAN
     /\ st.strandedCollective \in BOOLEAN
     /\ st.committedAfterUndrained \in BOOLEAN
     /\ st.submittedAfterPoison \in BOOLEAN
@@ -548,6 +636,7 @@ WellTyped(st) ==
     /\ st.servedWhileUntuned \in BOOLEAN
     /\ st.partialSleepWithoutPoison \in BOOLEAN
     /\ st.servedWithSplitPages \in BOOLEAN
+    /\ st.servedWithSplitCohort \in BOOLEAN
 
 CommitRequiresEveryPeerAt(st) ==
     \A e \in st.committed :
@@ -599,6 +688,13 @@ ResizeKeepsRanksAlignedAt(st) ==
     /\ st.resizeActive =>
         (st.coordPhase = "Idle" /\ st.sleepState = "Awake" /\ st.pending = {})
 
+AdapterKeepsRanksAlignedAt(st) ==
+    /\ ~st.servedWithSplitCohort
+    /\ (~st.poisoned /\ ~st.adapterActive) =>
+        (\A p \in Peers : st.peerCohort[p] = st.coordCohort)
+    /\ st.adapterActive =>
+        (st.coordPhase = "Idle" /\ st.sleepState = "Awake" /\ st.pending = {})
+
 WindowAndOrderAt(st) ==
     /\ Cardinality(st.pending) <= 2
     /\ st.localInFlight \subseteq st.committed
@@ -616,6 +712,7 @@ ObservedSafe(st) ==
     /\ WakeTuningRequiresPriorWakeAt(st)
     /\ UndrainedTuningAbandonsPeerAt(st)
     /\ ResizeKeepsRanksAlignedAt(st)
+    /\ AdapterKeepsRanksAlignedAt(st)
     /\ WindowAndOrderAt(st)
 
 TypeOK == WellTyped(state)
@@ -627,6 +724,7 @@ DrainCompletesCleanly == DrainCompletesCleanlyAt(state)
 WakeTuningRequiresPriorWake == WakeTuningRequiresPriorWakeAt(state)
 UndrainedTuningAbandonsPeer == UndrainedTuningAbandonsPeerAt(state)
 ResizeKeepsRanksAligned == ResizeKeepsRanksAlignedAt(state)
+AdapterKeepsRanksAligned == AdapterKeepsRanksAlignedAt(state)
 WindowAndOrder == WindowAndOrderAt(state)
 
 Spec == Init /\ [][Next]_state
@@ -745,7 +843,11 @@ Projection(st) == <<
     st.coordPages,
     st.peerPages[0],
     st.peerPages[1],
-    BoolCode(st.resizeActive)
+    BoolCode(st.resizeActive),
+    st.coordCohort,
+    st.peerCohort[0],
+    st.peerCohort[1],
+    BoolCode(st.adapterActive)
 >>
 
 Decode(v) == [
@@ -776,6 +878,9 @@ Decode(v) == [
     coordPages |-> v[32],
     peerPages |-> [p \in Peers |-> v[33 + p]],
     resizeActive |-> v[35] = 1,
+    coordCohort |-> v[36],
+    peerCohort |-> [p \in Peers |-> v[37 + p]],
+    adapterActive |-> v[39] = 1,
     strandedCollective |-> FALSE,
     committedAfterUndrained |-> FALSE,
     submittedAfterPoison |-> FALSE,
@@ -783,7 +888,8 @@ Decode(v) == [
     tunedWithoutWake |-> FALSE,
     servedWhileUntuned |-> FALSE,
     partialSleepWithoutPoison |-> FALSE,
-    servedWithSplitPages |-> FALSE
+    servedWithSplitPages |-> FALSE,
+    servedWithSplitCohort |-> FALSE
 ]
 
 ObservedState(v) == Decode(v)
@@ -821,7 +927,7 @@ AllowedEdge(edge) ==
          [] action[1] = 23 -> CoordFinishClose(before, after)
          [] action[1] = 24 -> CoordSleepPeersOk(before, after)
          [] action[1] = 25 -> CoordSleepPeersPartialFail(before, after)
-         [] action[1] = 26 -> CoordWakePeersOk(before, after)
+         [] action[1] = 26 -> CoordWakePeersOk(before, after, action[2] = 1)
          [] action[1] = 27 -> CoordTuneGraphOk(before, after, action[2])
          [] action[1] = 28 -> CoordTuneGraphFailDrained(before, after, action[2], action[3])
          [] action[1] = 29 -> CoordTuneGraphFailUndrained(before, after, action[2], action[3])
@@ -829,5 +935,10 @@ AllowedEdge(edge) ==
          [] action[1] = 31 -> CoordResizeKvPartialCommit(before, after, action[2], action[3])
          [] action[1] = 32 -> CoordResizeKvRollbackSubset(before, after)
          [] action[1] = 33 -> CoordResizeKvPoison(before, after)
+         [] action[1] = 34 -> CoordApplyAdapterOk(before, after, action[2])
+         [] action[1] = 35 -> CoordApplyAdapterPartialCommit(before, after, action[2], action[3])
+         [] action[1] = 36 -> CoordApplyAdapterNonBaseReject(before, after)
+         [] action[1] = 37 -> CoordApplyAdapterRollbackBase(before, after)
+         [] action[1] = 38 -> CoordApplyAdapterPoison(before, after)
          [] OTHER -> FALSE
 =========================================================================

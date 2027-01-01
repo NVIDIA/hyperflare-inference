@@ -58,23 +58,62 @@ pub(crate) fn require_sleep_controller(
 /// Evaluate transfer health coherently against the versioned sleep phase word.
 /// If a strict awake check fails while a sleep/wake transition advances the phase
 /// generation, retry against the updated phase rather than reporting a spurious outage.
+#[cfg(test)]
 pub(crate) fn check_transfer_health_with_phase(
     phase_word: &AtomicU64,
+    check_strict: impl FnMut() -> bool,
+    check_fatal_only: impl FnMut() -> bool,
+) -> bool {
+    static NEVER_PAUSED: AtomicU64 = AtomicU64::new(0);
+    check_transfer_health_with_phase_and_pause(
+        phase_word,
+        &NEVER_PAUSED,
+        check_strict,
+        check_fatal_only,
+    )
+}
+
+/// Evaluate transfer health coherently against both the versioned sleep phase word and an
+/// odd/even channel-pause epoch (such as an in-place adapter weight switch that pauses
+/// async-transfer channels without pausing admission).
+pub(crate) fn check_transfer_health_with_phase_and_pause(
+    phase_word: &AtomicU64,
+    pause_epoch: &AtomicU64,
     mut check_strict: impl FnMut() -> bool,
     mut check_fatal_only: impl FnMut() -> bool,
 ) -> bool {
     loop {
-        let before = phase_word.load(Ordering::Acquire);
-        if (before & SLEEP_PHASE_MASK) != SLEEP_PHASE_AWAKE {
+        let phase_before = phase_word.load(Ordering::Acquire);
+        let pause_before = pause_epoch.load(Ordering::Acquire);
+        if (phase_before & SLEEP_PHASE_MASK) != SLEEP_PHASE_AWAKE || (pause_before & 1) != 0 {
             return check_fatal_only();
         }
         if check_strict() {
             return true;
         }
-        let after = phase_word.load(Ordering::Acquire);
-        if after == before {
+        let phase_after = phase_word.load(Ordering::Acquire);
+        let pause_after = pause_epoch.load(Ordering::Acquire);
+        if phase_after == phase_before && pause_after == pause_before {
             return false;
         }
+    }
+}
+
+/// RAII odd/even epoch fence bracketing a non-sleep channel pause (e.g. dynamic adapter cohort
+/// switching) so concurrent health probes use fatal-only checks without treating intentional
+/// channel draining as an outage.
+pub(crate) struct ChannelPauseGuard<'a>(&'a AtomicU64);
+
+impl<'a> ChannelPauseGuard<'a> {
+    pub(crate) fn enter(epoch: &'a AtomicU64) -> Self {
+        epoch.fetch_add(1, Ordering::AcqRel);
+        Self(epoch)
+    }
+}
+
+impl Drop for ChannelPauseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -172,6 +211,7 @@ pub(crate) struct ZeroKvSleepHandles<T> {
     pub(crate) sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
     pub(crate) sleep_state: Arc<Mutex<SleepStatus>>,
     pub(crate) sleep_phase: Arc<AtomicU64>,
+    pub(crate) adapter_pause_epoch: Arc<AtomicU64>,
     pub(crate) metrics: Arc<super::metrics::Metrics>,
     pub(crate) healthy: Arc<AtomicBool>,
 }
@@ -183,6 +223,7 @@ impl<T> Clone for ZeroKvSleepHandles<T> {
             sleep_controller: self.sleep_controller.clone(),
             sleep_state: self.sleep_state.clone(),
             sleep_phase: self.sleep_phase.clone(),
+            adapter_pause_epoch: self.adapter_pause_epoch.clone(),
             metrics: self.metrics.clone(),
             healthy: self.healthy.clone(),
         }

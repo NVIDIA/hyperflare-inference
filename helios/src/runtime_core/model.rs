@@ -773,6 +773,7 @@ impl LoadCatalog {
                 }
                 let selected_roce = descriptor.rank_roce.swap_remove(position);
                 descriptor.rank_roce = vec![selected_roce];
+                narrow_rank_initializers_for_cluster(&mut descriptor.rank_initializers, rank, position)?;
                 if let Some(bundles) = legacy_bundles.as_mut()
                     && position < bundles.len()
                 {
@@ -1584,7 +1585,8 @@ impl NativeModel {
             Vec::new()
         };
         let architecture = cores.first().map_or([0, 0], |c| c.architecture);
-        let tensor_parallel = u32::try_from(cores.len()).unwrap_or(1);
+        let tensor_parallel =
+            u32::try_from(cluster.as_ref().map_or(cores.len(), |c| c.world)).unwrap_or(1);
         let mut model = Self {
             core_envelope_digest,
             model_identity: catalog.model_identity.clone(),
@@ -3857,42 +3859,39 @@ impl NativeModel {
         adapter_roots: Vec<std::path::PathBuf>,
         trust: super::AdapterTrustPolicy,
     ) -> std::sync::Arc<dyn crate::execution::AdapterController> {
-        let ranks = self
-            .ranks
-            .iter()
-            .filter_map(|rank| rank.vmm_sleep.as_ref().map(std::sync::Arc::downgrade))
-            .collect();
-        let base_reservations: Vec<Vec<(u64, u64)>> = self
-            .ranks
-            .iter()
-            .map(|rank| {
+        let mut ranks = Vec::with_capacity(self.ranks.len());
+        let mut base_reservations = Vec::with_capacity(self.ranks.len());
+        let mut base_allocations = Vec::with_capacity(self.ranks.len());
+        let mut base_initializers = Vec::with_capacity(self.ranks.len());
+        let mut local_rank_ordinals = Vec::with_capacity(self.ranks.len());
+        for (idx, rank) in self.ranks.iter().enumerate() {
+            let Some(vmm_lock) = rank.vmm_sleep.as_ref() else {
+                continue;
+            };
+            ranks.push(std::sync::Arc::downgrade(vmm_lock));
+            base_reservations.push(
                 rank.reservations
                     .iter()
                     .filter_map(|&(addr, len)| {
                         addr.checked_add(len as u64).map(|end| (addr, end))
                     })
+                    .collect(),
+            );
+            let allocs = {
+                let vmm = vmm_lock.lock().unwrap_or_else(|e| e.into_inner());
+                vmm.adapter_view()
+                    .fixed_allocations
+                    .iter()
+                    .filter(|a| !a.pinned && a.nbytes > 0)
+                    .map(|a| (a.name.clone(), (a.address, a.nbytes)))
                     .collect()
-            })
-            .collect();
-        let base_allocations: Vec<std::collections::HashMap<String, (u64, usize)>> = self
-            .ranks
-            .iter()
-            .map(|rank| {
-                rank.vmm_sleep
-                    .as_ref()
-                    .map(|lock| {
-                        let vmm = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        vmm.adapter_view()
-                            .fixed_allocations
-                            .iter()
-                            .filter(|a| !a.pinned && a.nbytes > 0)
-                            .map(|a| (a.name.clone(), (a.address, a.nbytes)))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-        let local_rank_ordinals: Vec<usize> = self.ranks.iter().map(|r| r.rank).collect();
+            };
+            base_allocations.push(allocs);
+            if let Some(inits) = self.rank_initializers.get(idx) {
+                base_initializers.push(inits.clone());
+            }
+            local_rank_ordinals.push(self.cluster.as_ref().map_or(rank.rank, |c| c.rank));
+        }
         super::adapter::NativeAdapterController::new(
             self.model_identity.clone(),
             self.architecture,
@@ -3901,16 +3900,35 @@ impl NativeModel {
             ranks,
             base_allocations,
             base_reservations,
-            self.rank_initializers.clone(),
+            base_initializers,
             adapter_roots,
             trust,
         )
+        .expect("NativeModel local rank ordinals must match local rank VMM handles")
     }
 
     /// The RoCE transport local rank `rank` launches, if any.
     pub fn roce(&self, rank: usize) -> Option<&RoceSpec> {
         self.roce.get(rank).and_then(Option::as_ref)
     }
+}
+
+fn narrow_rank_initializers_for_cluster(
+    rank_initializers: &mut Vec<crate::core::schema::RankSignedInitializers>,
+    rank: usize,
+    position: usize,
+) -> Result<()> {
+    if !rank_initializers.is_empty() {
+        if position >= rank_initializers.len() {
+            return Err(invalid(format!(
+                "rank {rank} is outside the core's {} signed initializer tables",
+                rank_initializers.len()
+            )));
+        }
+        let selected_inits = rank_initializers.swap_remove(position);
+        *rank_initializers = vec![selected_inits];
+    }
+    Ok(())
 }
 
 /// Collect all reloadable `DEVICE_POOL` allocation names declared either by
@@ -6705,5 +6723,47 @@ mod identity_tests {
                 ..Default::default()
             });
         assert!(validate_staged_state_geometry(&encode_contract, &server_config, &[with_state_pool]).is_err());
+    }
+
+    #[test]
+    fn multihost_cluster_narrowing_selects_peer_rank_initializers_and_tp() {
+        use crate::core::schema::{RankSignedInitializers, SignedInitializerSpan};
+
+        let init0 = RankSignedInitializers::from_spans(vec![SignedInitializerSpan {
+            allocation: "weights_r0".into(),
+            destination_offset: 0,
+            payload_id: [0x10; 32],
+            source_offset: 0,
+            nbytes: 4096,
+        }]);
+        let init1 = RankSignedInitializers::from_spans(vec![SignedInitializerSpan {
+            allocation: "weights_r1".into(),
+            destination_offset: 0,
+            payload_id: [0x20; 32],
+            source_offset: 0,
+            nbytes: 4096,
+        }]);
+
+        let mut tables = vec![init0, init1.clone()];
+        narrow_rank_initializers_for_cluster(&mut tables, 1, 1).unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].spans.len(), 1);
+        assert_eq!(tables[0].spans[0].allocation, "weights_r1");
+        assert_eq!(tables[0].spans[0].payload_id, [0x20; 32]);
+
+        // Out-of-bounds position fails closed instead of leaving rank 0's initializers.
+        let mut short = vec![init1];
+        assert!(narrow_rank_initializers_for_cluster(&mut short, 1, 1).is_err());
+
+        // Multi-host tensor_parallel uses cluster.world (2) even when local cores.len() == 1.
+        let cluster = Some(ClusterRank {
+            world: 2,
+            rank: 1,
+            export_id: "exp".into(),
+        });
+        let tp = u32::try_from(cluster.as_ref().map_or(1usize, |c| c.world)).unwrap_or(1);
+        assert_eq!(tp, 2);
+        let ordinal = cluster.as_ref().map_or(0usize, |c| c.rank);
+        assert_eq!(ordinal, 1);
     }
 }

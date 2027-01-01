@@ -384,6 +384,14 @@ impl PrefillService for PrefillGrpc {
             core_parameters.insert(name, value);
         }
         let prederived_cache_salt = (!req.cache_salt.is_empty()).then_some(req.cache_salt);
+        if prederived_cache_salt
+            .as_deref()
+            .is_some_and(|salt| salt.starts_with(super::runtime::ADAPTER_CACHE_SALT_PREFIX))
+        {
+            return Err(Status::unimplemented(
+                "disaggregated prefill server does not support dynamic adapter cohorts",
+            ));
+        }
         let lease_ms = match req.handoff_lease_ms {
             None => flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,
             Some(0) if req.ephemeral => flare_selene::shared::DEFAULT_HANDOFF_LEASE_MS,

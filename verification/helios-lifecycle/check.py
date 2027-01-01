@@ -53,7 +53,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
-           "PARALLEL_PROTOCOL_EDGE ", 35)]
+           "PARALLEL_PROTOCOL_EDGE ", 39)]
 SHARED_RESIDENT_CHECK = (
     "SharedResident",
     "engram::reader::tests::shared_process::independent_replicas_share_after_publisher_exit",
@@ -878,6 +878,18 @@ def main():
                  "    /\\ before.sleepState = \"Awake\"\n"
                  "    /\\ TRUE",
                  "ResizeKeepsRanksAligned"),
+                ("ParallelProtocol",
+                 "        !.adapterActive = FALSE,\n"
+                 "        !.coordCohort = 0,\n"
+                 "        !.peerCohort = [p \\in Peers |-> 0]]",
+                 "        !.adapterActive = FALSE,\n"
+                 "        !.coordCohort = 0]",
+                 "AdapterKeepsRanksAligned"),
+                ("ParallelProtocol",
+                 "    /\\ ~before.adapterActive\n"
+                 "    /\\ \\A p \\in Peers : before.peerCohort[p] = before.coordCohort",
+                 "    /\\ TRUE",
+                 "AdapterKeepsRanksAligned"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -2277,6 +2289,66 @@ def main():
                      "                && let Err(rb_err) =\n"
                      "                    self.rollback_kv_peers_subset(&resized_peers, previous_pages, TIMEOUT)",
                      "peer 1 must roll back to 24 pages"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_apply_adapter_non_base_all_reject_rolls_peers_back_to_base_and_drain_poisons",
+                [
+                    ("non-base peer rejection skips rollback when any_applied is false",
+                     "            if allow_rollback {\n"
+                     "                let base = AdapterCohort::base();",
+                     "            if any_applied && allow_rollback {\n"
+                     "                let base = AdapterCohort::base();",
+                     "peer must roll back to Base even when no peer applied cohort_b"),
+                    ("peer APPLY_ADAPTER downgrades ExecutionError::Drain to recoverable AdmissionError::Capacity",
+                     "                                        && !matches!(\n"
+                     "                                            err,\n"
+                     "                                            Error::Execution(crate::ExecutionError::Drain(_))\n"
+                     "                                        ) =>",
+                     "                                        =>",
+                     "expected fatal execution error on peer drain failure"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/core/schema.rs",
+                "core::schema::tests::base_span_metadata_commitment_handles_strided_initializers_and_rejects_relocations",
+                [
+                    ("base_span_metadata_commitment skips relocation overlap rejection",
+                     "        if overlaps {\n"
+                     "            return Err(invalid(format!(\n"
+                     "                \"adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) overlaps load-time relocation at +0x{:x} ({} bytes)\",\n"
+                     "                rel.offset, rel.width\n"
+                     "            )));\n"
+                     "        }",
+                     "        if false && overlaps {\n"
+                     "            return Err(invalid(format!(\n"
+                     "                \"adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) overlaps load-time relocation at +0x{:x} ({} bytes)\",\n"
+                     "                rel.offset, rel.width\n"
+                     "            )));\n"
+                     "        }",
+                     "base_span_metadata_commitment(&extracted, \"weights\", 2047, 2).is_err()"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/runtime_core/adapter.rs",
+                "runtime_core::adapter::tests::apply_cohort_pauses_resumes_persistent_worker_and_fails_closed_on_pause_drain_error",
+                [
+                    ("failed pause_workers leaves adapter controller unpoisoned and drained",
+                     "            if let Err(err) = vmm.pause_workers() {\n"
+                     "                state.poisoned = true;\n"
+                     "                if matches!(err, Error::Execution(ExecutionError::Drain(_))) {\n"
+                     "                    state.undrained = true;\n"
+                     "                }\n"
+                     "                return Err(err);\n"
+                     "            }",
+                     "            if let Err(err) = vmm.pause_workers() {\n"
+                     "                return Err(err);\n"
+                     "            }",
+                     "failed pause_workers must poison adapter controller"),
                 ],
             )
             check_mutations(

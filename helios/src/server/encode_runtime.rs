@@ -7,7 +7,7 @@
 //! Stateless `GraphOperation::ENCODE` catalog, input packing, and single-worker runtime.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     ops::ControlFlow,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -909,9 +909,9 @@ impl EncodeExecutor for RankExecutor {
 }
 
 use super::zero_kv_sleep::{
-    AdmissionGate, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand, ZeroKvSleepExecutor,
-    ZeroKvSleepHandles, check_transfer_health_with_phase, collect_async_transfer_health,
-    require_sleep_controller,
+    AdmissionGate, ChannelPauseGuard, SLEEP_PHASE_AWAKE, SLEEP_PHASE_MASK, ZeroKvAdminCommand,
+    ZeroKvSleepExecutor, ZeroKvSleepHandles, check_transfer_health_with_phase_and_pause,
+    collect_async_transfer_health, require_sleep_controller,
 };
 
 /// Upper bound on items admitted in one stateless encode request (`/v1/embeddings` or `/v1/rerank`).
@@ -1033,7 +1033,9 @@ struct EncodeWorker {
     next_request_id: u64,
     next_generation: u64,
     active_requests: BTreeMap<u64, ActiveEncodeRequest>,
-    pending_items: VecDeque<PendingEncodeItem>,
+    pending_by_cohort: HashMap<crate::execution::AdapterCohort, VecDeque<PendingEncodeItem>>,
+    pending_cohort_order: VecDeque<crate::execution::AdapterCohort>,
+    pending_item_count: usize,
     in_flight: Option<InFlightEncode>,
     batch_items_scratch: Vec<PendingEncodeItem>,
     lanes_scratch: Vec<DispatchedLane>,
@@ -1069,7 +1071,9 @@ impl EncodeWorker {
             next_request_id: 1,
             next_generation: 1,
             active_requests: BTreeMap::new(),
-            pending_items: VecDeque::new(),
+            pending_by_cohort: HashMap::new(),
+            pending_cohort_order: VecDeque::new(),
+            pending_item_count: 0,
             in_flight: None,
             batch_items_scratch: Vec::with_capacity(max_batch),
             lanes_scratch: Vec::with_capacity(max_batch),
@@ -1089,7 +1093,7 @@ impl EncodeWorker {
         self.sleep_handles
             .metrics
             .pending
-            .store(self.pending_items.len() as u64, Ordering::Relaxed);
+            .store(self.pending_item_count as u64, Ordering::Relaxed);
     }
 
     fn check_async_transfers(&self) -> Result<()> {
@@ -1140,6 +1144,7 @@ impl EncodeWorker {
             .metrics
             .admitted
             .fetch_add(1, Ordering::Relaxed);
+        let cohort = incoming.request.cohort;
         self.active_requests.insert(
             request_id,
             ActiveEncodeRequest {
@@ -1147,7 +1152,7 @@ impl EncodeWorker {
                 dim,
                 item_count,
                 core_parameters: incoming.request.core_parameters,
-                cohort: incoming.request.cohort,
+                cohort: cohort.clone(),
                 values: Vec::new(),
                 remaining: item_count,
                 response: Some(incoming.response),
@@ -1156,13 +1161,18 @@ impl EncodeWorker {
                 pending_reaped: false,
             },
         );
+        let queue = self.pending_by_cohort.entry(cohort.clone()).or_default();
+        if queue.is_empty() {
+            self.pending_cohort_order.push_back(cohort);
+        }
         for (item_index, item) in incoming.request.items.into_iter().enumerate() {
-            self.pending_items.push_back(PendingEncodeItem {
+            queue.push_back(PendingEncodeItem {
                 request_id,
                 item_index,
                 tokens: item.tokens,
                 shared_prefix_len: item.shared_prefix_len,
             });
+            self.pending_item_count += 1;
         }
     }
 
@@ -1182,7 +1192,7 @@ impl EncodeWorker {
 
     fn reap_cancelled_pending(&mut self) -> bool {
         let mut changed = false;
-        let mut any_cancelled_pending = false;
+        let mut cancelled_cohorts: HashSet<crate::execution::AdapterCohort> = HashSet::new();
         for req in self.active_requests.values_mut() {
             if req.is_cancelled() {
                 if !req.terminal_recorded {
@@ -1201,26 +1211,37 @@ impl EncodeWorker {
                 }
                 if !req.pending_reaped {
                     req.pending_reaped = true;
-                    any_cancelled_pending = true;
+                    cancelled_cohorts.insert(req.cohort.clone());
                 }
             }
         }
-        if !any_cancelled_pending {
+        if cancelled_cohorts.is_empty() {
             return changed;
         }
-        let mut remaining_pending = self.pending_items.len();
-        while remaining_pending > 0 {
-            remaining_pending -= 1;
-            let item = self.pending_items.pop_front().unwrap();
-            let cancelled = self
-                .active_requests
-                .get(&item.request_id)
-                .is_none_or(ActiveEncodeRequest::is_cancelled);
-            if cancelled {
-                self.discard_cancelled_item(item.request_id);
-                changed = true;
+        for cohort in cancelled_cohorts {
+            let Some(mut queue) = self.pending_by_cohort.remove(&cohort) else {
+                continue;
+            };
+            let mut remaining = queue.len();
+            while remaining > 0 {
+                remaining -= 1;
+                let item = queue.pop_front().unwrap();
+                let cancelled = self
+                    .active_requests
+                    .get(&item.request_id)
+                    .is_none_or(ActiveEncodeRequest::is_cancelled);
+                if cancelled {
+                    self.pending_item_count = self.pending_item_count.saturating_sub(1);
+                    self.discard_cancelled_item(item.request_id);
+                    changed = true;
+                } else {
+                    queue.push_back(item);
+                }
+            }
+            if !queue.is_empty() {
+                self.pending_by_cohort.insert(cohort, queue);
             } else {
-                self.pending_items.push_back(item);
+                self.pending_cohort_order.retain(|c| c != &cohort);
             }
         }
         changed
@@ -1432,14 +1453,16 @@ impl EncodeWorker {
     }
 
     fn fail_pending_cohort(&mut self, cohort: &crate::execution::AdapterCohort, error: &Error) {
+        if let Some(dropped) = self.pending_by_cohort.remove(cohort) {
+            self.pending_item_count = self.pending_item_count.saturating_sub(dropped.len());
+        }
+        self.pending_cohort_order.retain(|c| c != cohort);
         let failed_ids: Vec<u64> = self
             .active_requests
             .iter()
             .filter(|(_, req)| &req.cohort == cohort)
             .map(|(&id, _)| id)
             .collect();
-        self.pending_items
-            .retain(|item| !failed_ids.contains(&item.request_id));
         for id in failed_ids {
             if let Some(mut req) = self.active_requests.remove(&id) {
                 if !req.terminal_recorded {
@@ -1463,30 +1486,72 @@ impl EncodeWorker {
         }
     }
 
+    fn pop_next_live_item_for_cohort(
+        &mut self,
+        cohort: &crate::execution::AdapterCohort,
+    ) -> Option<PendingEncodeItem> {
+        loop {
+            let item = self.pending_by_cohort.get_mut(cohort)?.pop_front();
+            let Some(item) = item else {
+                self.pending_by_cohort.remove(cohort);
+                self.pending_cohort_order.retain(|c| c != cohort);
+                return None;
+            };
+            self.pending_item_count = self.pending_item_count.saturating_sub(1);
+            let live = self
+                .active_requests
+                .get(&item.request_id)
+                .is_some_and(|req| !req.is_cancelled());
+            if live {
+                return Some(item);
+            }
+            self.discard_cancelled_item(item.request_id);
+        }
+    }
+
+    fn next_waiting_cohort(&mut self) -> Option<crate::execution::AdapterCohort> {
+        while let Some(cohort) = self.pending_cohort_order.front().cloned() {
+            loop {
+                let front_req_id = self
+                    .pending_by_cohort
+                    .get(&cohort)
+                    .and_then(|q| q.front().map(|item| item.request_id));
+                let Some(req_id) = front_req_id else {
+                    self.pending_by_cohort.remove(&cohort);
+                    self.pending_cohort_order.pop_front();
+                    break;
+                };
+                if self
+                    .active_requests
+                    .get(&req_id)
+                    .is_some_and(|req| !req.is_cancelled())
+                {
+                    return Some(cohort);
+                }
+                if let Some(stale) = self
+                    .pending_by_cohort
+                    .get_mut(&cohort)
+                    .and_then(VecDeque::pop_front)
+                {
+                    self.pending_item_count = self.pending_item_count.saturating_sub(1);
+                    self.discard_cancelled_item(stale.request_id);
+                }
+            }
+        }
+        None
+    }
+
     fn dispatch_next<E: EncodeExecutor>(&mut self, executor: &mut E) -> Result<bool> {
         if self.in_flight.is_some() {
             return Ok(false);
         }
         self.reap_cancelled_pending();
-        let active_pos = self.pending_items.iter().position(|item| {
-            self.active_requests
-                .get(&item.request_id)
-                .is_some_and(|req| req.cohort == self.active_cohort)
-        });
-        let first = match active_pos {
-            Some(pos) => self.pending_items.remove(pos).unwrap(),
+        let active_cohort = self.active_cohort.clone();
+        let first = match self.pop_next_live_item_for_cohort(&active_cohort) {
+            Some(item) => item,
             None => {
-                let Some(front) = self.pending_items.front() else {
+                let Some(target) = self.next_waiting_cohort() else {
                     return Ok(false);
-                };
-                let Some(target) = self
-                    .active_requests
-                    .get(&front.request_id)
-                    .map(|req| req.cohort.clone())
-                else {
-                    let stale = self.pending_items.pop_front().unwrap();
-                    self.discard_cancelled_item(stale.request_id);
-                    return Ok(true);
                 };
                 if executor.outstanding() > 0 {
                     return Ok(false);
@@ -1500,11 +1565,16 @@ impl EncodeWorker {
                     return Ok(true);
                 };
                 executor.synchronize_idle()?;
-                match super::models::apply_cohort_coordinated(
-                    controller.as_ref(),
-                    &target,
-                    |cohort, timeout| executor.apply_adapter_peers(cohort, timeout),
-                ) {
+                let switch_result = {
+                    let _channel_pause =
+                        ChannelPauseGuard::enter(self.sleep_handles.adapter_pause_epoch.as_ref());
+                    super::models::apply_cohort_coordinated(
+                        controller.as_ref(),
+                        &target,
+                        |cohort, timeout| executor.apply_adapter_peers(cohort, timeout),
+                    )
+                };
+                match switch_result {
                     Ok(_outcome) => {
                         self.active_cohort = target;
                         return Ok(true);
@@ -1537,21 +1607,40 @@ impl EncodeWorker {
             None
         };
 
-        // Greedily pack consecutive compatible pending items targeting the active cohort while a
-        // prepared bucket fits.
-        while let Some(next) = self.pending_items.front() {
-            let Some(next_req) = self.active_requests.get(&next.request_id) else {
-                let stale = self.pending_items.pop_front().unwrap();
-                self.discard_cancelled_item(stale.request_id);
+        // Greedily pack consecutive compatible pending items from the active cohort's own FIFO
+        // queue while a prepared bucket fits, unaffected by head-of-line items in other cohorts.
+        loop {
+            let next_info = self
+                .pending_by_cohort
+                .get(&active_cohort)
+                .and_then(|q| q.front())
+                .map(|next| (next.request_id, next.tokens.len(), next.shared_prefix_len));
+            let Some((next_req_id, next_tokens_len, next_shared_prefix_len)) = next_info else {
+                break;
+            };
+            let Some(next_req) = self.active_requests.get(&next_req_id) else {
+                if let Some(stale) = self
+                    .pending_by_cohort
+                    .get_mut(&active_cohort)
+                    .and_then(VecDeque::pop_front)
+                {
+                    self.pending_item_count = self.pending_item_count.saturating_sub(1);
+                    self.discard_cancelled_item(stale.request_id);
+                }
                 continue;
             };
             if next_req.is_cancelled() {
-                let stale = self.pending_items.pop_front().unwrap();
-                self.discard_cancelled_item(stale.request_id);
+                if let Some(stale) = self
+                    .pending_by_cohort
+                    .get_mut(&active_cohort)
+                    .and_then(VecDeque::pop_front)
+                {
+                    self.pending_item_count = self.pending_item_count.saturating_sub(1);
+                    self.discard_cancelled_item(stale.request_id);
+                }
                 continue;
             }
-            if next_req.cohort != self.active_cohort
-                || next_req.output != first_output
+            if next_req.output != first_output
                 || !core_parameters_bit_equal(&first_params, &next_req.core_parameters)
             {
                 break;
@@ -1559,17 +1648,17 @@ impl EncodeWorker {
             // Keep shared-prefix batches isolated by request when graphs bind SHARED_PREFIX_LENGTH
             // so a 1-item tail or zero-prefix item never merges into a following rerank request.
             if self.catalog.any_binds_shared_prefix()
-                && next.request_id != first_request_id
-                && (shared_prefix_request.is_some() || next.shared_prefix_len > 0)
+                && next_req_id != first_request_id
+                && (shared_prefix_request.is_some() || next_shared_prefix_len > 0)
             {
                 break;
             }
             let next_count = batch_items.len() + 1;
-            let next_total = match total_tokens.checked_add(next.tokens.len()) {
+            let next_total = match total_tokens.checked_add(next_tokens_len) {
                 Some(sum) => sum,
                 None => break,
             };
-            let next_max = max_item_len.max(next.tokens.len());
+            let next_max = max_item_len.max(next_tokens_len);
             if self
                 .catalog
                 .select_bucket_index(next_count, next_total, next_max)
@@ -1577,7 +1666,13 @@ impl EncodeWorker {
             {
                 break;
             }
-            let item = self.pending_items.pop_front().unwrap();
+            let item = self
+                .pending_by_cohort
+                .get_mut(&active_cohort)
+                .unwrap()
+                .pop_front()
+                .unwrap();
+            self.pending_item_count = self.pending_item_count.saturating_sub(1);
             if let Some((req_id, prefix_len)) = shared_prefix_request {
                 if item.request_id != req_id {
                     shared_prefix_request = None;
@@ -1598,11 +1693,31 @@ impl EncodeWorker {
         let graph_index = self.catalog.buckets()[bucket_index].graph_index;
         if !executor.can_submit_step(graph_index, true, true) {
             // Put items back in original order if executor cannot accept yet.
+            let was_empty = self
+                .pending_by_cohort
+                .get(&active_cohort)
+                .is_none_or(VecDeque::is_empty);
+            let queue = self
+                .pending_by_cohort
+                .entry(active_cohort.clone())
+                .or_default();
             for item in batch_items.drain(..).rev() {
-                self.pending_items.push_front(item);
+                queue.push_front(item);
+                self.pending_item_count += 1;
+            }
+            if was_empty && !self.pending_cohort_order.contains(&active_cohort) {
+                self.pending_cohort_order.push_front(active_cohort);
             }
             self.batch_items_scratch = batch_items;
             return Ok(false);
+        }
+        if self
+            .pending_by_cohort
+            .get(&active_cohort)
+            .is_some_and(VecDeque::is_empty)
+        {
+            self.pending_by_cohort.remove(&active_cohort);
+            self.pending_cohort_order.retain(|c| c != &active_cohort);
         }
         let shared_prefix_len = shared_prefix_request
             .map(|(_, len)| len.min(batch_items.iter().map(|i| i.tokens.len()).min().unwrap_or(0)))
@@ -1663,7 +1778,7 @@ impl EncodeWorker {
         }
         self.reap_cancelled_pending();
         while self.in_flight.is_some()
-            || !self.pending_items.is_empty()
+            || self.pending_item_count > 0
             || !self.active_requests.is_empty()
             || executor.outstanding() > 0
         {
@@ -1806,7 +1921,7 @@ impl EncodeWorker {
 
             if disconnected
                 && self.in_flight.is_none()
-                && self.pending_items.is_empty()
+                && self.pending_item_count == 0
                 && self.active_requests.is_empty()
                 && executor.outstanding() == 0
             {
@@ -1819,7 +1934,7 @@ impl EncodeWorker {
                 if !executor.park() {
                     thread::sleep(Duration::from_micros(25));
                 }
-            } else if self.in_flight.is_none() && self.pending_items.is_empty() {
+            } else if self.in_flight.is_none() && self.pending_item_count == 0 {
                 match self.receiver.recv_timeout(Duration::from_millis(5)) {
                     Ok(incoming) => self.enqueue_incoming(incoming),
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1851,7 +1966,9 @@ impl EncodeWorker {
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.pending_items.clear();
+        self.pending_by_cohort.clear();
+        self.pending_cohort_order.clear();
+        self.pending_item_count = 0;
         self.in_flight = None;
         for (_, req) in std::mem::take(&mut self.active_requests) {
             if !req.terminal_recorded {
@@ -1894,6 +2011,7 @@ pub struct EncodeRuntime {
     adapter_controller: Arc<OnceLock<Arc<dyn crate::execution::AdapterController>>>,
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
+    adapter_pause_epoch: Arc<AtomicU64>,
 }
 
 impl EncodeRuntime {
@@ -2007,6 +2125,7 @@ impl EncodeRuntime {
             Arc::new(OnceLock::new());
         let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
         let sleep_phase = Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE));
+        let adapter_pause_epoch = Arc::new(AtomicU64::new(0));
 
         let worker_catalog = (*catalog).clone();
         let worker_admission_gate = admission_gate.clone();
@@ -2018,6 +2137,7 @@ impl EncodeRuntime {
         let worker_adapter_controller = adapter_controller.clone();
         let worker_sleep_state = sleep_state.clone();
         let worker_sleep_phase = sleep_phase.clone();
+        let worker_adapter_pause_epoch = adapter_pause_epoch.clone();
 
         let thread = thread::Builder::new()
             .name("flare-encode".into())
@@ -2040,6 +2160,7 @@ impl EncodeRuntime {
                     sleep_controller: worker_sleep_controller,
                     sleep_state: worker_sleep_state,
                     sleep_phase: worker_sleep_phase,
+                    adapter_pause_epoch: worker_adapter_pause_epoch,
                     metrics: worker_metrics.clone(),
                     healthy: worker_health.clone(),
                 };
@@ -2121,6 +2242,7 @@ impl EncodeRuntime {
                 adapter_controller,
                 sleep_state,
                 sleep_phase,
+                adapter_pause_epoch,
             }),
             Ok(Err(error)) => {
                 let shutdown = thread.join().unwrap_or(Shutdown {
@@ -2182,11 +2304,18 @@ impl EncodeRuntime {
     }
 
     pub fn healthy(&self) -> bool {
-        if !self.healthy.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+        if !self.healthy.load(Ordering::Acquire)
+            || self.stop.load(Ordering::Acquire)
+            || self
+                .adapter_controller
+                .get()
+                .is_some_and(|ctrl| ctrl.has_undrained_work() || ctrl.is_poisoned())
+        {
             return false;
         }
-        check_transfer_health_with_phase(
+        check_transfer_health_with_phase_and_pause(
             self.sleep_phase.as_ref(),
+            self.adapter_pause_epoch.as_ref(),
             || super::runtime::check_async_transfers_health(&self.metrics).is_ok(),
             || super::runtime::check_async_transfers_fatal_only(&self.metrics).is_ok(),
         )
@@ -4064,6 +4193,7 @@ pub(crate) mod tests {
             sleep_controller: Arc::new(OnceLock::new()),
             sleep_state: Arc::new(Mutex::new(SleepStatus::default())),
             sleep_phase: Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE)),
+            adapter_pause_epoch: Arc::new(AtomicU64::new(0)),
             metrics,
             healthy: Arc::new(AtomicBool::new(true)),
         };
@@ -4133,18 +4263,19 @@ pub(crate) mod tests {
         // Dispatch item 0 of request 1; it remains in flight while hold_poll is set.
         assert!(worker.dispatch_next(&mut exec).unwrap());
         assert!(worker.in_flight.is_some());
-        assert_eq!(worker.pending_items.len(), 4);
+        assert_eq!(worker.pending_item_count, 4);
 
         // Cancel request 1 while its first lane is in flight.
         cancel1.store(true, Ordering::Release);
         assert!(worker.reap_cancelled_pending());
         // Item 1 of request 1 was reaped; request 1 remains active for its in-flight lane.
-        assert_eq!(worker.pending_items.len(), 3);
+        assert_eq!(worker.pending_item_count, 3);
         assert!(worker.active_requests[&1].pending_reaped);
         assert_eq!(worker.active_requests[&1].remaining, 1);
 
-        // Record the ring-buffer slice layout; subsequent ticks must not rotate pending_items.
-        let (head_before, tail_before) = worker.pending_items.as_slices();
+        // Record the ring-buffer slice layout; subsequent ticks must not rotate pending queues.
+        let base_cohort = crate::execution::AdapterCohort::base();
+        let (head_before, tail_before) = worker.pending_by_cohort[&base_cohort].as_slices();
         let before_layout = (
             head_before.as_ptr(),
             head_before.len(),
@@ -4154,7 +4285,7 @@ pub(crate) mod tests {
         for _ in 0..8 {
             assert!(!worker.reap_cancelled_pending());
         }
-        let (head_after, tail_after) = worker.pending_items.as_slices();
+        let (head_after, tail_after) = worker.pending_by_cohort[&base_cohort].as_slices();
         let after_layout = (
             head_after.as_ptr(),
             head_after.len(),
@@ -4167,7 +4298,7 @@ pub(crate) mod tests {
         exec.hold_poll.store(false, Ordering::Release);
         assert!(worker.poll_completion(&mut exec).unwrap());
         assert!(!worker.active_requests.contains_key(&1));
-        while worker.in_flight.is_some() || !worker.pending_items.is_empty() {
+        while worker.in_flight.is_some() || worker.pending_item_count > 0 {
             let _ = worker.dispatch_next(&mut exec).unwrap();
             let _ = worker.poll_completion(&mut exec).unwrap();
         }
@@ -4217,7 +4348,7 @@ pub(crate) mod tests {
         assert_eq!(worker.active_requests[&2].values.capacity(), 0);
 
         // Finish remaining items and verify values.
-        while worker.in_flight.is_some() || !worker.pending_items.is_empty() {
+        while worker.in_flight.is_some() || worker.pending_item_count > 0 {
             let _ = worker.dispatch_next(&mut exec).unwrap();
             let _ = worker.poll_completion(&mut exec).unwrap();
         }
@@ -4354,5 +4485,143 @@ pub(crate) mod tests {
         assert!(worker.dispatch_next(&mut exec).unwrap());
         assert!(rx_bad.try_recv().unwrap().is_err());
         assert_eq!(worker.active_cohort, AdapterCohort::base());
+    }
+
+    #[test]
+    fn encode_worker_coalesces_active_cohort_behind_non_active_head_and_guards_health() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec,
+            AdapterSwitchOutcome, ResolvedAdapter,
+        };
+
+        struct HealthObservingAdapter {
+            active: Mutex<AdapterCohort>,
+            pause_epoch: Arc<AtomicU64>,
+            observed_odd_epoch: AtomicBool,
+        }
+        impl AdapterController for HealthObservingAdapter {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+            fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                if (self.pause_epoch.load(Ordering::Acquire) & 1) == 1 {
+                    self.observed_odd_epoch.store(true, Ordering::Release);
+                }
+                *self.active.lock().unwrap() = target.clone();
+                Ok(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: false,
+                    reloaded_bytes: 0,
+                    phases_executed: 1,
+                    elapsed_ms: 0.1,
+                })
+            }
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        let (mut worker, mut exec) = test_worker(&[(4, 16, 64)], 4);
+        let pause_epoch = worker.sleep_handles.adapter_pause_epoch.clone();
+        let ctrl = Arc::new(HealthObservingAdapter {
+            active: Mutex::new(AdapterCohort::base()),
+            pause_epoch: pause_epoch.clone(),
+            observed_odd_epoch: AtomicBool::new(false),
+        });
+        let _ = worker.adapter_controller.set(ctrl.clone());
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        // Enqueue a non-active-cohort request FIRST, followed by two active-cohort (Base)
+        // requests of 2 items each. Active-cohort dispatch must coalesce all 4 Base items into
+        // one batch-4 launch rather than collapsing to batch-1 behind the cohort_a head.
+        let (tx_a, mut rx_a) = oneshot::channel();
+        let (tx_b1, mut rx_b1) = oneshot::channel();
+        let (tx_b2, mut rx_b2) = oneshot::channel();
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![EncodeItem { tokens: vec![99], shared_prefix_len: 0 }],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+                cohort: cohort_a.clone(),
+            },
+            response: tx_a,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![
+                    EncodeItem { tokens: vec![1], shared_prefix_len: 0 },
+                    EncodeItem { tokens: vec![2], shared_prefix_len: 0 },
+                ],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+                cohort: AdapterCohort::base(),
+            },
+            response: tx_b1,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        worker.enqueue_incoming(IncomingEncode {
+            request: EncodeRequest {
+                items: vec![
+                    EncodeItem { tokens: vec![3], shared_prefix_len: 0 },
+                    EncodeItem { tokens: vec![4], shared_prefix_len: 0 },
+                ],
+                output: EncodeOutputSelection::Embedding,
+                core_parameters: Default::default(),
+                cohort: AdapterCohort::base(),
+            },
+            response: tx_b2,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+
+        // First dispatch packs all 4 active-cohort items into a single batch-4 submission.
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert_eq!(
+            worker.in_flight.as_ref().unwrap().lanes.len(),
+            4,
+            "active-cohort items must coalesce into one batch-4 launch behind a non-active-cohort head"
+        );
+        assert!(worker.poll_completion(&mut exec).unwrap());
+        assert_eq!(rx_b1.try_recv().unwrap().unwrap().values[0], 1.0);
+        assert_eq!(rx_b2.try_recv().unwrap().unwrap().values[0], 3.0);
+
+        // Next dispatch switches to cohort_a while raising adapter_pause_epoch (odd), then clears it.
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert!(ctrl.observed_odd_epoch.load(Ordering::Acquire));
+        assert_eq!(pause_epoch.load(Ordering::Acquire) & 1, 0);
+        assert_eq!(worker.active_cohort, cohort_a);
+
+        // Health helper tolerates paused channels while adapter_pause_epoch is odd.
+        let phase = AtomicU64::new(SLEEP_PHASE_AWAKE);
+        let paused_epoch = AtomicU64::new(1);
+        assert!(check_transfer_health_with_phase_and_pause(
+            &phase,
+            &paused_epoch,
+            || false,
+            || true,
+        ));
+        assert!(!check_transfer_health_with_phase_and_pause(
+            &phase,
+            &paused_epoch,
+            || false,
+            || false,
+        ));
+
+        assert!(worker.dispatch_next(&mut exec).unwrap());
+        assert!(worker.poll_completion(&mut exec).unwrap());
+        assert_eq!(rx_a.try_recv().unwrap().unwrap().values[0], 99.0);
     }
 }

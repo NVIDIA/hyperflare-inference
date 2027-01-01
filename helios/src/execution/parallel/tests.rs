@@ -1882,11 +1882,22 @@ mod coordinator_tests {
     }
 
     fn spawn_peer_with_sleep<E: ParallelRankEngine + Send + 'static>(
+        engine: E,
+        socket: RankStream,
+        watchdog_state: Arc<WatchdogState>,
+        timeout: Duration,
+        sleep_controller: Option<Arc<dyn crate::execution::SleepController>>,
+    ) -> std::thread::JoinHandle<Shutdown> {
+        spawn_peer_with_controllers(engine, socket, watchdog_state, timeout, sleep_controller, None)
+    }
+
+    fn spawn_peer_with_controllers<E: ParallelRankEngine + Send + 'static>(
         mut engine: E,
         socket: RankStream,
         watchdog_state: Arc<WatchdogState>,
         timeout: Duration,
         sleep_controller: Option<Arc<dyn crate::execution::SleepController>>,
+        adapter_controller: Option<Arc<dyn crate::execution::AdapterController>>,
     ) -> std::thread::JoinHandle<Shutdown> {
         std::thread::spawn(move || {
             let mut channel = Channel::new(socket).unwrap();
@@ -1898,7 +1909,7 @@ mod coordinator_tests {
                 &watchdog_state,
                 timeout,
                 sleep_controller.as_ref(),
-                None,
+                adapter_controller.as_ref(),
             );
             if let Err(error) = &result {
                 watchdog_state.begin_close();
@@ -3947,6 +3958,9 @@ mod coordinator_tests {
             coord_pages: usize,              // 0=shrunk, 1=full
             peer_pages: [usize; 2],          // 0=shrunk, 1=full
             resize_active: bool,
+            coord_cohort: usize,             // 0=Base, 1=CohortA, 2=CohortB
+            peer_cohort: [usize; 2],         // 0=Base, 1=CohortA, 2=CohortB
+            adapter_active: bool,
         }
 
         impl ModelSnapshot {
@@ -3979,10 +3993,13 @@ mod coordinator_tests {
                     coord_pages: 1,
                     peer_pages: [1; 2],
                     resize_active: false,
+                    coord_cohort: 0,
+                    peer_cohort: [0; 2],
+                    adapter_active: false,
                 }
             }
 
-            fn proj(&self) -> [usize; 35] {
+            fn proj(&self) -> [usize; 39] {
                 let b = |v: bool| usize::from(v);
                 let pb = |f: [bool; 2]| b(f[0]) + 2 * b(f[1]);
                 [
@@ -4021,6 +4038,10 @@ mod coordinator_tests {
                     self.peer_pages[0],
                     self.peer_pages[1],
                     b(self.resize_active),
+                    self.coord_cohort,
+                    self.peer_cohort[0],
+                    self.peer_cohort[1],
+                    b(self.adapter_active),
                 ]
             }
         }
@@ -4933,6 +4954,359 @@ mod coordinator_tests {
                 Err(Error::Execution(_))
             ));
             emit(&mut st, [33, 0, 0], &|s| s.poisoned = true);
+            assert!(coord.submit(0, &[], false).is_err());
+
+            assert!(!coord.close().drained);
+            let _ = h1.join().unwrap();
+            let _ = h2.join().unwrap();
+            emit(&mut st, [16, 0, 0], &|s| {
+                s.coord_phase = 1;
+                s.drain_sent = [true; 2];
+            });
+            for p in 0..2 {
+                emit(&mut st, [17, p, 0], &|s| s.peer_phase[p] = 3);
+                emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
+            }
+            emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 3);
+        }
+
+        // Helper adapter controller for Traces 10-11.
+        struct ModelPeerAdapter {
+            active: Mutex<crate::execution::AdapterCohort>,
+            reject_core: Mutex<Option<[u8; 32]>>,
+            fail_drain: AtomicBool,
+            poisoned: AtomicBool,
+        }
+        impl crate::execution::AdapterController for ModelPeerAdapter {
+            fn list_adapters(&self) -> Result<Vec<crate::execution::AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(
+                &self,
+                _requested: &[crate::execution::AdapterSpec],
+            ) -> Result<crate::execution::AdapterCohort> {
+                Ok(crate::execution::AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> crate::execution::AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+            fn apply_cohort(
+                &self,
+                target: &crate::execution::AdapterCohort,
+            ) -> Result<crate::execution::AdapterSwitchOutcome> {
+                if self.fail_drain.load(Ordering::Acquire) {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(Error::execution(
+                        crate::ExecutionError::Drain,
+                        "simulated peer worker drain timeout",
+                    ));
+                }
+                if let Some(reject) = *self.reject_core.lock().unwrap()
+                    && target.entries().iter().any(|e| e.core_id == reject)
+                {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Invalid,
+                        "simulated peer missing adapter core",
+                    ));
+                }
+                let mut active = self.active.lock().unwrap();
+                let switched = *active != *target;
+                let restored_base = switched && !active.is_base();
+                *active = target.clone();
+                Ok(crate::execution::AdapterSwitchOutcome {
+                    switched,
+                    restored_base,
+                    reloaded_bytes: if restored_base { 4096 } else { 0 },
+                    phases_executed: if target.is_base() { 0 } else { 2 },
+                    elapsed_ms: 0.1,
+                })
+            }
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = crate::execution::AdapterCohort::base();
+            }
+            fn is_poisoned(&self) -> bool {
+                self.poisoned.load(Ordering::Acquire)
+            }
+        }
+
+        let cohort_a = crate::execution::AdapterCohort::from_resolved(vec![
+            crate::execution::ResolvedAdapter {
+                id: "a".into(),
+                adapter_name: "a".into(),
+                core_id: [0x11; 32],
+                scale: 1.0,
+            },
+        ])
+        .unwrap();
+        let cohort_b = crate::execution::AdapterCohort::from_resolved(vec![
+            crate::execution::ResolvedAdapter {
+                id: "b".into(),
+                adapter_name: "b".into(),
+                core_id: [0x22; 32],
+                scale: 1.0,
+            },
+        ])
+        .unwrap();
+        let cohort_code = |c: &crate::execution::AdapterCohort| -> usize {
+            if c.is_base() {
+                0
+            } else if c == &cohort_a {
+                1
+            } else {
+                2
+            }
+        };
+
+        // Trace 10: Idle APPLY_ADAPTER (Base -> A), partial peer commit + rollback to Base,
+        // non-base pre-load rejection by both peers + unconditional rollback to Base,
+        // Level-2 SLEEP/WAKE cohort reset to Base, normal step, and clean DRAIN/CLOSE.
+        {
+            let manifest = make_async_tuning_manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer2, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            let adapter1 = Arc::new(ModelPeerAdapter {
+                active: Mutex::new(crate::execution::AdapterCohort::base()),
+                reject_core: Mutex::new(None),
+                fail_drain: AtomicBool::new(false),
+                poisoned: AtomicBool::new(false),
+            });
+            let adapter2 = Arc::new(ModelPeerAdapter {
+                active: Mutex::new(crate::execution::AdapterCohort::base()),
+                reject_core: Mutex::new(Some([0x22; 32])),
+                fail_drain: AtomicBool::new(false),
+                poisoned: AtomicBool::new(false),
+            });
+            let sleep1: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(false),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let sleep2: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerSleep {
+                fail_sleep: AtomicBool::new(false),
+                status: Mutex::new(crate::execution::SleepStatus::default()),
+            });
+            let a1: Arc<dyn crate::execution::AdapterController> = adapter1.clone();
+            let a2: Arc<dyn crate::execution::AdapterController> = adapter2.clone();
+            let (r1, s1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (r2, s2) = crate::execution::rank_stream::test_pair().unwrap();
+            let h1 = spawn_peer_with_controllers(
+                peer1,
+                s1,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+                Some(sleep1),
+                Some(a1),
+            );
+            let h2 = spawn_peer_with_controllers(
+                peer2,
+                s2,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+                Some(sleep2),
+                Some(a2),
+            );
+            let mut coord = test_coordinator(local, [r1, r2]);
+            let mut st = ModelSnapshot::initial();
+
+            // 1. Base -> CohortA succeeds across both peers.
+            coord
+                .apply_adapter_peers(&cohort_a, Duration::from_secs(5))
+                .unwrap();
+            let p0 = cohort_code(&adapter1.active_cohort());
+            let p1 = cohort_code(&adapter2.active_cohort());
+            assert_eq!((p0, p1), (1, 1));
+            emit(&mut st, [34, 1, 0], &|s| {
+                s.coord_cohort = 1;
+                s.peer_cohort = [p0, p1];
+            });
+
+            // 2. CohortA -> CohortB: peer 1 switches to B, peer 2 rejects -> both roll back to Base.
+            assert!(matches!(
+                coord.apply_adapter_peers(&cohort_b, Duration::from_secs(5)),
+                Err(Error::Admission(crate::AdmissionError::Invalid(_)))
+            ));
+            let p0 = cohort_code(&adapter1.active_cohort());
+            let p1 = cohort_code(&adapter2.active_cohort());
+            assert_eq!((p0, p1), (0, 0));
+            emit(&mut st, [35, 0, 2], &|s| {
+                s.adapter_active = true;
+                s.peer_cohort[0] = 2;
+            });
+            emit(&mut st, [37, 0, 0], &|s| {
+                s.adapter_active = false;
+                s.coord_cohort = 0;
+                s.peer_cohort = [p0, p1];
+            });
+
+            // 3. Re-apply CohortA, then BOTH peers reject CohortB pre-load (any_applied == false):
+            //    coordinator still unconditionally rolls both peers back to Base.
+            coord
+                .apply_adapter_peers(&cohort_a, Duration::from_secs(5))
+                .unwrap();
+            emit(&mut st, [34, 1, 0], &|s| {
+                s.coord_cohort = 1;
+                s.peer_cohort = [1, 1];
+            });
+            *adapter1.reject_core.lock().unwrap() = Some([0x22; 32]);
+            assert!(matches!(
+                coord.apply_adapter_peers(&cohort_b, Duration::from_secs(5)),
+                Err(Error::Admission(crate::AdmissionError::Invalid(_)))
+            ));
+            let p0 = cohort_code(&adapter1.active_cohort());
+            let p1 = cohort_code(&adapter2.active_cohort());
+            assert_eq!((p0, p1), (0, 0));
+            emit(&mut st, [36, 0, 0], &|s| {
+                s.adapter_active = true;
+                s.coord_cohort = 0;
+            });
+            emit(&mut st, [37, 0, 0], &|s| {
+                s.adapter_active = false;
+                s.coord_cohort = 0;
+                s.peer_cohort = [p0, p1];
+            });
+
+            // 4. Re-apply CohortA, then Level-2 SLEEP + WAKE resets both peers to Base.
+            coord
+                .apply_adapter_peers(&cohort_a, Duration::from_secs(5))
+                .unwrap();
+            emit(&mut st, [34, 1, 0], &|s| {
+                s.coord_cohort = 1;
+                s.peer_cohort = [1, 1];
+            });
+            coord
+                .sleep_peers(crate::execution::SleepLevel::Level2, Duration::from_secs(5))
+                .unwrap();
+            emit(&mut st, [24, 0, 0], &|s| {
+                s.sleep_cycle = 1;
+                s.sleep_state = 1;
+                s.tune_next = 0;
+                s.peer_wake_tune_state = [0; 2];
+            });
+            coord
+                .wake_peers(crate::execution::SleepLevel::Level2, Duration::from_secs(5))
+                .unwrap();
+            let p0 = cohort_code(&adapter1.active_cohort());
+            let p1 = cohort_code(&adapter2.active_cohort());
+            assert_eq!((p0, p1), (0, 0));
+            emit(&mut st, [26, 1, 0], &|s| {
+                s.sleep_state = 2;
+                s.tune_next = 1;
+                s.peer_wake_tune_state = [1; 2];
+                s.coord_cohort = 0;
+                s.peer_cohort = [p0, p1];
+            });
+            coord.replay_wake_tuning(Duration::from_secs(5)).unwrap();
+            emit(&mut st, [27, 1, 0], &|s| {
+                s.peer_wake_tune_state = [2; 2];
+                s.tune_next = 2;
+            });
+            emit(&mut st, [27, 2, 0], &|s| {
+                s.sleep_state = 0;
+                s.tune_next = 0;
+                s.peer_wake_tune_state = [0; 2];
+            });
+
+            // 5. Normal step executes cleanly on Base after Level-2 wake reset, then clean close.
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            emit(&mut st, [1, 0, 0], &|s| {
+                s.pending |= 1;
+                s.coord_epoch = 2;
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while coord.local.outstanding() == 0 {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for p in 0..2 {
+                emit(&mut st, [2, p, 1], &|s| {
+                    s.peer_prepared[p] = 1;
+                    s.peer_ready_sent[p] = true;
+                });
+            }
+            emit(&mut st, [5, 1, 0], &|s| {
+                s.committed |= 1;
+                s.local_in_flight |= 1;
+            });
+            for p in 0..2 {
+                emit(&mut st, [6, p, 0], &|s| {
+                    s.peer_in_flight[p] |= 1;
+                    s.peer_launched[p] |= 1;
+                    s.peer_prepared[p] = 0;
+                    s.peer_ready_sent[p] = false;
+                });
+            }
+            release.store(1, Ordering::Release);
+            assert_eq!(
+                poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence,
+                Fence(1)
+            );
+            emit(&mut st, [8, 1, 0], &|s| s.local_in_flight &= !1);
+            for p in 0..2 {
+                emit(&mut st, [7, p, 1], &|s| s.peer_in_flight[p] &= !1);
+            }
+            emit(&mut st, [9, 1, 0], &|s| s.pending &= !1);
+
+            assert!(coord.close().drained);
+            assert!(h1.join().unwrap().drained);
+            assert!(h2.join().unwrap().drained);
+            emit(&mut st, [16, 0, 0], &|s| {
+                s.coord_phase = 1;
+                s.drain_sent = [true; 2];
+            });
+            for p in 0..2 {
+                emit(&mut st, [17, p, 0], &|s| s.peer_phase[p] = 3);
+                emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
+            }
+            emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 2);
+        }
+
+        // Trace 11: Fatal peer APPLY_ADAPTER drain failure poisons coordinator and blocks submit.
+        {
+            let manifest = crate::execution::tests::manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer2, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            let a1: Arc<dyn crate::execution::AdapterController> = Arc::new(ModelPeerAdapter {
+                active: Mutex::new(crate::execution::AdapterCohort::base()),
+                reject_core: Mutex::new(None),
+                fail_drain: AtomicBool::new(true),
+                poisoned: AtomicBool::new(false),
+            });
+            let a2: Arc<dyn crate::execution::AdapterController> = Arc::new(ModelPeerAdapter {
+                active: Mutex::new(crate::execution::AdapterCohort::base()),
+                reject_core: Mutex::new(None),
+                fail_drain: AtomicBool::new(false),
+                poisoned: AtomicBool::new(false),
+            });
+            let (r1, s1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (r2, s2) = crate::execution::rank_stream::test_pair().unwrap();
+            let h1 = spawn_peer_with_controllers(
+                peer1,
+                s1,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+                None,
+                Some(a1),
+            );
+            let h2 = spawn_peer_with_controllers(
+                peer2,
+                s2,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+                None,
+                Some(a2),
+            );
+            let mut coord = test_coordinator(local, [r1, r2]);
+            let mut st = ModelSnapshot::initial();
+
+            assert!(matches!(
+                coord.apply_adapter_peers(&cohort_a, Duration::from_secs(5)),
+                Err(Error::Execution(_))
+            ));
+            emit(&mut st, [38, 0, 0], &|s| s.poisoned = true);
             assert!(coord.submit(0, &[], false).is_err());
 
             assert!(!coord.close().drained);
