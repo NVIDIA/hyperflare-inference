@@ -4502,17 +4502,14 @@ pub(crate) fn capture_rank(
             .filter(|a| request.peer_addresses.contains(&a.address))
             .map(|a| a.name.clone()),
     );
-    let mut cross_rank_allocs = seed_cross_rank_allocations(&allocations, &request.peer_addresses);
-    for transport in &request.transports {
-        for part in ["region", "counters"] {
-            let pointer = transport[part]["address"]
-                .as_u64()
-                .ok_or_else(|| invalid("transport storage address is missing"))?;
-            let name = reference(&allocations, pointer, 1)?.allocation;
-            roots.push(name.clone());
-            cross_rank_allocs.insert(name);
-        }
+    let transport_spans = collect_transport_cross_rank_spans(&allocations, &request.transports)?;
+    for span in &transport_spans {
+        roots.push(span.allocation.clone());
     }
+    let mut cross_rank_targets = CrossRankTargets {
+        allocations: seed_cross_rank_allocations(&allocations, &request.peer_addresses),
+        spans: transport_spans,
+    };
     let mut reach = Reachability::new(&allocations, &request.numeric, &request.inactive, &roots)?;
     let mut engram_request_buffers = Vec::new();
     if let Some(execution) = &request.execution {
@@ -4561,7 +4558,7 @@ pub(crate) fn capture_rank(
         if let Some(execution) = output.index.ranks[0].execution.as_ref() {
             validate_graph_grammar_event_wait(&graph.name, &nodes, execution)?;
             if !engram_request_buffers.is_empty()
-                && !cross_rank_allocs.is_empty()
+                && !cross_rank_targets.is_empty()
                 && let Some(check) = PendingEngramPublishCheck::analyze(
                     &graph.name,
                     &nodes,
@@ -4569,6 +4566,7 @@ pub(crate) fn capture_rank(
                     &kernels,
                     &reach,
                     &engram_request_buffers,
+                    &cross_rank_targets.spans,
                 )
             {
                 pending_engram_checks.push(check);
@@ -4904,9 +4902,9 @@ pub(crate) fn capture_rank(
         },
     )?;
     if !pending_engram_checks.is_empty() {
-        reach.expand_cross_rank_allocations(&mut cross_rank_allocs);
+        cross_rank_targets.expand(&reach);
         for check in &pending_engram_checks {
-            check.validate(&cross_rank_allocs)?;
+            check.validate(&cross_rank_targets)?;
         }
     }
     if !request.strided_initializers.is_empty() {
@@ -5043,6 +5041,67 @@ struct EngramRequestBufferSpan {
     allocation: String,
     start: u64,
     end: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CrossRankSpan {
+    allocation: String,
+    start: u64,
+    end: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CrossRankTargets {
+    /// Whole allocations dedicated to cross-rank communication (`memory == "peer"`,
+    /// `peer_addresses`, and indirect peer-pointer tables expanded from reachability).
+    allocations: HashSet<String>,
+    /// Exact sub-allocation byte spans for transport `region`/`counters` buffers that
+    /// may share a `CoreStorage` mapping with unrelated local tensors.
+    spans: Vec<CrossRankSpan>,
+}
+
+impl CrossRankTargets {
+    fn is_empty(&self) -> bool {
+        self.allocations.is_empty() && self.spans.is_empty()
+    }
+
+    fn expand(&mut self, reach: &Reachability) {
+        let span_refs: Vec<(&str, u64, u64)> = self
+            .spans
+            .iter()
+            .map(|span| (span.allocation.as_str(), span.start, span.end))
+            .collect();
+        reach.expand_cross_rank_targets(&mut self.allocations, &span_refs);
+    }
+}
+
+fn collect_transport_cross_rank_spans(
+    allocations: &[Allocation],
+    transports: &[serde_json::Value],
+) -> ExportResult<Vec<CrossRankSpan>> {
+    let mut spans = Vec::with_capacity(transports.len() * 2);
+    for transport in transports {
+        for part in ["region", "counters"] {
+            let pointer = transport[part]["address"]
+                .as_u64()
+                .ok_or_else(|| invalid("transport storage address is missing"))?;
+            let nbytes = transport[part]["nbytes"]
+                .as_u64()
+                .filter(|&size| size > 0)
+                .ok_or_else(|| invalid("transport storage size is missing or zero"))?;
+            let target = reference(allocations, pointer, nbytes)?;
+            let end = target
+                .offset
+                .checked_add(nbytes)
+                .ok_or_else(|| invalid("transport storage span overflows offset"))?;
+            spans.push(CrossRankSpan {
+                allocation: target.allocation,
+                start: target.offset,
+                end,
+            });
+        }
+    }
+    Ok(spans)
 }
 
 fn seed_cross_rank_allocations(
@@ -5183,23 +5242,34 @@ fn visit_node_references(
     }
 }
 
+fn reference_hits_range(
+    allocation: &str,
+    offset: u64,
+    nbytes: u64,
+    span_allocation: &str,
+    start: u64,
+    end: u64,
+) -> bool {
+    allocation == span_allocation && offset < end && offset.saturating_add(nbytes) > start
+}
+
 fn reference_hits_span(
     allocation: &str,
     offset: u64,
     nbytes: u64,
     span: &EngramRequestBufferSpan,
 ) -> bool {
-    allocation == span.allocation
-        && offset < span.end
-        && offset.saturating_add(nbytes) > span.start
+    reference_hits_range(allocation, offset, nbytes, &span.allocation, span.start, span.end)
 }
 
-/// Pre-extracted per-graph predecessor DAG, referenced allocations, and Engram
-/// request-mailbox publisher nodes validated once payload scanning finishes.
+/// Pre-extracted per-graph predecessor DAG, referenced allocations, direct transport
+/// span hits, and Engram request-mailbox publisher nodes validated once payload
+/// scanning finishes.
 struct PendingEngramPublishCheck {
     graph_name: String,
     preds: Vec<Vec<usize>>,
     node_allocs: Vec<Vec<String>>,
+    direct_span_cross_rank: Vec<Option<String>>,
     publish_spans: Vec<(String, Vec<usize>)>,
 }
 
@@ -5211,12 +5281,14 @@ impl PendingEngramPublishCheck {
         kernels: &[Kernel],
         reach: &Reachability,
         request_buffers: &[EngramRequestBufferSpan],
+        cross_rank_spans: &[CrossRankSpan],
     ) -> Option<Self> {
         if request_buffers.is_empty() || nodes.is_empty() {
             return None;
         }
         let mut publish_nodes_by_span: Vec<Vec<usize>> = vec![Vec::new(); request_buffers.len()];
         let mut node_allocs: Vec<Vec<String>> = vec![Vec::new(); nodes.len()];
+        let mut direct_span_cross_rank: Vec<Option<String>> = vec![None; nodes.len()];
         let mut seen_node_allocs: HashSet<String> = HashSet::new();
         let mut touched_spans = vec![false; request_buffers.len()];
         for (idx, node) in nodes.iter().enumerate() {
@@ -5225,6 +5297,20 @@ impl PendingEngramPublishCheck {
             visit_node_references(node, kernels, reach, |alloc, offset, nbytes, may_write| {
                 if seen_node_allocs.insert(alloc.to_owned()) {
                     node_allocs[idx].push(alloc.to_owned());
+                }
+                if direct_span_cross_rank[idx].is_none()
+                    && let Some(hit) = cross_rank_spans.iter().find(|span| {
+                        reference_hits_range(
+                            alloc,
+                            offset,
+                            nbytes,
+                            &span.allocation,
+                            span.start,
+                            span.end,
+                        )
+                    })
+                {
+                    direct_span_cross_rank[idx] = Some(hit.allocation.clone());
                 }
                 if may_write {
                     for (span_idx, span) in request_buffers.iter().enumerate() {
@@ -5263,22 +5349,26 @@ impl PendingEngramPublishCheck {
             graph_name: graph_name.to_owned(),
             preds,
             node_allocs,
+            direct_span_cross_rank,
             publish_spans,
         })
     }
 
-    fn validate(&self, cross_rank_allocs: &HashSet<String>) -> ExportResult<()> {
-        if cross_rank_allocs.is_empty() {
+    fn validate(&self, cross_rank_targets: &CrossRankTargets) -> ExportResult<()> {
+        if cross_rank_targets.is_empty() {
             return Ok(());
         }
         let cross_rank_nodes: Vec<Option<&str>> = self
             .node_allocs
             .iter()
-            .map(|allocs| {
-                allocs
-                    .iter()
-                    .find(|alloc| cross_rank_allocs.contains(alloc.as_str()))
-                    .map(String::as_str)
+            .zip(&self.direct_span_cross_rank)
+            .map(|(allocs, span_hit)| {
+                span_hit.as_deref().or_else(|| {
+                    allocs
+                        .iter()
+                        .find(|alloc| cross_rank_targets.allocations.contains(alloc.as_str()))
+                        .map(String::as_str)
+                })
             })
             .collect();
         if cross_rank_nodes.iter().all(Option::is_none) {
@@ -5326,7 +5416,7 @@ fn validate_graph_engram_publish_ordering(
     kernels: &[Kernel],
     reach: &Reachability,
     request_buffers: &[EngramRequestBufferSpan],
-    cross_rank_allocs: &HashSet<String>,
+    cross_rank_targets: &CrossRankTargets,
 ) -> ExportResult<()> {
     let Some(check) = PendingEngramPublishCheck::analyze(
         graph_name,
@@ -5335,10 +5425,11 @@ fn validate_graph_engram_publish_ordering(
         kernels,
         reach,
         request_buffers,
+        &cross_rank_targets.spans,
     ) else {
         return Ok(());
     };
-    check.validate(cross_rank_allocs)
+    check.validate(cross_rank_targets)
 }
 
 #[cfg(test)]
@@ -9864,6 +9955,28 @@ extern "C" __global__ void plain_noop(int* out) {
                 min_compute_sms: 0,
             })),
         };
+        let make_raw_kernel2 = |function: u64, addr0: u64, addr1: u64| wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function,
+                grid: vec![1, 1, 1],
+                block: vec![1, 1, 1],
+                shared: 0,
+                arguments: vec![
+                    wire::Blob {
+                        data: addr0.to_le_bytes().to_vec(),
+                        relocations: vec![],
+                    },
+                    wire::Blob {
+                        data: addr1.to_le_bytes().to_vec(),
+                        relocations: vec![],
+                    },
+                ],
+                attributes: vec![],
+                cooperative_grid_policy: 0,
+                reserve_sms: 0,
+                min_compute_sms: 0,
+            })),
+        };
         let make_copy = |src_alloc: &str, dst_alloc: &str| wire::Node {
             operation: Some(wire::node::Operation::Copy(wire::Copy {
                 source: Some(wire::Reference {
@@ -9934,6 +10047,11 @@ extern "C" __global__ void plain_noop(int* out) {
             allocation("roce_region", 0x4000, 4096),
             imported_peer,
             payload_peer_table.clone(),
+            // Shared CoreStorage device slab holding local Engram hash/timestamp tensors
+            // alongside RoCE transport counters at [0x83000, 0x83200).
+            allocation("device-0", 0x8_0000, 0x4000),
+            allocation("local_ts_reader", 0x9_0000, 64),
+            allocation("roce_counter_dir", 0xa_0000, 64),
             host_mb,
         ];
         let kernels = vec![
@@ -9955,27 +10073,104 @@ extern "C" __global__ void plain_noop(int* out) {
                     numeric: vec![(0, 8)],
                 }],
             },
+            Kernel {
+                function: 3,
+                module: "m0".into(),
+                arguments: vec![
+                    Argument {
+                        size: 8,
+                        relocations: vec![],
+                        numeric: vec![],
+                    },
+                    Argument {
+                        size: 8,
+                        relocations: vec![],
+                        numeric: vec![],
+                    },
+                ],
+            },
         ];
         let peer_addresses = vec![0x2000u64];
-        let mut cross_rank = seed_cross_rank_allocations(&allocs, &peer_addresses);
-        cross_rank.insert("roce_region".to_owned());
-        assert!(cross_rank.contains("peer_buf"));
+        let transports = vec![serde_json::json!({
+            "region": {"address": 0x4000u64, "nbytes": 4096u64},
+            "counters": {"address": 0x8_3000u64, "nbytes": 512u64},
+        })];
+        let transport_spans = collect_transport_cross_rank_spans(&allocs, &transports).unwrap();
+        assert_eq!(
+            transport_spans,
+            vec![
+                CrossRankSpan {
+                    allocation: "roce_region".into(),
+                    start: 0,
+                    end: 4096,
+                },
+                CrossRankSpan {
+                    allocation: "device-0".into(),
+                    start: 0x3000,
+                    end: 0x3200,
+                },
+            ]
+        );
+        // Zero/missing transport nbytes fails closed.
         assert!(
-            cross_rank.contains("imported_peer"),
-            "memory == \"peer\" allocations must seed cross_rank_allocs"
+            collect_transport_cross_rank_spans(
+                &allocs,
+                &[serde_json::json!({
+                    "region": {"address": 0x4000u64, "nbytes": 0u64},
+                    "counters": {"address": 0x8_3000u64, "nbytes": 512u64},
+                })]
+            )
+            .is_err()
+        );
+        let mut cross_rank = CrossRankTargets {
+            allocations: seed_cross_rank_allocations(&allocs, &peer_addresses),
+            spans: transport_spans,
+        };
+        assert!(cross_rank.allocations.contains("peer_buf"));
+        assert!(
+            cross_rank.allocations.contains("imported_peer"),
+            "memory == \"peer\" allocations must seed cross_rank_targets.allocations"
+        );
+        assert!(
+            !cross_rank.allocations.contains("device-0"),
+            "shared CoreStorage slab holding RoCE counters must stay span-scoped, not whole-allocation"
         );
 
         let mut reach = Reachability::new(&allocs, &[], &[], &[]).unwrap();
-        // Simulate payload scanning discovering a raw 64-bit pointer inside
-        // `payload_peer_table` pointing to `imported_peer` (with empty relocations).
+        // Simulate payload scanning discovering:
+        // - a raw 64-bit pointer inside `payload_peer_table` -> `imported_peer`
+        // - a raw 64-bit pointer inside `local_ts_reader` -> `device-0 + 0` (outside RoCE counters)
+        // - a raw 64-bit pointer inside `roce_counter_dir` -> `device-0 + 0x3008` (inside RoCE counters)
         let mut table_bytes = vec![0u8; 64];
         table_bytes[8..16].copy_from_slice(&0x6040u64.to_le_bytes());
         reach.contents(&payload_peer_table, 0, &table_bytes).unwrap();
-        reach.expand_cross_rank_allocations(&mut cross_rank);
-        assert!(cross_rank.contains("peer_dir"));
+        let mut ts_bytes = vec![0u8; 64];
+        ts_bytes[0..8].copy_from_slice(&0x8_0000u64.to_le_bytes());
+        reach
+            .contents(&allocation("local_ts_reader", 0x9_0000, 64), 0, &ts_bytes)
+            .unwrap();
+        let mut counter_dir_bytes = vec![0u8; 64];
+        counter_dir_bytes[0..8].copy_from_slice(&0x8_3008u64.to_le_bytes());
+        reach
+            .contents(
+                &allocation("roce_counter_dir", 0xa_0000, 64),
+                0,
+                &counter_dir_bytes,
+            )
+            .unwrap();
+        cross_rank.expand(&reach);
+        assert!(cross_rank.allocations.contains("peer_dir"));
         assert!(
-            cross_rank.contains("payload_peer_table"),
-            "payload-backed indirect peer-pointer tables must expand cross_rank_allocs"
+            cross_rank.allocations.contains("payload_peer_table"),
+            "payload-backed indirect peer-pointer tables must expand cross_rank_targets"
+        );
+        assert!(
+            !cross_rank.allocations.contains("local_ts_reader"),
+            "pointer into device-0 outside the RoCE counters span must not expand cross_rank_targets"
+        );
+        assert!(
+            cross_rank.allocations.contains("roce_counter_dir"),
+            "pointer into the RoCE counters span must expand cross_rank_targets"
         );
 
         // 1. Both Engram mailboxes published before P2P copy -> accepted.
@@ -10079,7 +10274,7 @@ extern "C" __global__ void plain_noop(int* out) {
             &kernels,
             &reach,
             &spans,
-            &HashSet::new(),
+            &CrossRankTargets::default(),
         )
         .unwrap();
 
@@ -10140,5 +10335,69 @@ extern "C" __global__ void plain_noop(int* out) {
             &cross_rank,
         )
         .unwrap();
+
+        // 10. Real GB10 RoCE CoreStorage layout: Engram publish kernel writes both
+        // `host_mb` and `engram_1_hashes` in `device-0 + 0x1000`, while RoCE transport
+        // counters live in `device-0 + [0x3000, 0x3200)`. Publishing before RoCE work
+        // (and after an unrelated `local_ts_reader` kernel touching `device-0 + 0`) passes.
+        let nodes_roce_shared_slab_ok = vec![
+            make_raw_kernel(0, 0x9_0000),                // 0: unrelated local_ts_reader (-> device-0 + 0)
+            make_raw_kernel2(2, 0x5000_0000, 0x8_1000),  // 1: publish layer 1 (host_mb + 0, device-0 + 0x1000)
+            make_raw_kernel2(2, 0x5000_1000, 0x8_2000),  // 2: publish layer 14 (host_mb + 4096, device-0 + 0x2000)
+            make_raw_kernel2(2, 0x4000, 0x8_3008),       // 3: Layer 0 RoCE collective (region + counters)
+        ];
+        validate_graph_engram_publish_ordering(
+            "terminal_prefill8192",
+            &nodes_roce_shared_slab_ok,
+            &[edge(0, 1), edge(1, 2), edge(2, 3)],
+            &kernels,
+            &reach,
+            &spans,
+            &cross_rank,
+        )
+        .unwrap();
+
+        // 11. Deferred Layer 14 publish placed after a RoCE collective touching only the
+        // `device-0 + [0x3000, 0x3200)` counters span is still rejected.
+        let nodes_roce_counters_deferred = vec![
+            make_raw_kernel2(2, 0x5000_0000, 0x8_1000), // 0: publish layer 1
+            make_raw_kernel(0, 0x8_3008),               // 1: RoCE counters access inside device-0 span
+            make_raw_kernel2(2, 0x5000_1000, 0x8_2000), // 2: deferred publish layer 14
+        ];
+        let err_counters = validate_graph_engram_publish_ordering(
+            "terminal_prefill8192",
+            &nodes_roce_counters_deferred,
+            &[edge(0, 1), edge(1, 2)],
+            &kernels,
+            &reach,
+            &spans,
+            &cross_rank,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_counters.contains("engram_14_requests"), "{err_counters}");
+        assert!(err_counters.contains("node 2"), "{err_counters}");
+        assert!(err_counters.contains("node 1"), "{err_counters}");
+        assert!(err_counters.contains("device-0"), "{err_counters}");
+
+        // 12. Deferred Layer 14 publish placed after an indirect pointer table referencing
+        // the RoCE counters span (`roce_counter_dir` -> `device-0 + 0x3008`) is rejected.
+        let nodes_roce_dir_deferred = vec![
+            make_raw_kernel2(2, 0x5000_0000, 0x8_1000), // 0: publish layer 1
+            make_raw_kernel(0, 0xa_0000),               // 1: indirect roce_counter_dir
+            make_raw_kernel2(2, 0x5000_1000, 0x8_2000), // 2: deferred publish layer 14
+        ];
+        let err_roce_dir = validate_graph_engram_publish_ordering(
+            "terminal_prefill8192",
+            &nodes_roce_dir_deferred,
+            &[edge(0, 1), edge(1, 2)],
+            &kernels,
+            &reach,
+            &spans,
+            &cross_rank,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_roce_dir.contains("roce_counter_dir"), "{err_roce_dir}");
     }
 }
