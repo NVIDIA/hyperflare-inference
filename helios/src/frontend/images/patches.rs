@@ -32,6 +32,7 @@ pub(super) fn compute_geometry(
     height: usize,
     min_pixels: usize,
     max_pixels: usize,
+    fit_large_images: bool,
 ) -> Result<ImageGeometry> {
     check_input_extent(limits, width, height)?;
     if width.max(height) as f64 / width.min(height) as f64 > 200.0 {
@@ -52,8 +53,34 @@ pub(super) fn compute_geometry(
         target_h = (h * beta / factor).ceil() * factor;
         target_w = (w * beta / factor).ceil() * factor;
     }
-    let (height, width) = (target_h as usize, target_w as usize);
-    let patches = height / patch_size * (width / patch_size);
+    let (mut height, mut width) = (target_h as usize, target_w as usize);
+    let mut patches = height / patch_size * (width / patch_size);
+    if fit_large_images
+        && patches > limits.max_patches_per_image
+        && limits.max_patches_per_image >= MERGE * MERGE
+    {
+        let patch_area_cap = limits
+            .max_patches_per_image
+            .saturating_mul(patch_size)
+            .saturating_mul(patch_size) as f64;
+        let beta = (h * w / patch_area_cap).sqrt();
+        let mut refit_h = ((h / beta / factor).floor() * factor).max(factor);
+        let mut refit_w = ((w / beta / factor).floor() * factor).max(factor);
+        let mut new_h = refit_h as usize;
+        let mut new_w = refit_w as usize;
+        if (new_h / patch_size) * (new_w / patch_size) > limits.max_patches_per_image {
+            if new_h >= new_w {
+                refit_h = ((patch_area_cap / refit_w / factor).floor() * factor).max(factor);
+                new_h = refit_h as usize;
+            } else {
+                refit_w = ((patch_area_cap / refit_h / factor).floor() * factor).max(factor);
+                new_w = refit_w as usize;
+            }
+        }
+        height = new_h;
+        width = new_w;
+        patches = height / patch_size * (width / patch_size);
+    }
     check_image_patches(limits, patches)?;
     Ok(ImageGeometry {
         height,
@@ -74,7 +101,15 @@ impl PatchProcessor {
     }
 
     pub fn geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
-        self.geometry_with_bounds(width, height, self.min_pixels, self.max_pixels)
+        compute_geometry(
+            self.limits,
+            self.patch_size,
+            width,
+            height,
+            self.min_pixels,
+            self.max_pixels,
+            self.limits.fit_large_images,
+        )
     }
 
     pub fn geometry_with_bounds(
@@ -84,7 +119,15 @@ impl PatchProcessor {
         min_pixels: usize,
         max_pixels: usize,
     ) -> Result<ImageGeometry> {
-        compute_geometry(self.limits, self.patch_size, width, height, min_pixels, max_pixels)
+        compute_geometry(
+            self.limits,
+            self.patch_size,
+            width,
+            height,
+            min_pixels,
+            max_pixels,
+            false,
+        )
     }
 
     fn normalized_lut(&self) -> [Vec<f32>; 3] {

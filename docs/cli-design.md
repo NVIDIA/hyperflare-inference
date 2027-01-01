@@ -148,7 +148,8 @@ a multi-host core, `flare run` auto-targets a sole matching saved Orbit cluster
 or paired peer set. `flare orbit run` applies serving flags to all ranks and
 rank-0 flags (`--host`, `--port`, `--served-model-name`, `--core-parameter`, `--no-advertise`,
 `--scheduler-policy`, `--sleep-on-idle`, `--sleep-on-idle-level`,
-`--wake-on-request`, `--no-wake-on-request`, and `--api-key-file` read on rank
+`--wake-on-request`, `--no-wake-on-request`, `--fit-large-images`,
+`--no-fit-large-images`, and `--api-key-file` read on rank
 0) to rank 0. Retired scheduler/MTP flags found in saved `orbit.toml` groups are
 warned and dropped on load/apply.
 `--transfer-streams N` (`1..=64`, default `8` or saved group value) sets
@@ -393,7 +394,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 - **Served names, listener, video/audio storage, and mDNS.** Cores embed the
   recipe's canonical name; `--served-model-name` (`[models.<name>]
   served_model_name`) replaces advertised aliases while keeping the canonical ID
-  accepted and exposed as `root`. `--core-parameter NAME=VALUE` (repeatable;
+  accepted and exposed as `root`. `--fit-large-images` / `--no-fit-large-images`
+  (`[server] fit_large_images`, opt-in; off by default) refits still images whose
+  normal resize exceeds `max_patches_per_image` on patch-grid vision profiles
+  (Qwen, MiMo, PatchMerge) without altering already-fitting images or Qwen video
+  chunks, and is a no-op on text-only cores and other vision profiles. `--core-parameter NAME=VALUE` (repeatable;
   last occurrence per name wins) overrides the default FP32 value of a
   core-declared parameter for requests that omit it across all generation
   endpoints and in `/v1/models` `flare.core_parameters[].default`. Values are
@@ -832,7 +837,7 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `fit_large_images`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |

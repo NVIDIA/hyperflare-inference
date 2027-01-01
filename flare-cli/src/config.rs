@@ -138,6 +138,11 @@ impl Configuration {
                     None => {}
                 }
             }
+            if !run.fit_large_images && !run.no_fit_large_images {
+                if self.server.fit_large_images == Some(true) {
+                    run.fit_large_images = true;
+                }
+            }
             if serving.memory_limit.is_none() {
                 run.config_memory_limit = self.memory_limit()?;
             }
@@ -426,6 +431,20 @@ mod tests {
         );
         assert!(!overridden.server.wake_on_request);
         assert!(overridden.server.no_wake_on_request);
+
+        let (_, fit_on) = configured(
+            "[server]\nfit_large_images = true\n",
+            &["flare", "run", "model.safetensors"],
+            &[],
+        );
+        assert!(fit_on.server.fit_large_images);
+        let (_, fit_off) = configured(
+            "[server]\nfit_large_images = true\n",
+            &["flare", "run", "model.safetensors", "--no-fit-large-images"],
+            &[],
+        );
+        assert!(!fit_off.server.fit_large_images);
+        assert!(fit_off.server.no_fit_large_images);
 
         let orbit_no_wake = <cli::Cli as clap::Parser>::try_parse_from([
             "flare",

@@ -1960,6 +1960,9 @@ fn apply_settings_to_server_config(
         config["wake_on_request"] = settings.wake_on_request.into();
         config["wake_on_request_from_config"] = true.into();
     }
+    if settings.fit_large_images {
+        config["fit_large_images"] = true.into();
+    }
 }
 
 #[cfg(test)]
@@ -4323,5 +4326,32 @@ mod download_root_workflow_tests {
             &active_names,
             &active_identity,
         ));
+    }
+
+    #[test]
+    fn desktop_server_config_propagates_fit_large_images() {
+        use crate::configuration::Configuration;
+
+        let default_settings = Settings::resolve(
+            Configuration::parse("").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert!(!default_settings.fit_large_images);
+        let mut default_json = serde_json::json!({});
+        apply_settings_to_server_config(&default_settings, None, &mut default_json);
+        assert!(default_json.get("fit_large_images").is_none());
+
+        let enabled_settings = Settings::resolve(
+            Configuration::parse("[server]\nfit_large_images = true\n").unwrap(),
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert!(enabled_settings.fit_large_images);
+        let mut enabled_json = serde_json::json!({});
+        apply_settings_to_server_config(&enabled_settings, None, &mut enabled_json);
+        assert_eq!(enabled_json["fit_large_images"], true);
     }
 }

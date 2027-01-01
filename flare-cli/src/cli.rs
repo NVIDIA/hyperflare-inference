@@ -1083,6 +1083,14 @@ pub struct OrbitRun {
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
 
+    /// Downscale oversized still images on patch-grid vision profiles (Qwen, MiMo, PatchMerge) to fit prepared patch capacity.
+    #[arg(long, overrides_with = "no_fit_large_images", help_heading = "Serving options")]
+    pub fit_large_images: bool,
+
+    /// Disable oversized-image downscaling, overriding `[server] fit_large_images = true` or a saved Orbit group.
+    #[arg(long, overrides_with = "fit_large_images", help_heading = "Serving options")]
+    pub no_fit_large_images: bool,
+
     /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
     #[arg(
         long,
@@ -1173,6 +1181,11 @@ impl OrbitRun {
         if let Some(name) = &self.served_model_name {
             options.extend(["--served-model-name".into(), name.clone()]);
         }
+        if self.fit_large_images {
+            options.push("--fit-large-images".into());
+        } else if self.no_fit_large_images {
+            options.push("--no-fit-large-images".into());
+        }
         for (name, value) in core_parameter_map(&self.core_parameter) {
             options.extend(["--core-parameter".into(), format!("{name}={value}")]);
         }
@@ -1216,6 +1229,8 @@ impl OrbitRun {
                 host: self.host.unwrap_or_else(|| "127.0.0.1".parse().unwrap()),
                 port: self.port.unwrap_or(8000),
                 served_model_name: self.served_model_name.clone(),
+                fit_large_images: self.fit_large_images,
+                no_fit_large_images: self.no_fit_large_images,
                 core_parameter: self.core_parameter.clone(),
                 scheduler_policy: self.scheduler_policy.clone().unwrap_or_else(|| "balanced".into()),
                 sleep_on_idle: self.sleep_on_idle,
@@ -1306,6 +1321,14 @@ pub struct ServerOptions {
     /// Replace the core's serving alias; the canonical model ID remains accepted.
     #[arg(long, value_name = "ALIAS", value_parser = served_model_name, help_heading = "Serving options")]
     pub served_model_name: Option<String>,
+
+    /// Downscale oversized still images on patch-grid vision profiles (Qwen, MiMo, PatchMerge) to fit prepared patch capacity.
+    #[arg(long, overrides_with = "no_fit_large_images", help_heading = "Serving options")]
+    pub fit_large_images: bool,
+
+    /// Disable oversized-image downscaling, overriding `[server] fit_large_images = true` or a saved Orbit group.
+    #[arg(long, overrides_with = "fit_large_images", help_heading = "Serving options")]
+    pub no_fit_large_images: bool,
 
     /// Override the default value of a core-declared parameter for requests that omit it (repeatable; last wins).
     #[arg(
@@ -1985,6 +2008,8 @@ impl Run {
                 host: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 port: 8000,
                 served_model_name: None,
+                fit_large_images: false,
+                no_fit_large_images: false,
                 core_parameter: Vec::new(),
                 scheduler_policy: "balanced".to_owned(),
                 wake_on_request: false,
@@ -3402,6 +3427,71 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn fit_large_images_defaults_off_and_forwards_in_orbit() {
+        let default_run = run(&["flare", "run", "model.safetensors"]);
+        assert!(!default_run.server.fit_large_images);
+        assert!(!default_run.server.no_fit_large_images);
+
+        let fitted_run = run(&["flare", "run", "model.safetensors", "--fit-large-images"]);
+        assert!(fitted_run.server.fit_large_images);
+        assert!(!fitted_run.server.no_fit_large_images);
+
+        let negated_run = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--fit-large-images",
+            "--no-fit-large-images",
+        ]);
+        assert!(!negated_run.server.fit_large_images);
+        assert!(negated_run.server.no_fit_large_images);
+
+        let cli = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--fit-large-images",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit_run),
+            ..
+        }) = cli.command
+        else {
+            panic!();
+        };
+        assert!(orbit_run.fit_large_images);
+        assert!(
+            orbit_run
+                .rank_zero_options()
+                .contains(&"--fit-large-images".to_owned())
+        );
+
+        let cli_no = Cli::try_parse_from([
+            "flare",
+            "orbit",
+            "run",
+            "model.safetensors",
+            "--no-fit-large-images",
+        ])
+        .unwrap();
+        let Command::Orbit(OrbitArgs {
+            command: OrbitCommand::Run(orbit_no),
+            ..
+        }) = cli_no.command
+        else {
+            panic!();
+        };
+        assert!(orbit_no.no_fit_large_images);
+        assert!(
+            orbit_no
+                .rank_zero_options()
+                .contains(&"--no-fit-large-images".to_owned())
+        );
     }
 
     #[test]
