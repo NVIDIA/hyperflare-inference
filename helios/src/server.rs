@@ -583,9 +583,15 @@ pub(crate) struct HttpState {
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
-    /// True only when `sleep_handler` or idle auto-sleep paused admission, so `wake_up_handler`
-    /// and wake-on-request never override an explicit operator `Server::pause_admission()`.
+    /// True when `sleep_handler` or idle auto-sleep paused admission, or when
+    /// `Server::resume_admission()` deferred restoration during sleep or sleep
+    /// drain, so `wake_up_handler`, wake-on-request, and drain rollback never
+    /// override an active operator `Server::pause_admission()`.
     sleep_paused_admission: AtomicBool,
+    /// True while `sleep_handler` or `idle_sleep_loop` is draining HTTP ingress and handing off
+    /// to `runtime.sleep(...)`, covering the window before `runtime.sleep_or_transitioning()`
+    /// becomes true. Written while holding `accepting`.
+    sleep_draining: AtomicBool,
     sleep_on_idle: Option<Duration>,
     sleep_on_idle_level: IdleSleepLevel,
     wake_on_request: bool,
@@ -1415,6 +1421,7 @@ impl Server {
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
+            sleep_draining: AtomicBool::new(false),
             sleep_on_idle: config.sleep_on_idle,
             sleep_on_idle_level: config.sleep_on_idle_level,
             wake_on_request: config.wake_on_request,
@@ -1657,7 +1664,9 @@ impl Server {
                 .store(false, Ordering::Release);
             return;
         }
-        if self.runtime.sleep_or_transitioning() {
+        if self.runtime.sleep_or_transitioning()
+            || self.state.sleep_draining.load(Ordering::Acquire)
+        {
             // Defer reopening HTTP admission until the sleep lifecycle returns to awake.
             self.state
                 .sleep_paused_admission
@@ -2134,9 +2143,8 @@ async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
     }
 }
 
-fn restore_sleep_paused_admission(state: &HttpState) {
-    let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
-    if state.runtime.sleep_or_transitioning() {
+fn restore_sleep_paused_admission_locked(state: &HttpState, accepting: &mut bool) {
+    if state.runtime.sleep_or_transitioning() || state.sleep_draining.load(Ordering::Acquire) {
         return;
     }
     if state
@@ -2149,16 +2157,52 @@ fn restore_sleep_paused_admission(state: &HttpState) {
     }
 }
 
-struct RestoreAdmissionOnDrop {
+fn restore_sleep_paused_admission(state: &HttpState) {
+    let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+    restore_sleep_paused_admission_locked(state, &mut accepting);
+}
+
+struct SleepDrainGuard {
     state: Arc<HttpState>,
     armed: bool,
 }
 
-impl Drop for RestoreAdmissionOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            restore_sleep_paused_admission(&self.state);
+impl SleepDrainGuard {
+    fn disarmed(state: Arc<HttpState>) -> Self {
+        Self {
+            state,
+            armed: false,
         }
+    }
+
+    fn armed(state: Arc<HttpState>) -> Self {
+        Self { state, armed: true }
+    }
+
+    fn finish(&mut self, restore_if_awake: bool) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut accepting = self
+            .state
+            .accepting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.state.sleep_draining.store(false, Ordering::Release);
+        if restore_if_awake {
+            restore_sleep_paused_admission_locked(&self.state, &mut accepting);
+        }
+    }
+
+    fn complete_sleeping(&mut self) {
+        self.finish(false);
+    }
+}
+
+impl Drop for SleepDrainGuard {
+    fn drop(&mut self) {
+        self.finish(true);
     }
 }
 
@@ -2241,16 +2285,14 @@ async fn sleep_handler(
     }
     let started = Instant::now();
     let already_sleeping = state.runtime.sleep_status().is_sleeping;
-    let mut rollback_on_cancel = RestoreAdmissionOnDrop {
-        state: state.clone(),
-        armed: false,
-    };
+    let mut sleep_drain = SleepDrainGuard::disarmed(state.clone());
     if !already_sleeping {
         let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+        state.sleep_draining.store(true, Ordering::Release);
+        sleep_drain.armed = true;
         if *accepting {
             *accepting = false;
             state.sleep_paused_admission.store(true, Ordering::Release);
-            rollback_on_cancel.armed = true;
         }
     }
     if !already_sleeping && !wait_for_ingress_drain(&state, params.timeout).await {
@@ -2259,10 +2301,9 @@ async fn sleep_handler(
             "timed out waiting for active requests to finish before sleep",
         );
     }
-    // Native sleep is now starting and cannot be cancelled; transfer admin_lock
-    // and failure-rollback ownership into a detached task so client disconnect
-    // cannot drop admin_lock early or wedge admission on failure.
-    rollback_on_cancel.armed = false;
+    // Native sleep is now starting and cannot be cancelled; transfer admin_lock,
+    // sleep_draining ownership, and failure-rollback into a detached task so client
+    // disconnect cannot drop admin_lock early or wedge admission on failure.
     let remaining = params
         .timeout
         .saturating_sub(started.elapsed())
@@ -2272,19 +2313,23 @@ async fn sleep_handler(
     let sleep_chunk_bytes = params.host_vmm_chunk_bytes;
     let result = tokio::spawn(async move {
         let _admin = admin;
+        let mut sleep_drain = sleep_drain;
         let runtime = sleep_state.runtime.clone();
         match tokio::task::spawn_blocking(move || {
             runtime.sleep(sleep_level, remaining, sleep_chunk_bytes, params.warm_index)
         })
         .await
         {
-            Ok(Ok(report)) => Ok(report),
+            Ok(Ok(report)) => {
+                sleep_drain.complete_sleeping();
+                Ok(report)
+            }
             Ok(Err(err)) => {
-                restore_sleep_paused_admission(&sleep_state);
+                drop(sleep_drain);
                 Err((status(&err), err.to_string()))
             }
             Err(_) => {
-                restore_sleep_paused_admission(&sleep_state);
+                drop(sleep_drain);
                 Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "sleep task panicked before completion".to_owned(),
@@ -2512,7 +2557,7 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
             state.touch_activity();
             continue;
         }
-        {
+        let mut sleep_drain = {
             let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
             if !*accepting {
                 // Respect explicit operator admission pause instead of overriding it.
@@ -2527,21 +2572,23 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
             }
             *accepting = false;
             state.sleep_paused_admission.store(true, Ordering::Release);
-        }
+            state.sleep_draining.store(true, Ordering::Release);
+            SleepDrainGuard::armed(state.clone())
+        };
         let drain_timeout = Duration::from_secs(DEFAULT_SLEEP_TIMEOUT_SECS);
         if !wait_for_ingress_drain(&state, drain_timeout).await {
-            restore_sleep_paused_admission(&state);
+            drop(sleep_drain);
             state.touch_activity();
             continue;
         }
         let runtime = state.runtime.clone();
         let result = tokio::task::spawn_blocking(move || runtime.sleep(level, drain_timeout, None, None)).await;
         match result {
-            Ok(Ok(_report)) => {}
+            Ok(Ok(_report)) => {
+                sleep_drain.complete_sleeping();
+            }
             Ok(Err(err)) => {
-                if !state.runtime.sleep_status().is_sleeping {
-                    restore_sleep_paused_admission(&state);
-                }
+                drop(sleep_drain);
                 if state.log_to_stderr {
                     eprintln!("warning: idle sleep (level {}) failed: {err}", level.as_u8());
                 }
@@ -2551,9 +2598,7 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
                 state.touch_activity();
             }
             Err(_) => {
-                if !state.runtime.sleep_status().is_sleeping {
-                    restore_sleep_paused_admission(&state);
-                }
+                drop(sleep_drain);
                 state.touch_activity();
             }
         }
@@ -3149,6 +3194,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         generated: Mutex::new(VecDeque::new()),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle,
         sleep_on_idle_level,
         wake_on_request,

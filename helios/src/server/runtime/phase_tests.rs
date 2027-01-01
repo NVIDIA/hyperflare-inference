@@ -5795,6 +5795,7 @@ fn http_state_for_manifest(
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -17051,6 +17052,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -17425,6 +17427,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -17926,6 +17929,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(Duration::from_millis(80)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: true,
@@ -18330,6 +18334,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         generated: Default::default(),
         accepting: Mutex::new(false),
         sleep_paused_admission: AtomicBool::new(true),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(Duration::from_secs(60)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: true,
@@ -18523,6 +18528,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(Duration::from_millis(50)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
         wake_on_request: false,
@@ -19758,6 +19764,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(idle_timeout),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
         wake_on_request: true,
@@ -20398,6 +20405,7 @@ impl ControlledWakeHarness {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
+            sleep_draining: AtomicBool::new(false),
             sleep_on_idle: None,
             sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
             wake_on_request,
@@ -20980,6 +20988,244 @@ async fn restore_sleep_paused_admission_preserves_flag_while_sleep_transitioning
     assert!(*harness.state.accepting.lock().unwrap());
     assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
 
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_resume_admission_during_sleep_drain_stays_deferred() {
+    use super::super::{HttpControl, Server};
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let server = Server {
+        address: harness.addr,
+        runtime: harness.state.runtime.clone(),
+        control: Mutex::new(HttpControl {
+            stop: None,
+            thread: None,
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: harness.state.clone(),
+        http_alive: Arc::new(AtomicBool::new(true)),
+    };
+
+    // Part A: POST /v1/sleep pauses admission and waits for ingress drain. A cancelled
+    // model switch calling pause_admission() + resume_admission() (or resume_admission()
+    // alone) during the drain window must NOT reopen admission before native sleep starts.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let sleep_task = tokio::spawn({
+        let addr = harness.addr;
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let body = r#"{"level":1,"timeout_seconds":30}"#;
+            let request = format!(
+                "POST /v1/sleep HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while *harness.state.accepting.lock().unwrap() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!*harness.state.accepting.lock().unwrap());
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Direct resume_admission() during drain must stay deferred.
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "resume_admission must not reopen HTTP admission during sleep ingress drain"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Cancelled model switch (pause_admission -> resume_admission) during drain must also
+    // stay deferred and restore deferred wake ownership.
+    server.pause_admission();
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "pause_admission + resume_admission must not reopen HTTP admission during sleep drain"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Release the active permit so POST /v1/sleep enters native sleep cleanly.
+    drop(active_permit);
+    let sleep_response = tokio::time::timeout(Duration::from_secs(3), sleep_task)
+        .await
+        .expect("POST /v1/sleep must finish after active permit drops")
+        .unwrap();
+    assert!(
+        sleep_response.starts_with("HTTP/1.1 200 "),
+        "POST /v1/sleep should succeed, got: {sleep_response}"
+    );
+    assert!(harness.model.sleep_status().is_sleeping);
+    assert!(!server.snapshot().accepting);
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Waking restores admission because resume_admission requested deferred restore.
+    let wake_task = tokio::spawn({
+        let addr = harness.addr;
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = "POST /v1/wake_up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        }
+    });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("POST /v1/wake_up must enter native wake_up()");
+    harness.release_tx.send(()).unwrap();
+    let wake_response = tokio::time::timeout(Duration::from_secs(3), wake_task)
+        .await
+        .expect("POST /v1/wake_up must complete")
+        .unwrap();
+    assert!(
+        wake_response.starts_with("HTTP/1.1 200 "),
+        "POST /v1/wake_up should succeed, got: {wake_response}"
+    );
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert!(server.snapshot().accepting);
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Part B: Operator pauses admission BEFORE POST /v1/sleep starts draining, then
+    // resume_admission() is called during the drain window, and the sleep client
+    // disconnects so drain rolls back. Admission must stay paused during drain and
+    // reopen cleanly when the sleep drain cancels.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    server.pause_admission();
+    assert!(!server.snapshot().accepting);
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    let drain_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1,"timeout_seconds":30}"#)
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.state.admin_lock.try_lock().is_ok() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "POST /v1/sleep should be holding admin_lock during ingress drain"
+    );
+    // Give sleep_handler a brief moment past validate_sleep to enter wait_for_ingress_drain.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !harness.state.sleep_draining.load(Ordering::Acquire) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(harness.state.sleep_draining.load(Ordering::Acquire));
+
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "resume_admission must stay deferred while sleep is draining even when initially paused"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // restore_sleep_paused_admission must also preserve the flag while sleep_draining is true.
+    super::super::restore_sleep_paused_admission(&harness.state);
+    assert!(!server.snapshot().accepting);
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    drop(drain_stream);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!server.snapshot().accepting || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        server.snapshot().accepting,
+        "cancelling sleep drain after deferred resume_admission must restore admission"
+    );
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    drop(active_permit);
+
+    // Part C: Operator pauses admission mid-drain without calling resume_admission;
+    // cancelling the drain must respect the operator pause.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let drain_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1,"timeout_seconds":30}"#)
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while *harness.state.accepting.lock().unwrap() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!*harness.state.accepting.lock().unwrap());
+    server.pause_admission();
+    drop(drain_stream);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.state.admin_lock.try_lock().is_err() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !server.snapshot().accepting,
+        "cancelling sleep drain must preserve explicit operator pause_admission()"
+    );
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    drop(active_permit);
+
+    // Once awake and no longer draining, resume_admission() reopens normally.
+    server.resume_admission();
+    assert!(server.snapshot().accepting);
+
+    // Part D: idle_sleep_loop sets sleep_draining through handoff to runtime.sleep() so
+    // pause_admission() + resume_admission() during idle sleep cannot reopen admission.
+    let (sleep_entered_tx, sleep_entered_rx) = std::sync::mpsc::sync_channel(4);
+    let (sleep_release_tx, sleep_release_rx) = std::sync::mpsc::sync_channel(4);
+    *harness.mock.sleep_gate.lock().unwrap() = Some((sleep_entered_tx, sleep_release_rx));
+    let idle_task = tokio::spawn(super::super::idle_sleep_loop(
+        harness.state.clone(),
+        Duration::from_millis(40),
+    ));
+    sleep_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("idle_sleep_loop must enter native sleep()");
+    assert!(
+        harness.state.sleep_draining.load(Ordering::Acquire),
+        "idle_sleep_loop must hold sleep_draining until runtime.sleep() finishes"
+    );
+    server.pause_admission();
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "resume_admission must stay deferred while idle_sleep_loop is entering sleep"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    sleep_release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (harness.state.sleep_draining.load(Ordering::Acquire)
+        || !harness.model.sleep_status().is_sleeping)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(harness.model.sleep_status().is_sleeping);
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(!server.snapshot().accepting);
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    *harness.mock.sleep_gate.lock().unwrap() = None;
+    drop(sleep_release_tx);
+    let _ = harness.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), idle_task).await;
+    drop(server);
     harness.shutdown().await;
 }
 
@@ -26007,6 +26253,7 @@ async fn http_cache_capacity_endpoint_enforces_auth_validation_and_round_trip() 
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -28537,6 +28784,7 @@ async fn http_progressive_host_vmm_sleep_wake_and_status_lifecycle() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,

@@ -2982,6 +2982,7 @@ async fn responses_compaction_real_prefix_cache_reuses_cached_tokens_over_http_s
         generated: Mutex::new(VecDeque::new()),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,

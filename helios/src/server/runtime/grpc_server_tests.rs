@@ -297,6 +297,7 @@ async fn spawn_grpc_http_server_with_admin(
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
