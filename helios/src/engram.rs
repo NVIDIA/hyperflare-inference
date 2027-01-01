@@ -1421,15 +1421,17 @@ impl State {
     }
 }
 
-/// Host-accessible (`MAPPED_HOST`) destination registered by a rank's `Transfers::new`
-/// when `engram_*_weights` and/or `engram_*_scales` live in mapped host memory rather
-/// than device memory. Direct CPU delivery skips `cuMemcpyHtoDAsync_v2` onto host
-/// destinations, avoiding CUDA's synchronous host-to-host stream drain deadlock.
+/// Host-accessible destination registered by a rank's `Transfers::new` when
+/// `engram_*_weights` and/or `engram_*_scales` live in mapped host memory or in-graph
+/// pinned staging buffers. Direct CPU delivery writes gathered planes into host memory
+/// after observing `free_word >= sequence`, and when `ready_word` is present releases
+/// the in-graph `BatchMemOp(WAIT32_EQ, 1)` directly from the CPU.
 #[derive(Clone)]
 struct HostTarget {
     weights: Option<(usize, usize)>,
     scales: Option<(usize, usize)>,
     free_word: Arc<PinnedHost>,
+    ready_word: Option<usize>,
     retired: Arc<AtomicBool>,
 }
 
@@ -1600,6 +1602,59 @@ impl HostTargets {
         }
         Some((per_lane, guard))
     }
+
+    fn signal_ready(&self, lane: usize, sequence: u64, succeeded: bool) {
+        let Some((targets, _guard)) = self.begin_delivery(lane) else {
+            return;
+        };
+        for target in &targets {
+            let Some(ready_word_host) = target.ready_word else {
+                continue;
+            };
+            // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
+            // kept alive by `target` for the entire lifetime of this `DeliveryGuard`.
+            unsafe {
+                signal_ready_word(
+                    ready_word_host,
+                    target.free_word.address(),
+                    sequence,
+                    succeeded,
+                    &target.retired,
+                );
+            }
+        }
+    }
+}
+
+/// Release one target's in-graph `BatchMemOp(WAIT32_EQ, 1)` readiness word directly from the
+/// CPU. On success, `gather_and_deliver` already observed `free_word >= sequence` and completed
+/// every plane write before this store. On failure, wait briefly for `free_word >= sequence`
+/// (exiting early on retirement) so a healthy preceding graph's post-launch reset does not race
+/// with the release.
+unsafe fn signal_ready_word(
+    ready_word_host: usize,
+    free_word_ptr: usize,
+    sequence: u64,
+    succeeded: bool,
+    retired: &AtomicBool,
+) {
+    if !succeeded {
+        let expected = sequence as u32;
+        let flag = unsafe { &*(free_word_ptr as *const AtomicU32) };
+        let deadline = std::time::Instant::now() + Duration::from_millis(50);
+        let mut spins = 0u32;
+        loop {
+            let seen = flag.load(Ordering::Acquire);
+            if seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0 {
+                break;
+            }
+            if retired.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
+                break;
+            }
+            wait_backoff(&mut spins);
+        }
+    }
+    unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
 }
 
 fn wait_host_target_free(
@@ -2167,8 +2222,8 @@ fn serve<S: StagingSlot>(
         )
     }))
     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
-    let has_pending_misses = match result {
-        Ok(pending) => pending,
+    let (succeeded, has_pending_misses) = match result {
+        Ok(pending) => (true, pending),
         Err(error) => {
             if !direct_host_used {
                 output.fill(0);
@@ -2179,9 +2234,10 @@ fn serve<S: StagingSlot>(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .get_or_insert(error);
             stop.store(true, Ordering::Release);
-            false
+            (false, false)
         }
     };
+    host_targets.signal_ready(job.lane, job.sequence, succeeded);
     buffers.signal(job.generation);
     if has_pending_misses {
         commit_gathered_misses_to_error(reader, buffers.error(), stop, || {});
@@ -2412,7 +2468,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                     }))
                     .unwrap_or_else(|_| Err("Engram reader panicked".into()))
                 };
-                let has_pending_misses = match result {
+                let (batch_succeeded, has_pending_misses) = match result {
                     Ok(pending) => {
                         // Snapshot every rank's advisory mailbox before
                         // releasing any rank's ready flag.
@@ -2421,7 +2477,7 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         {
                             warm.finish_gather(target_seq, lane, advisory);
                         }
-                        pending
+                        (true, pending)
                     }
                     Err(error) => {
                         for (k, output) in staging_outputs.iter_mut().enumerate() {
@@ -2438,11 +2494,12 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         }
                         stop.store(true, Ordering::Release);
                         warm.clear();
-                        false
+                        (false, false)
                     }
                 };
                 // Signal all collected ranks together (zero rank skew).
                 for &(lane, frame, generation) in &job_meta {
+                    targets.signal_ready(lane, target_seq, batch_succeeded);
                     all_buffers[lane][frame].signal(generation);
                 }
                 // Commit misses to RowCache once after all ranks are released.
@@ -2540,10 +2597,10 @@ fn run_multi_lane_worker<S: StagingSlot>(
                     )
                 }))
                 .unwrap_or_else(|_| Err("Engram reader panicked".into()));
-                let has_pending_misses = match result {
+                let (succeeded, has_pending_misses) = match result {
                     Ok(pending) => {
                         warm.finish_gather(job.sequence, job.lane, advisory);
-                        pending
+                        (true, pending)
                     }
                     Err(error) => {
                         if !direct_host_used {
@@ -2556,9 +2613,10 @@ fn run_multi_lane_worker<S: StagingSlot>(
                             .get_or_insert(error);
                         stop.store(true, Ordering::Release);
                         warm.clear();
-                        false
+                        (false, false)
                     }
                 };
+                targets.signal_ready(job.lane, job.sequence, succeeded);
                 buffers.signal(job.generation);
                 if has_pending_misses {
                     commit_gathered_misses_to_error(reader, buffers.error(), stop, || warm.clear());
@@ -3425,11 +3483,23 @@ fn storage_scope_for_readers(tables: &[Table], readers: &[reader::Reader], prefe
     )
 }
 
+/// Per-table in-graph delivery targets when `prepare_graphs` lowers Engram
+/// `Node::EventWait` nodes to `BatchMemOp(WAIT32_EQ, 1)` followed by in-graph
+/// `cuGraphAddMemcpyNode` H2D transfers for device-resident planes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InGraphDelivery {
+    pub(crate) ready_word_host: usize,
+    pub(crate) ready_word_gpu: u64,
+    pub(crate) weights_stage: Option<(usize, usize)>,
+    pub(crate) scales_stage: Option<(usize, usize)>,
+}
+
 #[derive(Clone)]
 pub struct Binding {
     pub(crate) shared: Arc<Shared>,
     pub(crate) rank: usize,
     pub(crate) events: Vec<usize>,
+    pub(crate) in_graph: Option<Vec<InGraphDelivery>>,
 }
 impl Binding {
     #[cfg_attr(
@@ -3456,6 +3526,7 @@ struct Transfer {
     weights_host: bool,
     scales_host: bool,
     host_free: Option<(usize, Arc<PinnedHost>)>,
+    in_graph_ready: Option<(usize, u64)>,
     event: usize,
     request: Option<(usize, usize)>,
     prefetch: Option<AdvisoryMailbox>,
@@ -3481,6 +3552,24 @@ impl Drop for Transfers {
 }
 impl Transfers {
     pub fn new(binding: Binding, manifest: &ExecutionManifest, map_data: bool) -> Result<Self> {
+        if let Some(deliveries) = binding.in_graph.as_ref() {
+            if deliveries.len() != binding.shared.index.tables.len() {
+                return Err(
+                    "Engram in-graph delivery count differs from the embedding table catalog"
+                        .into(),
+                );
+            }
+            if map_data {
+                return Err(
+                    "in-graph Engram delivery cannot be combined with queued SM uploads".into(),
+                );
+            }
+            for delivery in deliveries {
+                if delivery.ready_word_host == 0 || delivery.ready_word_gpu == 0 {
+                    return Err("invalid Engram readiness wait word address".into());
+                }
+            }
+        }
         if let Some(buffer) = manifest
             .buffers
             .iter()
@@ -3563,24 +3652,38 @@ impl Transfers {
                 .map(|buf| stream.mapped_host_address(buf.address, buf.nbytes))
                 .transpose()?
                 .flatten();
-            let host_free = if weights_host_addr.is_some() || scales_host_addr.is_some() {
-                let free_word = Arc::new(stream.mapped_host_buffer(4)?);
-                let free_gpu = stream.mapped_address(&free_word)?;
-                binding.shared.layers[i].host_targets.register(
-                    binding.rank,
-                    HostTarget {
-                        weights: weights_host_addr.map(|addr| (addr, weights_buf.nbytes)),
-                        scales: scales_host_addr
-                            .zip(scales_buf.as_ref())
-                            .map(|(addr, buf)| (addr, buf.nbytes)),
-                        free_word: Arc::clone(&free_word),
-                        retired: Arc::new(AtomicBool::new(false)),
-                    },
-                );
-                Some((free_gpu, free_word))
-            } else {
-                None
-            };
+            let in_graph = binding.in_graph.as_ref().map(|deliveries| deliveries[i]);
+            let host_weights = weights_host_addr
+                .map(|addr| (addr, weights_buf.nbytes))
+                .or_else(|| in_graph.and_then(|d| d.weights_stage));
+            let host_scales = scales_host_addr
+                .zip(scales_buf.as_ref())
+                .map(|(addr, buf)| (addr, buf.nbytes))
+                .or_else(|| in_graph.and_then(|d| d.scales_stage));
+            let in_graph_ready = in_graph.map(|d| (d.ready_word_host, d.ready_word_gpu));
+            if let Some((ready_word_host, _)) = in_graph_ready {
+                // SAFETY: `ready_word_host` is a live 4-byte-aligned pinned mapped-host u32
+                // owned by `NativeResources` for the lifetime of this executor.
+                unsafe { &*(ready_word_host as *const AtomicU32) }.store(0, Ordering::Release);
+            }
+            let host_free =
+                if host_weights.is_some() || host_scales.is_some() || in_graph_ready.is_some() {
+                    let free_word = Arc::new(stream.mapped_host_buffer(4)?);
+                    let free_gpu = stream.mapped_address(&free_word)?;
+                    binding.shared.layers[i].host_targets.register(
+                        binding.rank,
+                        HostTarget {
+                            weights: host_weights,
+                            scales: host_scales,
+                            free_word: Arc::clone(&free_word),
+                            ready_word: in_graph_ready.map(|(host_ptr, _)| host_ptr),
+                            retired: Arc::new(AtomicBool::new(false)),
+                        },
+                    );
+                    Some((free_gpu, free_word))
+                } else {
+                    None
+                };
             transfers.layers.push(Transfer {
                 stream,
                 flags,
@@ -3590,6 +3693,7 @@ impl Transfers {
                 weights_host: weights_host_addr.is_some(),
                 scales_host: scales_host_addr.is_some(),
                 host_free,
+                in_graph_ready,
                 event: binding.events[i],
                 request,
                 prefetch,
@@ -3631,6 +3735,7 @@ impl Transfers {
         tokens: usize,
         uploads: &[Upload<'_>],
         inputs_ready: &Event,
+        model_stream: &Stream,
         compute: Option<&crate::queued_copy::QueuedCopy>,
     ) -> Result<()> {
         self.validate(sequence, tokens, uploads)?;
@@ -3665,6 +3770,22 @@ impl Transfers {
                         .collect(),
                 )
             };
+            if transfer.in_graph_ready.is_some() {
+                // In-graph delivery mode: publish `free_word` on `model_stream` (strictly
+                // after the prior graph and its `ready_word = 0` reset) and dispatch the
+                // gather job. No CUDA stream operations are enqueued on `transfer.stream`,
+                // so Engram delivery cannot alias any CUDA hardware work queue.
+                if let Some((free_gpu, _)) = &transfer.host_free {
+                    unsafe {
+                        model_stream.write_value(*free_gpu, sequence as u32)?;
+                    }
+                }
+                let _ = self
+                    .binding
+                    .shared
+                    .start(i, self.binding.rank, sequence, requests)?;
+                continue;
+            }
             let (rows, generation) =
                 self.binding
                     .shared
@@ -3732,12 +3853,31 @@ impl Transfers {
         }
         Ok(())
     }
+    /// Reset in-graph readiness words back to `0` on `model_stream` strictly after
+    /// the launched graph completes and before the following step writes `free_word`.
+    pub fn reset_after_launch(&self, model_stream: &Stream) -> Result<()> {
+        for transfer in &self.layers {
+            if let Some((_, ready_word_gpu)) = transfer.in_graph_ready {
+                unsafe {
+                    model_stream.write_value(ready_word_gpu as usize, 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn finish(&self, sequence: u64) -> Result<()> {
         self.binding.shared.finish(self.binding.rank, sequence)
     }
     pub fn cancel(&self) {
         for layer in &self.binding.shared.layers {
             layer.cancelled.store(true, Ordering::Release);
+        }
+        for transfer in &self.layers {
+            if let Some((ready_word_host, _)) = transfer.in_graph_ready {
+                // SAFETY: `ready_word_host` is owned by `NativeResources` for the executor's lifetime.
+                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
+            }
         }
     }
     pub fn drain(&self) -> Result<()> {
@@ -7249,5 +7389,36 @@ mod tests {
             ),
             "resident=0/1,cache=67108864,scales=0,prefetch=0,workers=2",
         );
+    }
+
+    #[test]
+    fn signal_ready_word_releases_immediately_on_success_and_waits_free_word_on_error() {
+        let ready = Arc::new(AtomicU32::new(0));
+        let free = Arc::new(AtomicU32::new(0));
+        let retired = Arc::new(AtomicBool::new(false));
+        let ready_ptr = ready.as_ptr() as usize;
+        let free_ptr = free.as_ptr() as usize;
+
+        // Success writes ready=1 immediately without re-polling free_word.
+        unsafe { signal_ready_word(ready_ptr, free_ptr, 1, true, &retired) };
+        assert_eq!(ready.load(Ordering::Acquire), 1);
+
+        // Failure waits for free_word >= sequence before setting ready=1.
+        ready.store(0, Ordering::Release);
+        let free_bg = Arc::clone(&free);
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            free_bg.store(2, Ordering::Release);
+        });
+        unsafe { signal_ready_word(ready_ptr, free_ptr, 2, false, &retired) };
+        assert_eq!(free.load(Ordering::Acquire), 2);
+        assert_eq!(ready.load(Ordering::Acquire), 1);
+        releaser.join().unwrap();
+
+        // Retirement ends the error wait immediately and still releases ready=1.
+        ready.store(0, Ordering::Release);
+        retired.store(true, Ordering::Release);
+        unsafe { signal_ready_word(ready_ptr, free_ptr, 99, false, &retired) };
+        assert_eq!(ready.load(Ordering::Acquire), 1);
     }
 }

@@ -2785,6 +2785,7 @@ mod tests {
                         shared: groups[if partitioned { rank } else { 0 }].clone(),
                         rank: if partitioned { 0 } else { rank },
                         events: vec![rank + 1],
+                        in_graph: None,
                     });
                     manifest.validate().unwrap();
                     manifest
@@ -2919,6 +2920,7 @@ mod tests {
                             shared: groups[if partitioned { rank } else { 0 }].clone(),
                             rank: if partitioned { 0 } else { rank },
                             events: vec![rank + 1],
+                            in_graph: None,
                         });
                         manifest.validate().unwrap();
                         manifest

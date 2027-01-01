@@ -577,7 +577,7 @@ pub(super) fn disk_ranks_with_delays(
         init.kind = GraphKind::Init;
         init.name = "init".into();
         manifest.graphs.push(init);
-        manifest.engram = Some(Binding { shared, rank, events: vec![] });
+        manifest.engram = Some(Binding { shared, rank, events: vec![], in_graph: None });
         let (mut engine, _) = FakeRankEngine::new(manifest, release.clone());
         let barrier = barrier.clone();
         engine.on_submit = Some(Box::new(move |_, fence, _, _| {
