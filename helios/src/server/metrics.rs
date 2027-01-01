@@ -195,6 +195,39 @@ pub struct Snapshot {
     /// when it declares none. Times verification steps per second, the weight bandwidth consumed.
     #[serde(default)]
     pub decode_weight_bytes: u64,
+    /// Active upgraded `GET /v1/realtime` WebSocket sessions.
+    #[serde(default)]
+    pub realtime_active_sessions: u64,
+    /// Accepted `GET /v1/realtime` WebSocket session upgrades since server start.
+    #[serde(default)]
+    pub realtime_sessions: u64,
+    /// Active continuous full-duplex `GET /v1/realtime` responses.
+    #[serde(default)]
+    pub realtime_active_responses: u64,
+    /// Inbound `StepAudioFrame`s pushed into `GET /v1/realtime` step-audio queues.
+    #[serde(default)]
+    pub realtime_input_frames: u64,
+    /// Outbound `response.audio.delta` frames emitted on `GET /v1/realtime`.
+    #[serde(default)]
+    pub realtime_output_frames: u64,
+    /// Inbound user audio duration in nanoseconds queued on `GET /v1/realtime`.
+    #[serde(default)]
+    pub realtime_input_audio_ns: u64,
+    /// Outbound synthesized audio duration in nanoseconds emitted on `GET /v1/realtime`.
+    #[serde(default)]
+    pub realtime_output_audio_ns: u64,
+    /// `GET /v1/realtime` `input_audio_buffer_overflow` rejections (`status: 429`).
+    #[serde(default)]
+    pub realtime_buffer_overflows: u64,
+    /// `GET /v1/realtime` `input_audio_buffer.clear` operations.
+    #[serde(default)]
+    pub realtime_buffer_clears: u64,
+    /// Completed `step_paced` `Decode`/`Resume` steps whose enqueue-to-completion turnaround exceeded `samples_per_step / sample_rate`.
+    #[serde(default)]
+    pub realtime_step_budget_overruns: u64,
+    /// Completed continuing `step_paced` `Decode`/`Resume` steps where the inbound `StepAudioQueue` was open and empty.
+    #[serde(default)]
+    pub realtime_step_input_starvations: u64,
 }
 
 impl Snapshot {
@@ -554,6 +587,64 @@ impl HandoffFallbackReason {
     ];
 }
 
+/// Terminal outcome of an active `GET /v1/realtime` full-duplex response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum RealtimeResponseStatus {
+    Completed = 0,
+    Cancelled = 1,
+    Failed = 2,
+}
+
+impl RealtimeResponseStatus {
+    const LABELS: [(Self, &'static str); 3] = [
+        (Self::Completed, "completed"),
+        (Self::Cancelled, "cancelled"),
+        (Self::Failed, "failed"),
+    ];
+}
+
+/// Owned RAII guard tracking an active `GET /v1/realtime` WebSocket session.
+pub(super) struct RealtimeSessionGuard {
+    metrics: std::sync::Arc<Metrics>,
+}
+
+impl Drop for RealtimeSessionGuard {
+    fn drop(&mut self) {
+        self.metrics
+            .realtime_active_sessions
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Owned RAII guard tracking an active `GET /v1/realtime` full-duplex response and
+/// recording its terminal status (`Cancelled` on abrupt drop unless `finish` was called).
+pub(super) struct RealtimeResponseGuard {
+    metrics: std::sync::Arc<Metrics>,
+    finished: bool,
+}
+
+impl RealtimeResponseGuard {
+    pub(super) fn finish(&mut self, status: RealtimeResponseStatus) {
+        if !self.finished {
+            self.finished = true;
+            self.metrics.realtime_responses[status as usize].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for RealtimeResponseGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.metrics.realtime_responses[RealtimeResponseStatus::Cancelled as usize]
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.metrics
+            .realtime_active_responses
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Metrics {
     pub media: super::media::MediaMetrics,
@@ -597,6 +688,20 @@ pub(super) struct Metrics {
     request_max_tokens: Histogram<21>,
     request_preemptions: Histogram<9>,
     model_step_tokens: Histogram<21>,
+    realtime_active_sessions: AtomicU64,
+    realtime_sessions: AtomicU64,
+    realtime_active_responses: AtomicU64,
+    realtime_responses: [AtomicU64; RealtimeResponseStatus::LABELS.len()],
+    realtime_input_frames: AtomicU64,
+    realtime_output_frames: AtomicU64,
+    realtime_input_audio_ns: AtomicU64,
+    realtime_output_audio_ns: AtomicU64,
+    realtime_buffer_overflows: AtomicU64,
+    realtime_buffer_clears: AtomicU64,
+    realtime_step_turnaround: Histogram<19>,
+    realtime_step_compute: Histogram<19>,
+    realtime_step_budget_overruns: AtomicU64,
+    realtime_step_input_starvations: AtomicU64,
     admission_rejections: [AtomicU64; AdmissionLimit::ALL.len()],
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
@@ -988,6 +1093,21 @@ impl Metrics {
             host_bytes_out: self.host_bytes_out.load(Ordering::Relaxed),
             host_bytes_in: self.host_bytes_in.load(Ordering::Relaxed),
             decode_weight_bytes: self.decode_weight_bytes,
+            realtime_active_sessions: self.realtime_active_sessions.load(Ordering::Relaxed),
+            realtime_sessions: self.realtime_sessions.load(Ordering::Relaxed),
+            realtime_active_responses: self.realtime_active_responses.load(Ordering::Relaxed),
+            realtime_input_frames: self.realtime_input_frames.load(Ordering::Relaxed),
+            realtime_output_frames: self.realtime_output_frames.load(Ordering::Relaxed),
+            realtime_input_audio_ns: self.realtime_input_audio_ns.load(Ordering::Relaxed),
+            realtime_output_audio_ns: self.realtime_output_audio_ns.load(Ordering::Relaxed),
+            realtime_buffer_overflows: self.realtime_buffer_overflows.load(Ordering::Relaxed),
+            realtime_buffer_clears: self.realtime_buffer_clears.load(Ordering::Relaxed),
+            realtime_step_budget_overruns: self
+                .realtime_step_budget_overruns
+                .load(Ordering::Relaxed),
+            realtime_step_input_starvations: self
+                .realtime_step_input_starvations
+                .load(Ordering::Relaxed),
             ..Snapshot::default()
         };
         for (i, counts) in self.draft_lengths.iter().enumerate() {
@@ -1044,6 +1164,96 @@ impl Metrics {
         if tokens != 0 {
             self.model_step_tokens.observe(&TOKEN_COUNTS, tokens);
         }
+    }
+
+    pub(super) fn enter_realtime_session(self: &std::sync::Arc<Self>) -> RealtimeSessionGuard {
+        self.realtime_active_sessions
+            .fetch_add(1, Ordering::Relaxed);
+        self.realtime_sessions.fetch_add(1, Ordering::Relaxed);
+        RealtimeSessionGuard {
+            metrics: std::sync::Arc::clone(self),
+        }
+    }
+
+    pub(super) fn enter_realtime_response(self: &std::sync::Arc<Self>) -> RealtimeResponseGuard {
+        self.realtime_active_responses
+            .fetch_add(1, Ordering::Relaxed);
+        RealtimeResponseGuard {
+            metrics: std::sync::Arc::clone(self),
+            finished: false,
+        }
+    }
+
+    pub(super) fn record_realtime_input_frames(
+        &self,
+        frames: u64,
+        total_samples_per_channel: usize,
+        sample_rate: u32,
+    ) {
+        if frames > 0 {
+            self.realtime_input_frames
+                .fetch_add(frames, Ordering::Relaxed);
+        }
+        if total_samples_per_channel > 0 && sample_rate > 0 {
+            let ns = ((total_samples_per_channel as u128).saturating_mul(u128::from(S))
+                / u128::from(sample_rate))
+            .min(u128::from(u64::MAX - 1)) as u64;
+            self.realtime_input_audio_ns
+                .fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn record_realtime_output_frame(
+        &self,
+        samples_per_channel: usize,
+        sample_rate: u32,
+    ) {
+        self.realtime_output_frames.fetch_add(1, Ordering::Relaxed);
+        if samples_per_channel > 0 && sample_rate > 0 {
+            let ns = ((samples_per_channel as u128).saturating_mul(u128::from(S))
+                / u128::from(sample_rate))
+            .min(u128::from(u64::MAX - 1)) as u64;
+            self.realtime_output_audio_ns
+                .fetch_add(ns, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn realtime_buffer_overflow(&self) {
+        self.realtime_buffer_overflows
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn realtime_buffer_cleared(&self) {
+        self.realtime_buffer_clears.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records per-step `Decode`/`Resume` compute (`completed_at_ns - scheduled_ns`) and
+    /// inbound-frame turnaround (`completed_at_ns - enqueued_ns`) for a `step_paced` lane,
+    /// incrementing `realtime_step_budget_overruns` when `turnaround_ns > frame_budget_ns`.
+    pub(super) fn observe_realtime_step(
+        &self,
+        enqueued_ns: u64,
+        scheduled_ns: u64,
+        completed_at_ns: u64,
+        frame_budget_ns: u64,
+    ) {
+        let compute_ns = completed_at_ns.saturating_sub(scheduled_ns);
+        self.realtime_step_compute
+            .observe(&TOKEN_SECONDS, compute_ns);
+        if enqueued_ns > 0 {
+            let turnaround_ns = completed_at_ns.saturating_sub(enqueued_ns);
+            self.realtime_step_turnaround
+                .observe(&TOKEN_SECONDS, turnaround_ns);
+            if frame_budget_ns > 0 && turnaround_ns > frame_budget_ns {
+                self.realtime_step_budget_overruns
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn realtime_step_input_starvation(&self) {
+        self.realtime_step_input_starvations
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn admission_rejected(&self, limit: AdmissionLimit) {
@@ -2288,6 +2498,91 @@ impl Metrics {
             "Prompt tokens computed plus generated tokens committed by each completed text-model step.",
             &TOKEN_COUNTS,
         );
+        for (name, help, value) in [
+            (
+                "realtime_active_sessions",
+                "Active upgraded GET /v1/realtime full-duplex WebSocket sessions.",
+                self.realtime_active_sessions.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_active_responses",
+                "Active continuous full-duplex GET /v1/realtime responses.",
+                self.realtime_active_responses.load(Ordering::Relaxed),
+            ),
+        ] {
+            metric(&mut text, name, "gauge", help, value);
+        }
+        for (name, help, value) in [
+            (
+                "realtime_sessions_total",
+                "Accepted GET /v1/realtime WebSocket session upgrades since server start.",
+                self.realtime_sessions.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_input_frames_total",
+                "Inbound StepAudioFrames pushed into GET /v1/realtime step-audio queues.",
+                self.realtime_input_frames.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_output_frames_total",
+                "Outbound response.audio.delta frames emitted on GET /v1/realtime.",
+                self.realtime_output_frames.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_input_audio_nanoseconds_total",
+                "Inbound user audio duration in nanoseconds queued on GET /v1/realtime.",
+                self.realtime_input_audio_ns.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_output_audio_nanoseconds_total",
+                "Outbound synthesized audio duration in nanoseconds emitted on GET /v1/realtime.",
+                self.realtime_output_audio_ns.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_buffer_overflows_total",
+                "GET /v1/realtime input_audio_buffer_overflow rejections (HTTP/WS status 429).",
+                self.realtime_buffer_overflows.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_buffer_clears_total",
+                "GET /v1/realtime input_audio_buffer.clear operations.",
+                self.realtime_buffer_clears.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_step_budget_overruns_total",
+                "Completed step_paced Decode or Resume steps whose frame-enqueue-to-completion turnaround exceeded samples_per_step / sample_rate.",
+                self.realtime_step_budget_overruns.load(Ordering::Relaxed),
+            ),
+            (
+                "realtime_step_input_starvations_total",
+                "Completed continuing step_paced Decode or Resume steps where the inbound StepAudioQueue was open and empty.",
+                self.realtime_step_input_starvations.load(Ordering::Relaxed),
+            ),
+        ] {
+            metric(&mut text, name, "counter", help, value);
+        }
+        text.push_str("# HELP flare_realtime_responses_total Terminal GET /v1/realtime full-duplex response outcomes.\n# TYPE flare_realtime_responses_total counter\n");
+        for (status, label) in RealtimeResponseStatus::LABELS {
+            let _ = writeln!(
+                text,
+                "flare_realtime_responses_total{{status=\"{label}\"}} {}",
+                self.realtime_responses[status as usize].load(Ordering::Relaxed)
+            );
+        }
+        for (histogram, name, help) in [
+            (
+                &self.realtime_step_turnaround,
+                "realtime_step_turnaround_seconds",
+                "Inbound StepAudioFrame queue admission to Decode or Resume step completion for step_paced lanes.",
+            ),
+            (
+                &self.realtime_step_compute,
+                "realtime_step_compute_seconds",
+                "Step input packing and submission to Decode or Resume step completion for step_paced lanes.",
+            ),
+        ] {
+            histogram.render(&mut text, name, help, &TOKEN_SECONDS);
+        }
         let _ = writeln!(
             text,
             "# HELP flare_admission_rejections_total Generation requests rejected because a queue limit was full.\n# TYPE flare_admission_rejections_total counter"
@@ -4257,4 +4552,76 @@ fn vllm_spec_decode_aliases_and_prompt_emitted_parity_counters_match_flare_metri
             "missing warm spec line {line}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn realtime_duplex_session_response_frame_and_step_metrics_round_trip() {
+    let metrics = std::sync::Arc::new(Metrics::new(64, 64, 0, 8));
+    let s1 = metrics.enter_realtime_session();
+    let s2 = metrics.enter_realtime_session();
+    let mut r_ok = metrics.enter_realtime_response();
+    let r_cancel = metrics.enter_realtime_response();
+    assert_eq!(metrics.snapshot(false).realtime_active_sessions, 2);
+    assert_eq!(metrics.snapshot(false).realtime_active_responses, 2);
+
+    // 2 frames of 1,920 samples at 24,000 Hz = 160 ms inbound audio;
+    // 2 frames of 1,920 samples at 24,000 Hz = 160 ms outbound audio.
+    metrics.record_realtime_input_frames(2, 3_840, 24_000);
+    metrics.record_realtime_output_frame(1_920, 24_000);
+    metrics.record_realtime_output_frame(1_920, 24_000);
+    metrics.realtime_buffer_overflow();
+    metrics.realtime_buffer_cleared();
+
+    // 80 ms frame budget: step 1 takes 24 ms compute / 25 ms turnaround (within budget);
+    // step 2 takes 30 ms compute / 95 ms turnaround (exceeds 80 ms budget) and hits empty queue.
+    let budget_ns = 80 * MS;
+    metrics.observe_realtime_step(100 * MS, 101 * MS, 125 * MS, budget_ns);
+    metrics.observe_realtime_step(200 * MS, 265 * MS, 295 * MS, budget_ns);
+    metrics.realtime_step_input_starvation();
+
+    r_ok.finish(RealtimeResponseStatus::Completed);
+    drop(r_ok);
+    // Abrupt drop without `finish(...)` records `status="cancelled"`.
+    drop(r_cancel);
+    drop(s1);
+
+    let snap = metrics.snapshot(false);
+    assert_eq!(snap.realtime_active_sessions, 1);
+    assert_eq!(snap.realtime_sessions, 2);
+    assert_eq!(snap.realtime_active_responses, 0);
+    assert_eq!(snap.realtime_input_frames, 2);
+    assert_eq!(snap.realtime_output_frames, 2);
+    assert_eq!(snap.realtime_input_audio_ns, 160 * MS);
+    assert_eq!(snap.realtime_output_audio_ns, 160 * MS);
+    assert_eq!(snap.realtime_buffer_overflows, 1);
+    assert_eq!(snap.realtime_buffer_clears, 1);
+    assert_eq!(snap.realtime_step_budget_overruns, 1);
+    assert_eq!(snap.realtime_step_input_starvations, 1);
+    let json = snap.json(false);
+    assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snap);
+
+    let text = metrics.render();
+    for line in [
+        "flare_realtime_active_sessions 1",
+        "flare_realtime_sessions_total 2",
+        "flare_realtime_active_responses 0",
+        "flare_realtime_responses_total{status=\"completed\"} 1",
+        "flare_realtime_responses_total{status=\"cancelled\"} 1",
+        "flare_realtime_responses_total{status=\"failed\"} 0",
+        "flare_realtime_input_frames_total 2",
+        "flare_realtime_output_frames_total 2",
+        "flare_realtime_input_audio_nanoseconds_total 160000000",
+        "flare_realtime_output_audio_nanoseconds_total 160000000",
+        "flare_realtime_buffer_overflows_total 1",
+        "flare_realtime_buffer_clears_total 1",
+        "flare_realtime_step_budget_overruns_total 1",
+        "flare_realtime_step_input_starvations_total 1",
+        "flare_realtime_step_turnaround_seconds_count 2",
+        "flare_realtime_step_compute_seconds_count 2",
+    ] {
+        assert!(text.lines().any(|value| value == line), "missing {line}");
+    }
+    drop(s2);
+    assert_eq!(metrics.snapshot(false).realtime_active_sessions, 0);
 }

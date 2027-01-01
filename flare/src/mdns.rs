@@ -53,6 +53,8 @@ const RERANK_PROTOCOL: &str = "rerank";
 const AUDIO_TRANSCRIPTION_PROTOCOL: &str = "audio-transcriptions";
 /// The profile's token for the audio-translations route under `/v1`.
 const AUDIO_TRANSLATION_PROTOCOL: &str = "audio-translations";
+/// The profile's token for the full-duplex realtime WebSocket route under `/v1`.
+const REALTIME_PROTOCOL: &str = "realtime";
 /// Longest wait for the mDNS thread to report its interfaces while registering.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest time withdrawing an advertisement and stopping the mDNS thread takes in total, so an
@@ -80,7 +82,7 @@ pub struct Endpoint {
 /// returning `None` if no supported HTTP serving modality is advertised.
 pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<String> {
     let mut tokens = Vec::new();
-    if capabilities.produces(Modality::Text) && !capabilities.is_dedicated_audio_transcription() {
+    if capabilities.produces(Modality::Text) && !capabilities.is_dedicated_non_chat() {
         tokens.extend(TEXT_PROTOCOLS);
     }
     if capabilities.produces(Modality::Image) {
@@ -88,6 +90,9 @@ pub fn protocols_for_capabilities(capabilities: &CoreCapabilities) -> Option<Str
     }
     if capabilities.serves_video() {
         tokens.push(VIDEO_PROTOCOL);
+    }
+    if capabilities.serves_realtime() {
+        tokens.push(REALTIME_PROTOCOL);
     }
     if capabilities.serves_audio_speech() {
         tokens.push(AUDIO_SPEECH_PROTOCOL);
@@ -1222,6 +1227,7 @@ mod tests {
             score_dim: None,
             speech: None,
             transcription: None,
+            step_audio_input: None,
             iteration_bounds: None,
         };
         assert_eq!(
@@ -1571,6 +1577,7 @@ mod tests {
             score_dim: None,
             speech: None,
             transcription: None,
+            step_audio_input: None,
             iteration_bounds: None,
         };
         assert_eq!(protocols_for_capabilities(&rgb_only), None);
@@ -1608,6 +1615,7 @@ mod tests {
                 binds_language_index: false,
                 dedicated: false,
             }),
+            step_audio_input: None,
             iteration_bounds: None,
             embedding_dim: None,
             score_dim: None,
@@ -1865,5 +1873,62 @@ mod tests {
             .addresses
             .insert(mdns_sd::ScopedIp::from(local_v4_low));
         assert_eq!(preferred_address(&service, &subnets), Some(local_v4_low));
+    }
+
+    #[test]
+    fn protocols_for_capabilities_covers_realtime_duplex() {
+        let mut duplex = CoreCapabilities {
+            input_modalities: vec![Modality::Text, Modality::Audio],
+            output_modalities: vec![Modality::Text, Modality::Audio],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            audio_outputs: vec![flare_helios::model::AudioOutputVariant {
+                graph_name: "decode".into(),
+                graph_index: 0,
+                buffer: "audio_out".into(),
+                sample_rate: 24_000,
+                channels: 1,
+                max_samples_per_step: 1_920,
+                streaming: true,
+                diffusion: false,
+                patch_tokens: 0,
+                default_variant: true,
+            }],
+            speech: Some(flare_helios::model::SpeechCapabilities {
+                languages: Vec::new(),
+                default_language: String::new(),
+                supports_instructions: false,
+                default_max_tokens_per_input_token: 0,
+                default_max_tokens_offset: 0,
+                voice_cloning: false,
+                audio_input_sample_rate: 0,
+                audio_input_channels: 0,
+                audio_input_max_samples: 0,
+                supports_ref_text: false,
+                dedicated: true,
+            }),
+            transcription: None,
+            step_audio_input: Some(flare_helios::model::StepAudioCapabilities {
+                sample_rate: 24_000,
+                channels: 1,
+                samples_per_step: 1_920,
+            }),
+            iteration_bounds: None,
+            embedding_dim: None,
+            score_dim: None,
+        };
+        assert_eq!(
+            protocols_for_capabilities(&duplex).as_deref(),
+            Some("realtime,audio-speech")
+        );
+
+        duplex.speech.as_mut().unwrap().dedicated = false;
+        let hybrid_duplex = protocols_for_capabilities(&duplex).unwrap();
+        assert!(hybrid_duplex.split(',').any(|p| p == "chat-completions"));
+        assert!(hybrid_duplex.split(',').any(|p| p == "realtime"));
     }
 }

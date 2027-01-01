@@ -14,6 +14,7 @@ from . import runtime_core_pb2 as pb
 from .contract import (
     disabled_vision,
     is_disabled_audio_input,
+    is_disabled_step_audio_input,
     is_disabled_vision,
 )
 
@@ -58,6 +59,8 @@ def encode_server_config(
         raise ValueError("encode server_config cannot enable vision")
     if not is_disabled_audio_input(model_contract.get("audio_input")):
         raise ValueError("encode server_config cannot enable audio_input")
+    if not is_disabled_step_audio_input(model_contract.get("step_audio_input")):
+        raise ValueError("encode server_config cannot enable step_audio_input")
     cache = model_contract.get("cache")
     if isinstance(cache, Mapping) and (
         cache.get("page_tokens", 0) != 0

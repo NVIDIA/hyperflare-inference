@@ -32,6 +32,7 @@ mod protocol;
 mod request;
 pub use request::{PreparedRequest, prepare as prepare_request};
 mod rerank;
+mod realtime;
 mod responses;
 mod runtime;
 mod stops;
@@ -62,7 +63,8 @@ pub use metrics::Snapshot;
 pub use prefill_client::HandoffPolicy;
 pub use runtime::{
     CacheCapacityTarget, Generation, GenerationEvent, HandoffPut, HandoffStored, ModelRuntime,
-    OffloadScopeMeta, PoolScopeInfo, PrefixHandoff, Prompt, SleepReport, WakeReport,
+    OffloadScopeMeta, PoolScopeInfo, PrefixHandoff, Prompt, SleepReport, StepAudioPushError,
+    StepAudioQueue, StepAudioSender, StepAudioStream, WakeReport,
 };
 pub use crate::execution::{
     AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
@@ -854,7 +856,7 @@ impl HttpState {
         &self,
     ) -> std::result::Result<(&Arc<ModelRuntime>, &Arc<crate::grammar::GrammarCompiler>), Error> {
         if !self.capabilities.produces(crate::model::Modality::Text)
-            || self.capabilities.is_dedicated_audio_transcription()
+            || self.capabilities.is_dedicated_non_chat()
         {
             return Err(Error::admission(
                 AdmissionError::Feature,
@@ -1334,7 +1336,7 @@ impl Server {
             }))
         } else {
             let grammar = if capabilities.produces(crate::model::Modality::Text)
-                && !capabilities.is_dedicated_audio_transcription()
+                && !capabilities.is_dedicated_non_chat()
             {
                 let delimiters =
                     crate::model::reasoning_delimiter_tokens(&frontend, &model.contract.frontend)?;
@@ -1834,6 +1836,7 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
                 .post(http::generate.layer(middleware::from_fn_with_state(state.clone(), admit_http)))
                 .get(websocket::responses_websocket),
         )
+        .route("/v1/realtime", get(realtime::realtime_websocket))
         .route(
             "/v1/responses/{id}",
             get(responses::retrieve).delete(responses::delete),
@@ -2940,6 +2943,30 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
         for value in request.headers().get_all("x-api-key") {
             presented += 1;
             all_match &= constant_time_eq(value.as_bytes(), key.as_bytes());
+        }
+        if request.uri().path() == "/v1/realtime" {
+            for value in request
+                .headers()
+                .get_all(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+            {
+                let Ok(raw) = value.to_str() else {
+                    auth_header_valid = false;
+                    continue;
+                };
+                for subprotocol in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(sub_key) = subprotocol
+                        .strip_prefix("openai-insecure-api-key.")
+                        .or_else(|| subprotocol.strip_prefix("map-api-key."))
+                    {
+                        if sub_key.is_empty() {
+                            auth_header_valid = false;
+                        } else {
+                            presented += 1;
+                            all_match &= constant_time_eq(sub_key.as_bytes(), key.as_bytes());
+                        }
+                    }
+                }
+            }
         }
         let valid = auth_header_valid && presented > 0 && all_match;
         if !valid {

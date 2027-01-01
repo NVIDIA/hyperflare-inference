@@ -61,6 +61,8 @@ class View:
     acceptance: tuple[float, ...]
     weight: float = 1.0
     last_service_ms: float = 0.0
+    step_paced: bool = False
+    step_input_ready: bool = True
 
     def __post_init__(self):
         if self.remaining_prefill < 0 or self.output_budget < 1:
@@ -114,10 +116,23 @@ class Request:
     acceptance: tuple[float, ...] = (1.0,) * 7
     max_new_tokens: int = 4096
     weight: float = 1.0
+    step_paced: bool = False
+    step_interval_ms: float = 0.0
 
     def __post_init__(self):
         if not self.name or self.prompt_tokens < 0 or self.output_tokens < 1:
             raise ValueError("invalid request dimensions")
         if not isfinite(self.arrival_ms) or self.arrival_ms < 0:
             raise ValueError("arrival must be finite and nonnegative")
-        View(self.name, self.prompt_tokens, self.max_new_tokens, self.acceptance, self.weight)
+        if not isfinite(self.step_interval_ms) or self.step_interval_ms < 0:
+            raise ValueError("step interval must be finite and nonnegative")
+        if self.step_interval_ms > 0 and not self.step_paced:
+            raise ValueError("step_interval_ms requires step_paced=True")
+        View(
+            self.name,
+            self.prompt_tokens,
+            self.max_new_tokens,
+            self.acceptance,
+            self.weight,
+            step_paced=self.step_paced,
+        )

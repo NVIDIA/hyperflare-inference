@@ -1971,6 +1971,7 @@ mod tests {
             score_dim: None,
             speech: None,
             transcription: None,
+            step_audio_input: None,
             video_outputs: vec![
                 VideoOutputVariant {
                     graph_name: "decode_720p_5s".into(),

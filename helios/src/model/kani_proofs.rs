@@ -87,6 +87,7 @@ fn completion_fixture(tokens_below_vocabulary: bool) -> CompletionFixture {
             core_parameters: Vec::new(),
             iteration_bounds: None,
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         },
         identity: [0; 32],
         model_id: String::new(),
@@ -384,4 +385,120 @@ fn iteration_bounds_validation_enforces_ordered_positive_step_range() {
         && bounds.min_steps <= bounds.default_steps
         && bounds.default_steps <= bounds.max_steps;
     assert_eq!(bounds.validate().is_ok(), expected);
+}
+
+#[kani::proof]
+fn step_audio_capabilities_and_buffer_pair_match_wide_arithmetic() {
+    use crate::execution::Dtype;
+    let pick_dtype = || match kani::any::<u8>() & 7 {
+        0 => Dtype::Bool,
+        1 => Dtype::Uint8,
+        2 => Dtype::Float8E4m3fn,
+        3 => Dtype::Int32,
+        4 => Dtype::Int64,
+        5 => Dtype::Float32,
+        6 => Dtype::Float16,
+        _ => Dtype::Bfloat16,
+    };
+
+    // Unconstrained capability validation across full (u32, u8, usize) domain.
+    let full_cap = crate::model::StepAudioCapabilities {
+        sample_rate: kani::any(),
+        channels: kani::any(),
+        samples_per_step: kani::any(),
+    };
+    let full_disabled =
+        full_cap.sample_rate == 0 && full_cap.channels == 0 && full_cap.samples_per_step == 0;
+    let full_enabled = full_cap.sample_rate > 0
+        && (1..=8).contains(&full_cap.channels)
+        && full_cap.samples_per_step >= 16
+        && full_cap.samples_per_step <= i32::MAX as usize;
+    assert_eq!(full_cap.validate_inner().is_ok(), full_disabled || full_enabled);
+
+    // Bounded-dimension symbolic proof for paired PCM + length buffer layout validation
+    // (0..=255 covers disabled 0, sub-minimum 1..16, and valid >= 16 step widths).
+    let cap = crate::model::StepAudioCapabilities {
+        sample_rate: kani::any(),
+        channels: kani::any(),
+        samples_per_step: usize::from(kani::any::<u8>()),
+    };
+    let cap_enabled = cap.sample_rate > 0
+        && (1..=8).contains(&cap.channels)
+        && cap.samples_per_step >= 16;
+    let frame_elems = (cap.channels as usize) * cap.samples_per_step;
+
+    let request_capacity = usize::from(kani::any::<u8>() & 0x0f);
+    let pcm_dtype = pick_dtype();
+    let len_dtype = pick_dtype();
+    let pcm_rank: usize = kani::any_where(|&r| r <= 3);
+    let pcm_dims: [usize; 3] = [
+        usize::from(kani::any::<u8>() & 0x0f),
+        usize::from(kani::any::<u8>() & 0x0f),
+        usize::from(kani::any::<u8>()),
+    ];
+    let pcm_shape = &pcm_dims[..pcm_rank];
+    let pcm_nbytes: usize = kani::any();
+
+    let len_rank: usize = kani::any_where(|&r| r <= 2);
+    let len_dims: [usize; 2] = [
+        usize::from(kani::any::<u8>() & 0x0f),
+        usize::from(kani::any::<u8>() & 0x0f),
+    ];
+    let len_shape = &len_dims[..len_rank];
+    let len_nbytes: usize = kani::any();
+
+    let result = cap.validate_buffer_pair(
+        request_capacity,
+        pcm_dtype,
+        pcm_shape,
+        pcm_nbytes,
+        len_dtype,
+        len_shape,
+        len_nbytes,
+    );
+
+    let valid_pcm_rows = match pcm_shape {
+        &[rows, ch, s_in]
+            if rows >= request_capacity
+                && ch == cap.channels as usize
+                && s_in == cap.samples_per_step =>
+        {
+            Some(rows)
+        }
+        &[rows, flat] if rows >= request_capacity && flat == frame_elems => Some(rows),
+        _ => None,
+    };
+    let valid_len_rows = match len_shape {
+        &[rows] | &[rows, 1] if rows >= request_capacity => Some(rows),
+        _ => None,
+    };
+    let expected_pair_valid = cap_enabled
+        && request_capacity > 0
+        && pcm_dtype == Dtype::Float32
+        && matches!(len_dtype, Dtype::Int32 | Dtype::Int64)
+        && valid_pcm_rows.is_some_and(|rows| pcm_nbytes >= rows * frame_elems * 4)
+        && valid_len_rows.is_some_and(|rows| len_nbytes >= rows * len_dtype.size());
+
+    assert_eq!(result.is_ok(), expected_pair_valid);
+
+    // Explicit byte-extent overflow rejection at 64-bit usize boundary.
+    let big_cap = crate::model::StepAudioCapabilities {
+        sample_rate: 24_000,
+        channels: 8,
+        samples_per_step: i32::MAX as usize,
+    };
+    let overflow_rows = (usize::MAX / (8 * (i32::MAX as usize) * 4)) + 1;
+    assert!(
+        big_cap
+            .validate_buffer_pair(
+                1,
+                Dtype::Float32,
+                &[overflow_rows, 8, i32::MAX as usize],
+                usize::MAX,
+                Dtype::Int32,
+                &[overflow_rows],
+                usize::MAX,
+            )
+            .is_err()
+    );
 }

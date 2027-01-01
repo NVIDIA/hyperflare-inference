@@ -2920,6 +2920,7 @@ pub(crate) mod tests {
                 core_parameters: vec![],
                 iteration_bounds: None,
                 audio_input: Default::default(),
+                step_audio_input: Default::default(),
             },
             identity: [0x42; 32],
             model_id: "test/bge-encode".into(),

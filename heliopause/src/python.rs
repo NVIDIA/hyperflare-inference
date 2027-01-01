@@ -1239,6 +1239,7 @@ mod binding_tests {
                 core_parameters: vec![],
                 iteration_bounds: None,
                 audio_input: AudioInputCapabilities::default(),
+                step_audio_input: Default::default(),
             };
             let contract_json = serde_json::to_string(&contract).unwrap();
 

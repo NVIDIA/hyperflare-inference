@@ -95,6 +95,17 @@ def pack(layout, step):
             elif source == p.PROMPT_HISTOGRAM: values = np.bincount(np.asarray(request.prompt), minlength=width)[:width].tolist()
             elif source == p.GRAMMAR_MASK: values = [-1] * width
             elif source == p.GRAMMAR_ENABLED: values = [0]
+            elif source == p.STEP_AUDIO_PCM:
+                pcm = getattr(lane, "step_audio_pcm", None)
+                if pcm is None:
+                    values = [0.0] * width
+                else:
+                    values = list(pcm)
+                    if len(values) > width:
+                        raise ValueError(f"step_audio_pcm length {len(values)} exceeds row width {width}")
+                    values += [0.0] * (width - len(values))
+            elif source == p.STEP_AUDIO_LENGTH:
+                values = [int(getattr(lane, "step_audio_length", 0) or 0)]
             else: raise ValueError(f"direct text execution cannot produce source {source}")
             values = [v + binding["value_offset"] for v in values]
             if destination + len(values) > np.prod(shape):

@@ -73,6 +73,254 @@ pub struct Prompt {
     /// boundary so Prefill computes the exact `PrefixHistory` prepared by Decode without
     /// double-escaping reserved namespace prefixes.
     pub(crate) prederived_cache_salt: Option<String>,
+    /// Optional bounded inbound per-step audio frame stream pacing `DECODE` and `RESUME`.
+    pub step_audio: Option<StepAudioStream>,
+}
+
+/// Failure reason when pushing a `StepAudioFrame` into a bounded `StepAudioQueue`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepAudioPushError {
+    /// Bounded step-audio queue is at capacity.
+    Full,
+    /// Generation or consumer stream has closed.
+    Closed,
+    /// Frame dimensions or sample values violate `StepAudioCapabilities`.
+    Invalid(String),
+}
+
+struct StepAudioBuffer {
+    frames: VecDeque<(crate::model::StepAudioFrame, u64)>,
+    capacity: usize,
+    closed: bool,
+}
+
+struct StepAudioInner {
+    capabilities: crate::model::StepAudioCapabilities,
+    buffer: Mutex<StepAudioBuffer>,
+    waker: Mutex<Option<mpsc::SyncSender<WorkerMessage>>>,
+    wake_pending: AtomicBool,
+}
+
+impl StepAudioInner {
+    fn notify_worker(&self) {
+        if !self.wake_pending.swap(true, Ordering::AcqRel) {
+            let waker = self
+                .waker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(tx) = waker {
+                if tx.try_send(WorkerMessage::Wake).is_err() {
+                    self.wake_pending.store(false, Ordering::Release);
+                }
+            } else {
+                self.wake_pending.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    fn close(&self) {
+        let changed = {
+            let mut guard = self.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            let was_closed = guard.closed;
+            guard.closed = true;
+            !was_closed
+        };
+        if changed {
+            self.notify_worker();
+        }
+    }
+}
+
+/// Bounded per-request inbound `StepAudioFrame` queue shared between a realtime WebSocket
+/// producer and the model execution worker.
+pub struct StepAudioQueue;
+
+impl StepAudioQueue {
+    pub fn channel(
+        capabilities: crate::model::StepAudioCapabilities,
+        capacity: usize,
+    ) -> Result<(StepAudioSender, StepAudioStream)> {
+        capabilities.validate()?;
+        if !capabilities.enabled() || capacity == 0 {
+            return Err(
+                "step audio queue requires enabled step_audio_input and positive capacity".into(),
+            );
+        }
+        let inner = Arc::new(StepAudioInner {
+            capabilities,
+            buffer: Mutex::new(StepAudioBuffer {
+                frames: VecDeque::with_capacity(capacity),
+                capacity,
+                closed: false,
+            }),
+            waker: Mutex::new(None),
+            wake_pending: AtomicBool::new(false),
+        });
+        Ok((
+            StepAudioSender {
+                inner: Arc::clone(&inner),
+            },
+            StepAudioStream { inner },
+        ))
+    }
+}
+
+pub struct StepAudioSender {
+    inner: Arc<StepAudioInner>,
+}
+
+impl StepAudioSender {
+    pub fn capabilities(&self) -> crate::model::StepAudioCapabilities {
+        self.inner.capabilities
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.inner
+            .buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner
+            .buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn available_capacity(&self) -> usize {
+        let guard = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            0
+        } else {
+            guard.capacity.saturating_sub(guard.frames.len())
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner
+            .buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
+    pub fn try_push(
+        &self,
+        frame: crate::model::StepAudioFrame,
+    ) -> std::result::Result<(), StepAudioPushError> {
+        frame
+            .validate_for(&self.inner.capabilities)
+            .map_err(|e| StepAudioPushError::Invalid(e.to_string()))?;
+        let enqueued_ns = super::observation::monotonic_ns();
+        {
+            let mut guard = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(StepAudioPushError::Closed);
+            }
+            if guard.frames.len() >= guard.capacity {
+                return Err(StepAudioPushError::Full);
+            }
+            guard.frames.push_back((frame, enqueued_ns));
+        }
+        self.inner.notify_worker();
+        Ok(())
+    }
+
+    /// Atomically push a batch of validated `StepAudioFrame`s or reject without partial mutation
+    /// when the queue is closed or lacks room for the full batch.
+    pub fn try_push_many(
+        &self,
+        frames: Vec<crate::model::StepAudioFrame>,
+    ) -> std::result::Result<(), StepAudioPushError> {
+        if frames.is_empty() {
+            return if self.is_closed() {
+                Err(StepAudioPushError::Closed)
+            } else {
+                Ok(())
+            };
+        }
+        for frame in &frames {
+            frame
+                .validate_for(&self.inner.capabilities)
+                .map_err(|e| StepAudioPushError::Invalid(e.to_string()))?;
+        }
+        let enqueued_ns = super::observation::monotonic_ns();
+        {
+            let mut guard = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Err(StepAudioPushError::Closed);
+            }
+            if guard.frames.len().saturating_add(frames.len()) > guard.capacity {
+                return Err(StepAudioPushError::Full);
+            }
+            guard
+                .frames
+                .extend(frames.into_iter().map(|f| (f, enqueued_ns)));
+        }
+        self.inner.notify_worker();
+        Ok(())
+    }
+
+    /// Discard all queued unconsumed frames without closing the queue.
+    pub fn clear(&self) -> usize {
+        let mut guard = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let cleared = guard.frames.len();
+        guard.frames.clear();
+        cleared
+    }
+
+    pub fn close(&self) {
+        self.inner.close();
+    }
+}
+
+impl Drop for StepAudioSender {
+    fn drop(&mut self) {
+        self.inner.close();
+    }
+}
+
+#[derive(Clone)]
+pub struct StepAudioStream {
+    inner: Arc<StepAudioInner>,
+}
+
+impl StepAudioStream {
+    pub fn capabilities(&self) -> crate::model::StepAudioCapabilities {
+        self.inner.capabilities
+    }
+
+    fn attach_waker(&self, sender: mpsc::SyncSender<WorkerMessage>) {
+        *self.inner.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(sender);
+    }
+
+    fn pop_front(&self) -> Option<(crate::model::StepAudioFrame, u64)> {
+        self.inner.wake_pending.store(false, Ordering::Release);
+        self.inner
+            .buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .frames
+            .pop_front()
+    }
+
+    fn is_empty_and_open(&self) -> bool {
+        let guard = self.inner.buffer.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.closed && guard.frames.is_empty()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
 }
 
 /// Disaggregated prefill handoff publication options attached to a `prefill_only`
@@ -1014,6 +1262,9 @@ impl Drop for Incoming {
         if let Some(outcome) = self.host_lookup_outcome {
             self.metrics.host_lookup_outcome(outcome);
         }
+        if let Some(stream) = &self.prompt.step_audio {
+            stream.close();
+        }
     }
 }
 
@@ -1063,6 +1314,7 @@ impl Incoming {
     }
 
     fn spec(&self) -> RequestSpec {
+        let step_paced = self.prompt.step_audio.is_some();
         RequestSpec {
             message_boundaries: self.prompt.message_boundaries.clone(),
             prompt: self.prompt.tokens.clone(),
@@ -1071,9 +1323,10 @@ impl Incoming {
             grammar_constrained: self.one_shot_mask.is_some() || self.prompt.grammar.is_some(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             prefill_only: self.prompt.prefill_only,
-            growable_output: true,
+            growable_output: !step_paced,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
             cache_write_policy: self.prompt.cache_write_policy,
+            step_paced,
         }
     }
 
@@ -1366,6 +1619,10 @@ struct Active<'a> {
     pending_one_shot_park: Option<OneShotPark>,
     /// True when this slot's `RequestGrammar` is owned by the asynchronous `flare-grammar` worker.
     async_grammar: bool,
+    /// Inbound per-step audio frame and enqueue timestamp staged for this slot's next `DECODE` or `RESUME` submission.
+    staged_step_audio: Option<(crate::model::StepAudioFrame, u64)>,
+    /// `(enqueued_ns, scheduled_ns)` of an in-flight `step_paced` `DECODE` or `RESUME` step.
+    inflight_step_audio: Option<(u64, u64)>,
 }
 
 /// Output accounting retained across admissions.
@@ -1659,6 +1916,7 @@ enum AdminCommand {
 enum WorkerMessage {
     Text(Vec<Incoming>),
     Diffusion(Vec<super::diffusion_runtime::IncomingDiffusion>),
+    Wake,
 }
 
 #[cfg(test)]
@@ -1666,7 +1924,7 @@ impl WorkerMessage {
     fn into_text(self) -> Vec<Incoming> {
         match self {
             Self::Text(group) => group,
-            Self::Diffusion(_) => panic!("expected text worker message"),
+            Self::Diffusion(_) | Self::Wake => panic!("expected text worker message"),
         }
     }
 }
@@ -2391,7 +2649,12 @@ impl ModelRuntime {
         ));
         let worker_input_store = input_store.clone();
         let config = Arc::new(config);
-        let (sender, receiver) = mpsc::sync_channel(queue_capacity);
+        let channel_capacity = if config.contract.step_audio_input.enabled() {
+            queue_capacity.saturating_add(config.limits.max_active)
+        } else {
+            queue_capacity
+        };
+        let (sender, receiver) = mpsc::sync_channel(channel_capacity);
         let (admin_tx, admin_rx) = mpsc::sync_channel(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -3284,6 +3547,12 @@ impl ModelRuntime {
             .ok()
             .filter(|n| *n > 0)
             .ok_or("generation group must be nonempty and bounded")?;
+        if prompts.len() > 1 && prompts.iter().any(|p| p.step_audio.is_some()) {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "step audio streams require a single generation",
+            ));
+        }
         let capacity = Arc::new(
             self.capacity
                 .clone()
@@ -3320,6 +3589,9 @@ impl ModelRuntime {
             )?;
             crate::model::admission::validate_prompt(&self.config, &prompt)
                 .map_err(|error| error.admission_context(AdmissionError::Invalid))?;
+            if let Some(stream) = &prompt.step_audio {
+                stream.attach_waker(self.sender.clone());
+            }
             // Tokio allocates queue blocks as events arrive, not at this capacity.
             let event_capacity = prompt.output_event_capacity(
                 self.event_capacity,
@@ -4435,6 +4707,7 @@ impl<'a> Worker<'a> {
                 progress |= self.service_store()?;
             }
             progress |= self.admit_waiting(Some(executor))?;
+            progress |= self.stage_ready_step_audio()?;
             if progress {
                 self.proactive_demotion_exhausted = false;
             }
@@ -4506,7 +4779,7 @@ impl<'a> Worker<'a> {
                             {
                                 self.idle_since = None;
                             }
-                            self.enqueue_message(message);
+                            let _ = self.enqueue_message(message);
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -6066,6 +6339,7 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
+                Ok(WorkerMessage::Wake) => {}
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     return Ok(std::ops::ControlFlow::Break(()));
@@ -6140,9 +6414,12 @@ impl<'a> Worker<'a> {
         self.store = store;
     }
 
-    fn enqueue_message(&mut self, message: WorkerMessage) {
+    fn enqueue_message(&mut self, message: WorkerMessage) -> bool {
         match message {
-            WorkerMessage::Text(requests) => self.enqueue(requests),
+            WorkerMessage::Text(requests) => {
+                self.enqueue(requests);
+                true
+            }
             WorkerMessage::Diffusion(batch) => {
                 if let Some(omni) = self.omni.as_mut() {
                     for item in batch {
@@ -6163,7 +6440,9 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
+                true
             }
+            WorkerMessage::Wake => false,
         }
     }
 
@@ -6626,8 +6905,7 @@ impl<'a> Worker<'a> {
         while self.pending.len() + self.omni.as_ref().map_or(0, |o| o.waiting.len()) < queue_limit {
             match self.receiver.try_recv() {
                 Ok(message) => {
-                    self.enqueue_message(message);
-                    progress = true;
+                    progress |= self.enqueue_message(message);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -6718,7 +6996,43 @@ impl<'a> Worker<'a> {
                 Some(&mut self.preparing_image),
             );
         }
+        progress |= self.stage_ready_step_audio()?;
         Ok(std::ops::ControlFlow::Continue((progress || reaped, reaped)))
+    }
+
+    /// Stage at most one queued `StepAudioFrame` per active `step_paced` slot in `Decode` or
+    /// `Resume` that is awaiting its next inbound step frame.
+    fn stage_ready_step_audio(&mut self) -> Result<bool> {
+        let mut staged = false;
+        for slot in 0..self.active.len() {
+            let Some(handle) = self.active[slot].as_ref().and_then(|active| {
+                (active.incoming.prompt.step_audio.is_some() && active.staged_step_audio.is_none())
+                    .then_some(active.request)
+            }) else {
+                continue;
+            };
+            let needs_frame = {
+                let live = self.scheduler.request(handle)?;
+                live.is_step_paced()
+                    && matches!(live.phase, RequestPhase::Decode | RequestPhase::Resume)
+                    && !live.is_step_input_ready()
+            };
+            if !needs_frame {
+                continue;
+            }
+            let maybe_frame = self.active[slot]
+                .as_ref()
+                .and_then(|active| active.incoming.prompt.step_audio.as_ref())
+                .and_then(StepAudioStream::pop_front);
+            if let Some(frame) = maybe_frame {
+                if let Some(active) = self.active[slot].as_mut() {
+                    active.staged_step_audio = Some(frame);
+                }
+                self.scheduler.set_step_input_ready(handle, true)?;
+                staged = true;
+            }
+        }
+        Ok(staged)
     }
 
     fn clear_kv_migration_blocks(&mut self) {
@@ -7553,6 +7867,8 @@ impl<'a> Worker<'a> {
                 reasoning: parked.reasoning,
                 pending_one_shot_park: None,
                 async_grammar: use_async_grammar,
+                staged_step_audio: None,
+                inflight_step_audio: None,
             });
             return Ok((true, true));
         }
@@ -7873,6 +8189,48 @@ impl<'a> Worker<'a> {
         );
         if kind.samples() {
             self.metrics.model_step(prefill + generated.len() as u64);
+        }
+        if matches!(kind, GraphKind::Decode | GraphKind::Resume) {
+            let step_cap = self.config.contract.step_audio_input;
+            let frame_budget_ns = if step_cap.enabled() && step_cap.sample_rate > 0 {
+                ((step_cap.samples_per_step as u128).saturating_mul(1_000_000_000)
+                    / u128::from(step_cap.sample_rate))
+                .min(u128::from(u64::MAX - 1)) as u64
+            } else {
+                0
+            };
+            for lane in &measured_step.lanes {
+                let slot = lane.request.slot as usize;
+                let record = &completion.records[slot];
+                let Some(active) = self
+                    .active
+                    .get_mut(slot)
+                    .and_then(Option::as_mut)
+                    .filter(|a| a.request == lane.request)
+                else {
+                    continue;
+                };
+                if let Some((enqueued_ns, scheduled_ns)) = active.inflight_step_audio.take()
+                    && matches!(record.status, 1 | 2)
+                {
+                    self.metrics.observe_realtime_step(
+                        enqueued_ns,
+                        scheduled_ns,
+                        completed_at_ns,
+                        frame_budget_ns,
+                    );
+                    if record.status == 1
+                        && active
+                            .incoming
+                            .prompt
+                            .step_audio
+                            .as_ref()
+                            .is_some_and(StepAudioStream::is_empty_and_open)
+                    {
+                        self.metrics.realtime_step_input_starvation();
+                    }
+                }
+            }
         }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         self.metrics.media.graph(kind, completion.timing);
@@ -9057,6 +9415,8 @@ impl<'a> Worker<'a> {
             .inputs
             .as_mut()
             .expect("worker inputs initialized before submission");
+        let mut step_enqueued_ns: [Option<u64>; crate::execution::REQUEST_LANES] =
+            [None; crate::execution::REQUEST_LANES];
         if step.kind == GraphKind::Vision {
             let request = self.active[step.lanes[0].request.slot as usize]
                 .as_mut()
@@ -9108,19 +9468,41 @@ impl<'a> Worker<'a> {
                 .ok_or("audio_encode request lacks reference audio")?;
             inputs.pack_audio_encode(self.config, request.request, audio_slot, audio)?;
         } else {
-            crate::model::pack_inputs(
+            let mut step_frames: [Option<crate::model::StepAudioFrame>;
+                crate::execution::REQUEST_LANES] = std::array::from_fn(|_| None);
+            for (row, lane) in step.lanes.iter().enumerate() {
+                if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume) {
+                    let slot = lane.request.slot as usize;
+                    if let Some(active) = self.active[slot]
+                        .as_mut()
+                        .filter(|a| a.request == lane.request && a.incoming.prompt.step_audio.is_some())
+                    {
+                        let (frame, enqueued_ns) = active
+                            .staged_step_audio
+                            .take()
+                            .ok_or("step-paced request lacks staged step audio frame")?;
+                        step_frames[row] = Some(frame);
+                        step_enqueued_ns[row] = Some(enqueued_ns);
+                    }
+                }
+            }
+            let step_refs: [Option<&crate::model::StepAudioFrame>;
+                crate::execution::REQUEST_LANES] =
+                std::array::from_fn(|row| step_frames[row].as_ref());
+            crate::model::pack_inputs_with_step_audio(
                 inputs,
                 self.config,
                 &self.scheduler,
                 step,
                 &self.admissions,
+                &step_refs,
             )?;
         }
         // Stamp after packing so the instant marks a step whose inputs were accepted,
         // including requests driven through reserve_and_pack directly. A failed pack
         // leaves first_scheduled_ns unset.
         let scheduled_ns = super::observation::monotonic_ns();
-        for lane in &step.lanes {
+        for (row, lane) in step.lanes.iter().enumerate() {
             if let Some(active) = self.active[lane.request.slot as usize]
                 .as_mut()
                 .filter(|a| a.request == lane.request)
@@ -9131,6 +9513,9 @@ impl<'a> Worker<'a> {
                     .times
                     .first_scheduled_ns
                     .get_or_insert(scheduled_ns);
+                if let Some(enqueued_ns) = step_enqueued_ns[row] {
+                    active.inflight_step_audio = Some((enqueued_ns, scheduled_ns));
+                }
             }
         }
         Ok(())
@@ -10398,6 +10783,7 @@ impl<'a> Worker<'a> {
                         }
                     }
                 }
+                WorkerMessage::Wake => {}
             }
         }
     }
@@ -11448,6 +11834,7 @@ mod tests {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         };
         let constrained = scheduler.admit(spec(7, true)).unwrap();
         assert_eq!(
@@ -11543,6 +11930,7 @@ mod tests {
                 handoff_put: None,
                 prefix_handoff: None,
                 prederived_cache_salt: None,
+                step_audio: None,
             },
             derived_cache_salt: None,
             events,
@@ -11746,6 +12134,7 @@ mod tests {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         }
     }
 
@@ -11867,6 +12256,8 @@ mod tests {
             reasoning: None,
             pending_one_shot_park: None,
             async_grammar: false,
+            staged_step_audio: None,
+            inflight_step_audio: None,
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -12065,6 +12456,8 @@ mod tests {
             reasoning: None,
             pending_one_shot_park: None,
             async_grammar: false,
+            staged_step_audio: None,
+            inflight_step_audio: None,
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());
@@ -12513,6 +12906,7 @@ mod tests {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         };
         let active = scheduler.admit(spec()).unwrap();
         let rejected = scheduler.admit(spec()).unwrap_err();

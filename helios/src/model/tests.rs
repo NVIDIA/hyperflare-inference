@@ -183,6 +183,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
         growable_output: false,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
     // Parameterless plan_admission/admit reject declaring cores at admission time
     // rather than building plans without core-parameter prefix identity.
@@ -443,6 +444,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
         growable_output: false,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
     let requests = [0.125f32, 0.25, 0.5, 0.75]
         .into_iter()
@@ -591,6 +593,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -743,6 +746,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -1059,6 +1063,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -1178,6 +1183,7 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let step = scheduler.plan().unwrap();
@@ -1312,6 +1318,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     growable_output: false,
                     preserve_message_anchor: false,
                     cache_write_policy: Default::default(),
+                    step_paced: false,
                 })
                 .unwrap();
             admissions[h.slot as usize] = Some(Admission {
@@ -1454,6 +1461,7 @@ fn state_transfer_and_resume_upload_fixture() {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let mut admissions: [_; 4] = std::array::from_fn(|_| None);
@@ -1914,6 +1922,7 @@ fn grammar_packing_fixture() -> (
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         admissions.push(Some(Admission {
@@ -2219,6 +2228,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             growable_output: true,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     scheduler
@@ -2328,6 +2338,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
             }
             scheduler.measured_graph_durations(&manifest.graphs).unwrap();
             let handle = scheduler.admit(RequestSpec { message_boundaries: vec![], prompt: vec![7; 64], conditioning: vec![],
+ step_paced: false,
                 max_new_tokens: 64, grammar_constrained: false, prompt_logprobs: false, prefill_only: false, growable_output: false, preserve_message_anchor: false, cache_write_policy: Default::default() }).unwrap();
             let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
             admissions[handle.slot as usize] = Some(Admission { handle, sampling: SamplingParameters::default(),
@@ -2493,6 +2504,7 @@ fn terminal_prefill_with_committed_cursor_populates_completion_inputs_and_requir
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -2785,6 +2797,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         admissions[h.slot as usize] = Some(Admission {
@@ -3276,6 +3289,7 @@ fn packed_prefill_contract_validation_and_multi_lane_packing() {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         admissions[h.slot as usize] = Some(Admission {
@@ -3622,6 +3636,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let h1 = scheduler
@@ -3636,6 +3651,7 @@ fn audio_encode_packing_rejects_scalar_packed_prefill_and_validates_prompt_data(
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     scheduler.assign_audio_input(h0).unwrap();
@@ -3854,6 +3870,7 @@ fn prefill_only_init_packs_positive_budget_and_suppresses_prefill_sampling() {
             growable_output: false,
             preserve_message_anchor: true,
             cache_write_policy: Default::default(),
+            step_paced: false,
         };
         let handle = scheduler.admit(spec).unwrap();
         let mut admissions: [Option<Admission>; 4] = std::array::from_fn(|_| None);
@@ -3972,6 +3989,7 @@ fn prefill_only_init_packs_positive_budget_and_suppresses_prefill_sampling() {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         admissions[normal.slot as usize] = Some(Admission {
@@ -4068,6 +4086,7 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+            step_audio: None,
         }
     };
 
@@ -4161,4 +4180,235 @@ fn mixed_prompt_conditioning_derives_audio_and_vision_bindings_from_contract() {
             ),
         ]
     );
+}
+
+#[test]
+fn step_audio_packing_zero_pads_multichannel_tails_and_inactive_rows_with_zero_unbound_scratch() {
+    use crate::cache::Fence;
+    use crate::execution::REQUEST_LANES;
+    use crate::model::{StepAudioCapabilities, StepAudioFrame, pack_inputs_with_step_audio};
+
+    // Core without STEP_AUDIO_PCM allocates zero float32 step-audio scratch.
+    let base_cfg = config();
+    let base_manifest = testing::manifest(&base_cfg);
+    let base_inputs = Inputs::new(&base_cfg, &base_manifest).unwrap();
+    assert_eq!(base_inputs.step_audio_pcm_scratch_capacity(), 0);
+
+    for indexing in [
+        InputIndexing::SubmissionRow,
+        InputIndexing::ActiveRow,
+        InputIndexing::RequestRow,
+    ] {
+        let mut cfg = config();
+        cfg.contract.graphs.retain(|g| g.kind != GraphOperation::Speculative);
+        cfg.contract.step_audio_input = StepAudioCapabilities {
+            sample_rate: 24_000,
+            channels: 2,
+            samples_per_step: 16,
+        };
+        for g in &mut cfg.contract.graphs {
+            if g.kind == GraphOperation::Decode {
+                g.inputs.push(testing::binding(
+                    "step_audio_pcm",
+                    ValueSource::StepAudioPcm,
+                    indexing,
+                    0,
+                    0,
+                ));
+                g.inputs.push(testing::binding(
+                    "step_audio_lengths",
+                    ValueSource::StepAudioLength,
+                    indexing,
+                    0,
+                    0,
+                ));
+            }
+        }
+        let m = testing::manifest(&cfg);
+        let req_cap = m.request_capacity();
+
+        let mut inputs = Inputs::new(&cfg, &m).unwrap();
+        assert!(inputs.step_audio_pcm_scratch_capacity() >= 32);
+
+        let mut scheduler =
+            RequestScheduler::new(cfg.identity, cfg.limits.clone(), scheduler_capabilities(&cfg))
+                .unwrap();
+        scheduler.measured_graph_durations(&m.graphs).unwrap();
+        let prompt_tokens = vec![10u32, 11, 12];
+        let handle = scheduler
+            .admit(crate::scheduler::RequestSpec {
+                prompt: prompt_tokens.clone(),
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 8,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                prefill_only: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: crate::cache::PrefixCacheWritePolicy::NoStore,
+                step_paced: true,
+            })
+            .unwrap();
+        let mut admissions: Vec<Option<Admission>> = (0..cfg.limits.max_active).map(|_| None).collect();
+        admissions[handle.slot as usize] = Some(Admission {
+            handle,
+            sampling: SamplingParameters::default(),
+            core_parameters: Default::default(),
+            max_new_tokens: 8,
+            prompt: prompt_tokens.clone(),
+            data: PromptData {
+                positions: (0..prompt_tokens.len() as i64).map(|p| [p; 3]).collect(),
+                vision_token_indices: vec![-1; prompt_tokens.len()],
+                ..Default::default()
+            },
+            grammar: AdmissionGrammar::Disabled,
+            ignore_eos: true,
+            prompt_logprobs: false,
+            prefill_only: false,
+        });
+
+        // Drive Init and Prefill to reach Decode.
+        let init_plan = scheduler.plan().unwrap();
+        scheduler.commit(&init_plan, Fence(1)).unwrap();
+        let mut recs = vec![CompletionRecord::default(); req_cap];
+        recs[handle.slot as usize] = CompletionRecord {
+            generation: handle.generation as i64,
+            submission_sequence: 1,
+            status: 1,
+            token_id: -1,
+            ..Default::default()
+        };
+        scheduler.complete(Fence(1), &recs, Default::default()).unwrap();
+
+        let prefill_plan = scheduler.plan().unwrap();
+        scheduler.commit(&prefill_plan, Fence(2)).unwrap();
+        recs[handle.slot as usize] = CompletionRecord {
+            generation: handle.generation as i64,
+            submission_sequence: 2,
+            consumed_tokens: 3,
+            generated_tokens: 1,
+            token_id: 21,
+            status: 1,
+            ..Default::default()
+        };
+        scheduler.complete(Fence(2), &recs, Default::default()).unwrap();
+
+        // Gate ready and pack a partial 5-sample 2-channel frame.
+        assert!(scheduler.plan().is_none());
+        scheduler.set_step_input_ready(handle, true).unwrap();
+        let decode_plan = scheduler.plan().unwrap();
+        assert_eq!(decode_plan.kind, GraphKind::Decode);
+        scheduler.commit(&decode_plan, Fence(3)).unwrap();
+
+        let partial = StepAudioFrame {
+            channels: 2,
+            samples_per_channel: 5,
+            planar: vec![
+                0.1, 0.2, 0.3, 0.4, 0.5, // ch 0
+                -0.1, -0.2, -0.3, -0.4, -0.5, // ch 1
+            ],
+        };
+        let mut step_audio: [Option<&StepAudioFrame>; REQUEST_LANES] = [None; REQUEST_LANES];
+        step_audio[0] = Some(&partial);
+        pack_inputs_with_step_audio(
+            &mut inputs,
+            &cfg,
+            &scheduler,
+            &decode_plan,
+            &admissions,
+            &step_audio,
+        )
+        .unwrap();
+
+        let uploads = inputs.uploads();
+        let read_i32 = |ups: &[crate::execution::Upload<'_>], name: &str| -> Vec<i32> {
+            ups.iter()
+                .find(|u| u.buffer == name)
+                .unwrap()
+                .bytes
+                .chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
+        let pcm_upload = uploads.iter().find(|u| u.buffer == "step_audio_pcm").unwrap();
+        let pcm_floats: Vec<f32> = pcm_upload
+            .bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let expected_row: Vec<f32> = vec![
+            0.1, 0.2, 0.3, 0.4, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            -0.1, -0.2, -0.3, -0.4, -0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        ];
+        if indexing == InputIndexing::SubmissionRow {
+            assert_eq!(pcm_floats.len(), req_cap * 32);
+            assert_eq!(&pcm_floats[..32], expected_row.as_slice());
+            assert!(
+                pcm_floats[32..].iter().all(|&v| v == 0.0),
+                "inactive submission rows must be zero-filled"
+            );
+            let lengths = read_i32(&uploads, "step_audio_lengths");
+            assert_eq!(lengths.len(), req_cap);
+            assert_eq!(lengths[0], 5);
+            assert!(lengths[1..].iter().all(|&v| v == 0));
+        } else {
+            assert_eq!(pcm_floats, expected_row);
+            let lengths = read_i32(&uploads, "step_audio_lengths");
+            assert_eq!(lengths, vec![5]);
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+#[test]
+fn validate_prompt_rejects_step_audio_when_core_has_no_step_audio_input() {
+    let mut cfg = config();
+    let cap = crate::model::StepAudioCapabilities {
+        sample_rate: 24_000,
+        channels: 1,
+        samples_per_step: 160,
+    };
+    let (_sender, stream) = crate::server::StepAudioQueue::channel(cap, 8).unwrap();
+    let prompt_tokens = vec![4u32; 4];
+    let mut prompt = crate::server::Prompt {
+        tokens: prompt_tokens.clone(),
+        message_boundaries: Vec::new(),
+        data: PromptData {
+            positions: (0..prompt_tokens.len() as i64).map(|p| [p; 3]).collect(),
+            vision_token_indices: vec![-1; prompt_tokens.len()],
+            ..Default::default()
+        },
+        conditioned_inputs: Vec::new(),
+        conditioning: Vec::new(),
+        sampling: SamplingParameters::default(),
+        core_parameters: Default::default(),
+        max_new_tokens: 16,
+        reasoning_cut: None,
+        stop_sequences: Vec::new(),
+        stop_strings: Vec::new(),
+        grammar: None,
+        tml_guard: None,
+        ignore_eos: true,
+        cache_salt: None,
+        cache_write_policy: crate::cache::PrefixCacheWritePolicy::NoStore,
+        logprobs: false,
+        logprob_token_ids: Vec::new(),
+        prompt_logprobs: false,
+        prefill_only: false,
+        preserve_message_anchor: false,
+        defer_uneconomical_anchor: false,
+        handoff_put: None,
+        prefix_handoff: None,
+        prederived_cache_salt: None,
+        step_audio: Some(stream),
+    };
+    assert!(crate::model::admission::validate_prompt(&cfg, &prompt).is_err());
+
+    cfg.contract.step_audio_input = cap;
+    crate::model::admission::validate_prompt(&cfg, &prompt).unwrap();
+
+    prompt.prefill_only = true;
+    prompt.max_new_tokens = 0;
+    assert!(crate::model::admission::validate_prompt(&cfg, &prompt).is_err());
 }

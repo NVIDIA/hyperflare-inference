@@ -63,7 +63,7 @@ contract_enum!(ValueSource {
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
     LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
-    SharedPrefixLength = 53, AdapterScale = 54,
+    SharedPrefixLength = 53, AdapterScale = 54, StepAudioPcm = 55, StepAudioLength = 56,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -400,6 +400,11 @@ pub struct PreparedContract {
         serde(default, deserialize_with = "deserialize_null_default")
     )]
     pub audio_input: AudioInputCapabilities,
+    #[cfg_attr(
+        any(feature = "frontend", feature = "runtime-core"),
+        serde(default, deserialize_with = "deserialize_null_default")
+    )]
+    pub step_audio_input: StepAudioCapabilities,
 }
 
 #[cfg(any(feature = "frontend", feature = "runtime-core"))]
@@ -462,6 +467,119 @@ impl AudioInputCapabilities {
         }
         if self.sample_rate == 0 || !(1..=8).contains(&self.channels) || self.max_samples < 16 {
             return Err("invalid audio_input sample_rate, channels, or max_samples".into());
+        }
+        Ok(())
+    }
+}
+
+/// Prepared per-step inbound audio PCM capacity for autoregressive full-duplex decode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(
+    any(feature = "frontend", feature = "runtime-core"),
+    serde(deny_unknown_fields)
+)]
+pub struct StepAudioCapabilities {
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub sample_rate: u32,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub channels: u8,
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub samples_per_step: usize,
+}
+
+impl StepAudioCapabilities {
+    pub const fn enabled(&self) -> bool {
+        self.samples_per_step > 0
+    }
+
+    pub const fn samples_per_frame(&self) -> Option<usize> {
+        (self.channels as usize).checked_mul(self.samples_per_step)
+    }
+
+    pub(crate) fn validate_inner(&self) -> std::result::Result<(), &'static str> {
+        if self.sample_rate == 0 && self.channels == 0 && self.samples_per_step == 0 {
+            return Ok(());
+        }
+        if !self.enabled() {
+            return Err("step_audio_input requires all fields zero when disabled");
+        }
+        if self.sample_rate == 0
+            || !(1..=8).contains(&self.channels)
+            || self.samples_per_step < 16
+            || i32::try_from(self.samples_per_step).is_err()
+            || self.samples_per_frame().is_none()
+        {
+            return Err("invalid step_audio_input sample_rate, channels, or samples_per_step");
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_inner().map_err(Into::into)
+    }
+
+    /// Validate paired `STEP_AUDIO_PCM` and `STEP_AUDIO_LENGTH` buffer shapes and dtypes against
+    /// `request_capacity` and this per-step audio geometry.
+    pub(crate) fn validate_buffer_pair(
+        &self,
+        request_capacity: usize,
+        pcm_dtype: Dtype,
+        pcm_shape: &[usize],
+        pcm_nbytes: usize,
+        len_dtype: Dtype,
+        len_shape: &[usize],
+        len_nbytes: usize,
+    ) -> std::result::Result<(), &'static str> {
+        self.validate_inner()?;
+        if !self.enabled() || request_capacity == 0 {
+            return Err("step_audio_pcm and step_audio_length require enabled step_audio_input capacity");
+        }
+        let channels = usize::from(self.channels);
+        let samples = self.samples_per_step;
+        let row_width = self
+            .samples_per_frame()
+            .ok_or("step_audio_input frame width overflow")?;
+        if pcm_dtype != Dtype::Float32 {
+            return Err("step_audio_pcm requires a float32 buffer");
+        }
+        let pcm_rows = match pcm_shape {
+            &[rows, ch, s_in] if rows >= request_capacity && ch == channels && s_in == samples => {
+                rows
+            }
+            &[rows, flat] if rows >= request_capacity && flat == row_width => rows,
+            _ => {
+                return Err(
+                    "step_audio_pcm shape must be [R, C, S_in] or [R, C * S_in] with R >= request_capacity",
+                );
+            }
+        };
+        let expected_pcm_bytes = pcm_rows
+            .checked_mul(row_width)
+            .and_then(|elems| elems.checked_mul(Dtype::Float32.size()))
+            .ok_or("step_audio_pcm buffer byte extent overflow")?;
+        if pcm_nbytes < expected_pcm_bytes {
+            return Err("step_audio_pcm buffer byte extent is smaller than its shape");
+        }
+        if !matches!(len_dtype, Dtype::Int32 | Dtype::Int64) {
+            return Err("step_audio_length requires an int32 or int64 buffer");
+        }
+        let len_rows = match len_shape {
+            &[rows] | &[rows, 1] if rows >= request_capacity => rows,
+            _ => {
+                return Err(
+                    "step_audio_length shape must be [R] or [R, 1] with R >= request_capacity",
+                );
+            }
+        };
+        let expected_len_bytes = len_rows
+            .checked_mul(len_dtype.size())
+            .ok_or("step_audio_length buffer byte extent overflow")?;
+        if len_nbytes < expected_len_bytes {
+            return Err("step_audio_length buffer byte extent is smaller than its shape");
         }
         Ok(())
     }
@@ -1282,6 +1400,14 @@ impl PreparedContract {
         })
     }
 
+    /// True when any text-forward graph in the contract declares a standalone autoregressive
+    /// `AUDIO_PCM_F32` output (not co-emitted alongside `VIDEO_NV12_U8`).
+    pub fn has_standalone_ar_audio_output(&self) -> bool {
+        self.graphs
+            .iter()
+            .any(|g| g.kind.is_text_forward() && g.has_standalone_ar_audio_output())
+    }
+
     fn is_dedicated_transcription_shape(&self) -> bool {
         !self.has_diffusion()
             && !self.has_audio_output()
@@ -1292,6 +1418,25 @@ impl PreparedContract {
             && self.frontend.reasoning_effort.is_none()
             && self.frontend.encode.is_none()
             && self.frontend.prefix_boundary.is_none()
+    }
+
+    fn is_dedicated_audio_generation_shape(&self) -> bool {
+        !self.has_diffusion()
+            && !self.has_encode()
+            && self.has_standalone_ar_audio_output()
+            && self.frontend.tools.is_none()
+            && self.frontend.reasoning.is_none()
+            && self.frontend.reasoning_effort.is_none()
+            && self.frontend.encode.is_none()
+            && self.frontend.prefix_boundary.is_none()
+            && self.frontend.transcription.is_none()
+    }
+
+    /// True when the core is a dedicated non-chat autoregressive audio-generation or full-duplex
+    /// speech core (non-diffusion core declaring standalone autoregressive `AUDIO_PCM_F32` output,
+    /// empty `assistant_marker`, and no chat-only or transcription frontend sections).
+    pub fn is_dedicated_audio_generation(&self) -> bool {
+        self.is_dedicated_audio_generation_shape() && self.frontend.assistant_marker.is_empty()
     }
 
     /// True when the core is a dedicated non-chat audio transcription/translation core
@@ -1377,7 +1522,8 @@ impl PreparedContract {
                 || !self.cache.regions.is_empty()
                 || !self.cache.page_tables.is_empty()
                 || self.vision.enabled()
-                || self.audio_input.enabled())
+                || self.audio_input.enabled()
+                || self.step_audio_input.enabled())
         {
             return Err(
                 "stateless encode model contract requires zero vocabulary, cache, vision, and audio input"
@@ -1403,6 +1549,7 @@ impl PreparedContract {
         }
         self.vision.validate()?;
         self.audio_input.validate()?;
+        self.step_audio_input.validate()?;
         validate_core_parameter_declarations(&self.core_parameters)?;
         let mut text_forward_count = 0usize;
         let mut encode_graph_count = 0usize;
@@ -1412,6 +1559,7 @@ impl PreparedContract {
             std::collections::HashMap::new();
         let mut saw_diffusion = false;
         let mut saw_audio_encode = false;
+        let mut saw_decode = false;
         let mut bound_diffusion_parameters = std::collections::HashSet::new();
         let mut expected_encode_dims: Option<(Option<usize>, Option<usize>)> = None;
         if self.frontend.transcription.is_some() && self.frontend.speech.is_some() {
@@ -1420,8 +1568,9 @@ impl PreparedContract {
                     .into(),
             );
         }
-        let allow_empty_assistant_marker =
-            !self.has_text_output() || self.is_dedicated_transcription_shape();
+        let allow_empty_assistant_marker = !self.has_text_output()
+            || self.is_dedicated_transcription_shape()
+            || self.is_dedicated_audio_generation_shape();
         self.frontend.validate_for(allow_empty_assistant_marker)?;
         if self.vision.enabled() != self.frontend.image_layout.is_some()
             || self.frontend.image_layout.is_some() != self.frontend.image_preparation.is_some()
@@ -1701,6 +1850,8 @@ impl PreparedContract {
             let is_diffusion_graph = descriptor.kind.is_diffusion();
             let is_encode_graph = descriptor.kind == GraphKind::Encode;
             let is_audio_encode = descriptor.kind == GraphKind::AudioEncode;
+            let is_decode = descriptor.kind == GraphKind::Decode;
+            let is_resume = descriptor.kind == GraphKind::Resume;
             if text_forward {
                 text_forward_count += 1;
             }
@@ -1709,6 +1860,76 @@ impl PreparedContract {
             }
             saw_diffusion |= is_diffusion_graph;
             saw_audio_encode |= is_audio_encode;
+            saw_decode |= is_decode;
+            let step_pcm: Vec<_> = graph
+                .inputs
+                .iter()
+                .filter(|b| b.source == ValueSource::StepAudioPcm)
+                .collect();
+            let step_len: Vec<_> = graph
+                .inputs
+                .iter()
+                .filter(|b| b.source == ValueSource::StepAudioLength)
+                .collect();
+            if !self.step_audio_input.enabled() {
+                if !step_pcm.is_empty() || !step_len.is_empty() {
+                    return Err(
+                        "step_audio_pcm and step_audio_length require enabled step_audio_input capacity"
+                            .into(),
+                    );
+                }
+            } else if is_decode {
+                if step_pcm.len() != 1 || step_len.len() != 1 {
+                    return Err(
+                        "enabled step_audio_input requires paired STEP_AUDIO_PCM and STEP_AUDIO_LENGTH bindings on every decode graph"
+                            .into(),
+                    );
+                }
+            } else if is_resume {
+                if !(step_pcm.is_empty() && step_len.is_empty())
+                    && !(step_pcm.len() == 1 && step_len.len() == 1)
+                {
+                    return Err(
+                        "resume graph must bind STEP_AUDIO_PCM and STEP_AUDIO_LENGTH together as a pair"
+                            .into(),
+                    );
+                }
+            } else if !step_pcm.is_empty() || !step_len.is_empty() {
+                return Err(
+                    "step_audio_pcm and step_audio_length belong only to decode and resume graphs"
+                        .into(),
+                );
+            }
+            if let ([pcm_binding], [len_binding]) = (step_pcm.as_slice(), step_len.as_slice()) {
+                for binding in [pcm_binding, len_binding] {
+                    if !matches!(
+                        binding.indexing,
+                        InputIndexing::SubmissionRow
+                            | InputIndexing::ActiveRow
+                            | InputIndexing::RequestRow
+                    ) || binding.value_offset != 0
+                        || binding.padding != 0
+                        || !binding.tensor.is_empty()
+                        || !binding.parameter.is_empty()
+                    {
+                        return Err(
+                            "step_audio_pcm and step_audio_length require row indexing with zero offset and padding and empty tensor/parameter"
+                                .into(),
+                        );
+                    }
+                }
+                let pcm_buf = manifest.buffer(&pcm_binding.buffer)?;
+                let len_buf = manifest.buffer(&len_binding.buffer)?;
+                self.step_audio_input.validate_buffer_pair(
+                    manifest.request_capacity(),
+                    pcm_buf.dtype,
+                    &pcm_buf.shape,
+                    pcm_buf.nbytes,
+                    len_buf.dtype,
+                    &len_buf.shape,
+                    len_buf.nbytes,
+                )?;
+            }
             if is_audio_encode {
                 if !self.audio_input.enabled() {
                     return Err("audio_encode graph requires enabled audio_input capacity".into());
@@ -1979,6 +2200,9 @@ impl PreparedContract {
         }
         if self.audio_input.enabled() && !saw_audio_encode {
             return Err("enabled audio_input capacity requires an audio_encode graph".into());
+        }
+        if self.step_audio_input.enabled() && !saw_decode {
+            return Err("enabled step_audio_input capacity requires a decode graph".into());
         }
         if self.frontend.transcription.is_some() {
             if !self.audio_input.enabled() {
@@ -2940,6 +3164,7 @@ mod tests {
             }],
             iteration_bounds: Some(valid_bounds),
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         };
         contract.validate(&manifest).unwrap();
 
@@ -4308,5 +4533,320 @@ mod tests {
         omni_asr.frontend.assistant_marker = "<|assistant|>".into();
         let omni_caps = crate::model::CoreCapabilities::from_contract(&omni_asr, &manifest).unwrap();
         assert!(!omni_caps.is_dedicated_audio_transcription());
+    }
+
+    #[test]
+    fn step_audio_contract_validates_paired_decode_and_resume_bindings_and_dedicated_duplex_mode() {
+        let mut cfg = crate::model::tests::config();
+        cfg.contract.graphs.retain(|g| g.kind != GraphOperation::Speculative);
+        let mut manifest = crate::model::testing::manifest(&cfg);
+        let req_cap = manifest.request_capacity();
+
+        // Disabled StepAudioCapabilities requires all three fields zero.
+        StepAudioCapabilities::default().validate().unwrap();
+        for bad in [
+            StepAudioCapabilities { sample_rate: 24_000, channels: 1, samples_per_step: 0 },
+            StepAudioCapabilities { sample_rate: 0, channels: 1, samples_per_step: 16 },
+            StepAudioCapabilities { sample_rate: 24_000, channels: 0, samples_per_step: 16 },
+            StepAudioCapabilities { sample_rate: 24_000, channels: 9, samples_per_step: 16 },
+            StepAudioCapabilities { sample_rate: 24_000, channels: 1, samples_per_step: 15 },
+        ] {
+            assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
+        }
+
+        let step_cap = StepAudioCapabilities {
+            sample_rate: 24_000,
+            channels: 2,
+            samples_per_step: 32,
+        };
+        step_cap.validate().unwrap();
+
+        let mut next_addr = 0x4000_0000usize;
+        let mut cursor = (manifest.input_frame_bytes + 7) & !7;
+        let mut register_buf = |m: &mut ExecutionManifest,
+                                name: &str,
+                                dtype: Dtype,
+                                shape: Vec<usize>,
+                                is_input: bool|
+         -> Option<crate::execution::InputBinding> {
+            let elems: usize = shape.iter().product();
+            let nbytes = elems * dtype.size();
+            let mut strides = vec![1usize; shape.len()];
+            for i in (0..shape.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * shape[i + 1];
+            }
+            let addr = next_addr;
+            next_addr += (nbytes + 255) & !255;
+            m.buffers.push(BufferDescriptor {
+                name: name.into(),
+                dtype,
+                shape,
+                strides,
+                nbytes,
+                address: addr,
+            });
+            if is_input {
+                let a = dtype.size().max(1);
+                cursor = (cursor + a - 1) & !(a - 1);
+                let off = cursor;
+                cursor += nbytes;
+                Some(crate::execution::InputBinding {
+                    buffer_name: name.into(),
+                    host_offset: off,
+                    nbytes,
+                })
+            } else {
+                None
+            }
+        };
+
+        let pcm_in = register_buf(
+            &mut manifest,
+            "step_audio_pcm",
+            Dtype::Float32,
+            vec![req_cap, 2, 32],
+            true,
+        )
+        .unwrap();
+        let len_in = register_buf(
+            &mut manifest,
+            "step_audio_lengths",
+            Dtype::Int32,
+            vec![req_cap],
+            true,
+        )
+        .unwrap();
+        let pcm_flat = register_buf(
+            &mut manifest,
+            "step_audio_pcm_flat",
+            Dtype::Float32,
+            vec![req_cap, 64],
+            true,
+        )
+        .unwrap();
+        let len_col = register_buf(
+            &mut manifest,
+            "step_audio_lengths_i64",
+            Dtype::Int64,
+            vec![req_cap, 1],
+            true,
+        )
+        .unwrap();
+
+        let decode_batches: std::collections::BTreeSet<usize> = manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind == crate::execution::GraphKind::Decode)
+            .map(|g| g.batch_capacity)
+            .collect();
+        for batch in decode_batches {
+            register_buf(
+                &mut manifest,
+                &format!("audio_out_b{batch}"),
+                Dtype::Float32,
+                vec![batch, 1, 64],
+                false,
+            );
+        }
+        manifest.input_frame_bytes = (cursor + 7) & !7;
+
+        for g in &mut manifest.graphs {
+            if g.kind == crate::execution::GraphKind::Decode {
+                g.input_bindings.push(pcm_in.clone());
+                g.input_bindings.push(len_in.clone());
+                g.output_bindings.push(crate::execution::OutputReadback {
+                    buffer_name: format!("audio_out_b{}", g.batch_capacity),
+                    rank_zero_only: true,
+                });
+            } else if g.kind == crate::execution::GraphKind::Resume {
+                g.input_bindings.push(pcm_flat.clone());
+                g.input_bindings.push(len_col.clone());
+            } else if g.kind == crate::execution::GraphKind::Prefill {
+                g.input_bindings.push(pcm_in.clone());
+                g.input_bindings.push(len_in.clone());
+            }
+        }
+
+        // Binding STEP_AUDIO_PCM while step_audio_input is disabled must fail.
+        let mut unbound_cap = cfg.contract.clone();
+        unbound_cap
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::Decode)
+            .unwrap()
+            .inputs
+            .push(crate::model::testing::binding(
+                "step_audio_pcm",
+                ValueSource::StepAudioPcm,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+        assert!(unbound_cap.validate(&manifest).is_err());
+
+        // Enable step_audio_input and bind every Decode graph + co-emit TEXT_TOKENS and AUDIO_PCM_F32
+        // with empty assistant_marker (dedicated non-chat duplex core).
+        cfg.contract.step_audio_input = step_cap;
+        cfg.contract.frontend.assistant_marker.clear();
+        let batch_by_name: std::collections::HashMap<String, usize> = manifest
+            .graphs
+            .iter()
+            .map(|g| (g.name.clone(), g.batch_capacity))
+            .collect();
+        let mut default_marked = false;
+        for g in &mut cfg.contract.graphs {
+            if g.kind == GraphOperation::Decode {
+                g.inputs.push(crate::model::testing::binding(
+                    "step_audio_pcm",
+                    ValueSource::StepAudioPcm,
+                    InputIndexing::SubmissionRow,
+                    0,
+                    0,
+                ));
+                g.inputs.push(crate::model::testing::binding(
+                    "step_audio_lengths",
+                    ValueSource::StepAudioLength,
+                    InputIndexing::SubmissionRow,
+                    0,
+                    0,
+                ));
+                let b = batch_by_name[&g.graph];
+                g.outputs = vec![
+                    OutputBinding {
+                        buffer: "completion_records".into(),
+                        kind: OutputKind::TextTokens,
+                        rate_hz: 0,
+                        default_variant: false,
+                    },
+                    OutputBinding {
+                        buffer: format!("audio_out_b{b}"),
+                        kind: OutputKind::AudioPcmF32,
+                        rate_hz: 24_000,
+                        default_variant: !default_marked,
+                    },
+                ];
+                default_marked = true;
+            } else if g.kind.is_text_forward() {
+                g.outputs = vec![OutputBinding {
+                    buffer: "completion_records".into(),
+                    kind: OutputKind::TextTokens,
+                    rate_hz: 0,
+                    default_variant: false,
+                }];
+            }
+        }
+        // Resume omits step audio bindings -> valid (optional on Resume).
+        cfg.contract.validate(&manifest).unwrap();
+        assert!(cfg.contract.is_dedicated_audio_generation());
+        let caps = crate::model::CoreCapabilities::from_contract(&cfg.contract, &manifest).unwrap();
+        assert!(caps.serves_realtime());
+        assert!(caps.is_dedicated_audio_generation());
+        assert!(caps.is_dedicated_non_chat());
+        assert!(caps.accepts(crate::model::Modality::Audio));
+
+        // Resume binding flattened [R, C * S_in] Float32 + [R, 1] Int64 pair -> also valid.
+        let mut with_resume_pair = cfg.contract.clone();
+        for g in &mut with_resume_pair.graphs {
+            if g.kind == GraphOperation::Resume {
+                g.inputs.push(crate::model::testing::binding(
+                    "step_audio_pcm_flat",
+                    ValueSource::StepAudioPcm,
+                    InputIndexing::ActiveRow,
+                    0,
+                    0,
+                ));
+                g.inputs.push(crate::model::testing::binding(
+                    "step_audio_lengths_i64",
+                    ValueSource::StepAudioLength,
+                    InputIndexing::RequestRow,
+                    0,
+                    0,
+                ));
+            }
+        }
+        with_resume_pair.validate(&manifest).unwrap();
+
+        // Unpaired Resume binding (only StepAudioPcm without StepAudioLength) must fail.
+        let mut unpaired_resume = cfg.contract.clone();
+        unpaired_resume
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::Resume)
+            .unwrap()
+            .inputs
+            .push(crate::model::testing::binding(
+                "step_audio_pcm_flat",
+                ValueSource::StepAudioPcm,
+                InputIndexing::SubmissionRow,
+                0,
+                0,
+            ));
+        assert!(unpaired_resume.validate(&manifest).is_err());
+
+        // Missing binding on one Decode graph must fail.
+        let mut missing_on_decode = cfg.contract.clone();
+        missing_on_decode
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::Decode)
+            .unwrap()
+            .inputs
+            .retain(|b| !matches!(b.source, ValueSource::StepAudioPcm | ValueSource::StepAudioLength));
+        assert!(missing_on_decode.validate(&manifest).is_err());
+
+        // Binding on Prefill (non-Decode, non-Resume) must fail.
+        let mut on_prefill = cfg.contract.clone();
+        let prefill_graph = on_prefill
+            .graphs
+            .iter_mut()
+            .find(|g| g.kind == GraphOperation::Prefill)
+            .unwrap();
+        prefill_graph.inputs.push(crate::model::testing::binding(
+            "step_audio_pcm",
+            ValueSource::StepAudioPcm,
+            InputIndexing::SubmissionRow,
+            0,
+            0,
+        ));
+        prefill_graph.inputs.push(crate::model::testing::binding(
+            "step_audio_lengths",
+            ValueSource::StepAudioLength,
+            InputIndexing::SubmissionRow,
+            0,
+            0,
+        ));
+        assert!(on_prefill.validate(&manifest).is_err());
+
+        // Nonzero offset/padding or PackedToken indexing must fail.
+        for (idx, off, pad) in [
+            (InputIndexing::PackedToken, 0, 0),
+            (InputIndexing::SubmissionRow, 1, 0),
+            (InputIndexing::SubmissionRow, 0, -1),
+        ] {
+            let mut bad_binding = cfg.contract.clone();
+            for g in &mut bad_binding.graphs {
+                if g.kind == GraphOperation::Decode {
+                    for b in &mut g.inputs {
+                        if b.source == ValueSource::StepAudioLength {
+                            b.indexing = idx;
+                            b.value_offset = off;
+                            b.padding = pad;
+                        }
+                    }
+                }
+            }
+            assert!(bad_binding.validate(&manifest).is_err());
+        }
+
+        // Adding chat-only frontend syntax (`reasoning`) to an empty-assistant_marker duplex core must fail.
+        let mut bad_dedicated = cfg.contract.clone();
+        bad_dedicated.frontend.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        assert!(bad_dedicated.validate(&manifest).is_err());
     }
 }

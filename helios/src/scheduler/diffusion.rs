@@ -3390,6 +3390,7 @@ mod tests {
                 max_steps,
             }),
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -4683,6 +4684,7 @@ mod lifecycle_tests {
                 max_steps: MAX_STEPS,
             }),
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -5387,6 +5389,7 @@ mod omni_tests {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         }
     }
 
@@ -6057,6 +6060,7 @@ mod omni_tests {
                 max_steps: 16,
             }),
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         };
         let manifest = ExecutionManifest {
             grammar_delivery: None,
@@ -6643,6 +6647,7 @@ mod omni_tests {
                 max_steps: 16,
             }),
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         };
 
         let catalog = DiffusionCatalog::from_contract(&manifest, &contract).unwrap();

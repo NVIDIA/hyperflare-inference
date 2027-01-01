@@ -342,6 +342,9 @@ pub struct RequestSpec {
     pub preserve_message_anchor: bool,
     /// Per-request prefix-cache write ceiling (`Default` or `NoStore`).
     pub cache_write_policy: PrefixCacheWritePolicy,
+    /// Pace `DECODE` and `RESUME` steps strictly on per-step inbound host input readiness
+    /// (`step_input_ready`) while reserving the request's full KV page ceiling upfront.
+    pub step_paced: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -456,6 +459,8 @@ pub struct LiveRequest {
     vision_patches: VecDeque<usize>,
     prefill_spans: Vec<std::ops::Range<usize>>,
     growable_output: bool,
+    step_paced: bool,
+    step_input_ready: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
     admission_order: u64,
@@ -465,6 +470,18 @@ pub struct LiveRequest {
 impl LiveRequest {
     pub fn core_parameters(&self) -> &crate::model::CoreParameters {
         &self.core_parameters
+    }
+
+    pub fn is_step_paced(&self) -> bool {
+        self.step_paced
+    }
+
+    pub fn is_step_input_ready(&self) -> bool {
+        self.step_input_ready
+    }
+
+    pub fn is_growable_output(&self) -> bool {
+        self.growable_output
     }
 
     pub fn pending(&self) -> usize {
@@ -1552,6 +1569,7 @@ impl RequestScheduler {
             } else {
                 self.policy.decode_age_price > 0.0
                     && matches!(r.phase, RequestPhase::Decode | RequestPhase::Resume)
+                    && (!r.step_paced || r.step_input_ready)
             }
         })
     }
@@ -1940,15 +1958,16 @@ impl RequestScheduler {
         width: usize,
         prefill: usize,
     ) -> bool {
-        !request.async_grammar
-            || (request.grammar_constrained
-                && self
-                    .capabilities
-                    .async_grammar_graphs
-                    .iter()
-                    .any(|&(kind, b, _, w, _, p)| {
-                        kind == GraphKind::Mixed && b == batch && w == width && p == prefill
-                    }))
+        !(request.step_paced && request.phase == RequestPhase::Decode)
+            && (!request.async_grammar
+                || (request.grammar_constrained
+                    && self
+                        .capabilities
+                        .async_grammar_graphs
+                        .iter()
+                        .any(|&(kind, b, _, w, _, p)| {
+                            kind == GraphKind::Mixed && b == batch && w == width && p == prefill
+                        })))
     }
 
     /// Whether `Mixed(batch, width, prefill)` can serve `request` as its prompt row.
@@ -2890,16 +2909,17 @@ impl RequestScheduler {
         }
         let consumed = inbound.map_or(plan.lookup.consumed_tokens, |i| i.consumed_tokens);
         let creating = inbound.is_some_and(|i| !self.tickets.contains_key(&i.key));
+        let growable_output = spec.growable_output && !spec.step_paced;
         let reserved_count = self.admission_pages(
             spec.prompt.len(),
             spec.max_new_tokens,
-            spec.growable_output,
+            growable_output,
             consumed,
         );
         if reserved_count + (consumed / page_tokens) as usize > self.effective_total_page_limit() {
             return false;
         }
-        if spec.growable_output && self.has_starved_request() {
+        if growable_output && self.has_starved_request() {
             return false;
         }
         let (ticket_pages, ticket_snapshots) = match inbound {
@@ -2951,11 +2971,12 @@ impl RequestScheduler {
         } else {
             0
         };
+        let growable_output = spec.growable_output && !spec.step_paced;
         let tail_pages = self
             .admission_pages(
                 spec.prompt.len(),
                 spec.max_new_tokens,
-                spec.growable_output,
+                growable_output,
                 consumed,
             )
             .saturating_add(inbound_pages);
@@ -4522,10 +4543,11 @@ impl RequestScheduler {
             self.cache.pin(id)?;
         }
         let execution_limit = self.execution_limit(spec.prompt.len(), spec.max_new_tokens);
+        let growable_output = spec.growable_output && !spec.step_paced;
         let reserved_count = self.admission_pages(
             spec.prompt.len(),
             spec.max_new_tokens,
-            spec.growable_output,
+            growable_output,
             consumed,
         );
         let total_needed_pages = reserved_count + (consumed / page_tokens) as usize;
@@ -4555,7 +4577,7 @@ impl RequestScheduler {
             _ => (0, 0),
         };
         let execution_rows = self.execution_rows();
-        let starving = spec.growable_output && self.has_starved_request();
+        let starving = growable_output && self.has_starved_request();
         if let Err(error) = if starving {
             Err(crate::Error::admission(
                 crate::AdmissionError::Capacity,
@@ -4736,7 +4758,9 @@ impl RequestScheduler {
             terminal_snapshot_ready: false,
             vision_patches: VecDeque::new(),
             prefill_spans: Vec::new(),
-            growable_output: spec.growable_output,
+            growable_output,
+            step_paced: spec.step_paced,
+            step_input_ready: !spec.step_paced,
             preempted: false,
             admission_order: self.admissions,
             core_parameters,
@@ -5513,6 +5537,15 @@ impl RequestScheduler {
         Ok(slot)
     }
 
+    pub fn set_step_input_ready(&mut self, handle: RequestHandle, ready: bool) -> Result<()> {
+        let request = self.request_mut(handle)?;
+        if !request.step_paced {
+            return Err("set_step_input_ready requires a step-paced request".into());
+        }
+        request.step_input_ready = ready;
+        Ok(())
+    }
+
     /// Rebalance a full-chunk solo non-terminal `Prefill` plan when it would strand a tiny
     /// `< 4096`-token final tail (e.g. 128K `131072 = 6*18432 + 20480` splitting `20480` into
     /// `12288 + 8192` instead of `18432 + 2048`).
@@ -5914,8 +5947,16 @@ impl RequestScheduler {
             return Err("scheduled step exceeds batch capacity".into());
         }
         let mut needed = Vec::new();
-        for lane in &step.lanes {
+        for (row, lane) in step.lanes.iter().enumerate() {
             let request = self.request(lane.request)?;
+            if matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume)
+                && request.step_paced
+                && !request.step_input_ready
+            {
+                return Err(
+                    "step-paced decode or resume step lacks a ready inbound step input".into(),
+                );
+            }
             let through = lane
                 .start_position
                 .checked_add(lane.tokens as u64)
@@ -5930,7 +5971,7 @@ impl RequestScheduler {
             let next_consumed_ceiling = lane.start_position
                 .checked_add(step.lane_advance_ceiling(lane) as u64)
                 .ok_or("consumed token overflow")?;
-            needed.push((lane.request, pages, next_consumed_ceiling));
+            needed.push((row, lane.request, pages, next_consumed_ceiling));
         }
         let expected_lengths = (step.kind == GraphKind::Speculative && self.gpu_prefix_allocation(step.batch_capacity,
             step.draft_tokens, step.token_capacity, step.packed_token_capacity)).then(|| {
@@ -5975,7 +6016,9 @@ impl RequestScheduler {
             step.token_capacity,
             step.packed_token_capacity,
         );
-        for (handle, pages, next_consumed_ceiling) in needed {
+        for (row, handle, pages, next_consumed_ceiling) in needed {
+            let consume_step_input =
+                matches!(step.lane_kind(row), GraphKind::Decode | GraphKind::Resume);
             let request = self.request_mut(handle)?;
             let allocated: Vec<_> = (0..pages)
                 .map(|_| request.reserved_pages.pop().unwrap())
@@ -5984,6 +6027,9 @@ impl RequestScheduler {
             request.scheduled_consumed = next_consumed_ceiling;
             if non_terminal_prefill {
                 request.deferred_prefill = true;
+            }
+            if consume_step_input && request.step_paced {
+                request.step_input_ready = false;
             }
             request.last_use = fence;
             request.pending += 1;
@@ -7250,6 +7296,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -7295,6 +7342,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -7332,6 +7380,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -7366,6 +7415,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let chunks = run_all_prefill_chunks(&mut sched, handle, prompt_len);
@@ -7402,6 +7452,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         // Span covering 12288 and 15360 forces fallback to 18432 instead of splitting the span.
@@ -7481,6 +7532,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let req_b = sched
@@ -7495,6 +7547,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let mut seq = 1u64;
@@ -7743,6 +7796,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let init_plan = sched.plan().unwrap();
@@ -7786,6 +7840,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         sched.slots[h_short.slot as usize]
@@ -7820,6 +7875,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let req_tail = sched.request(h_tail).unwrap();
@@ -7917,6 +7973,7 @@ mod tail_balance_tests {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         // Complete Init for the text request first.

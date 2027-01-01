@@ -27,8 +27,8 @@ pub use capabilities::{
     AudioOutputSpec, AudioOutputVariant, CoreCapabilities, ImageOutputVariant, Modality,
     SpeechCapabilities, TranscriptionCapabilities, VideoOutputVariant,
 };
-pub use contract::PreparedContract;
-pub use inputs::{InputStep, pack_inputs};
+pub use contract::{PreparedContract, StepAudioCapabilities};
+pub use inputs::{InputStep, pack_inputs, pack_inputs_with_step_audio};
 pub use packing::Inputs;
 
 pub type CoreParameters = std::collections::BTreeMap<String, f32>;
@@ -321,6 +321,39 @@ pub struct PreparedAudioInput {
     pub channels: u8,
     pub planar: Vec<f32>,
     pub samples_per_channel: usize,
+}
+
+/// One per-step inbound planar PCM frame `[channels, samples_per_channel]` staged for `DECODE` or `RESUME`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepAudioFrame {
+    pub channels: u8,
+    pub samples_per_channel: usize,
+    pub planar: Vec<f32>,
+}
+
+impl StepAudioFrame {
+    pub fn validate_for(&self, cap: &StepAudioCapabilities) -> Result<()> {
+        if !cap.enabled()
+            || self.channels != cap.channels
+            || self.samples_per_channel > cap.samples_per_step
+            || usize::from(self.channels)
+                .checked_mul(self.samples_per_channel)
+                .is_none_or(|expected| expected != self.planar.len())
+            || self.planar.iter().any(|sample| !sample.is_finite())
+        {
+            return Err("step audio frame violates prepared step_audio_input geometry".into());
+        }
+        Ok(())
+    }
+
+    pub fn channel_slice(&self, channel: usize) -> Option<&[f32]> {
+        if channel >= usize::from(self.channels) {
+            return None;
+        }
+        let start = channel.checked_mul(self.samples_per_channel)?;
+        let end = start.checked_add(self.samples_per_channel)?;
+        self.planar.get(start..end)
+    }
 }
 
 #[derive(Clone, Debug, Default)]

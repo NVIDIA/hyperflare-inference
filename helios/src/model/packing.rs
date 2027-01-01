@@ -48,6 +48,7 @@ pub struct Inputs {
     unconstrained_masks: Vec<(String, usize, usize)>,
     integers: Vec<i64>,
     core_parameters: Vec<f32>,
+    step_audio_pcm: Vec<f32>,
     values: Vec<i64>,
 }
 
@@ -192,6 +193,14 @@ impl Inputs {
                                         SubmissionRow | RequestRow | ActiveRow
                                     )
                             }
+                            StepAudioPcm | StepAudioLength => {
+                                matches!(graph.kind, GraphKind::Decode | GraphKind::Resume)
+                                    && matches!(
+                                        binding.indexing,
+                                        SubmissionRow | RequestRow | ActiveRow
+                                    )
+                                    && config.contract.step_audio_input.enabled()
+                            }
                             _ => matches!(binding.indexing, SubmissionRow | RequestRow | ActiveRow),
                         };
                         if !valid_indexing {
@@ -212,6 +221,8 @@ impl Inputs {
                             binding.source,
                             SamplingParameters
                             | CoreParameter
+                            | StepAudioPcm
+                            | StepAudioLength
                             | ImageTensor
                             | AudioTensor
                             | PageTable
@@ -275,6 +286,11 @@ impl Inputs {
                             ValueSource::PromptPosition => {
                                 config.contract.frontend.position_dimensions
                             }
+                            ValueSource::StepAudioPcm => config
+                                .contract
+                                .step_audio_input
+                                .samples_per_frame()
+                                .ok_or("step_audio_input frame width overflow")?,
                             ValueSource::PageTable
                             | ValueSource::ImageTensor
                             | ValueSource::AudioTensor => width,
@@ -294,12 +310,14 @@ impl Inputs {
                                 binding.source,
                                 ValueSource::SamplingParameters
                                     | ValueSource::CoreParameter
+                                    | ValueSource::StepAudioPcm
                                     | ValueSource::AudioTensor
                             ) && buffer.dtype != Dtype::Float32)
                             || (!matches!(
                                 binding.source,
                                 ValueSource::SamplingParameters
                                     | ValueSource::CoreParameter
+                                    | ValueSource::StepAudioPcm
                                     | ValueSource::ImageTensor
                                     | ValueSource::AudioTensor
                             ) && !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64))
@@ -355,6 +373,20 @@ impl Inputs {
         } else {
             0
         };
+        let step_audio_pcm_capacity = graphs
+            .iter()
+            .flatten()
+            .flat_map(|graph| &graph.inputs)
+            .filter(|input| input.binding.source == ValueSource::StepAudioPcm)
+            .map(|input| match input.binding.indexing {
+                InputIndexing::SubmissionRow => config
+                    .limits
+                    .request_capacity()
+                    .saturating_mul(input.width),
+                _ => input.width,
+            })
+            .max()
+            .unwrap_or(0);
         let maximum = graphs
             .iter()
             .flatten()
@@ -362,7 +394,9 @@ impl Inputs {
             .filter(|b| {
                 !matches!(
                     b.binding.source,
-                    ValueSource::ImageTensor | ValueSource::AudioTensor
+                    ValueSource::ImageTensor
+                        | ValueSource::AudioTensor
+                        | ValueSource::StepAudioPcm
                 )
             })
             .map(|b| b.elements)
@@ -375,12 +409,18 @@ impl Inputs {
             unconstrained_masks: Vec::new(),
             integers: Vec::with_capacity(maximum),
             core_parameters: Vec::with_capacity(core_parameter_capacity),
+            step_audio_pcm: Vec::with_capacity(step_audio_pcm_capacity),
             values: Vec::with_capacity(maximum),
         })
     }
 
     pub fn uploads(&self) -> Vec<Upload<'_>> {
         self.staging.uploads()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_audio_pcm_scratch_capacity(&self) -> usize {
+        self.step_audio_pcm.capacity()
     }
 
     /// Drop cached device-resident unconstrained grammar masks after VMM sleep/wake remaps and
@@ -642,6 +682,18 @@ impl Inputs {
                     && g.prefill == frame.step.prefill_capacity()
             })
             .ok_or("submission has no resolved packing plan")?;
+        if frame.step_audio[frame.step.lanes.len()..]
+            .iter()
+            .any(Option::is_some)
+        {
+            return Err("step audio frame provided for inactive lane".into());
+        }
+        for step_frame in frame.step_audio[..frame.step.lanes.len()].iter().flatten() {
+            if !matches!(graph.kind, GraphKind::Decode | GraphKind::Resume) {
+                return Err("step audio frames belong only to decode or resume steps".into());
+            }
+            step_frame.validate_for(&frame.config.contract.step_audio_input)?;
+        }
         if graph.kind.is_prefill() && graph.batch >= 2 {
             let mut total_tokens = 0usize;
             for lane in &frame.step.lanes {
@@ -795,6 +847,9 @@ impl Inputs {
                 if binding.source == ValueSource::CoreParameter {
                     self.core_parameters.clear();
                     self.core_parameters.resize(elements, 0.);
+                } else if binding.source == ValueSource::StepAudioPcm {
+                    self.step_audio_pcm.clear();
+                    self.step_audio_pcm.resize(elements, 0.);
                 } else if binding.source != ValueSource::SamplingParameters {
                     self.integers.clear();
                     self.integers.resize(elements, binding.padding);
@@ -829,6 +884,46 @@ impl Inputs {
                 if binding.source == ValueSource::SamplingParameters {
                     let values = admission.sampling.values();
                     write_floats(&mut self.staging, input, destination, &values)?;
+                    continue;
+                }
+                if binding.source == ValueSource::StepAudioPcm {
+                    let cap = &frame.config.contract.step_audio_input;
+                    let channels = usize::from(cap.channels);
+                    let s_in = cap.samples_per_step;
+                    if destination
+                        .checked_add(input.width)
+                        .is_none_or(|end| end > input.elements)
+                    {
+                        return Err("packed values exceed prepared input storage".into());
+                    }
+                    if binding.indexing == InputIndexing::SubmissionRow {
+                        if let Some(sf) = frame.step_audio[row] {
+                            let n = sf.samples_per_channel;
+                            for ch in 0..channels {
+                                let src = sf
+                                    .channel_slice(ch)
+                                    .ok_or("invalid step audio channel slice")?;
+                                let dst_start = destination + ch * s_in;
+                                self.step_audio_pcm[dst_start..dst_start + n]
+                                    .copy_from_slice(src);
+                            }
+                        }
+                    } else {
+                        self.step_audio_pcm.clear();
+                        self.step_audio_pcm.resize(input.width, 0.);
+                        if let Some(sf) = frame.step_audio[row] {
+                            let n = sf.samples_per_channel;
+                            for ch in 0..channels {
+                                let src = sf
+                                    .channel_slice(ch)
+                                    .ok_or("invalid step audio channel slice")?;
+                                let dst_start = ch * s_in;
+                                self.step_audio_pcm[dst_start..dst_start + n]
+                                    .copy_from_slice(src);
+                            }
+                        }
+                        write_floats(&mut self.staging, input, destination, &self.step_audio_pcm)?;
+                    }
                     continue;
                 }
                 if binding.source == ValueSource::CoreParameter {
@@ -1096,6 +1191,9 @@ impl Inputs {
                         }
                     }
                     GrammarEnabled => values.push(i64::from(admission.grammar.is_enabled())),
+                    StepAudioLength => {
+                        values.push(frame.step_audio[row].map_or(0, |sf| sf.samples_per_channel as i64))
+                    }
                     // Legacy copy-draft inputs in existing cores receive inactive sentinels.
                     CopyTokenIds => values.resize(input.width, -1),
                     CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),
@@ -1135,6 +1233,8 @@ impl Inputs {
             if binding.indexing == InputIndexing::SubmissionRow {
                 if binding.source == ValueSource::CoreParameter {
                     write_floats(&mut self.staging, input, 0, &self.core_parameters)?;
+                } else if binding.source == ValueSource::StepAudioPcm {
+                    write_floats(&mut self.staging, input, 0, &self.step_audio_pcm)?;
                 } else if binding.source != ValueSource::SamplingParameters {
                     write_raw(
                         &mut self.staging,

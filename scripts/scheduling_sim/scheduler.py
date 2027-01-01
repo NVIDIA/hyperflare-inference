@@ -82,7 +82,9 @@ def candidates(views: list[View], catalog: tuple[Graph, ...], value: Value,
     if len({v.name for v in views}) != len(views):
         raise ValueError("request names must be unique")
     prefills = [v for v in views if v.remaining_prefill]
-    decodes = [v for v in views if not v.remaining_prefill]
+    decodes = [
+        v for v in views if not v.remaining_prefill and (not v.step_paced or v.step_input_ready)
+    ]
     actions = []
     reward = lane_value if lane_value is not None else lambda lane, graph: lane.useful_work(value)
     for graph in catalog:
@@ -94,6 +96,8 @@ def candidates(views: list[View], catalog: tuple[Graph, ...], value: Value,
         rows = []
         if graph.decode_capacity:
             for view in decodes:
+                if view.step_paced and (graph.width > 1 or graph.prefill_capacity > 0):
+                    continue
                 width = min(graph.width, view.output_budget)
                 emitted = expected_output(view.acceptance, width)
                 rows.append((view, Lane(view.name, 0, width, emitted, view.weight)))

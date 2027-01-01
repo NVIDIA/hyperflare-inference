@@ -6579,6 +6579,7 @@ mod identity_tests {
             iteration_bounds: None,
             core_parameters: Vec::new(),
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         };
         let make_core = || Core {
             resources: std::collections::HashMap::new(),

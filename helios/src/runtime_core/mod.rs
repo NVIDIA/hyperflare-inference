@@ -80,6 +80,9 @@ pub fn validate_sampling_defaults(value: &wire::DefaultSamplingParameters) -> cr
 pub fn validate_core_parameter_declarations(value: &wire::ModelContract) -> crate::Result<()> {
     protobuf::validate_core_parameter_declarations(value)
 }
+pub fn validate_step_audio_input(value: &wire::ModelContract) -> crate::Result<()> {
+    protobuf::validate_step_audio_input(value)
+}
 /// Per-thread stack bounds for relinking, computed by the ELF64 analysis used at core load.
 /// `None` marks an unbounded call tree or one that reaches the driver's external `vprintf`.
 /// Helios retains the caller's stack requirement in the latter case but suppresses lowering

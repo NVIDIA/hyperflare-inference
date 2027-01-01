@@ -108,6 +108,7 @@ fn spec(system: Option<usize>, prompt: usize, output: u32) -> RequestSpec {
         growable_output: false,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     }
 }
 fn run_step(s: &mut RequestScheduler) -> ScheduledPlan {

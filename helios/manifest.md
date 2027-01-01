@@ -389,7 +389,11 @@ Graph kinds are `init`, `restore`, `snapshot`, `prefill`, `terminal_prefill`,
 
 - `decode`, `speculative`, `resume`, and state-maintenance graphs enumerate
   available batch capacities directly from the manifest in `1..=request_slots`
-  (at most 64); `decode` processes one token per lane.
+  (at most 64); `decode` processes one token per lane and, when
+  `ModelContract.step_audio_input` is enabled, consumes one row-indexed planar
+  `STEP_AUDIO_PCM` (`float32 [R, C, S_in]` or `[R, C * S_in]`) and
+  `STEP_AUDIO_LENGTH` (`int32`/`int64 [R]` or `[R, 1]`) upload per active lane
+  (`resume` may optionally bind the same pair).
 - `speculative` executes complete proposal, optional confidence/allocation,
   verification, and commit, declaring explicit extents `B` (`batch_capacity`),
   `D` (`draft_tokens`), `W` (`token_capacity` / `verify_tokens` in `1..=T`), and
