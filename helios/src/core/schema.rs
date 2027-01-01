@@ -696,6 +696,56 @@ pub fn is_dedicated_transcription_contract(model: &crate::runtime_core::wire::Mo
         && frontend.prefix_boundary.is_none()
 }
 
+/// Whether a protobuf `ModelContract` declares standalone autoregressive audio-speech outputs
+/// (non-diffusion text-forward graphs emitting `AUDIO_PCM_F32` without `TEXT_TOKENS`, video,
+/// image, encode, or unspecified/unknown outputs), allowing `PromptRawText` without a Jinja
+/// chat template.
+pub fn is_speech_only_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    use crate::runtime_core::wire::{GraphOperation, OutputKind};
+
+    if contract_mode(model) != ContractMode::Text {
+        return false;
+    }
+    let mut has_text_forward = false;
+    let mut has_standalone_audio = false;
+    for graph in &model.graphs {
+        let is_text_forward = matches!(
+            GraphOperation::try_from(graph.kind),
+            Ok(GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Resume
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed)
+        );
+        if is_text_forward {
+            has_text_forward = true;
+        }
+        for output in &graph.outputs {
+            match OutputKind::try_from(output.kind) {
+                Ok(OutputKind::AudioPcmF32) if is_text_forward => has_standalone_audio = true,
+                Ok(OutputKind::AudioPcmF32) => {}
+                Ok(
+                    OutputKind::Unspecified
+                    | OutputKind::TextTokens
+                    | OutputKind::ImageRgbU8
+                    | OutputKind::ImageRgbaU8
+                    | OutputKind::ImagePreviewRgbU8
+                    | OutputKind::VideoRgbU8
+                    | OutputKind::VideoNv12U8
+                    | OutputKind::EmbeddingF32
+                    | OutputKind::ScoreF32
+                    | OutputKind::Logprobs
+                    | OutputKind::PromptLogprobs,
+                )
+                | Err(_) => return false,
+            }
+        }
+    }
+    has_text_forward && has_standalone_audio
+}
+
 /// Validate one deployment body against its owning core body and extend the catalog with its payloads.
 pub fn validate_deployment(
     core: &wire::CoreBody,
@@ -5412,5 +5462,103 @@ mod kani_proofs {
 
         assert_eq!(count_a, count_b);
         assert_eq!(&runs_a[..count_a], &runs_b[..count_b]);
+    }
+}
+
+#[cfg(test)]
+mod speech_only_tests {
+    use super::is_speech_only_contract;
+    use crate::runtime_core::wire::{GraphContract, GraphOperation, ModelContract, OutputBinding, OutputKind};
+
+    fn graph(kind: GraphOperation, outputs: &[OutputKind]) -> GraphContract {
+        GraphContract {
+            graph: "g".into(),
+            kind: kind as i32,
+            outputs: outputs
+                .iter()
+                .map(|&k| OutputBinding {
+                    buffer: "out".into(),
+                    kind: k as i32,
+                    rate_hz: 24000,
+                    default_variant: true,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn speech_only_contract_classification_fails_closed() {
+        let speech = ModelContract {
+            vocabulary: 3072,
+            graphs: vec![graph(GraphOperation::Decode, &[OutputKind::AudioPcmF32])],
+            ..Default::default()
+        };
+        assert!(is_speech_only_contract(&speech));
+
+        let text = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![graph(GraphOperation::Decode, &[OutputKind::TextTokens])],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&text));
+
+        let implicit_text = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![graph(GraphOperation::Decode, &[])],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&implicit_text));
+
+        let diffusion_audio = ModelContract {
+            vocabulary: 0,
+            graphs: vec![graph(GraphOperation::DiffusionDecode, &[OutputKind::AudioPcmF32])],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&diffusion_audio));
+
+        let omni_audio = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![
+                graph(GraphOperation::Decode, &[OutputKind::AudioPcmF32]),
+                graph(GraphOperation::DiffusionDecode, &[OutputKind::AudioPcmF32]),
+            ],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&omni_audio));
+
+        let vision_audio = ModelContract {
+            vocabulary: 32000,
+            graphs: vec![
+                graph(GraphOperation::Decode, &[]),
+                graph(GraphOperation::Vision, &[OutputKind::AudioPcmF32]),
+            ],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&vision_audio));
+
+        let unspecified_output = ModelContract {
+            vocabulary: 3072,
+            graphs: vec![graph(
+                GraphOperation::Decode,
+                &[OutputKind::AudioPcmF32, OutputKind::Unspecified],
+            )],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&unspecified_output));
+
+        let mut unknown = graph(GraphOperation::Decode, &[OutputKind::AudioPcmF32]);
+        unknown.outputs.push(OutputBinding {
+            buffer: "future".into(),
+            kind: 999,
+            rate_hz: 0,
+            default_variant: false,
+        });
+        let unknown_output = ModelContract {
+            vocabulary: 3072,
+            graphs: vec![unknown],
+            ..Default::default()
+        };
+        assert!(!is_speech_only_contract(&unknown_output));
     }
 }

@@ -1577,6 +1577,10 @@ pub(crate) fn serving_metadata(
         .model_contract
         .as_ref()
         .is_some_and(helios_core::core::schema::is_dedicated_transcription_contract);
+    let speech_only = contract
+        .model_contract
+        .as_ref()
+        .is_some_and(helios_core::core::schema::is_speech_only_contract);
     if let Some(model_contract) = contract.model_contract.as_ref() {
         helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
         if let Some(bounds) = model_contract.iteration_bounds.as_ref() {
@@ -1755,10 +1759,11 @@ pub(crate) fn serving_metadata(
         .map_err(|_| super::invalid("unsupported prompt encoder"))?;
     if !zero_kv
         && !dedicated_transcription
+        && !speech_only
         && prompt_encoder == super::wire::PromptEncoder::PromptRawText
     {
         return Err(super::invalid(
-            "raw text prompt encoding is only supported for diffusion, encode, or dedicated audio transcription models",
+            "raw text prompt encoding is only supported for diffusion, encode, dedicated audio transcription, or speech-only models",
         ));
     }
     helios_core::runtime_core::validate_eos_token_ids(&frontend.eos_token_ids, zero_kv)?;
@@ -3086,10 +3091,39 @@ mod asset_tests {
         assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
 
         // Hybrid chat+ASR core (nonempty assistant_marker) must still reject PROMPT_RAW_TEXT.
-        let mut hybrid_asr = asr_core;
+        let mut hybrid_asr = asr_core.clone();
         hybrid_asr["model_contract"]["frontend"]["assistant_marker"] =
             serde_json::json!("<|im_start|>assistant\n");
         let err = super::serving_metadata(&mut Default::default(), &hybrid_asr)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("raw text prompt encoding"), "{err}");
+
+        // Standalone speech-only AR TTS core accepts PROMPT_RAW_TEXT with tokenizer-only assets and 1..=8 EOS IDs.
+        let mut speech_core = asr_core;
+        speech_core["model_contract"]["frontend"] = serde_json::json!({
+            "assistant_marker": "",
+            "speech": { "languages": ["en"], "default_language": "en" }
+        });
+        speech_core["model_contract"]["graphs"][0]["outputs"] = serde_json::json!([
+            {"buffer": "audio_pcm", "kind": "AUDIO_PCM_F32", "rate_hz": 24000, "default_variant": true}
+        ]);
+        let mut speech_index = super::super::wire::ModelIndex::default();
+        let speech_assets = super::serving_metadata(&mut speech_index, &speech_core).unwrap();
+        assert_eq!(speech_assets.len(), 1);
+        assert!(speech_assets.contains_key("tokenizer"));
+
+        let mut speech_empty_eos = speech_core.clone();
+        speech_empty_eos["frontend"]["eos_token_ids"] = serde_json::json!([]);
+        let err = super::serving_metadata(&mut Default::default(), &speech_empty_eos)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
+
+        // Legacy implicit-text core (empty outputs, vocabulary > 0) must reject PROMPT_RAW_TEXT.
+        let mut legacy_core = speech_core;
+        legacy_core["model_contract"]["graphs"][0]["outputs"] = serde_json::json!([]);
+        let err = super::serving_metadata(&mut Default::default(), &legacy_core)
             .unwrap_err()
             .to_string();
         assert!(err.contains("raw text prompt encoding"), "{err}");
