@@ -405,32 +405,55 @@ entries (`>= 3` samples, including restored cost-cache priors loaded via
 `ActionCosts::restore_durations` from `~/.cache/flare/scheduler-costs`, schema
 4, seeded as 3-anchor baselines) apply symmetric post-TTL confirmation using
 median absolute deviation (MAD) with a 5% minimum jitter floor
-(`max(4 * MAD, median / 20)`): in-band samples append to the rolling window and
-refresh immediately without clearing sibling prefill strata; out-of-band samples
-(upward or downward spikes, or regime shifts) retain the prior trimmed mean,
-advance `last_attempt_ns` to avoid refresh-queue priority inversion, remain
-stale, and record a per-window pending sample. When the follow-up observation
-lands inside the prior band, the isolated outlier is discarded and the sample
-appends to the existing rolling window (preserving its full breakdown point);
-otherwise the window resolves to `[prior_estimate, first, second]` (adopting
-sustained slowdowns or speedups in two samples even when funded refresh cycles
-span more than one TTL; on restored speculative priors, two consecutive live replays strictly faster
-than the prior with `second < 0.75 * first` discard the cold-start first replay
-and confirm at `second`). In `PrefillCostModel`, once positive-fill strata hold
-at least 3 total samples, stale buckets and empty post-TTL strata also evaluate
-against the fitted model prediction band (`max(4 * pred * max_strata_rel_mad, 5%)`,
-where each stratum's relative MAD contribution is bounded by its residual relative
-MAD against the fitted predictor so deterministic intra-bin `(u, h)` spread does
-not widen the noise band): in-model `(u, h)` shifts inside a coarse stratum
-refresh directly without holding or clearing siblings, empty strata confirm
-out-of-band observations using real samples (never injecting a synthetic
-prediction anchor), and stale sibling strata are cleared only when a confirmed
-regime shift resolves (preserving any restored deep-context slope across in-band
-shallow replays until live deep context or a regime shift replaces it). In
-`PrefillCostModel`, `zero_fill` (`work == 0`) and positive-fill `strata` (`work > 0`) age, refresh, and report freshness
-independently (matching `Speculative`'s per-bin refresh filtering for `MIXED`
-candidates) so post-TTL decode-only `MIXED` steps never wipe positive-fill
-strata or trigger repeated refresh probes while `zero_fill` is fresh. Packed
+(`max(4 * MAD, median / 20)`, bypassed on speculative occupancy upgrades from
+out-of-domain to in-domain estimates or on `> 25%` increases in active lanes or
+active tokens, `active * 4 > prev * 5`): in-band samples append to the rolling
+window and refresh immediately without clearing sibling prefill strata;
+out-of-band samples (upward or downward spikes, or regime shifts) retain the
+prior trimmed mean, advance `last_attempt_ns` to avoid refresh-queue priority
+inversion, remain stale, and record a per-window pending sample. When the
+follow-up observation lands inside the prior band, the isolated outlier is
+discarded and the sample appends to the existing rolling window (preserving its
+full breakdown point); otherwise the window resolves to
+`[prior_estimate, first, second]` (adopting sustained slowdowns or speedups in
+two samples even when funded refresh cycles span more than one TTL; on restored
+speculative priors, two consecutive live replays strictly faster than the prior
+with `second < 0.75 * first` discard the cold-start first replay and confirm at
+`second`). In `PrefillCostModel`, once positive-fill strata hold at least 3
+total samples, stale buckets and empty post-TTL strata also evaluate against the
+fitted model prediction band (`max(4 * pred * max_strata_rel_mad, 5%)`, where
+each stratum's relative MAD contribution is bounded by its residual relative MAD
+against the fitted predictor so deterministic intra-bin `(u, h)` spread does not
+widen the noise band): in-model `(u, h)` shifts inside a coarse stratum refresh
+directly without holding or clearing siblings, empty strata confirm out-of-band
+observations using real samples (never injecting a synthetic prediction anchor),
+and stale sibling strata are cleared only when a confirmed regime shift resolves
+(preserving any restored deep-context slope across in-band shallow replays until
+live deep context or a regime shift replaces it). In `PrefillCostModel`,
+`zero_fill` (`work == 0`) and positive-fill `strata` (`work > 0`) age, refresh,
+and report freshness independently (matching `Speculative`'s per-bin refresh
+filtering for `MIXED` candidates) so post-TTL decode-only `MIXED` steps never
+wipe positive-fill strata or trigger repeated refresh probes while `zero_fill`
+is fresh. For `SPECULATIVE` graphs, each context bin records
+`(nanos, lanes, tokens)` and guards full-batch costs by prepared batch domain
+(`active_lanes > prev_speculative_batch(batch)`, derived from prepared core
+metadata): out-of-domain executions never overwrite an existing in-domain or
+restored estimate, never trigger sibling clamping or stale-marking, never
+trigger funded `RefreshStart`, and never persist; per-lane token-under-filled
+tails (`active_tokens < min(active_lanes * min(width, drafts + 1), target_tokens)`)
+never pull down a fuller-token estimate or restored prior and never trigger
+funded `RefreshStart` (`RefreshStart` requires both
+`active_lanes > prev_speculative_batch(batch)` and
+`active_tokens >= min(active_lanes * min(width, drafts + 1), target_tokens)`);
+persistence across all speculative batches (including `batch == 1` and catalogs
+whose minimum batch exceeds `1`) requires an in-domain, near-full (`>= 80%`
+active lanes and full active-cohort tokens
+`active_tokens >= min(active_lanes * min(width, drafts + 1), target_tokens)`)
+rolling trimmed mean and otherwise falls back to the last near-full baseline;
+and both `mark_cold_siblings_stale` and `enforce_monotonic_durations` enforce
+full `(tokens, packed, prefill, drafts)` and occupancy dominance while
+preventing wider priors that undercut a strictly smaller-batch peer from
+backward-clamping narrower siblings. Packed
 `(batch, width)` lookups take the minimum positive duration (`0` only when all
 matching shapes are unmeasured).
 
@@ -920,7 +943,11 @@ local-TP deployments persist measured graph duration priors (including separate
 shallow/deep speculative context bins and prefill/mixed context slopes; solo
 prefill and `MIXED` entries without a near-full observation (`pos_u_max <= 0.85`)
 persist their retained zero-context near-full baseline `last_measured_full_nanos`,
-or `0` when none exists, rather than an extrapolated partial-fill prediction) under
+or `0` when none exists, rather than an extrapolated partial-fill prediction, and
+`SPECULATIVE` context bins without an in-domain near-full rolling trimmed mean
+(`active_lanes > prev_speculative_batch(batch)`, `>= 80%` active lanes, and full
+active-cohort tokens) persist their retained near-full baseline `last_full_nanos`,
+or `0` when none exists) under
 `~/.cache/flare/scheduler-costs`, scoped by core digest, GPU topology, executable,
 driver, resolved embedding-table storage, and graph catalog (disable explicitly via
 `--no-scheduler-cost-cache`) and restore them as stale priors across restarts so
