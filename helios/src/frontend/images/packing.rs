@@ -113,6 +113,304 @@ pub(crate) fn tensor_layout(
     Ok(layout)
 }
 
+/// Validate one image slice's geometry, grid, and tensor extents without
+/// allocating an `UploadBatch` or serializing `pixel_values` bytes.
+pub(crate) fn validate(
+    config: &ModelConfig,
+    handle: RequestHandle,
+    images: &ProcessedImages,
+    image: usize,
+    destination_feature_offset: usize,
+) -> Result<()> {
+    let geometry = images.geometry.get(image).ok_or("missing scheduled image")?;
+    if destination_feature_offset
+        .checked_add(geometry.tokens)
+        .is_none_or(|end| end > config.contract.vision.features_per_request)
+    {
+        return Err("invalid destination vision feature extent".into());
+    }
+    i32::try_from(destination_feature_offset)
+        .map_err(|_| "vision feature offset exceeds int32")?;
+    if handle.slot as usize >= config.limits.max_active
+        || handle.generation == 0
+        || handle.generation > i64::MAX as u64
+    {
+        return Err("invalid vision request handle".into());
+    }
+    let layout = config
+        .contract
+        .frontend
+        .image_layout
+        .ok_or("image layout is not prepared")?;
+    let start: usize = images.geometry[..image]
+        .iter()
+        .try_fold(0usize, |sum, g| sum.checked_add(g.patches))
+        .ok_or("vision patch count overflows")?;
+    let end = start
+        .checked_add(geometry.patches)
+        .ok_or("vision patch count overflows")?;
+    let max_capacity = *config
+        .contract
+        .vision
+        .patch_capacities
+        .last()
+        .ok_or("missing vision capacities")?;
+
+    let validate_merged_grid = |pixel_width: usize, require_interp: bool| -> Result<()> {
+        if geometry.patches == 0
+            || geometry.patches > max_capacity
+            || end / config.contract.vision.patches_per_feature
+                > config.contract.vision.features_per_request
+        {
+            return Err("invalid vision graph input extent".into());
+        }
+        let p_start = start
+            .checked_mul(pixel_width)
+            .ok_or("vision pixel offset overflows")?;
+        let p_end = end
+            .checked_mul(pixel_width)
+            .ok_or("vision pixel offset overflows")?;
+        if images.pixel_values.get(p_start..p_end).is_none() {
+            return Err("truncated vision pixels".into());
+        }
+        if require_interp {
+            if images.interpolation_indices.get(start..end).is_none() {
+                return Err("truncated vision interpolation indices".into());
+            }
+            if images.interpolation_weights.get(start..end).is_none() {
+                return Err("truncated vision interpolation weights".into());
+            }
+        }
+        if images.position_ids.get(start..end).is_none() {
+            return Err("truncated vision positions".into());
+        }
+        Ok(())
+    };
+
+    let validate_single_frame = |patch_width: usize,
+                                 allow_extra_slice_patches: bool,
+                                 label: &str|
+     -> Result<()> {
+        let patches_per_feature = config.contract.vision.patches_per_feature;
+        let merge_side = square_merge_side(patches_per_feature)?;
+        let total_patches: usize = images
+            .geometry
+            .iter()
+            .try_fold(0usize, |sum, item| sum.checked_add(item.patches))
+            .ok_or("vision patch count overflows")?;
+        let expected_pixels = total_patches
+            .checked_mul(patch_width)
+            .ok_or("vision pixel extent overflows")?;
+        if images.pixel_values.len() != expected_pixels {
+            return Err("vision pixel extent differs from declared patch width".into());
+        }
+        if images.position_ids.len() != total_patches {
+            return Err("vision position extent differs from declared patch count".into());
+        }
+        let [t, h, w] = geometry.grid_thw;
+        let grid_matches_patches = if allow_extra_slice_patches {
+            (h as usize)
+                .checked_mul(w as usize)
+                .is_some_and(|thumb_patches| thumb_patches <= geometry.patches)
+        } else {
+            (h as usize).checked_mul(w as usize) == Some(geometry.patches)
+        };
+        if t != 1
+            || h <= 0
+            || w <= 0
+            || h % merge_side != 0
+            || w % merge_side != 0
+            || !grid_matches_patches
+            || geometry.tokens.checked_mul(patches_per_feature) != Some(geometry.patches)
+            || geometry.patches > max_capacity
+        {
+            return Err(format!("invalid {label} image extent").into());
+        }
+        let pixel_start = start
+            .checked_mul(patch_width)
+            .ok_or("vision pixel offset overflows")?;
+        let pixel_end = end
+            .checked_mul(patch_width)
+            .ok_or("vision pixel offset overflows")?;
+        if images.pixel_values.get(pixel_start..pixel_end).is_none() {
+            return Err("truncated vision pixels".into());
+        }
+        if images.position_ids.get(start..end).is_none() {
+            return Err("truncated vision positions".into());
+        }
+        Ok(())
+    };
+
+    match layout {
+        ImageLayoutKind::Bracketed => validate_single_frame(
+            config.contract.vision.bracketed_patch_features(),
+            false,
+            "bracketed",
+        ),
+        ImageLayoutKind::RowBroken => validate_single_frame(
+            config.contract.vision.single_frame_patch_features(),
+            false,
+            "row-broken",
+        ),
+        ImageLayoutKind::SlicedCanvas => validate_single_frame(
+            config.contract.vision.single_frame_patch_features(),
+            true,
+            "sliced-canvas",
+        ),
+        ImageLayoutKind::Qwen | ImageLayoutKind::Glm => {
+            let [t, h, w] = geometry.grid_thw;
+            let expected = (t == 1)
+                .then(|| {
+                    usize::try_from(h)
+                        .ok()
+                        .filter(|&h| h > 0 && h % super::MERGE == 0)
+                })
+                .flatten()
+                .and_then(|h| {
+                    usize::try_from(w)
+                        .ok()
+                        .filter(|&w| w > 0 && w % super::MERGE == 0)
+                        .and_then(|w| h.checked_mul(w))
+                });
+            if expected != Some(geometry.patches)
+                || geometry.tokens.checked_mul(super::MERGE * super::MERGE)
+                    != Some(geometry.patches)
+            {
+                return Err("invalid vision grid extent".into());
+            }
+            let pixel_width = if layout == ImageLayoutKind::Glm {
+                1176
+            } else {
+                1536
+            };
+            validate_merged_grid(pixel_width, layout != ImageLayoutKind::Glm)
+        }
+        ImageLayoutKind::Mimo => {
+            let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
+            let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
+            if h == 0
+                || w == 0
+                || h % 2 != 0
+                || w % 2 != 0
+                || geometry.grid_thw[0] != 1
+                || geometry.patches > 16384
+                || h.checked_mul(w) != Some(geometry.patches)
+                || geometry.tokens != geometry.patches / 4
+                || end / 4 > config.contract.vision.features_per_request
+            {
+                return Err("invalid MiMo vision graph extent".into());
+            }
+            let p_start = start.checked_mul(1536).ok_or("vision pixel offset overflows")?;
+            let p_end = end.checked_mul(1536).ok_or("vision pixel offset overflows")?;
+            if images.pixel_values.get(p_start..p_end).is_none() {
+                return Err("truncated vision pixels".into());
+            }
+            if images.position_ids.get(start..end).is_none() {
+                return Err("truncated vision positions".into());
+            }
+            Ok(())
+        }
+        ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => {
+            let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
+            let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
+            h.checked_mul(w)
+                .filter(|n| *n > 0 && *n <= max_capacity)
+                .ok_or("invalid vision grid")?;
+            if geometry.patches > max_capacity
+                || geometry.patches != h.div_ceil(3) * w.div_ceil(3) * 9
+                || geometry.tokens != geometry.patches / 9
+                || end / 9 > config.contract.vision.features_per_request
+            {
+                return Err("invalid DeepSeek vision graph extent".into());
+            }
+            let p_start = start.checked_mul(588).ok_or("vision pixel offset overflows")?;
+            let p_end = end.checked_mul(588).ok_or("vision pixel offset overflows")?;
+            if images.pixel_values.get(p_start..p_end).is_none() {
+                return Err("truncated vision pixels".into());
+            }
+            if images.position_ids.get(start..end).is_none() {
+                return Err("truncated vision positions".into());
+            }
+            Ok(())
+        }
+        ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => {
+            let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
+            let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
+            let max_side = if layout == ImageLayoutKind::Radio {
+                13312
+            } else {
+                512
+            };
+            if h == 0
+                || w == 0
+                || h > max_side
+                || w > max_side
+                || h % 2 != 0
+                || w % 2 != 0
+                || geometry.grid_thw[0] != 1
+                || h.checked_mul(w) != Some(geometry.patches)
+                || geometry.tokens != geometry.patches / 4
+            {
+                return Err("invalid spatial merge vision grid".into());
+            }
+            let pixel_width = if layout == ImageLayoutKind::Radio {
+                768
+            } else {
+                588
+            };
+            validate_merged_grid(pixel_width, true)
+        }
+        ImageLayoutKind::Step => {
+            let ny = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid crop rows")?;
+            let nx = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid crop columns")?;
+            let local = ny
+                .checked_mul(nx)
+                .filter(|n| *n < super::step::MAX_VIEWS)
+                .ok_or("too many image crops")?;
+            if geometry.grid_thw[0] != 1
+                || (nx == 0) != (ny == 0)
+                || geometry.patches != local * 1296 + 2704
+                || geometry.tokens != geometry.patches / 16
+            {
+                return Err("invalid Step image geometry".into());
+            }
+            validate_merged_grid(588, true)
+        }
+        ImageLayoutKind::ClassToken => {
+            let [t, h, w] = geometry.grid_thw;
+            if t != 1
+                || h <= 0
+                || w <= 0
+                || h % 2 != 0
+                || w % 2 != 0
+                || (h as usize).checked_mul(w as usize) != Some(geometry.patches)
+                || geometry.tokens.checked_mul(4) != Some(geometry.patches)
+                || config.contract.vision.patches_per_feature != 4
+                || geometry.patches > max_capacity
+                || geometry.patches >= i32::MAX as usize
+            {
+                return Err("invalid class-token image extent".into());
+            }
+            let width = super::padded_grid::FEATURES;
+            let p_start = start.checked_mul(width).ok_or("vision pixel offset overflows")?;
+            let p_end = end.checked_mul(width).ok_or("vision pixel offset overflows")?;
+            if images.pixel_values.get(p_start..p_end).is_none() {
+                return Err("truncated vision pixels".into());
+            }
+            if images.position_ids.get(start..end).is_none() {
+                return Err("truncated vision positions".into());
+            }
+            if images.interpolation_indices.get(start..end).is_none() {
+                return Err("truncated vision interpolation indices".into());
+            }
+            if images.interpolation_weights.get(start..end).is_none() {
+                return Err("truncated vision interpolation weights".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn prepare(
     config: &ModelConfig,
     handle: RequestHandle,

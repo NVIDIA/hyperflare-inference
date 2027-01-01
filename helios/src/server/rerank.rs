@@ -265,7 +265,7 @@ pub(super) async fn create(
     let tokenized = tokio::task::spawn_blocking(
         move || -> Result<(
             Vec<EncodeItem>,
-            Vec<Option<Arc<crate::frontend::images::ProcessedImages>>>,
+            Vec<Vec<Arc<crate::frontend::images::ProcessedImages>>>,
         )> {
             let _permit = frontend_permit;
             let contract = &state_for_tok.runtime.config().contract;

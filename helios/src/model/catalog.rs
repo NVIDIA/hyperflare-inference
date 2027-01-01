@@ -40,6 +40,36 @@ pub fn validate(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()
     Ok(())
 }
 
+fn validate_vision_graph_coverage(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()> {
+    for graph in &manifest.graphs {
+        if graph.kind == GraphKind::Vision {
+            select_shape_with_drafts(
+                config,
+                manifest,
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.prefill_capacity,
+                graph.packed_token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            )?;
+        }
+    }
+    for &tokens in &config.contract.vision.patch_capacities {
+        select(
+            config,
+            manifest,
+            GraphKind::Vision,
+            1,
+            tokens,
+            0,
+            SamplingMode::General,
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()> {
     manifest.validate()?;
     if config.max_top_logprobs != 0
@@ -95,30 +125,9 @@ fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> 
                 {
                     return Err("encode vision graph shape does not match declared patch_capacities".into());
                 }
-                select_shape_with_drafts(
-                    config,
-                    manifest,
-                    graph.kind,
-                    graph.batch_capacity,
-                    graph.token_capacity,
-                    graph.prefill_capacity,
-                    graph.packed_token_capacity,
-                    graph.draft_tokens,
-                    graph.sampling_mode,
-                )?;
             }
         }
-        for &tokens in &config.contract.vision.patch_capacities {
-            select(
-                config,
-                manifest,
-                GraphKind::Vision,
-                1,
-                tokens,
-                0,
-                SamplingMode::General,
-            )?;
-        }
+        validate_vision_graph_coverage(config, manifest)?;
     }
     let mut seen_buckets = std::collections::HashSet::new();
     for graph in &manifest.graphs {
@@ -205,32 +214,7 @@ fn validate_diffusion_inner(
         return Err("diffusion-only model cannot include non-diffusion graphs".into());
     }
     if !has_text {
-        for graph in &manifest.graphs {
-            if graph.kind == GraphKind::Vision {
-                select_shape_with_drafts(
-                    config,
-                    manifest,
-                    graph.kind,
-                    graph.batch_capacity,
-                    graph.token_capacity,
-                    graph.prefill_capacity,
-                    graph.packed_token_capacity,
-                    graph.draft_tokens,
-                    graph.sampling_mode,
-                )?;
-            }
-        }
-        for &tokens in &config.contract.vision.patch_capacities {
-            select(
-                config,
-                manifest,
-                GraphKind::Vision,
-                1,
-                tokens,
-                0,
-                SamplingMode::General,
-            )?;
-        }
+        validate_vision_graph_coverage(config, manifest)?;
     }
     if !manifest
         .graphs

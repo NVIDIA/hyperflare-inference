@@ -320,54 +320,12 @@ pub(super) struct CachedProcessedImage {
 
 pub(super) type ProcessedImageCache = std::collections::HashMap<String, CachedProcessedImage>;
 
-fn merge_processed_images(
-    items: &[Arc<crate::frontend::images::ProcessedImages>],
-) -> Arc<crate::frontend::images::ProcessedImages> {
-    if items.len() == 1 {
-        return Arc::clone(&items[0]);
-    }
-    let total_pixels: usize = items.iter().map(|p| p.pixel_values.len()).sum();
-    let total_geom: usize = items.iter().map(|p| p.geometry.len()).sum();
-    let total_pos: usize = items.iter().map(|p| p.position_ids.len()).sum();
-    let total_idx: usize = items.iter().map(|p| p.interpolation_indices.len()).sum();
-    let total_w: usize = items.iter().map(|p| p.interpolation_weights.len()).sum();
-    let mut pixel_values = Vec::with_capacity(total_pixels);
-    let mut geometry = Vec::with_capacity(total_geom);
-    let mut position_ids = Vec::with_capacity(total_pos);
-    let mut interpolation_indices = Vec::with_capacity(total_idx);
-    let mut interpolation_weights = Vec::with_capacity(total_w);
-    let mut cu_seqlens = Vec::with_capacity(total_geom + 1);
-    cu_seqlens.push(0i32);
-    let mut patch_cursor = 0i32;
-    for item in items {
-        pixel_values.extend_from_slice(&item.pixel_values);
-        geometry.extend_from_slice(&item.geometry);
-        position_ids.extend_from_slice(&item.position_ids);
-        interpolation_indices.extend_from_slice(&item.interpolation_indices);
-        interpolation_weights.extend_from_slice(&item.interpolation_weights);
-        for &seq in item.cu_seqlens.iter().skip(1) {
-            cu_seqlens.push(patch_cursor.saturating_add(seq));
-        }
-        if let Some(&last) = item.cu_seqlens.last() {
-            patch_cursor = patch_cursor.saturating_add(last);
-        }
-    }
-    Arc::new(crate::frontend::images::ProcessedImages {
-        pixel_values,
-        geometry,
-        position_ids,
-        interpolation_indices,
-        interpolation_weights,
-        cu_seqlens,
-    })
-}
-
 pub(super) fn encode_multimodal_parts(
     state: &HttpState,
     parts: &[MultimodalPart],
     prefix: &[u32],
     suffix: &[u32],
-) -> Result<(Vec<u32>, Option<Arc<crate::frontend::images::ProcessedImages>>)> {
+) -> Result<(Vec<u32>, Vec<Arc<crate::frontend::images::ProcessedImages>>)> {
     let mut cache = ProcessedImageCache::new();
     encode_multimodal_parts_with_cache(state, parts, prefix, suffix, &mut cache)
 }
@@ -378,7 +336,7 @@ pub(super) fn encode_multimodal_parts_with_cache(
     prefix: &[u32],
     suffix: &[u32],
     processed_cache: &mut ProcessedImageCache,
-) -> Result<(Vec<u32>, Option<Arc<crate::frontend::images::ProcessedImages>>)> {
+) -> Result<(Vec<u32>, Vec<Arc<crate::frontend::images::ProcessedImages>>)> {
     let config = state.runtime.config();
     let input_vocab = config.contract.input_vocabulary;
     let rejected_tokens = &config.contract.frontend.rejected_tokens;
@@ -410,7 +368,7 @@ pub(super) fn encode_multimodal_parts_with_cache(
         append_coalesced_parts(&state.frontend, parts, &mut tokens, None)?;
         tokens.extend_from_slice(suffix);
         validate_tokens(&tokens)?;
-        return Ok((tokens, None));
+        return Ok((tokens, Vec::new()));
     }
 
     let processor = state.images.as_deref().ok_or_else(|| {
@@ -419,6 +377,16 @@ pub(super) fn encode_multimodal_parts_with_cache(
             "prepared model does not support image inputs",
         )
     })?;
+    if image_urls.len() > config.contract.vision.max_images {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!(
+                "image count {} exceeds prepared max_images of {}",
+                image_urls.len(),
+                config.contract.vision.max_images
+            ),
+        ));
+    }
     processor
         .check_batch(image_urls.len(), 0)
         .map_err(|error| error.admission_context(AdmissionError::Image))?;
@@ -437,6 +405,7 @@ pub(super) fn encode_multimodal_parts_with_cache(
 
     let mut per_image_processed = Vec::with_capacity(image_urls.len());
     let mut image_inputs = Vec::with_capacity(image_urls.len());
+    let mut cumulative_features = 0usize;
     for url in &image_urls {
         if !processed_cache.contains_key(*url) {
             let decoded = super::request::decode_image_data_url_rgb(url, processor)?;
@@ -458,22 +427,22 @@ pub(super) fn encode_multimodal_parts_with_cache(
             );
         }
         let cached = &processed_cache[*url];
+        for g in &cached.processed.geometry {
+            cumulative_features = cumulative_features
+                .checked_add(g.tokens)
+                .filter(|&sum| sum <= config.contract.vision.features_per_request)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Image,
+                        format!(
+                            "cumulative image features exceed prepared features_per_request of {}",
+                            config.contract.vision.features_per_request
+                        ),
+                    )
+                })?;
+        }
         per_image_processed.push(Arc::clone(&cached.processed));
         image_inputs.push(cached.input.clone());
-    }
-    let processed = merge_processed_images(&per_image_processed);
-    let total_features = processed.geometry.iter().try_fold(0usize, |acc, g| {
-        acc.checked_add(g.tokens)
-            .filter(|&sum| sum <= config.contract.vision.features_per_request)
-    });
-    if total_features.is_none() {
-        return Err(Error::admission(
-            AdmissionError::Image,
-            format!(
-                "cumulative image features exceed prepared features_per_request of {}",
-                config.contract.vision.features_per_request
-            ),
-        ));
     }
 
     let mut raw_tokens = Vec::with_capacity(prefix.len() + suffix.len() + image_urls.len());
@@ -498,7 +467,7 @@ pub(super) fn encode_multimodal_parts_with_cache(
     )
     .map_err(|error| error.admission_context(AdmissionError::Image))?;
     validate_tokens(&prepared.tokens)?;
-    Ok((prepared.tokens, Some(processed)))
+    Ok((prepared.tokens, per_image_processed))
 }
 
 enum EmbeddingInput {
@@ -908,7 +877,7 @@ pub(super) async fn create(
 
     let (token_lists, item_images): (
         Vec<Vec<u32>>,
-        Vec<Option<Arc<crate::frontend::images::ProcessedImages>>>,
+        Vec<Vec<Arc<crate::frontend::images::ProcessedImages>>>,
     ) = match decoded.input {
         EmbeddingInput::TokenLists(lists) => {
             if !encode_frontend.is_some_and(|e| e.allow_pretokenized) {
@@ -966,12 +935,18 @@ pub(super) async fn create(
             let suffix = encode_frontend.map_or_else(Vec::new, |e| e.single_suffix_tokens.clone());
             let prepared = tokio::task::spawn_blocking(move || {
                 let _permit = frontend_permit;
+                let mut processed_cache = ProcessedImageCache::new();
                 let mut toks = Vec::with_capacity(mm_items.len());
                 let mut imgs = Vec::with_capacity(mm_items.len());
                 let mut total_tokens = 0usize;
                 for item in &mm_items {
-                    let (t, img) =
-                        encode_multimodal_parts(&state_for_mm, &item.parts, &prefix, &suffix)?;
+                    let (t, img) = encode_multimodal_parts_with_cache(
+                        &state_for_mm,
+                        &item.parts,
+                        &prefix,
+                        &suffix,
+                        &mut processed_cache,
+                    )?;
                     total_tokens = total_tokens
                         .checked_add(t.len())
                         .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
