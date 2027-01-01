@@ -3627,6 +3627,7 @@ impl DiskStore {
                 self.reserved_bytes += bytes;
             }
         } else {
+            self.finishing.remove(&key);
             self.index
                 .insert(key, parent, bucket, tail_pages, row, false, location)?;
             if bytes > 0 {
@@ -3737,10 +3738,12 @@ impl DiskStore {
                     true
                 } else if prior_readable {
                     // Replacement failed before overwriting the corrupt file; restore the
-                    // failed record's accounting without making it readable again.
+                    // failed record's accounting without making it readable again and keep
+                    // it queued for deferred retirement once pins and children clear.
                     self.used -= node.location.bytes;
                     node.location = old.location;
                     node.row = false;
+                    self.finishing.insert(key);
                     false
                 } else {
                     // A failed cleanup can leave a complete replacement on one rank.
@@ -3772,6 +3775,8 @@ impl DiskStore {
                         self.finishing.extend(deferred);
                         self.unlink_batch(removed)?;
                     }
+                } else {
+                    self.finishing.insert(key);
                 }
             }
             self.sync_budget();
@@ -3779,6 +3784,7 @@ impl DiskStore {
         }
         match result {
             Ok(bytes) => {
+                self.finishing.remove(&key);
                 self.index.set_ready(&key, true)?;
                 self.index.unpin(&key)?;
                 self.thinning.wake_writing(&key);
@@ -4190,19 +4196,41 @@ impl DiskStore {
     }
 
     /// Unlink the records whose moves ended, once no export pin still reads
-    /// them and maintenance slots are available. A record that gained a child meanwhile stays.
+    /// them and maintenance slots are available. A healthy record that gained a
+    /// child meanwhile stays; failed/quarantined records remain registered until
+    /// their children clear so non-cascading child removals cannot strand them.
     fn finish_retired(&mut self) -> Result<()> {
-        let mut finishing = std::mem::take(&mut self.finishing);
+        if self.finishing.is_empty() {
+            return Ok(());
+        }
+        let saturated = self.maintenance_saturated();
+        if !self.finishing.iter().any(|key| {
+            self.index.node(key).is_none_or(|node| {
+                !node.pinned()
+                    && !(node.children() != 0 && node.location.failed)
+                    && !(node.location.bytes > 0 && saturated)
+            })
+        }) {
+            return Ok(());
+        }
+        let mut keys: Vec<PrefixKey> = self.finishing.drain().collect();
+        if keys.len() > 1 {
+            keys.sort_unstable_by_key(|key| std::cmp::Reverse(key.consumed_tokens));
+        }
         let mut deferred_ancestors = Vec::new();
         let mut result = Ok(());
-        finishing.retain(|key| {
-            let Some(node) = self.index.node(key) else {
-                return false;
+        for key in keys {
+            let Some(node) = self.index.node(&key) else {
+                continue;
             };
-            if node.pinned() || (node.location.bytes > 0 && self.maintenance_saturated()) {
-                return true;
+            if node.pinned()
+                || (node.children() != 0 && node.location.failed)
+                || (node.location.bytes > 0 && self.maintenance_saturated())
+            {
+                self.finishing.insert(key);
+                continue;
             }
-            if let Ok((removed, deferred)) = self.remove_within_maintenance(key) {
+            if let Ok((removed, deferred)) = self.remove_within_maintenance(&key) {
                 deferred_ancestors.extend(deferred);
                 for node in removed {
                     if let Err(error) = self.unlink(node) {
@@ -4211,10 +4239,12 @@ impl DiskStore {
                 }
                 self.stats.progress += 1;
             }
-            false
-        });
-        finishing.extend(deferred_ancestors);
-        self.finishing = finishing;
+        }
+        for ancestor in deferred_ancestors {
+            if self.index.contains(&ancestor) {
+                self.finishing.insert(ancestor);
+            }
+        }
         result
     }
 
@@ -4246,6 +4276,7 @@ impl DiskStore {
     /// Return a removed node's bytes to the budget and unlink its file.
     fn unlink(&mut self, node: Node<DiskRecord>) -> Result<()> {
         self.thinning.remove(&node.key);
+        self.finishing.remove(&node.key);
         self.remove_node_accounting(node.ready, node.location.failed, node.location.bytes);
         self.used = self.used.saturating_sub(node.location.bytes);
         if node.location.bytes == 0 {
@@ -4359,6 +4390,7 @@ impl DiskStore {
         }
         let node = self.index.remove_node(key)?;
         self.thinning.remove(&node.key);
+        self.finishing.remove(&node.key);
         self.remove_node_accounting(node.ready, node.location.failed, node.location.bytes);
         debug_assert_eq!(node.location.bytes, 0);
         Ok(true)
@@ -4403,6 +4435,7 @@ impl DiskStore {
         let mut removed = Vec::with_capacity(nodes.len());
         for node in nodes {
             self.thinning.remove(&node.key);
+            self.finishing.remove(&node.key);
             self.remove_node_accounting(node.ready, node.location.failed, node.location.bytes);
             debug_assert_eq!(node.location.bytes, 0);
             removed.push(node.key);
@@ -4567,8 +4600,9 @@ impl DiskStore {
 
     /// Quarantine a corrupt disk record whose pages failed checksum verification.
     /// Drops readiness and lookup eligibility so descendants cannot re-select it,
-    /// while marking it `failed` so a subsequent capture can replace it in place
-    /// once outstanding pins drain (instead of spinning in `Retry(Inflight)`).
+    /// marks it `failed` so a subsequent capture can replace it in place once
+    /// outstanding pins drain (instead of spinning in `Retry(Inflight)`), and
+    /// registers it in `finishing` so retirement unlinks it once unpinned and childless.
     pub(crate) fn quarantine_corrupt(&mut self, key: &PrefixKey) {
         if let Some(node) = self.index.node(key) {
             let (ready, failed, bytes) = (node.ready, node.location.failed, node.location.bytes);
@@ -4579,6 +4613,7 @@ impl DiskStore {
         self.thinning.remove(key);
         if let Some(node) = self.index.node_mut(key) {
             node.location.failed = true;
+            self.finishing.insert(*key);
         }
     }
 
@@ -6264,7 +6299,6 @@ mod tests {
             store.index.node_mut(&parent.key).unwrap().last_used = UNIX_EPOCH;
             store.index.node_mut(&key).unwrap().last_used = UNIX_EPOCH;
             store.quarantine_corrupt(&key);
-            store.finishing.insert(key);
             if success {
                 // Keep expiry queued through the pre-transport drain. On failure
                 // only retirement should be able to reclaim the quarantined file.
@@ -6320,6 +6354,235 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn quarantine_corrupt_registers_key_for_retirement_and_unblocks_parent_eviction() {
+        let (_full, parent, child, mut store, log) = parent_child_store(true);
+        let key = child.key;
+        let parent_bytes = parent.length_with_row();
+
+        // Simulate an active read pin when checksum verification quarantines the leaf.
+        store.index.pin(&key).unwrap();
+        store.quarantine_corrupt(&key);
+        assert!(store.finishing.contains(&key));
+
+        // While pinned, retirement defers removal without losing registration.
+        store.finish_retired().unwrap();
+        assert!(store.index.node(&key).is_some());
+        assert!(store.finishing.contains(&key));
+
+        // Once the failing read unpins the leaf, retirement unlinks it, reclaims
+        // its disk quota, and unblocks LRU eviction of its parent.
+        store.index.unpin(&key).unwrap();
+        store.finish_retired().unwrap();
+
+        assert!(store.index.node(&key).is_none());
+        assert!(!store.finishing.contains(&key));
+        assert_eq!(store.used(), parent_bytes);
+        assert_eq!(
+            unlinked(&log),
+            vec![directory().join(record::file_name(&key))]
+        );
+        assert_eq!(store.index[&parent.key].children(), 0);
+        assert_eq!(store.index.candidate(false, |_| true), Some(parent.key));
+    }
+
+    #[test]
+    fn failed_replacement_of_quarantined_ancestor_re_registers_finishing() {
+        let (full, parent, child, mut store, log) = parent_child_store(true);
+        // Quarantine the parent while its child is still live; retirement must keep
+        // the failed ancestor registered until its child clears.
+        store.quarantine_corrupt(&parent.key);
+        store.finish_retired().unwrap();
+        assert!(store.index.node(&parent.key).is_some());
+        assert!(store.finishing.contains(&parent.key));
+
+        // Start replacing the quarantined parent (pinning it), then remove the child
+        // while the parent is pinned so removal cannot cascade into the parent.
+        let replacement = checkpoint(
+            &mut Ids::new(),
+            &full,
+            64,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(1),
+        );
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+        let store_job = last_job_id(&log);
+        let removed = store.index.remove(&child.key, |_| false).unwrap();
+        store.unlink_batch(removed).unwrap();
+        assert_eq!(store.index[&parent.key].children(), 0);
+
+        // Replacement fails before overwriting the corrupt file (`prior_readable = true`).
+        // The now-childless quarantined parent remains in `finishing` and is reclaimed
+        // on poll rather than leaking disk quota forever.
+        let events = complete(
+            &log,
+            TransportEvent::Stored {
+                id: store_job,
+                header: None,
+                result: Err(invalid("write failed before rename")),
+            },
+            &mut store,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { result: Err(_), .. }]
+        ));
+        assert!(store.index.node(&parent.key).is_none());
+        assert!(!store.finishing.contains(&parent.key));
+        assert_eq!(store.used(), 0);
+    }
+
+    #[test]
+    fn quarantined_ancestor_reclaimed_after_non_cascading_child_removal() {
+        let full = history(256);
+        let parent = header(&geometry(), &full, 64, None);
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), parent.clone(), 0, true)],
+            parent.length_with_row() * 4,
+        );
+        // Park a DRAM-only uncharged child beneath `parent` (matching CompositeStore).
+        let child_key = full.key_at(128).unwrap();
+        let reserved = store
+            .reserve_capture(
+                child_key,
+                Some(parent.key),
+                [0u8; 16],
+                1,
+                true,
+                false,
+                crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
+            )
+            .unwrap();
+        assert!(reserved.is_some());
+        assert_eq!(store.index[&parent.key].children(), 1);
+
+        // Quarantine the ancestor while its DRAM-only child still exists, and poll
+        // retirement. The ancestor must stay in `finishing` rather than being dropped.
+        store.quarantine_corrupt(&parent.key);
+        store.finish_retired().unwrap();
+        assert!(store.index.node(&parent.key).is_some());
+        assert!(store.finishing.contains(&parent.key));
+
+        // Non-cascading removal of the uncharged child leaves `parent` childless.
+        assert!(store.remove_uncharged(&child_key).unwrap());
+        assert_eq!(store.index[&parent.key].children(), 0);
+
+        // The next retirement pass must now unlink and remove the quarantined parent.
+        store.finish_retired().unwrap();
+        assert!(store.index.node(&parent.key).is_none());
+        assert!(!store.finishing.contains(&parent.key));
+        assert_eq!(store.used(), 0);
+        assert_eq!(
+            unlinked(&log),
+            vec![directory().join(record::file_name(&parent.key))]
+        );
+    }
+
+    #[test]
+    fn stale_finishing_key_cleared_on_cascade_unlink_does_not_delete_fresh_commit() {
+        let full = history(256);
+        let parent = header(&geometry(), &full, 64, None);
+        let child = header(&geometry(), &full, 128, Some(64));
+        let limit = parent.length_with_row() * 8;
+        let (mut store, log) = store_with(Vec::new(), limit);
+
+        // Seed an unready `parent` and a committed `child` beneath it, then fail `parent`'s
+        // initial write so `discard` leaves a zero-byte failed ancestor (`bytes == 0`).
+        let (parent_hdr, _, _) = store
+            .reserve_capture(
+                parent.key,
+                None,
+                [0u8; 16],
+                1,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let (child_hdr, _, _) = store
+            .reserve_capture(
+                child.key,
+                Some(parent.key),
+                [0u8; 16],
+                1,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .commit_record(child.key, Ok(child_hdr.length_with_row()), Some(child_hdr))
+            .unwrap();
+        store
+            .commit_record(parent.key, Err(invalid("write failed")), Some(parent_hdr))
+            .unwrap();
+        assert!(store.index.node(&parent.key).unwrap().location.failed);
+        assert_eq!(store.index.node(&parent.key).unwrap().location.bytes, 0);
+
+        // Reserve and fail a replacement of `parent` -> registers `parent` in `store.finishing`.
+        let (repl_hdr, _, _) = store
+            .reserve_capture(
+                parent.key,
+                None,
+                [0u8; 16],
+                1,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .commit_record(parent.key, Err(invalid("replacement failed")), Some(repl_hdr))
+            .unwrap();
+        assert!(store.finishing.contains(&parent.key));
+
+        // Evict `child`, cascading out the zero-byte `parent` via `unlink` with no pending reclaim.
+        assert!(store.make_room(store.limit()).unwrap());
+        assert!(store.index.is_empty());
+        assert!(
+            !store.finishing.contains(&parent.key),
+            "cascade unlink must clear stale key from store.finishing"
+        );
+
+        // Recapture and commit a fresh healthy `parent` before any `finish_retired` poll runs;
+        // subsequent `finish_retired` must preserve the newly committed healthy record.
+        let (fresh_hdr, _, _) = store
+            .reserve_capture(
+                parent.key,
+                None,
+                [0u8; 16],
+                1,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+                crate::record::Replication::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let fresh_bytes = fresh_hdr.length_with_row();
+        store
+            .commit_record(parent.key, Ok(fresh_bytes), Some(fresh_hdr))
+            .unwrap();
+        let unlinks_before = unlinked(&log).len();
+        store.finish_retired().unwrap();
+        assert_eq!(unlinked(&log).len(), unlinks_before);
+        let node = store
+            .index
+            .node(&parent.key)
+            .expect("freshly committed parent was deleted by stale finishing entry");
+        assert!(node.ready && !node.location.failed);
+        assert_eq!(node.location.bytes, fresh_bytes);
     }
 
     #[test]
@@ -6409,6 +6672,7 @@ mod tests {
                 assert_eq!(store.index.node(&child.key).unwrap().parent, Some(root.key));
                 // A GPU-resident ancestor still supplies a valid prefix for the child's tail.
                 assert_eq!(store.lookup(&full, 128, u64::MAX).unwrap().key, child.key);
+                assert!(store.finishing.contains(&root.key));
                 assert!(store.make_room(store.limit()).unwrap());
             }
             assert!(store.index.is_empty());
