@@ -2355,6 +2355,28 @@ impl NativeModel {
             // `Memory::MappedHost` VA reservation, and `allocate_device()` headroom
             // checks complete; integrated-GPU loads join `frontend_preload` before
             // page-cache eviction, heap trimming, and cache sizing.
+            let engram_delivery_groups: Vec<(Vec<usize>, Vec<super::InGraphEngramTable>)> = engram
+                .iter()
+                .zip(engram_tokens.iter().copied())
+                .map(|((index, group_ranks), max_tokens)| {
+                    (
+                        group_ranks.clone(),
+                        index
+                            .tables
+                            .iter()
+                            .map(|t| super::InGraphEngramTable {
+                                event: t.event.clone(),
+                                heads: t.heads,
+                                weights_alloc: t.weights.clone(),
+                                weights_row_bytes: t.planes.weights.row_bytes,
+                                scales_alloc: t.scales.clone(),
+                                scales_row_bytes: t.planes.scale_row_bytes(),
+                                max_tokens,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
             if has_engram {
                 engram_loader =
                     spawn_engram_loader(&mut engram, &mut engram_group_plans, &engram_tokens)?;
@@ -2625,6 +2647,12 @@ impl NativeModel {
                     };
                 let mut prepare_execution =
                     |model: &mut Self, cores: &mut [Core], stage_progress: &StartupProgress| -> Result<()> {
+                        for (group_ranks, tables) in &engram_delivery_groups {
+                            for &local in group_ranks {
+                                model.ranks[local]
+                                    .configure_engram_in_graph_delivery(&cores[local], tables)?;
+                            }
+                        }
                         if progressive {
                             prepare_embeddings(model, stage_progress)?;
                             selected.set(model.fit_batch_graphs(
@@ -3676,10 +3704,35 @@ impl NativeModel {
                                 .ok_or_else(|| invalid("Engram readiness event missing"))
                         })
                         .collect::<Result<_>>()?;
+                    let in_graph = if rank.engram_delivery.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            shared
+                                .index
+                                .tables
+                                .iter()
+                                .map(|t| {
+                                    rank.engram_delivery
+                                        .get(&t.event)
+                                        .map(|spec| crate::engram::InGraphDelivery {
+                                            ready_word_host: spec.ready_word_host,
+                                            ready_word_gpu: spec.ready_word_gpu,
+                                            weights_stage: spec.weights_stage,
+                                            scales_stage: spec.scales_stage,
+                                        })
+                                        .ok_or_else(|| {
+                                            invalid("Engram in-graph delivery spec missing")
+                                        })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        )
+                    };
                     manifest.engram = Some(crate::engram::Binding {
                         shared: shared.clone(),
                         rank: *delivery_rank,
                         events,
+                        in_graph,
                     });
                 }
                 Ok(manifest)

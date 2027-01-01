@@ -335,6 +335,7 @@ impl PreparedTables {
             )?,
             rank: 0,
             events: handles,
+            in_graph: None,
         })
     }
 }

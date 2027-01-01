@@ -13271,6 +13271,7 @@ mod tests {
                     shared: single.clone(),
                     rank: 0,
                     events: vec![1],
+                    in_graph: None,
                 }),
             ),
             None,
@@ -13289,6 +13290,7 @@ mod tests {
                         shared: shared4.clone(),
                         rank: r,
                         events: vec![r + 1],
+                        in_graph: None,
                     }),
                 )
             })
@@ -13324,6 +13326,7 @@ mod tests {
                         shared: shared.clone(),
                         rank: 0,
                         events: vec![r + 1],
+                        in_graph: None,
                     }),
                 )
             })
@@ -13351,6 +13354,7 @@ mod tests {
                     shared: group_a.clone(),
                     rank: 0,
                     events: vec![1],
+                    in_graph: None,
                 }),
             ),
             empty_manifest(
@@ -13359,6 +13363,7 @@ mod tests {
                     shared: group_a.clone(),
                     rank: 1,
                     events: vec![2],
+                    in_graph: None,
                 }),
             ),
             empty_manifest(
@@ -13367,6 +13372,7 @@ mod tests {
                     shared: group_b.clone(),
                     rank: 0,
                     events: vec![3],
+                    in_graph: None,
                 }),
             ),
             empty_manifest(
@@ -13375,6 +13381,7 @@ mod tests {
                     shared: group_b.clone(),
                     rank: 1,
                     events: vec![4],
+                    in_graph: None,
                 }),
             ),
         ];

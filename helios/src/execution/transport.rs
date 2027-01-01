@@ -2657,7 +2657,14 @@ impl GraphExecutor {
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
+                    engram.enqueue(
+                        fence.0,
+                        graph.packed_tokens(),
+                        uploads,
+                        &frame.started,
+                        &resources.model,
+                        compute,
+                    )?;
                 }
             }
             if graph.grammar_delivery {
@@ -2666,6 +2673,11 @@ impl GraphExecutor {
                 }
             }
             resources.model.launch(graph.handle)?;
+            if crate::engram::consumes(graph.kind) {
+                if let Some(engram) = &resources.engram {
+                    engram.reset_after_launch(&resources.model)?;
+                }
+            }
             resources.model.record(&frame.produced)?;
             if !defer_readback {
                 enqueue_frame_readback(
