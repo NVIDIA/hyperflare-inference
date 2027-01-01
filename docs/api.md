@@ -730,7 +730,9 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   (HTTP 409), `capacity_exhausted` or `server_unavailable` (HTTP 503), or
   `server_error` (HTTP 500).
 - `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
-  notifies any attached host store, and returns
+  invalidates warm cached `AUDIO_FEATURE_SLOT` entries (downgrading active
+  readers to uncached ownership until retirement), notifies any attached host
+  store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
 
 ## mDNS advertisement
@@ -1560,8 +1562,14 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   `AudioInputCapacity` (inline base64/data-URI `ref_audio` or registered
   `voice`, mutually exclusive and required when `AUDIO_ENCODE` is enabled);
   sampling parameters are clamped to core-declared ranges (`max_tokens: 0` is
-  rejected); and prefix-cache keys isolate requests by `language_index` and a
-  SHA-256 digest of the prepared `audio_reference` PCM. On standalone diffusion
+  rejected); prefix-cache keys isolate requests by `language_index` and a
+  SHA-256 digest of the prepared `audio_reference` PCM; and Helios caches
+  encoded `AUDIO_FEATURE_SLOT` entries across speech-synthesis requests
+  (`audio_output` enabled) by that reference audio digest (sharing warm slots
+  concurrently, evicting idle slots LRU, honoring
+  `Cache-Control: no-store` by skipping cache writes while still reading
+  already-warm slots, and invalidating on `POST /v1/cache/reset` or VMM
+  sleep). On standalone diffusion
   `AUDIO_PCM_F32` cores, requests run the core's `DIFFUSION_ENCODE` ->
   `DIFFUSION_DENOISE` (`default_steps`) -> `DIFFUSION_DECODE` schedule with
   optional `seed` (defaulting to OS entropy) and `core_parameters` (including

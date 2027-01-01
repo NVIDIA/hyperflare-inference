@@ -216,52 +216,76 @@ impl Prompt {
     /// prompts so `Incoming::effective_cache_salt` borrows `self.cache_salt`
     /// without allocating.
     pub(crate) fn derive_cache_salt(&self) -> Option<String> {
-        if let Some(salt) = self
+        self.derive_cache_salt_and_audio_digest().0
+    }
+
+    /// Single-pass derivation of both the speech prefix-cache salt and the
+    /// content-addressed `AUDIO_FEATURE_SLOT` digest, canonicalizing `-0.0` to
+    /// `+0.0` and all NaN payloads to `f32::NAN` so both digests agree without
+    /// scanning `audio.planar` twice.
+    pub(crate) fn derive_cache_salt_and_audio_digest(&self) -> (Option<String>, Option<[u8; 32]>) {
+        let override_salt = self
             .prederived_cache_salt
             .as_deref()
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.prefix_handoff
+                    .as_ref()
+                    .and_then(|handoff| handoff.ephemeral_salt.as_deref())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(salt) = override_salt
+            && self.data.audio_reference.is_none()
         {
-            return Some(salt.to_owned());
-        }
-        if let Some(salt) = self
-            .prefix_handoff
-            .as_ref()
-            .and_then(|handoff| handoff.ephemeral_salt.as_deref())
-            .filter(|s| !s.is_empty())
-        {
-            return Some(salt.to_owned());
+            return (Some(salt.to_owned()), None);
         }
         if self.data.language_index.is_none() && self.data.audio_reference.is_none() {
-            return match escape_raw_cache_salt(self.cache_salt()) {
+            let salt = match escape_raw_cache_salt(self.cache_salt()) {
                 Some(std::borrow::Cow::Owned(escaped)) => Some(escaped),
                 _ => None,
             };
+            return (salt, None);
         }
         use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(b"flare.speech.prefix.v1\0");
-        match self.cache_salt() {
-            Some(salt) => {
-                hasher.update([1u8]);
-                hasher.update((salt.len() as u64).to_le_bytes());
-                hasher.update(salt.as_bytes());
+        let mut salt_hasher = (override_salt.is_none()).then(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(b"flare.speech.prefix.v1\0");
+            match self.cache_salt() {
+                Some(salt) => {
+                    hasher.update([1u8]);
+                    hasher.update((salt.len() as u64).to_le_bytes());
+                    hasher.update(salt.as_bytes());
+                }
+                None => hasher.update([0u8]),
             }
-            None => hasher.update([0u8]),
-        }
-        match self.data.language_index {
-            Some(lang) => {
-                hasher.update([1u8]);
-                hasher.update(lang.to_le_bytes());
+            match self.data.language_index {
+                Some(lang) => {
+                    hasher.update([1u8]);
+                    hasher.update(lang.to_le_bytes());
+                }
+                None => hasher.update([0u8]),
             }
-            None => hasher.update([0u8]),
-        }
-        match &self.data.audio_reference {
+            hasher
+        });
+        let audio_digest = match &self.data.audio_reference {
             Some(audio) => {
-                hasher.update([1u8]);
-                hasher.update(audio.sample_rate.to_le_bytes());
-                hasher.update([audio.channels]);
-                hasher.update((audio.samples_per_channel as u64).to_le_bytes());
-                hasher.update((audio.planar.len() as u64).to_le_bytes());
+                let mut audio_hasher = Sha256::new();
+                audio_hasher.update(b"flare.audio_ref.v1\0");
+                let sample_rate = audio.sample_rate.to_le_bytes();
+                let channels = [audio.channels];
+                let samples_per_channel = (audio.samples_per_channel as u64).to_le_bytes();
+                let planar_len = (audio.planar.len() as u64).to_le_bytes();
+                if let Some(hasher) = salt_hasher.as_mut() {
+                    hasher.update([1u8]);
+                    hasher.update(sample_rate);
+                    hasher.update(channels);
+                    hasher.update(samples_per_channel);
+                    hasher.update(planar_len);
+                }
+                audio_hasher.update(sample_rate);
+                audio_hasher.update(channels);
+                audio_hasher.update(samples_per_channel);
+                audio_hasher.update(planar_len);
                 let mut chunk = [0u8; 4096];
                 for samples in audio.planar.chunks(chunk.len() / 4) {
                     let mut offset = 0usize;
@@ -276,19 +300,31 @@ impl Prompt {
                         chunk[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
                         offset += 4;
                     }
-                    hasher.update(&chunk[..offset]);
+                    if let Some(hasher) = salt_hasher.as_mut() {
+                        hasher.update(&chunk[..offset]);
+                    }
+                    audio_hasher.update(&chunk[..offset]);
                 }
+                Some(audio_hasher.finalize().into())
             }
-            None => hasher.update([0u8]),
+            None => {
+                if let Some(hasher) = salt_hasher.as_mut() {
+                    hasher.update([0u8]);
+                }
+                None
+            }
+        };
+        if let Some(salt) = override_salt {
+            return (Some(salt.to_owned()), audio_digest);
         }
-        let digest = hasher.finalize();
+        let digest = salt_hasher.expect("salt_hasher created when override_salt is None").finalize();
         let mut out = String::with_capacity(SPEECH_CACHE_SALT_PREFIX.len() + 64);
         out.push_str(SPEECH_CACHE_SALT_PREFIX);
         for byte in digest {
             use std::fmt::Write as _;
             let _ = write!(&mut out, "{byte:02x}");
         }
-        Some(out)
+        (Some(out), audio_digest)
     }
 
     pub(crate) fn effective_cache_salt(&self) -> Option<std::borrow::Cow<'_, str>> {
@@ -766,6 +802,9 @@ struct Incoming {
     /// Precomputed speech or namespace-escaped prefix-cache salt derived off the
     /// worker thread in `enqueue_many`. `None` falls back to `prompt.cache_salt()`.
     derived_cache_salt: Option<String>,
+    /// Precomputed content digest of `prompt.data.audio_reference` for reusing warm
+    /// GPU-encoded `AudioFeatureSlot` entries across requests.
+    audio_digest: Option<[u8; 32]>,
     events: async_mpsc::Sender<GenerationEvent>,
     admission: Mutex<Option<oneshot::Sender<Result<()>>>>,
     first_token: std::cell::Cell<Option<oneshot::Sender<Result<u64>>>>,
@@ -3332,7 +3371,13 @@ impl ModelRuntime {
             let cancelled = Arc::new(AtomicBool::new(false));
             let failure = Arc::new(Mutex::new(None));
             let outcome = RequestOutcome::new(self.metrics.clone(), defer_completion);
-            let derived_cache_salt = prompt.derive_cache_salt();
+            let (derived_cache_salt, raw_audio_digest) = prompt.derive_cache_salt_and_audio_digest();
+            // Warm AUDIO_FEATURE_SLOT reuse is only safe for stateless speaker-reference
+            // conditioning on speech-synthesis models (has_audio_output). Multimodal and
+            // ASR encoders bind audio feature slots to (request_slot, request_generation)
+            // on device, so reusing a cached slot on a different request fails validation
+            // (device error 32).
+            let audio_digest = if has_audio_output { raw_audio_digest } else { None };
             let host_lookup = prompt.cache_write_policy.allows_gpu_checkpoints();
             let incoming = Incoming {
                 _capacity: Some(capacity.clone()),
@@ -3342,6 +3387,7 @@ impl ModelRuntime {
                 prompt_scored: 0,
                 prompt,
                 derived_cache_salt,
+                audio_digest,
                 events,
                 admission: Mutex::new(Some(admission)),
                 first_token: std::cell::Cell::new(Some(first_token)),
@@ -7164,7 +7210,9 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if incoming.prompt.data.audio_reference.is_some()
-                && !self.scheduler.has_available_audio_slot()
+                && !self
+                    .scheduler
+                    .has_available_audio_slot(incoming.audio_digest)
             {
                 incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                 match parked {
@@ -7370,7 +7418,10 @@ impl<'a> Worker<'a> {
                 continue;
             }
             if incoming.prompt.data.audio_reference.is_some() {
-                if let Err(error) = self.scheduler.assign_audio_input(handle) {
+                if let Err(error) = self
+                    .scheduler
+                    .assign_audio_input(handle, incoming.audio_digest)
+                {
                     self.scheduler.cancel(handle)?;
                     if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
                         incoming.blocked = Some(AdmissionBlock::Capacity(resources));
@@ -11545,6 +11596,7 @@ mod tests {
                 prederived_cache_salt: None,
             },
             derived_cache_salt: None,
+            audio_digest: None,
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),
