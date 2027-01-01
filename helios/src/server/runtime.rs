@@ -1212,10 +1212,16 @@ impl Incoming {
         {
             return;
         }
-        let GenerationEvent::Finished { termination, .. } = &event else {
+        let GenerationEvent::Finished {
+            termination,
+            reused_prompt_tokens,
+            ..
+        } = &event
+        else {
             unreachable!("only a terminal completion can finish a generation");
         };
         let reason = FinishReason::from(*termination);
+        let reused_prompt_tokens = *reused_prompt_tokens;
         match self.events.try_reserve() {
             Ok(permit) => {
                 // Record worker completion after reserving the channel slot so
@@ -1228,6 +1234,13 @@ impl Incoming {
                     .set((self.timings.get(), reason));
                 self.outcome.record_generated_with(reason, staged);
                 permit.send(event);
+                // Resolve `first_token` for zero-token completions (for example,
+                // a TmlGuard stop before any visible token) after `Finished` is
+                // queued so streaming Chat Completions drains it cleanly instead
+                // of treating the closed oneshot as a worker error.
+                if let Some(sender) = self.first_token.take() {
+                    let _ = sender.send(Ok(reused_prompt_tokens));
+                }
             }
             Err(async_mpsc::error::TrySendError::Closed(())) => {
                 self.cancelled.store(true, Ordering::Release);
@@ -12367,6 +12380,37 @@ mod tests {
             assert_eq!(metrics.completed.load(Ordering::Relaxed), 0);
             assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn zero_token_emit_finished_resolves_first_token_for_streaming_chat() {
+        let (mut incoming, mut generation) = stream(4);
+        let finished = GenerationEvent::Finished {
+            prompt_tokens: 12,
+            generated_tokens: 0,
+            reused_prompt_tokens: 7,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::ProtocolStop,
+        };
+        let completed = super::super::metrics::CompletedRequest {
+            prompt_tokens: 12,
+            reused_prompt_tokens: 7,
+            generated_tokens: 0,
+        };
+
+        incoming.emit_finished_with(finished, completed);
+        drop(incoming);
+
+        let result = generation.wait_for_first_token_with_admission(|| {}).await;
+        assert_eq!(
+            result.expect("clean zero-token finish must resolve first_token"),
+            7
+        );
+        assert!(matches!(
+            generation.events.try_recv(),
+            Ok(GenerationEvent::Finished { .. })
+        ));
     }
 
     #[test]

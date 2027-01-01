@@ -7022,6 +7022,71 @@ async fn chat_stream_failure_before_first_token_emits_only_error() {
 }
 
 #[tokio::test]
+async fn chat_stream_zero_token_finish_completes_without_error_or_cancelling_sibling() {
+    let (response, mut incoming) = http_generation_request(
+        "/v1/chat/completions",
+        serde_json::json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 2,
+            "n": 2,
+            "stream": true,
+        }),
+    )
+    .await;
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    let sibling = incoming.pop().unwrap();
+    let choice0 = incoming.pop().unwrap();
+    choice0.notify_admission(Ok(()));
+    sibling.notify_admission(Ok(()));
+    // Choice 0 terminates cleanly with 0 emitted tokens (e.g. TmlGuard stop) and drops.
+    choice0.emit_finished(GenerationEvent::Finished {
+        prompt_tokens: 4,
+        generated_tokens: 0,
+        reused_prompt_tokens: 2,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::ProtocolStop,
+    });
+    drop(choice0);
+
+    // Yield so the streaming task observes choice 0's completion; sibling choice 1
+    // must remain uncancelled while still generating.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        !sibling.cancelled.load(Ordering::Acquire),
+        "sibling choice was unexpectedly cancelled after zero-token finish on choice 0"
+    );
+
+    // Sibling choice 1 completes with a token and appears in the SSE response.
+    sibling.observe_token(1, 2);
+    sibling.emit_token(1);
+    sibling.emit_finished(GenerationEvent::Finished {
+        prompt_tokens: 4,
+        generated_tokens: 1,
+        reused_prompt_tokens: 2,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::ProtocolStop,
+    });
+    drop(sibling);
+
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        axum::body::to_bytes(response.into_body(), 65536),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(!body.contains("server_error"), "{body}");
+    assert!(!body.contains("without a terminal completion"), "{body}");
+    assert!(body.contains("\"index\":1"), "{body}");
+    assert!(body.contains("[DONE]"), "{body}");
+}
+
+#[tokio::test]
 async fn chat_stream_disconnect_before_first_token_cancels_generation() {
     use futures_util::StreamExt;
     let (response, incoming) = http_generation_request(
