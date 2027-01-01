@@ -122,10 +122,18 @@ impl EncodeBucket {
     }
 }
 
+/// One prepared `VISION` graph bucket derived directly from the loaded core manifest.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VisionBucket {
+    pub graph_index: usize,
+    pub token_capacity: usize,
+}
+
 /// Manifest-derived catalog of stateless `ENCODE` buckets (no hardcoded shape lists).
 #[derive(Clone, Debug)]
 pub struct EncodeCatalog {
     buckets: Vec<EncodeBucket>,
+    vision_buckets: Vec<VisionBucket>,
     max_item_tokens: usize,
     max_packed_tokens: usize,
     max_batch: usize,
@@ -139,11 +147,19 @@ impl EncodeCatalog {
         crate::model::catalog::validate(config, manifest)?;
         let max_active = config.limits.max_active;
         let mut buckets = Vec::new();
+        let mut vision_buckets = Vec::new();
         let mut embedding_dim: Option<usize> = None;
         let mut score_dim: Option<usize> = None;
         let mut any_binds_shared_prefix = false;
 
         for (graph_index, descriptor) in manifest.graphs.iter().enumerate() {
+            if descriptor.kind == GraphKind::Vision {
+                vision_buckets.push(VisionBucket {
+                    graph_index,
+                    token_capacity: descriptor.token_capacity,
+                });
+                continue;
+            }
             if descriptor.kind != GraphKind::Encode {
                 continue;
             }
@@ -206,6 +222,7 @@ impl EncodeCatalog {
                 bucket.graph_index,
             )
         });
+        vision_buckets.sort_by_key(|bucket| (bucket.token_capacity, bucket.graph_index));
         let max_item_tokens = buckets
             .iter()
             .map(|b| b.token_capacity)
@@ -224,6 +241,7 @@ impl EncodeCatalog {
             .unwrap_or(0);
         Ok(Self {
             buckets,
+            vision_buckets,
             max_item_tokens,
             max_packed_tokens,
             max_batch,
@@ -235,6 +253,19 @@ impl EncodeCatalog {
 
     pub fn buckets(&self) -> &[EncodeBucket] {
         &self.buckets
+    }
+
+    pub fn vision_buckets(&self) -> &[VisionBucket] {
+        &self.vision_buckets
+    }
+
+    pub fn select_vision_bucket(&self, patches: usize) -> Option<&VisionBucket> {
+        if patches == 0 {
+            return None;
+        }
+        self.vision_buckets
+            .iter()
+            .find(|bucket| bucket.token_capacity >= patches)
     }
 
     pub fn max_item_tokens(&self) -> usize {
@@ -305,9 +336,10 @@ struct BoundEncodeGraph {
     packed_tokens: usize,
 }
 
-/// Validated, pre-allocated host input packer for stateless `ENCODE` graphs.
+/// Validated, pre-allocated host input packer for stateless `ENCODE` and `VISION` graphs.
 pub(crate) struct EncodeInputs {
     graphs: Vec<Option<BoundEncodeGraph>>,
+    vision_graphs: Vec<Option<BoundEncodeGraph>>,
     request_capacity: usize,
     staging: UploadBatch,
     integers: Vec<i64>,
@@ -318,6 +350,178 @@ impl EncodeInputs {
     pub(crate) fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
         let request_capacity = manifest.request_capacity();
+        let vision_graphs = manifest
+            .graphs
+            .iter()
+            .map(|graph| {
+                if graph.kind != GraphKind::Vision {
+                    return Ok(None);
+                }
+                if !config.contract.vision.enabled() {
+                    return Err("vision graph requires enabled vision capabilities".into());
+                }
+                let layout = config
+                    .contract
+                    .frontend
+                    .image_layout
+                    .ok_or("vision graph requires a prepared image layout")?;
+                let semantics = config.contract.graph(&graph.name)?;
+                let inputs = semantics
+                    .inputs
+                    .iter()
+                    .map(|binding| {
+                        let buffer = manifest.buffer(&binding.buffer)?;
+                        let elements = buffer.nbytes / buffer.dtype.size();
+                        if binding.indexing != InputIndexing::Scalar {
+                            return Err(format!(
+                                "vision input {} must use Scalar indexing, got {:?}",
+                                binding.buffer, binding.indexing
+                            )
+                            .into());
+                        }
+                        use ValueSource::*;
+                        match binding.source {
+                            RequestSlot => {
+                                if elements != 1
+                                    || !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64)
+                                {
+                                    return Err(format!(
+                                        "invalid shape or dtype for vision RequestSlot input {}",
+                                        binding.buffer
+                                    )
+                                    .into());
+                                }
+                                let max_slot =
+                                    i64::try_from(request_capacity.saturating_sub(1))
+                                        .map_err(|_| Error::from("request_capacity exceeds i64"))?;
+                                let min_adj = 0i64.checked_add(binding.value_offset).ok_or_else(
+                                    || Error::from("vision RequestSlot value_offset overflows i64"),
+                                )?;
+                                let max_adj =
+                                    max_slot.checked_add(binding.value_offset).ok_or_else(|| {
+                                        Error::from("vision RequestSlot value_offset overflows i64")
+                                    })?;
+                                if buffer.dtype == Dtype::Int32
+                                    && (i32::try_from(min_adj).is_err()
+                                        || i32::try_from(max_adj).is_err())
+                                {
+                                    return Err(format!(
+                                        "vision int32 input {} cannot represent adjusted slot range [{min_adj}, {max_adj}]",
+                                        binding.buffer
+                                    )
+                                    .into());
+                                }
+                            }
+                            RequestGeneration => {
+                                if elements != 1
+                                    || buffer.dtype != Dtype::Int64
+                                    || binding.value_offset != 0
+                                {
+                                    return Err(format!(
+                                        "invalid shape, dtype, or value_offset for vision RequestGeneration input {}",
+                                        binding.buffer
+                                    )
+                                    .into());
+                                }
+                            }
+                            ImageFeatureSlot => {
+                                if elements != 1
+                                    || !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64)
+                                    || config.contract.vision.feature_slots == 0
+                                {
+                                    return Err(format!(
+                                        "invalid shape or dtype for vision ImageFeatureSlot input {}",
+                                        binding.buffer
+                                    )
+                                    .into());
+                                }
+                                let max_slot = i64::try_from(
+                                    config.contract.vision.feature_slots.saturating_sub(1),
+                                )
+                                .map_err(|_| Error::from("feature_slots exceeds i64"))?;
+                                let min_adj = 0i64.checked_add(binding.value_offset).ok_or_else(
+                                    || Error::from("vision ImageFeatureSlot value_offset overflows i64"),
+                                )?;
+                                let max_adj =
+                                    max_slot.checked_add(binding.value_offset).ok_or_else(|| {
+                                        Error::from(
+                                            "vision ImageFeatureSlot value_offset overflows i64",
+                                        )
+                                    })?;
+                                if buffer.dtype == Dtype::Int32
+                                    && (i32::try_from(min_adj).is_err()
+                                        || i32::try_from(max_adj).is_err())
+                                {
+                                    return Err(format!(
+                                        "vision int32 input {} cannot represent adjusted feature slot range [{min_adj}, {max_adj}]",
+                                        binding.buffer
+                                    )
+                                    .into());
+                                }
+                            }
+                            ImageTensor => {
+                                if binding.value_offset != 0 {
+                                    return Err(format!(
+                                        "vision ImageTensor input {} does not support nonzero value_offset",
+                                        binding.buffer
+                                    )
+                                    .into());
+                                }
+                                let (expected_dtype, expected_elements) =
+                                    crate::frontend::images::packing::tensor_layout(
+                                        layout,
+                                        &config.contract.vision,
+                                        &binding.tensor,
+                                        graph.token_capacity,
+                                    )?;
+                                if buffer.dtype != expected_dtype || elements < expected_elements {
+                                    return Err(format!(
+                                        "vision ImageTensor input {} ({:?}, {} elems) does not match expected layout ({:?}, {} elems)",
+                                        binding.buffer, buffer.dtype, elements, expected_dtype, expected_elements
+                                    )
+                                    .into());
+                                }
+                                if binding.tensor == "vision_pixel_values" && buffer.shape.len() >= 2
+                                {
+                                    let row_width: usize = buffer.shape[1..].iter().product();
+                                    let expected_width =
+                                        crate::frontend::images::packing::pixel_row_width(
+                                            layout,
+                                            &config.contract.vision,
+                                        )?;
+                                    if row_width != expected_width {
+                                        return Err(
+                                            "vision_pixel_values buffer shape differs from its row layout"
+                                                .into(),
+                                        );
+                                    }
+                                }
+                            }
+                            other => {
+                                return Err(format!(
+                                    "unsupported vision input value source {other:?} on buffer {}",
+                                    binding.buffer
+                                )
+                                .into());
+                            }
+                        }
+                        Ok(BoundEncodeInput {
+                            binding: binding.clone(),
+                            dtype: buffer.dtype,
+                            width: elements,
+                            elements,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Some(BoundEncodeGraph {
+                    _semantics: semantics.clone(),
+                    inputs,
+                    batch: graph.batch_capacity,
+                    tokens: graph.token_capacity,
+                    packed_tokens: graph.packed_tokens(),
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let graphs = manifest
             .graphs
             .iter()
@@ -346,7 +550,18 @@ impl EncodeInputs {
                             LiveRows | SharedPrefixLength => binding.indexing == Scalar,
                             Constant => binding.indexing != PackedToken,
                             PromptToken | PromptPosition => binding.indexing == PackedToken,
-                            RequestSlot | RequestGeneration | QueryLength => row_or_single_scalar,
+                            RequestSlot | RequestGeneration | QueryLength | ImageFeatureSlot => {
+                                if binding.source == ImageFeatureSlot
+                                    && !config.contract.vision.enabled()
+                                {
+                                    return Err(format!(
+                                        "encode ImageFeatureSlot input {} requires enabled vision",
+                                        binding.buffer
+                                    )
+                                    .into());
+                                }
+                                row_or_single_scalar
+                            }
                             CoreParameter => matches!(
                                 binding.indexing,
                                 SubmissionRow | RequestRow | ActiveRow
@@ -453,6 +668,13 @@ impl EncodeInputs {
                                         })?;
                                 Some((0, max_slot))
                             }
+                            ImageFeatureSlot => {
+                                let max_slot = i64::try_from(
+                                    config.contract.vision.feature_slots.saturating_sub(1),
+                                )
+                                .map_err(|_| Error::from("feature_slots exceeds i64 range"))?;
+                                Some((0, max_slot))
+                            }
                             Constant => Some((0, 0)),
                             RequestGeneration => {
                                 if binding.value_offset != 0 {
@@ -529,11 +751,86 @@ impl EncodeInputs {
             .unwrap_or(0);
         Ok(Self {
             graphs,
+            vision_graphs,
             request_capacity,
             staging: UploadBatch::default(),
             integers: Vec::with_capacity(max_elements),
             core_parameters: Vec::with_capacity(core_param_cap),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn pack_vision(
+        &mut self,
+        graph_index: usize,
+        config: &ModelConfig,
+        slot: usize,
+        generation: u64,
+        image_slot: usize,
+        images: &crate::frontend::images::ProcessedImages,
+        image: usize,
+        destination_feature_offset: usize,
+    ) -> Result<()> {
+        let graph = self
+            .vision_graphs
+            .get(graph_index)
+            .and_then(Option::as_ref)
+            .ok_or("vision launch references an unknown or non-vision graph index")?;
+        let handle = crate::scheduler::RequestHandle {
+            slot: u32::try_from(slot).map_err(|_| Error::from("vision slot exceeds u32"))?,
+            generation,
+        };
+        let tensors = crate::frontend::images::packing::prepare(
+            config,
+            handle,
+            images,
+            image,
+            destination_feature_offset,
+        )?;
+        let uploads = tensors.uploads();
+        self.staging.clear();
+        for input in &graph.inputs {
+            match input.binding.source {
+                ValueSource::RequestSlot => {
+                    write_adjusted(&mut self.staging, input, 0, &[slot as i64])?;
+                }
+                ValueSource::RequestGeneration => {
+                    write_adjusted(&mut self.staging, input, 0, &[generation as i64])?;
+                }
+                ValueSource::ImageFeatureSlot => {
+                    if image_slot >= config.contract.vision.feature_slots {
+                        return Err("image feature slot exceeds the prepared arena".into());
+                    }
+                    write_adjusted(&mut self.staging, input, 0, &[image_slot as i64])?;
+                }
+                ValueSource::ImageTensor => {
+                    let tensor = uploads
+                        .iter()
+                        .find(|t| t.buffer == input.binding.tensor)
+                        .ok_or("image layout did not produce a required tensor")?;
+                    if tensor
+                        .offset
+                        .checked_add(tensor.bytes.len())
+                        .is_none_or(|end| end > input.elements * input.dtype.size())
+                    {
+                        return Err("prepared image upload exceeds vision buffer capacity".into());
+                    }
+                    self.staging.put(
+                        &input.binding.buffer,
+                        tensor.offset,
+                        tensor.bytes.iter().copied(),
+                    );
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported vision input value source {other:?} on buffer {}",
+                        input.binding.buffer
+                    )
+                    .into());
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn pack(
@@ -573,6 +870,13 @@ impl EncodeInputs {
             match binding.indexing {
                 InputIndexing::Scalar => {
                     self.integers.clear();
+                    if binding.source == ValueSource::ImageFeatureSlot
+                        && lanes[0].image_feature_slot.is_none()
+                    {
+                        self.integers.resize(input.width, binding.padding);
+                        write_raw(&mut self.staging, input, 0, &self.integers)?;
+                        continue;
+                    }
                     let scalar = match binding.source {
                         ValueSource::Constant => 0i64,
                         ValueSource::LiveRows => lanes.len() as i64,
@@ -580,6 +884,9 @@ impl EncodeInputs {
                         ValueSource::RequestSlot => 0i64,
                         ValueSource::RequestGeneration => lanes[0].generation as i64,
                         ValueSource::QueryLength => lanes[0].tokens.len() as i64,
+                        ValueSource::ImageFeatureSlot => {
+                            lanes[0].image_feature_slot.expect("checked above") as i64
+                        }
                         other => {
                             return Err(format!(
                                 "unsupported scalar encode value source {other:?}"
@@ -625,11 +932,14 @@ impl EncodeInputs {
                     let pad = binding.padding;
                     for row in 0..row_extent {
                         if let Some(lane) = lanes.get(row) {
-                            let val = match binding.source {
-                                ValueSource::Constant => 0i64,
-                                ValueSource::RequestSlot => row as i64,
-                                ValueSource::RequestGeneration => lane.generation as i64,
-                                ValueSource::QueryLength => lane.tokens.len() as i64,
+                            let val_opt = match binding.source {
+                                ValueSource::Constant => Some(0i64),
+                                ValueSource::RequestSlot => Some(row as i64),
+                                ValueSource::RequestGeneration => Some(lane.generation as i64),
+                                ValueSource::QueryLength => Some(lane.tokens.len() as i64),
+                                ValueSource::ImageFeatureSlot => {
+                                    lane.image_feature_slot.map(|s| s as i64)
+                                }
                                 other => {
                                     return Err(format!(
                                         "unsupported row encode value source {other:?}"
@@ -637,10 +947,14 @@ impl EncodeInputs {
                                     .into());
                                 }
                             };
-                            let adjusted = val
-                                .checked_add(binding.value_offset)
-                                .ok_or("encode input value overflow")?;
-                            self.integers.push(adjusted);
+                            if let Some(val) = val_opt {
+                                let adjusted = val
+                                    .checked_add(binding.value_offset)
+                                    .ok_or("encode input value overflow")?;
+                                self.integers.push(adjusted);
+                            } else {
+                                self.integers.push(pad);
+                            }
                         } else {
                             self.integers.push(pad);
                         }
@@ -694,6 +1008,7 @@ impl EncodeInputs {
 pub(crate) struct PackedEncodeLane<'a> {
     pub(crate) generation: u64,
     pub(crate) tokens: &'a [u32],
+    pub(crate) image_feature_slot: Option<usize>,
 }
 
 fn write_adjusted(
@@ -909,6 +1224,7 @@ pub(crate) const MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST: usize = 16 * 1024 * 1024;
 
 struct IncomingEncode {
     request: EncodeRequest,
+    item_images: Vec<Vec<Arc<crate::frontend::images::ProcessedImages>>>,
     response: oneshot::Sender<Result<EncodeResponse>>,
     cancelled: Arc<AtomicBool>,
 }
@@ -983,6 +1299,14 @@ struct PendingEncodeItem {
     item_index: usize,
     tokens: Vec<u32>,
     shared_prefix_len: usize,
+    images: Vec<Arc<crate::frontend::images::ProcessedImages>>,
+}
+
+fn same_image_arcs(
+    a: &[Arc<crate::frontend::images::ProcessedImages>],
+    b: &[Arc<crate::frontend::images::ProcessedImages>],
+) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| Arc::ptr_eq(x, y))
 }
 
 struct DispatchedLane {
@@ -1005,6 +1329,7 @@ fn core_parameters_bit_equal(a: &CoreParameters, b: &CoreParameters) -> bool {
 }
 
 struct EncodeWorker {
+    config: Arc<ModelConfig>,
     catalog: EncodeCatalog,
     inputs: EncodeInputs,
     receiver: mpsc::Receiver<IncomingEncode>,
@@ -1018,6 +1343,7 @@ struct EncodeWorker {
     in_flight: Option<InFlightEncode>,
     batch_items_scratch: Vec<PendingEncodeItem>,
     lanes_scratch: Vec<DispatchedLane>,
+    lane_feature_slots_scratch: Vec<Option<usize>>,
     decoded_scratch: Vec<f32>,
     decoded_lanes_scratch: Vec<Option<(usize, usize)>>,
 }
@@ -1025,6 +1351,7 @@ struct EncodeWorker {
 impl EncodeWorker {
     #[allow(clippy::too_many_arguments)]
     fn new(
+        config: Arc<ModelConfig>,
         catalog: EncodeCatalog,
         inputs: EncodeInputs,
         receiver: mpsc::Receiver<IncomingEncode>,
@@ -1038,6 +1365,7 @@ impl EncodeWorker {
             .unwrap_or(0)
             .max(catalog.score_dim().unwrap_or(0));
         Self {
+            config,
             catalog,
             inputs,
             receiver,
@@ -1051,6 +1379,7 @@ impl EncodeWorker {
             in_flight: None,
             batch_items_scratch: Vec::with_capacity(max_batch),
             lanes_scratch: Vec::with_capacity(max_batch),
+            lane_feature_slots_scratch: Vec::with_capacity(max_batch),
             decoded_scratch: Vec::with_capacity(max_batch.saturating_mul(max_dim)),
             decoded_lanes_scratch: Vec::with_capacity(max_batch),
         }
@@ -1133,12 +1462,14 @@ impl EncodeWorker {
                 pending_reaped: false,
             },
         );
+        let mut item_images = incoming.item_images.into_iter();
         for (item_index, item) in incoming.request.items.into_iter().enumerate() {
             self.pending_items.push_back(PendingEncodeItem {
                 request_id,
                 item_index,
                 tokens: item.tokens,
                 shared_prefix_len: item.shared_prefix_len,
+                images: item_images.next().unwrap_or_default(),
             });
         }
     }
@@ -1426,6 +1757,8 @@ impl EncodeWorker {
         batch_items.push(first);
         let mut total_tokens = batch_items[0].tokens.len();
         let mut max_item_len = total_tokens;
+        let max_feature_slots = self.config.contract.vision.feature_slots;
+        let mut unique_vision_slots = usize::from(!batch_items[0].images.is_empty());
         let mut shared_prefix_request = if batch_items[0].shared_prefix_len > 0 {
             Some((batch_items[0].request_id, batch_items[0].shared_prefix_len))
         } else {
@@ -1447,6 +1780,16 @@ impl EncodeWorker {
             if next_req.output != first_output
                 || !core_parameters_bit_equal(&first_params, &next_req.core_parameters)
             {
+                break;
+            }
+            // Respect the prepared vision feature arena slot capacity while allowing
+            // items that share identical Arc<ProcessedImages> sequences (e.g. a rerank
+            // query image across documents) to reuse one feature slot.
+            let needs_new_vision_slot = !next.images.is_empty()
+                && !batch_items
+                    .iter()
+                    .any(|existing| same_image_arcs(&existing.images, &next.images));
+            if needs_new_vision_slot && unique_vision_slots >= max_feature_slots {
                 break;
             }
             // Keep shared-prefix batches isolated by request when graphs bind SHARED_PREFIX_LENGTH
@@ -1471,6 +1814,9 @@ impl EncodeWorker {
                 break;
             }
             let item = self.pending_items.pop_front().unwrap();
+            if needs_new_vision_slot {
+                unique_vision_slots += 1;
+            }
             if let Some((req_id, prefix_len)) = shared_prefix_request {
                 if item.request_id != req_id {
                     shared_prefix_request = None;
@@ -1489,7 +1835,30 @@ impl EncodeWorker {
             .select_bucket_index(batch_items.len(), total_tokens, max_item_len)
             .ok_or("encode item exceeds all prepared bucket capacities")?;
         let graph_index = self.catalog.buckets()[bucket_index].graph_index;
-        if !executor.can_submit_step(graph_index, true, true) {
+        // Pre-check that the executor can accept every Vision graph needed by this batch
+        // before mutating state or dispatching any step.
+        let mut vision_ready = executor.can_submit_step(graph_index, true, true);
+        if vision_ready {
+            for item in &batch_items {
+                for processed in &item.images {
+                    for geometry in &processed.geometry {
+                        if let Some(vb) = self.catalog.select_vision_bucket(geometry.patches)
+                            && !executor.can_submit_step(vb.graph_index, true, true)
+                        {
+                            vision_ready = false;
+                            break;
+                        }
+                    }
+                    if !vision_ready {
+                        break;
+                    }
+                }
+                if !vision_ready {
+                    break;
+                }
+            }
+        }
+        if !vision_ready {
             // Put items back in original order if executor cannot accept yet.
             for item in batch_items.drain(..).rev() {
                 self.pending_items.push_front(item);
@@ -1504,8 +1873,11 @@ impl EncodeWorker {
         let mut dispatched = std::mem::take(&mut self.lanes_scratch);
         dispatched.clear();
         dispatched.reserve(batch_items.len());
-        let mut packed_lanes = Vec::with_capacity(batch_items.len());
-        for item in &batch_items {
+        let mut lane_feature_slots = std::mem::take(&mut self.lane_feature_slots_scratch);
+        lane_feature_slots.clear();
+        lane_feature_slots.reserve(batch_items.len());
+        let mut next_feature_slot = 0usize;
+        for (row, item) in batch_items.iter().enumerate() {
             let generation = self.next_generation;
             self.next_generation = self.next_generation.wrapping_add(1).max(1);
             dispatched.push(DispatchedLane {
@@ -1513,9 +1885,143 @@ impl EncodeWorker {
                 item_index: item.item_index,
                 generation,
             });
+            if item.images.is_empty() {
+                lane_feature_slots.push(None);
+            } else if let Some(prev_slot) = batch_items[..row]
+                .iter()
+                .enumerate()
+                .find_map(|(prev_row, prev)| {
+                    same_image_arcs(&prev.images, &item.images)
+                        .then(|| lane_feature_slots[prev_row])
+                        .flatten()
+                })
+            {
+                lane_feature_slots.push(Some(prev_slot));
+            } else {
+                lane_feature_slots.push(Some(next_feature_slot));
+                next_feature_slot += 1;
+            }
+        }
+
+        // Execute any prepared Vision graphs once per unique feature_slot in this batch
+        // before launching the Encode graph so vision_arena[feature_slot] holds each item's features.
+        let mut launched_slots = 0usize;
+        for (row, ((item, lane), &feature_slot)) in batch_items
+            .iter()
+            .zip(dispatched.iter())
+            .zip(lane_feature_slots.iter())
+            .enumerate()
+        {
+            let Some(image_slot) = feature_slot else {
+                continue;
+            };
+            if item.images.is_empty() || image_slot < launched_slots {
+                continue;
+            }
+            launched_slots = image_slot + 1;
+            let mut feature_offset = 0usize;
+            for processed in &item.images {
+                for (image_idx, geometry) in processed.geometry.iter().enumerate() {
+                    let vision_bucket = self
+                        .catalog
+                        .select_vision_bucket(geometry.patches)
+                        .ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Image,
+                                format!(
+                                    "image patch count {} exceeds prepared vision capacity",
+                                    geometry.patches
+                                ),
+                            )
+                        })?;
+                    let vision_graph = vision_bucket.graph_index;
+                    self.inputs.pack_vision(
+                        vision_graph,
+                        &self.config,
+                        row,
+                        lane.generation,
+                        image_slot,
+                        processed,
+                        image_idx,
+                        feature_offset,
+                    )?;
+                    let vfence = executor.next_fence()?;
+                    let vsub = self.inputs.with_uploads(|uploads| {
+                        executor.submit_step(vision_graph, uploads, true, true)
+                    })?;
+                    if vsub != Some(vfence) {
+                        return Err("executor refused a reserved vision submission".into());
+                    }
+                    self.sleep_handles.metrics.launched(GraphKind::Vision);
+                    loop {
+                        if let Some(completion) = executor.poll()? {
+                            if completion.fence != vfence || completion.graph_index != vision_graph
+                            {
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    "vision completion fence or graph_index mismatch",
+                                ));
+                            }
+                            let record = completion.records.get(row).ok_or_else(|| {
+                                Error::execution(
+                                    ExecutionError::Completion,
+                                    "vision completion missing lane record",
+                                )
+                            })?;
+                            if record.generation != lane.generation as i64
+                                || record.submission_sequence != vfence.0 as i64
+                            {
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    "vision completion lane generation or sequence mismatch",
+                                ));
+                            }
+                            if record.status == 3 {
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    format!(
+                                        "vision graph failed on lane {row} with error code {}",
+                                        record.error_code
+                                    ),
+                                ));
+                            }
+                            if !matches!(record.status, 1 | 2) {
+                                return Err(Error::execution(
+                                    ExecutionError::Completion,
+                                    format!(
+                                        "vision lane {row} returned inactive status {}",
+                                        record.status
+                                    ),
+                                ));
+                            }
+                            self.sleep_handles.metrics.replay_completed(
+                                super::observation::monotonic_ns(),
+                                completion.timing,
+                                0,
+                            );
+                            break;
+                        }
+                        if !executor.park() {
+                            thread::sleep(Duration::from_micros(25));
+                        }
+                    }
+                    feature_offset = feature_offset
+                        .checked_add(geometry.tokens)
+                        .ok_or("vision feature offset overflow")?;
+                }
+            }
+        }
+
+        let mut packed_lanes = Vec::with_capacity(batch_items.len());
+        for ((item, lane), &feature_slot) in batch_items
+            .iter()
+            .zip(dispatched.iter())
+            .zip(lane_feature_slots.iter())
+        {
             packed_lanes.push(PackedEncodeLane {
-                generation,
+                generation: lane.generation,
                 tokens: &item.tokens,
+                image_feature_slot: feature_slot,
             });
         }
 
@@ -1524,6 +2030,7 @@ impl EncodeWorker {
         drop(packed_lanes);
         batch_items.clear();
         self.batch_items_scratch = batch_items;
+        self.lane_feature_slots_scratch = lane_feature_slots;
 
         let fence = executor.next_fence()?;
         let submitted = self
@@ -1887,6 +2394,7 @@ impl EncodeRuntime {
         let sleep_state = Arc::new(Mutex::new(SleepStatus::default()));
         let sleep_phase = Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE));
 
+        let worker_config = config.clone();
         let worker_catalog = (*catalog).clone();
         let worker_admission_gate = admission_gate.clone();
         let worker_stop = stop.clone();
@@ -1922,6 +2430,7 @@ impl EncodeRuntime {
                     healthy: worker_health.clone(),
                 };
                 let mut worker = EncodeWorker::new(
+                    worker_config,
                     worker_catalog,
                     inputs,
                     receiver,
@@ -2062,6 +2571,116 @@ impl EncodeRuntime {
     }
 
     pub fn submit(&self, request: EncodeRequest) -> Result<EncodeTicket> {
+        self.submit_with_images(request, Vec::new())
+    }
+
+    pub fn submit_with_images(
+        &self,
+        request: EncodeRequest,
+        item_images: Vec<Vec<Arc<crate::frontend::images::ProcessedImages>>>,
+    ) -> Result<EncodeTicket> {
+        if !item_images.is_empty() && item_images.len() != request.items.len() {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "encode item_images length must match items length",
+            ));
+        }
+        let vision = &self.config.contract.vision;
+        if item_images.iter().any(|v| !v.is_empty())
+            && (self.catalog.vision_buckets().is_empty() || vision.feature_slots == 0)
+        {
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "image inputs are not supported by this encode model core",
+            ));
+        }
+        let probe_handle = crate::scheduler::RequestHandle {
+            slot: 0,
+            generation: 1,
+        };
+        let mut validated_arcs = std::collections::HashSet::<(usize, usize)>::new();
+        for per_item in &item_images {
+            if per_item.is_empty() {
+                continue;
+            }
+            let mut total_images = 0usize;
+            let mut total_features = 0usize;
+            for imgs in per_item {
+                if imgs.geometry.is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        "image payload must contain at least one image",
+                    ));
+                }
+                total_images = total_images
+                    .checked_add(imgs.geometry.len())
+                    .filter(|&count| count <= vision.max_images)
+                    .ok_or_else(|| {
+                        Error::admission(
+                            AdmissionError::Image,
+                            format!(
+                                "image count exceeds prepared max_images of {}",
+                                vision.max_images
+                            ),
+                        )
+                    })?;
+                let base_offset = total_features;
+                let mut probe_offset = base_offset;
+                let arc_key = (Arc::as_ptr(imgs) as usize, base_offset);
+                let already_validated = validated_arcs.contains(&arc_key);
+                for (img_idx, geom) in imgs.geometry.iter().enumerate() {
+                    if geom.tokens == 0 {
+                        return Err(Error::admission(
+                            AdmissionError::Image,
+                            "image geometry must produce at least one vision feature token",
+                        ));
+                    }
+                    if self.catalog.select_vision_bucket(geom.patches).is_none() {
+                        return Err(Error::admission(
+                            AdmissionError::Image,
+                            format!(
+                                "image patch count {} exceeds prepared vision capacity",
+                                geom.patches
+                            ),
+                        ));
+                    }
+                    total_features = total_features
+                        .checked_add(geom.tokens)
+                        .filter(|&sum| sum <= vision.features_per_request)
+                        .ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Image,
+                                format!(
+                                    "cumulative image features exceed prepared features_per_request of {}",
+                                    vision.features_per_request
+                                ),
+                            )
+                        })?;
+                    if !already_validated {
+                        crate::frontend::images::packing::validate(
+                            &self.config,
+                            probe_handle,
+                            imgs,
+                            img_idx,
+                            probe_offset,
+                        )
+                        .map_err(|error| Error::admission(AdmissionError::Image, error.to_string()))?;
+                    }
+                    probe_offset += geom.tokens;
+                }
+                if !already_validated {
+                    validated_arcs.insert(arc_key);
+                }
+            }
+        }
+        self.submit_inner(request, item_images)
+    }
+
+    fn submit_inner(
+        &self,
+        request: EncodeRequest,
+        item_images: Vec<Vec<Arc<crate::frontend::images::ProcessedImages>>>,
+    ) -> Result<EncodeTicket> {
         if !self.healthy() {
             return Err(Error::admission(
                 AdmissionError::Unavailable,
@@ -2184,6 +2803,7 @@ impl EncodeRuntime {
         let cancelled = Arc::new(AtomicBool::new(false));
         let incoming = IncomingEncode {
             request,
+            item_images,
             response: tx,
             cancelled: cancelled.clone(),
         };
@@ -2481,6 +3101,8 @@ pub(crate) mod tests {
             let mut query_lengths = Vec::new();
             let mut token_ids = Vec::new();
             let mut generations = Vec::new();
+            let mut vision_slot: Option<usize> = None;
+            let mut vision_generation: i64 = 0;
             for upload in uploads {
                 match upload.buffer {
                     "live_rows" => live_rows = read_i32s(upload.bytes)[0] as usize,
@@ -2490,6 +3112,8 @@ pub(crate) mod tests {
                     "query_lengths" => query_lengths = read_i32s(upload.bytes),
                     "token_ids" => token_ids = read_i32s(upload.bytes),
                     "row_generations" => generations = read_i64s(upload.bytes),
+                    "vision_slot" => vision_slot = Some(read_i32s(upload.bytes)[0] as usize),
+                    "vision_generation" => vision_generation = read_i64s(upload.bytes)[0],
                     _ => {}
                 }
             }
@@ -2504,6 +3128,49 @@ pub(crate) mod tests {
             let request_cap = self.manifest.request_capacity();
             let fail = self.fail_next.swap(false, Ordering::AcqRel);
             let mut records = Vec::with_capacity(request_cap);
+            if desc.kind == GraphKind::Vision {
+                let target_slot = vision_slot.unwrap_or(0);
+                for slot in 0..request_cap {
+                    if slot == target_slot {
+                        records.push(CompletionRecord {
+                            generation: vision_generation,
+                            submission_sequence: fence.0 as i64,
+                            consumed_tokens: 0,
+                            generated_tokens: 0,
+                            token_id: -1,
+                            status: if fail { 3 } else { 2 },
+                            error_code: if fail { 7 } else { 0 },
+                            reserved: 0,
+                            vector: None,
+                        });
+                    } else {
+                        records.push(CompletionRecord {
+                            generation: 0,
+                            submission_sequence: 0,
+                            consumed_tokens: 0,
+                            generated_tokens: 0,
+                            token_id: -1,
+                            status: 0,
+                            error_code: 0,
+                            reserved: 0,
+                            vector: None,
+                        });
+                    }
+                }
+                self.pending.push_back(FrameCompletion {
+                    fence,
+                    graph_index: graph,
+                    timing: ExecutionTiming::default(),
+                    records: records.into(),
+                    logprobs: None,
+                    prompt_logprobs: None,
+                    proposal_confidence: None,
+                    speculative_survival: None,
+                    outputs: Vec::new(),
+                    video_outputs: Vec::new(),
+                });
+                return Ok(Some(fence));
+            }
             for slot in 0..request_cap {
                 if slot < live_rows {
                     records.push(CompletionRecord {
@@ -3900,6 +4567,7 @@ pub(crate) mod tests {
             healthy: Arc::new(AtomicBool::new(true)),
         };
         let worker = EncodeWorker::new(
+            Arc::new(config),
             catalog,
             inputs,
             receiver,
@@ -3930,6 +4598,7 @@ pub(crate) mod tests {
                 core_parameters: Default::default(),
             },
             response: tx1,
+            item_images: Vec::new(),
             cancelled: cancel1.clone(),
         });
 
@@ -3945,6 +4614,7 @@ pub(crate) mod tests {
                 core_parameters: Default::default(),
             },
             response: tx2,
+            item_images: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         });
         let (tx3, mut rx3) = oneshot::channel();
@@ -3955,6 +4625,7 @@ pub(crate) mod tests {
                 core_parameters: Default::default(),
             },
             response: tx3,
+            item_images: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         });
 
@@ -4018,6 +4689,7 @@ pub(crate) mod tests {
                 core_parameters: Default::default(),
             },
             response: tx1,
+            item_images: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         });
         let (tx2, mut rx2) = oneshot::channel();
@@ -4028,6 +4700,7 @@ pub(crate) mod tests {
                 core_parameters: Default::default(),
             },
             response: tx2,
+            item_images: Vec::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
         });
 
@@ -4054,5 +4727,365 @@ pub(crate) mod tests {
         let r2 = rx2.try_recv().unwrap().unwrap();
         assert_eq!(r2.values.len(), 8);
         assert_eq!(r2.values[0], 5.0);
+    }
+
+    fn multimodal_encode_fixture(feature_slots: usize) -> (ModelConfig, ExecutionManifest) {
+        let (mut config, mut manifest) = encode_fixture(
+            &[(2, 32, 64)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            None,
+        );
+        // Enable RowBroken vision with 1 patch capacity (16 patches -> 4 features).
+        config.contract.vision = VisionCapabilities {
+            feature_slots,
+            features_per_request: 4,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![16],
+            patch_features: 12,
+        };
+        config.contract.frontend.image_layout =
+            Some(crate::model::contract::ImageLayoutKind::RowBroken);
+        config.contract.frontend.image_preparation =
+            Some(crate::model::contract::ImagePreparationKind::MaxSidePatchMerge);
+        config.contract.frontend.image_tokens =
+            Some(crate::model::contract::ImageTokenLayout {
+                feature_token: 10,
+                video_feature_token: None,
+                span: None,
+            });
+
+        // Add vision_feature_slots to ENCODE graph.
+        let mut next_addr = manifest
+            .buffers
+            .iter()
+            .map(|b| b.address + b.nbytes)
+            .max()
+            .unwrap_or(0)
+            + 256;
+        let slot_buf_offset = manifest.input_frame_bytes;
+        manifest.buffers.push(BufferDescriptor {
+            name: "vision_feature_slots".into(),
+            address: next_addr,
+            dtype: Dtype::Int32,
+            shape: vec![2],
+            strides: vec![1],
+            nbytes: 8,
+        });
+        next_addr += 256;
+        manifest.input_frame_bytes += 8;
+        manifest.graphs[0].input_bindings.push(InputBinding {
+            buffer_name: "vision_feature_slots".into(),
+            host_offset: slot_buf_offset,
+            nbytes: 8,
+        });
+        config.contract.graphs[0]
+            .inputs
+            .push(crate::model::contract::ValueBinding {
+                buffer: "vision_feature_slots".into(),
+                source: ValueSource::ImageFeatureSlot,
+                indexing: InputIndexing::SubmissionRow,
+                value_offset: 0,
+                padding: -1,
+                tensor: String::new(),
+                parameter: String::new(),
+            });
+
+        // Add VISION graph buffers (patch_capacity = 16, patch_features = 12).
+        let vision_bufs: Vec<(&str, Dtype, Vec<usize>, Vec<usize>, usize)> = vec![
+            ("vision_slot", Dtype::Int32, vec![1], vec![1], 4),
+            ("vision_generation", Dtype::Int64, vec![1], vec![1], 8),
+            ("vision_feature_slot", Dtype::Int32, vec![1], vec![1], 4),
+            ("vision_pixel_values", Dtype::Float32, vec![16, 12], vec![12, 1], 16 * 12 * 4),
+            ("vision_position_ids", Dtype::Int64, vec![16, 2], vec![2, 1], 16 * 2 * 8),
+            ("vision_cu_seqlens", Dtype::Int32, vec![2], vec![1], 8),
+            ("vision_num_patches", Dtype::Int32, vec![1], vec![1], 4),
+            ("vision_feature_offset", Dtype::Int32, vec![1], vec![1], 4),
+        ];
+        let mut v_bindings: Vec<InputBinding> = manifest.graphs[0].input_bindings[..2].to_vec();
+        for (name, dtype, shape, strides, nbytes) in vision_bufs {
+            let align = dtype.size();
+            let offset = (manifest.input_frame_bytes + align - 1) & !(align - 1);
+            let addr = (next_addr + 255) & !255;
+            manifest.buffers.push(BufferDescriptor {
+                name: name.into(),
+                address: addr,
+                dtype,
+                shape,
+                strides,
+                nbytes,
+            });
+            next_addr = addr + nbytes + 256;
+            manifest.input_frame_bytes = offset + nbytes;
+            v_bindings.push(InputBinding {
+                buffer_name: name.into(),
+                host_offset: offset,
+                nbytes,
+            });
+        }
+        manifest.input_frame_bytes = (manifest.input_frame_bytes + 7) & !7;
+        manifest.graphs.push(GraphDescriptor {
+            name: "vision_p16".into(),
+            kind: GraphKind::Vision,
+            sampling_mode: SamplingMode::General,
+            handle: 2,
+            batch_capacity: 1,
+            token_capacity: 16,
+            packed_token_capacity: 0,
+            prefill_capacity: 0,
+            draft_tokens: 0,
+            confidence_width: 0,
+            estimated_duration_ns: 0,
+            input_bindings: v_bindings,
+            output_bindings: Vec::new(),
+            tuned_bindings: Vec::new(),
+            grammar_delivery: false,
+        });
+        let v_contract_inputs = vec![
+            ("vision_slot", ValueSource::RequestSlot, ""),
+            ("vision_generation", ValueSource::RequestGeneration, ""),
+            ("vision_feature_slot", ValueSource::ImageFeatureSlot, ""),
+            ("vision_pixel_values", ValueSource::ImageTensor, "vision_pixel_values"),
+            ("vision_position_ids", ValueSource::ImageTensor, "vision_position_ids"),
+            ("vision_cu_seqlens", ValueSource::ImageTensor, "vision_cu_seqlens"),
+            ("vision_num_patches", ValueSource::ImageTensor, "vision_num_patches"),
+            ("vision_feature_offset", ValueSource::ImageTensor, "vision_feature_offset"),
+        ]
+        .into_iter()
+        .map(|(buf, src, tensor)| crate::model::contract::ValueBinding {
+            buffer: buf.into(),
+            source: src,
+            indexing: InputIndexing::Scalar,
+            value_offset: 0,
+            padding: 0,
+            tensor: tensor.into(),
+            parameter: String::new(),
+        })
+        .collect();
+        config
+            .contract
+            .graphs
+            .push(crate::model::contract::GraphContract {
+                graph: "vision_p16".into(),
+                kind: GraphOperation::Vision,
+                inputs: v_contract_inputs,
+                outputs: Vec::new(),
+                state: Vec::new(),
+                state_rows_per_request: 0,
+                draft_cursor: None,
+                embedding_tables: Vec::new(),
+                pending_token: None,
+                tuned_bindings: Vec::new(),
+            });
+        (config, manifest)
+    }
+
+    #[tokio::test]
+    async fn encode_runtime_vision_contract_validation_and_feature_slot_bounding() {
+        // 1. Valid multimodal encode+vision fixture passes catalog & EncodeInputs validation.
+        let (config, manifest) = multimodal_encode_fixture(1);
+        crate::model::catalog::validate(&config, &manifest).unwrap();
+        EncodeInputs::new(&config, &manifest).unwrap();
+
+        // 2. 3D position_dimensions is rejected structurally by contract & catalog validation.
+        let mut bad_pos = config.clone();
+        bad_pos.contract.frontend.position_dimensions = 3;
+        assert!(crate::model::catalog::validate(&bad_pos, &manifest).is_err());
+
+        // 3. Enabled vision without VISION graph is rejected by catalog validation.
+        let (mut no_v_cfg, no_v_manifest) =
+            encode_fixture(&[(2, 32, 64)], OutputKind::EmbeddingF32, 4, false, None);
+        no_v_cfg.contract.vision = config.contract.vision.clone();
+        no_v_cfg.contract.frontend.image_layout = config.contract.frontend.image_layout;
+        no_v_cfg.contract.frontend.image_preparation = config.contract.frontend.image_preparation;
+        no_v_cfg.contract.frontend.image_tokens = config.contract.frontend.image_tokens.clone();
+        assert!(crate::model::catalog::validate(&no_v_cfg, &no_v_manifest).is_err());
+
+        // 4. Non-zero value_offset on Vision RequestGeneration is rejected by EncodeInputs::new.
+        let mut bad_v_offset = config.clone();
+        bad_v_offset.contract.graphs[1]
+            .inputs
+            .iter_mut()
+            .find(|b| b.source == ValueSource::RequestGeneration)
+            .unwrap()
+            .value_offset = 1;
+        assert!(EncodeInputs::new(&bad_v_offset, &manifest).is_err());
+
+        // 5. Runtime with feature_slots = 1 and batch_capacity = 2:
+        //    - Rejects cumulative features > features_per_request (4) cleanly with 400.
+        //    - Dispatches 2 image-bearing items in one request across 2 batches without killing worker.
+        let (exec, launches, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 8, move || Ok(exec)).unwrap();
+
+        let make_img = |tokens: usize, patches: usize| crate::frontend::images::ImageGeometry {
+            height: 8,
+            width: patches / 4 * 2,
+            grid_thw: [1, 4, (patches / 4) as i64],
+            patches,
+            tokens,
+        };
+        let overflow = Arc::new(crate::frontend::images::ProcessedImages {
+            pixel_values: vec![0.0; 2 * 16 * 12],
+            geometry: vec![make_img(3, 16), make_img(3, 16)], // 3 + 3 = 6 > features_per_request(4)
+            position_ids: vec![[0, 0]; 2 * 16],
+            interpolation_indices: Vec::new(),
+            interpolation_weights: Vec::new(),
+            cu_seqlens: vec![0, 16, 32],
+        });
+        let err = runtime
+            .submit_with_images(
+                EncodeRequest {
+                    items: vec![EncodeItem {
+                        tokens: vec![1, 10, 2],
+                        shared_prefix_len: 0,
+                    }],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                },
+                vec![vec![overflow]],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Image(_))), "{err}");
+        assert!(runtime.healthy());
+
+        // Malformed pixel_values extent is rejected at admission (400) without killing worker.
+        let malformed_pixels = Arc::new(crate::frontend::images::ProcessedImages {
+            pixel_values: vec![0.0; 4], // truncated; expected 16 * 12
+            geometry: vec![make_img(4, 16)],
+            position_ids: vec![[0, 0]; 16],
+            interpolation_indices: Vec::new(),
+            interpolation_weights: Vec::new(),
+            cu_seqlens: vec![0, 16],
+        });
+        let err = runtime
+            .submit_with_images(
+                EncodeRequest {
+                    items: vec![EncodeItem {
+                        tokens: vec![1, 10, 2],
+                        shared_prefix_len: 0,
+                    }],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                },
+                vec![vec![malformed_pixels]],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Image(_))), "{err}");
+        assert!(runtime.healthy());
+
+        // Empty ProcessedImages geometry and zero-token geometry are rejected cleanly.
+        let empty_imgs = Arc::new(crate::frontend::images::ProcessedImages {
+            pixel_values: Vec::new(),
+            geometry: Vec::new(),
+            position_ids: Vec::new(),
+            interpolation_indices: Vec::new(),
+            interpolation_weights: Vec::new(),
+            cu_seqlens: vec![0],
+        });
+        let err = runtime
+            .submit_with_images(
+                EncodeRequest {
+                    items: vec![EncodeItem {
+                        tokens: vec![1, 2],
+                        shared_prefix_len: 0,
+                    }],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                },
+                vec![vec![empty_imgs]],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Image(_))), "{err}");
+        assert!(runtime.healthy());
+
+        let single_img = Arc::new(crate::frontend::images::ProcessedImages {
+            pixel_values: vec![0.25; 16 * 12],
+            geometry: vec![make_img(4, 16)],
+            position_ids: vec![[0, 0]; 16],
+            interpolation_indices: Vec::new(),
+            interpolation_weights: Vec::new(),
+            cu_seqlens: vec![0, 16],
+        });
+        // Two items sharing the same Arc<ProcessedImages> (e.g. rerank query image across docs)
+        // deduplicate into 1 shared feature_slot: 1 Vision + 1 Encode launch even with feature_slots == 1.
+        let res = runtime
+            .submit_with_images(
+                EncodeRequest {
+                    items: vec![
+                        EncodeItem {
+                            tokens: vec![5, 10],
+                            shared_prefix_len: 0,
+                        },
+                        EncodeItem {
+                            tokens: vec![7, 10],
+                            shared_prefix_len: 0,
+                        },
+                    ],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                },
+                vec![vec![single_img.clone()], vec![single_img.clone()]],
+            )
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(res.values.len(), 8);
+        assert_eq!(res.values[0], 15.0); // 5 + 10
+        assert_eq!(res.values[4], 17.0); // 7 + 10
+        assert!(runtime.healthy());
+        {
+            let mut recorded = launches.lock().unwrap();
+            let vision_launches = recorded.iter().filter(|l| l.graph_index == 1).count();
+            let encode_launches = recorded.iter().filter(|l| l.graph_index == 0).count();
+            assert_eq!(vision_launches, 1);
+            assert_eq!(encode_launches, 1);
+            recorded.clear();
+        }
+
+        // Two items with DISTINCT Arc<ProcessedImages> must respect feature_slots == 1
+        // and execute as 2 Vision + 2 Encode steps.
+        let other_img = Arc::new(crate::frontend::images::ProcessedImages {
+            pixel_values: vec![0.5; 16 * 12],
+            geometry: vec![make_img(4, 16)],
+            position_ids: vec![[0, 0]; 16],
+            interpolation_indices: Vec::new(),
+            interpolation_weights: Vec::new(),
+            cu_seqlens: vec![0, 16],
+        });
+        let res = runtime
+            .submit_with_images(
+                EncodeRequest {
+                    items: vec![
+                        EncodeItem {
+                            tokens: vec![5, 10],
+                            shared_prefix_len: 0,
+                        },
+                        EncodeItem {
+                            tokens: vec![7, 10],
+                            shared_prefix_len: 0,
+                        },
+                    ],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                },
+                vec![vec![single_img], vec![other_img]],
+            )
+            .unwrap()
+            .wait()
+            .await
+            .unwrap();
+        assert_eq!(res.values.len(), 8);
+        assert!(runtime.healthy());
+        let recorded = launches.lock().unwrap();
+        let vision_launches = recorded.iter().filter(|l| l.graph_index == 1).count();
+        let encode_launches = recorded.iter().filter(|l| l.graph_index == 0).count();
+        assert_eq!(vision_launches, 2);
+        assert_eq!(encode_launches, 2);
+        assert!(runtime.close().drained);
     }
 }

@@ -40,6 +40,36 @@ pub fn validate(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()
     Ok(())
 }
 
+fn validate_vision_graph_coverage(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()> {
+    for graph in &manifest.graphs {
+        if graph.kind == GraphKind::Vision {
+            select_shape_with_drafts(
+                config,
+                manifest,
+                graph.kind,
+                graph.batch_capacity,
+                graph.token_capacity,
+                graph.prefill_capacity,
+                graph.packed_token_capacity,
+                graph.draft_tokens,
+                graph.sampling_mode,
+            )?;
+        }
+    }
+    for &tokens in &config.contract.vision.patch_capacities {
+        select(
+            config,
+            manifest,
+            GraphKind::Vision,
+            1,
+            tokens,
+            0,
+            SamplingMode::General,
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<()> {
     manifest.validate()?;
     if config.max_top_logprobs != 0
@@ -68,22 +98,49 @@ fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> 
     {
         return Err("invalid prepared encode model configuration".into());
     }
-    if manifest.graphs.is_empty()
-        || manifest.graphs.iter().any(|graph| graph.kind != GraphKind::Encode)
+    if !manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Encode)
+        || manifest
+            .graphs
+            .iter()
+            .any(|graph| !matches!(graph.kind, GraphKind::Encode | GraphKind::Vision))
     {
-        return Err("stateless encode core must declare only encode graphs".into());
+        return Err("stateless encode core must declare only encode and vision graphs".into());
+    }
+    if config.contract.frontend.position_dimensions != 0 {
+        return Err("stateless encode core requires 1D positions (position_dimensions == 0)".into());
+    }
+    let has_vision = manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Vision);
+    if has_vision != config.contract.vision.enabled() {
+        return Err("encode core vision graphs and enabled vision capabilities must agree".into());
+    }
+    if has_vision {
+        for graph in &manifest.graphs {
+            if graph.kind == GraphKind::Vision {
+                let semantics = config.contract.graph(&graph.name)?;
+                if !semantics.outputs.is_empty() {
+                    return Err("vision graphs in an encode core must declare no outputs".into());
+                }
+                if graph.batch_capacity != 1
+                    || !config.contract.vision.patch_capacities.contains(&graph.token_capacity)
+                {
+                    return Err("encode vision graph shape does not match declared patch_capacities".into());
+                }
+            }
+        }
+        validate_vision_graph_coverage(config, manifest)?;
     }
     let mut seen_buckets = std::collections::HashSet::new();
     for graph in &manifest.graphs {
         let key = (
+            graph.kind,
             graph.batch_capacity,
             graph.token_capacity,
             graph.packed_tokens(),
         );
         if !seen_buckets.insert(key) {
             return Err(format!(
-                "duplicate encode bucket (B={}, T={}, P={})",
-                key.0, key.1, key.2
+                "duplicate encode/vision bucket ({:?}, B={}, T={}, P={})",
+                key.0, key.1, key.2, key.3
             )
             .into());
         }
@@ -157,32 +214,7 @@ fn validate_diffusion_inner(
         return Err("diffusion-only model cannot include non-diffusion graphs".into());
     }
     if !has_text {
-        for graph in &manifest.graphs {
-            if graph.kind == GraphKind::Vision {
-                select_shape_with_drafts(
-                    config,
-                    manifest,
-                    graph.kind,
-                    graph.batch_capacity,
-                    graph.token_capacity,
-                    graph.prefill_capacity,
-                    graph.packed_token_capacity,
-                    graph.draft_tokens,
-                    graph.sampling_mode,
-                )?;
-            }
-        }
-        for &tokens in &config.contract.vision.patch_capacities {
-            select(
-                config,
-                manifest,
-                GraphKind::Vision,
-                1,
-                tokens,
-                0,
-                SamplingMode::General,
-            )?;
-        }
+        validate_vision_graph_coverage(config, manifest)?;
     }
     if !manifest
         .graphs

@@ -462,10 +462,11 @@ pub enum ContractMode {
 
 /// Validate graph-operation modality and output-kind compatibility on a protobuf `ModelContract`.
 ///
-/// Rejects contracts that mix `GraphOperation::Encode` or adapter patch operations
-/// (`PATCH_BEGIN`, `PATCH_ACCUMULATE`, `PATCH_COMMIT`) with other graph operations,
-/// non-encode graphs declaring `EMBEDDING_F32` / `SCORE_F32` outputs, `ENCODE` graphs
-/// declaring non-encode outputs, and patch graphs declaring any outputs.
+/// Rejects contracts that mix `GraphOperation::Encode` with any graph operation other than
+/// output-free `GraphOperation::Vision`, adapter patch operations (`PATCH_BEGIN`,
+/// `PATCH_ACCUMULATE`, `PATCH_COMMIT`) with serving graph operations, non-encode graphs
+/// declaring `EMBEDDING_F32` / `SCORE_F32` outputs, `ENCODE` graphs declaring non-encode
+/// outputs, and patch graphs declaring any outputs.
 pub fn validate_contract_mode(
     model: &crate::runtime_core::wire::ModelContract,
 ) -> Result<ContractMode> {
@@ -474,6 +475,8 @@ pub fn validate_contract_mode(
     let mut has_diffusion = false;
     let mut has_text = false;
     let mut has_encode = false;
+    let mut has_vision = false;
+    let mut has_vision_with_outputs = false;
     let mut has_patch = false;
     let mut has_other = false;
     let mut direct_patch_mask: u8 = 0;
@@ -481,6 +484,7 @@ pub fn validate_contract_mode(
     for graph in &model.graphs {
         let op = GraphOperation::try_from(graph.kind).ok();
         let is_encode_graph = op == Some(GraphOperation::Encode);
+        let is_vision_graph = op == Some(GraphOperation::Vision);
         let patch_bit = match op {
             Some(GraphOperation::PatchBegin) => 1u8 << 0,
             Some(GraphOperation::PatchAccumulate) => 1u8 << 1,
@@ -490,6 +494,8 @@ pub fn validate_contract_mode(
         let is_patch_graph = patch_bit != 0;
         if is_encode_graph {
             has_encode = true;
+        } else if is_vision_graph {
+            has_vision = true;
         } else if is_patch_graph {
             has_patch = true;
         } else {
@@ -516,6 +522,9 @@ pub fn validate_contract_mode(
                 return Err(invalid("duplicate ungrouped adapter patch phase"));
             }
             direct_patch_mask |= patch_bit;
+        }
+        if is_vision_graph && !graph.outputs.is_empty() {
+            has_vision_with_outputs = true;
         }
         match op {
             Some(
@@ -561,7 +570,12 @@ pub fn validate_contract_mode(
             "stateless encode graphs cannot be mixed with other graph operations",
         ));
     }
-    if has_patch && (has_encode || has_other) {
+    if has_encode && has_vision_with_outputs {
+        return Err(invalid(
+            "vision graphs in an encode core cannot declare outputs",
+        ));
+    }
+    if has_patch && (has_encode || has_vision || has_other) {
         return Err(invalid(
             "adapter patch graphs cannot be mixed with serving graph operations",
         ));
@@ -603,7 +617,7 @@ pub fn is_diffusion_only_contract(model: &crate::runtime_core::wire::ModelContra
     contract_mode(model) == ContractMode::DiffusionOnly
 }
 
-/// Whether a validated protobuf `ModelContract` declares stateless encode graphs exclusively.
+/// Whether a validated protobuf `ModelContract` declares stateless encode graphs (optionally paired with output-free vision graphs).
 pub fn is_encode_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     contract_mode(model) == ContractMode::Encode
 }

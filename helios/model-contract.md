@@ -141,9 +141,10 @@ Under contract version 3, a prepared model may additionally declare multi-reques
 `1 <= W <= P`, 64-aligned `max(64, B) <= P <= B * W`,
 `P <= prefill_chunk_size`, `draft_tokens == 0`). Single-request prefill (`B == 1`)
 retains `packed_token_capacity == 0`, and `SCORED_PREFILL` stays `B == 1`.
-Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
-`IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and `IMAGE_RIGHT_CONTEXT` when
-`B >= 2`. `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
+Packed prefill is text-only: shared `PREFILL` validation forbids
+`IMAGE_FEATURE_SLOT`, `IMAGE_FEATURE_INDEX`, `IMAGE_LEFT_CONTEXT`, and
+`IMAGE_RIGHT_CONTEXT` when `B >= 2` (stateless `ENCODE` graphs follow the
+separate `GraphOperation::ENCODE` rules below). `PACKED_TOKEN` spans `P` rows; shared packing sets per-lane
 `QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
 completing lane), packs active tokens contiguously within `P`, and rejects
 image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
@@ -224,21 +225,31 @@ or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 ### Stateless encoder graphs (`GraphOperation::ENCODE`)
 
 Stateless single-pass encoder cores declare `ENCODE` (`GraphOperation` 19)
-graphs exclusively, with zero paged KV storage (`pages == 0`, `page_tokens == 0`,
-`snapshots == 0`), zero continuation state rows (`state_rows == 0`, empty
-`GraphContract.state`, absent `draft_cursor` and `pending_token`), zero output
-vocabulary (`vocabulary == 0`, positive `input_vocabulary`), omitted
-`sampling_defaults`, and `PromptEncoder::PROMPT_RAW_TEXT` (`4`) with only the
-`tokenizer` payload asset. Each `ENCODE` graph declares at least one bulk
-float32 output—`EMBEDDING_F32` (`10`, `float32 [B, D]`, `D > 0`, `rate_hz == 0`)
-and/or `SCORE_F32` (`11`, `float32 [B, S]`, `S > 0`, `rate_hz == 0`)—matched 1:1
-by `ExecutionGraph.output_bindings`, and all `ENCODE` graphs in one core declare
-identical output kinds and dimensions. `ENCODE` graphs may bind `LIVE_ROWS`,
-`REQUEST_SLOT`, `REQUEST_GENERATION`, `QUERY_LENGTH`, `PROMPT_TOKEN`,
-`PROMPT_POSITION`, `CORE_PARAMETER`, and optional scalar `SHARED_PREFIX_LENGTH`
-(`ValueSource` 53, `int32`/`int64 [1]`, carrying the verified leading token
-count shared identically across every active item in a packed cross-encoder
-batch, or `0` when items do not share a prefix).
+graphs, optionally paired with zero-state `VISION` (`GraphOperation` 7) graphs
+when `ModelContract.vision` is enabled. They have zero paged KV storage
+(`pages == 0`, `page_tokens == 0`, `snapshots == 0`), zero continuation state
+rows (`state_rows == 0`, empty `GraphContract.state`, absent `draft_cursor` and
+`pending_token` on both `ENCODE` and `VISION` graphs), zero output vocabulary
+(`vocabulary == 0`, positive `input_vocabulary`), disabled `audio_input`,
+omitted `sampling_defaults`, and `PromptEncoder::PROMPT_RAW_TEXT` (`4`) with
+only the `tokenizer` payload asset. Each `ENCODE` graph declares at least one
+bulk float32 output—`EMBEDDING_F32` (`10`, `float32 [B, D]`, `D > 0`,
+`rate_hz == 0`) and/or `SCORE_F32` (`11`, `float32 [B, S]`, `S > 0`,
+`rate_hz == 0`)—matched 1:1 by `ExecutionGraph.output_bindings`, and all
+`ENCODE` graphs in one core declare identical output kinds and dimensions.
+`VISION` graphs in an encode core declare no outputs (`outputs` empty),
+`batch_capacity == 1`, and cover every entry in `vision.patch_capacities`
+1:1. `ENCODE` graphs may bind `LIVE_ROWS`, `REQUEST_SLOT`,
+`REQUEST_GENERATION`, `QUERY_LENGTH`, `PROMPT_TOKEN`, `PROMPT_POSITION`,
+`CORE_PARAMETER`, optional scalar `SHARED_PREFIX_LENGTH` (`ValueSource` 53,
+`int32`/`int64 [1]`, carrying the verified leading token count shared
+identically across every active item in a packed cross-encoder batch, or `0`
+when items do not share a prefix), and optional `IMAGE_FEATURE_SLOT`
+(`ValueSource` 38, `SubmissionRow`/`RequestRow`/`ActiveRow`/`Scalar`, padding
+`-1`, carrying the vision feature arena slot populated by `VISION` for each
+image-bearing batch row, or `-1` for text-only rows). Stateless encode cores
+structurally require 1D positions (`position_dimensions == 0`) and zero output
+vocabulary (`vocabulary == 0`).
 
 `FrontendContract.encode` (`EncodeFrontendContract`, field 13) declares
 recipe-owned framing token slices (`single_prefix_tokens`,
@@ -249,7 +260,10 @@ All pooling, full-vector normalization, and classification or sigmoid heads
 execute inside captured CUDA graphs; Helios derives the bucket catalog directly
 from the loaded manifest, greedily packs and micro-coalesces requests into the
 smallest matching `(packed_token_capacity, token_capacity, batch_capacity)`
-bucket, and scatters validated finite float32 readbacks in request order.
+bucket (bounding image-bearing rows per batch to `vision.feature_slots`), runs
+`VISION` graphs for image-bearing items into their assigned feature slots before
+launching `ENCODE`, and scatters validated finite float32 readbacks in request
+order.
 
 ### Audio transcription and translation
 

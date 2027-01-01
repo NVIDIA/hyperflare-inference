@@ -39,9 +39,663 @@ enum EncodingFormat {
     Base64,
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum MultimodalPart {
+    Text(String),
+    ImageUrl(Arc<str>),
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MultimodalItem {
+    pub(super) parts: Vec<MultimodalPart>,
+}
+
+impl MultimodalItem {
+    pub(super) fn has_images(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, MultimodalPart::ImageUrl(_)))
+    }
+}
+
+fn extract_image_url(value: &Value) -> Result<Arc<str>> {
+    match value {
+        Value::String(url) => Ok(Arc::from(url.as_str())),
+        Value::Object(map) => {
+            for key in map.keys() {
+                if key != "url" {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("unsupported field '{key}' in image_url object"),
+                    ));
+                }
+            }
+            map.get("url")
+                .and_then(Value::as_str)
+                .map(Arc::<str>::from)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        "image_url object must contain a string 'url' field",
+                    )
+                })
+        }
+        _ => Err(Error::admission(
+            AdmissionError::Invalid,
+            "image_url must be a string or an object containing a string 'url' field",
+        )),
+    }
+}
+
+fn parse_content_parts(items: &[Value]) -> Result<Vec<MultimodalPart>> {
+    if items.is_empty() {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "multimodal content array must not be empty",
+        ));
+    }
+    let mut parts = Vec::with_capacity(items.len());
+    for entry in items {
+        let obj = entry.as_object().ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                "each multimodal content part must be a JSON object",
+            )
+        })?;
+        let kind = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    "multimodal content part must contain a string 'type' field",
+                )
+            })?;
+        match kind {
+            "text" | "input_text" => {
+                for key in obj.keys() {
+                    if !matches!(key.as_str(), "type" | "text") {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("unsupported field '{key}' in text content part"),
+                        ));
+                    }
+                }
+                let text = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            "text content part must contain a string 'text' field",
+                        )
+                    })?;
+                parts.push(MultimodalPart::Text(text.to_owned()));
+            }
+            "image_url" | "input_image" | "image" => {
+                let mut source_count = 0usize;
+                for key in obj.keys() {
+                    match key.as_str() {
+                        "type" => {}
+                        "image_url" | "image" | "url" => source_count += 1,
+                        other => {
+                            return Err(Error::admission(
+                                AdmissionError::Invalid,
+                                format!("unsupported field '{other}' in image content part"),
+                            ));
+                        }
+                    }
+                }
+                if source_count != 1 {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "image content part must specify exactly one of 'image_url', 'image', or 'url'",
+                    ));
+                }
+                let raw = obj
+                    .get("image_url")
+                    .or_else(|| obj.get("image"))
+                    .or_else(|| obj.get("url"))
+                    .unwrap();
+                parts.push(MultimodalPart::ImageUrl(extract_image_url(raw)?));
+            }
+            other => {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!("unsupported multimodal content part type '{other}'"),
+                ));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+pub(super) fn parse_multimodal_item(value: &Value) -> Result<MultimodalItem> {
+    parse_multimodal_item_inner(value, false)
+}
+
+pub(super) fn parse_rerank_document_item(value: &Value) -> Result<MultimodalItem> {
+    parse_multimodal_item_inner(value, true)
+}
+
+fn parse_multimodal_item_inner(
+    value: &Value,
+    allow_extra_metadata: bool,
+) -> Result<MultimodalItem> {
+    match value {
+        Value::String(s) => Ok(MultimodalItem {
+            parts: vec![MultimodalPart::Text(s.clone())],
+        }),
+        Value::Array(items) => Ok(MultimodalItem {
+            parts: parse_content_parts(items)?,
+        }),
+        Value::Object(map) => {
+            if !allow_extra_metadata {
+                for key in map.keys() {
+                    if !matches!(
+                        key.as_str(),
+                        "content" | "text" | "image_url" | "image" | "images"
+                    ) {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("unsupported field '{key}' in multimodal item object"),
+                        ));
+                    }
+                }
+            }
+            if let Some(content) = map.get("content") {
+                if map.keys().any(|k| {
+                    matches!(k.as_str(), "text" | "image_url" | "image" | "images")
+                }) {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "'content' cannot be combined with 'text', 'image_url', 'image', or 'images'",
+                    ));
+                }
+                return match content {
+                    Value::String(s) => Ok(MultimodalItem {
+                        parts: vec![MultimodalPart::Text(s.clone())],
+                    }),
+                    Value::Array(arr) => Ok(MultimodalItem {
+                        parts: parse_content_parts(arr)?,
+                    }),
+                    _ => Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "'content' must be a string or an array of content parts",
+                    )),
+                };
+            }
+            let mut parts = Vec::new();
+            let mut saw_field = false;
+            if let Some(raw_text) = map.get("text") {
+                let text = raw_text.as_str().ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        "'text' field in multimodal item must be a string",
+                    )
+                })?;
+                saw_field = true;
+                parts.push(MultimodalPart::Text(text.to_owned()));
+            }
+            if map.contains_key("image_url") && map.contains_key("image") {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "multimodal item cannot specify both 'image_url' and 'image'",
+                ));
+            }
+            if let Some(raw_img) = map.get("image_url").or_else(|| map.get("image")) {
+                saw_field = true;
+                parts.push(MultimodalPart::ImageUrl(extract_image_url(raw_img)?));
+            }
+            if let Some(raw_images) = map.get("images") {
+                let images = raw_images.as_array().ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        "'images' field in multimodal item must be an array",
+                    )
+                })?;
+                if images.is_empty() {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "'images' array must not be empty",
+                    ));
+                }
+                saw_field = true;
+                for raw_img in images {
+                    parts.push(MultimodalPart::ImageUrl(extract_image_url(raw_img)?));
+                }
+            }
+            if !saw_field {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "multimodal item object must contain 'content', 'text', 'image_url', 'image', or 'images'",
+                ));
+            }
+            Ok(MultimodalItem { parts })
+        }
+        _ => Err(Error::admission(
+            AdmissionError::Invalid,
+            "multimodal item must be a string, object, or array of content parts",
+        )),
+    }
+}
+
+fn append_coalesced_parts(
+    frontend: &crate::frontend::Frontend,
+    parts: &[MultimodalPart],
+    out: &mut Vec<u32>,
+    image_token_id: Option<u32>,
+) -> Result<()> {
+    let mut text_buf = String::new();
+    let flush_text = |buf: &mut String, out: &mut Vec<u32>| -> Result<()> {
+        if !buf.is_empty() {
+            out.extend_from_slice(&frontend.encode_ordinary_fast(buf)?);
+            buf.clear();
+        }
+        Ok(())
+    };
+    for part in parts {
+        match part {
+            MultimodalPart::Text(text) => text_buf.push_str(text),
+            MultimodalPart::ImageUrl(_) => {
+                flush_text(&mut text_buf, out)?;
+                if let Some(tok) = image_token_id {
+                    out.push(tok);
+                }
+            }
+        }
+    }
+    flush_text(&mut text_buf, out)
+}
+
+pub(super) struct CachedProcessedImage {
+    processed: Arc<crate::frontend::images::ProcessedImages>,
+    input: crate::frontend::images::ImageInput,
+}
+
+pub(super) type ProcessedImageCache = std::collections::HashMap<Arc<str>, CachedProcessedImage>;
+
+pub(super) struct PreparedQueryPrefix {
+    raw_tokens: Vec<u32>,
+    processed: Vec<Arc<crate::frontend::images::ProcessedImages>>,
+    image_inputs: Vec<crate::frontend::images::ImageInput>,
+    image_features: usize,
+    pub(super) shared_prefix_len: usize,
+}
+
+fn get_or_decode_cached_image<'a>(
+    url: &Arc<str>,
+    processor: &crate::frontend::images::ImageProcessor,
+    processed_cache: &'a mut ProcessedImageCache,
+) -> Result<&'a CachedProcessedImage> {
+    use std::collections::hash_map::Entry;
+    match processed_cache.entry(Arc::clone(url)) {
+        Entry::Occupied(entry) => Ok(entry.into_mut()),
+        Entry::Vacant(entry) => {
+            let decoded = super::request::decode_image_data_url_rgb(url, processor)?;
+            let description = processor
+                .describe_image(&decoded)
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            let processed = processor
+                .process(std::slice::from_ref(&decoded))
+                .map_err(|error| error.admission_context(AdmissionError::Image))?;
+            Ok(entry.insert(CachedProcessedImage {
+                processed: Arc::new(processed),
+                input: crate::frontend::images::ImageInput {
+                    description,
+                    source: crate::frontend::images::ImageSource::Decoded(Arc::new(decoded)),
+                },
+            }))
+        }
+    }
+}
+
+fn validate_encode_tokens(config: &crate::model::ModelConfig, tokens: &[u32]) -> Result<()> {
+    let input_vocab = config.contract.input_vocabulary;
+    if tokens.iter().any(|&t| (t as usize) >= input_vocab) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "input token exceeds model input vocabulary",
+        ));
+    }
+    let rejected_tokens = &config.contract.frontend.rejected_tokens;
+    if !rejected_tokens.is_empty() && tokens.iter().any(|t| rejected_tokens.contains(t)) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "input contains a token outside the prepared frontend contract",
+        ));
+    }
+    Ok(())
+}
+
+/// Pre-tokenize and pre-process a rerank query once before iterating over documents,
+/// avoiding O(D) query base64 cloning, URL hashing, and query re-tokenization.
+pub(super) fn prepare_rerank_query_prefix(
+    state: &HttpState,
+    query_parts: &[MultimodalPart],
+    prefix: &[u32],
+    doc_prefix: &[u32],
+    processed_cache: &mut ProcessedImageCache,
+) -> Result<PreparedQueryPrefix> {
+    let config = state.runtime.config();
+    let image_urls: Vec<&Arc<str>> = query_parts
+        .iter()
+        .filter_map(|p| match p {
+            MultimodalPart::ImageUrl(url) => Some(url),
+            MultimodalPart::Text(_) => None,
+        })
+        .collect();
+    if image_urls.is_empty() {
+        let mut raw_tokens = Vec::with_capacity(prefix.len() + doc_prefix.len());
+        raw_tokens.extend_from_slice(prefix);
+        append_coalesced_parts(&state.frontend, query_parts, &mut raw_tokens, None)?;
+        raw_tokens.extend_from_slice(doc_prefix);
+        validate_encode_tokens(config, &raw_tokens)?;
+        let shared_prefix_len = raw_tokens.len();
+        return Ok(PreparedQueryPrefix {
+            raw_tokens,
+            processed: Vec::new(),
+            image_inputs: Vec::new(),
+            image_features: 0,
+            shared_prefix_len,
+        });
+    }
+
+    let processor = state.images.as_deref().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support image inputs",
+        )
+    })?;
+    if image_urls.len() > config.contract.vision.max_images {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!(
+                "image count {} exceeds prepared max_images of {}",
+                image_urls.len(),
+                config.contract.vision.max_images
+            ),
+        ));
+    }
+    processor
+        .check_batch(image_urls.len(), 0)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    let image_token_id = config
+        .contract
+        .frontend
+        .image_tokens
+        .as_ref()
+        .map(|t| t.feature_token)
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "prepared model contract has no image feature token",
+            )
+        })?;
+
+    let mut processed = Vec::with_capacity(image_urls.len());
+    let mut image_inputs = Vec::with_capacity(image_urls.len());
+    let mut image_features = 0usize;
+    for url in &image_urls {
+        let cached = get_or_decode_cached_image(url, processor, processed_cache)?;
+        for g in &cached.processed.geometry {
+            image_features = image_features
+                .checked_add(g.tokens)
+                .filter(|&sum| sum <= config.contract.vision.features_per_request)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Image,
+                        format!(
+                            "cumulative image features exceed prepared features_per_request of {}",
+                            config.contract.vision.features_per_request
+                        ),
+                    )
+                })?;
+        }
+        processed.push(Arc::clone(&cached.processed));
+        image_inputs.push(cached.input.clone());
+    }
+
+    let mut raw_tokens = Vec::with_capacity(prefix.len() + doc_prefix.len() + image_urls.len());
+    raw_tokens.extend_from_slice(prefix);
+    append_coalesced_parts(
+        &state.frontend,
+        query_parts,
+        &mut raw_tokens,
+        Some(image_token_id),
+    )?;
+    raw_tokens.extend_from_slice(doc_prefix);
+
+    Ok(PreparedQueryPrefix {
+        raw_tokens,
+        processed,
+        image_inputs,
+        image_features,
+        shared_prefix_len: 0,
+    })
+}
+
+/// Append one rerank document to a pre-tokenized/pre-processed query prefix.
+pub(super) fn encode_rerank_doc_with_prefix(
+    state: &HttpState,
+    query: &PreparedQueryPrefix,
+    doc_parts: &[MultimodalPart],
+    suffix: &[u32],
+    processed_cache: &mut ProcessedImageCache,
+) -> Result<(Vec<u32>, Vec<Arc<crate::frontend::images::ProcessedImages>>)> {
+    let config = state.runtime.config();
+    let doc_image_urls: Vec<&Arc<str>> = doc_parts
+        .iter()
+        .filter_map(|p| match p {
+            MultimodalPart::ImageUrl(url) => Some(url),
+            MultimodalPart::Text(_) => None,
+        })
+        .collect();
+    if query.processed.is_empty() && doc_image_urls.is_empty() {
+        let mut tokens = Vec::with_capacity(query.raw_tokens.len() + suffix.len());
+        tokens.extend_from_slice(&query.raw_tokens);
+        append_coalesced_parts(&state.frontend, doc_parts, &mut tokens, None)?;
+        tokens.extend_from_slice(suffix);
+        validate_encode_tokens(config, &tokens)?;
+        return Ok((tokens, Vec::new()));
+    }
+
+    let processor = state.images.as_deref().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support image inputs",
+        )
+    })?;
+    let total_images = query.processed.len() + doc_image_urls.len();
+    if total_images > config.contract.vision.max_images {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!(
+                "image count {total_images} exceeds prepared max_images of {}",
+                config.contract.vision.max_images
+            ),
+        ));
+    }
+    processor
+        .check_batch(total_images, 0)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    let image_token_id = config
+        .contract
+        .frontend
+        .image_tokens
+        .as_ref()
+        .map(|t| t.feature_token)
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "prepared model contract has no image feature token",
+            )
+        })?;
+
+    let mut per_image_processed = Vec::with_capacity(total_images);
+    per_image_processed.extend(query.processed.iter().cloned());
+    let mut image_inputs = Vec::with_capacity(total_images);
+    image_inputs.extend(query.image_inputs.iter().cloned());
+    let mut cumulative_features = query.image_features;
+    for url in &doc_image_urls {
+        let cached = get_or_decode_cached_image(url, processor, processed_cache)?;
+        for g in &cached.processed.geometry {
+            cumulative_features = cumulative_features
+                .checked_add(g.tokens)
+                .filter(|&sum| sum <= config.contract.vision.features_per_request)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Image,
+                        format!(
+                            "cumulative image features exceed prepared features_per_request of {}",
+                            config.contract.vision.features_per_request
+                        ),
+                    )
+                })?;
+        }
+        per_image_processed.push(Arc::clone(&cached.processed));
+        image_inputs.push(cached.input.clone());
+    }
+
+    let mut raw_tokens =
+        Vec::with_capacity(query.raw_tokens.len() + suffix.len() + doc_image_urls.len());
+    raw_tokens.extend_from_slice(&query.raw_tokens);
+    append_coalesced_parts(
+        &state.frontend,
+        doc_parts,
+        &mut raw_tokens,
+        Some(image_token_id),
+    )?;
+    raw_tokens.extend_from_slice(suffix);
+
+    let rendered = crate::frontend::RenderedPrompt {
+        image_sources: Vec::new(),
+        image_checkpoint_hints: Vec::new(),
+        text: String::new(),
+        token_ids: raw_tokens,
+        message_boundaries: Vec::new(),
+        ordinary: Vec::new(),
+    };
+    let prepared = crate::model::prepare_image_inputs(
+        config,
+        &state.frontend,
+        Some(processor),
+        &rendered,
+        image_inputs,
+    )
+    .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    validate_encode_tokens(config, &prepared.tokens)?;
+    Ok((prepared.tokens, per_image_processed))
+}
+
+pub(super) fn encode_multimodal_parts_with_cache(
+    state: &HttpState,
+    parts: &[MultimodalPart],
+    prefix: &[u32],
+    suffix: &[u32],
+    processed_cache: &mut ProcessedImageCache,
+) -> Result<(Vec<u32>, Vec<Arc<crate::frontend::images::ProcessedImages>>)> {
+    let config = state.runtime.config();
+    let image_urls: Vec<&Arc<str>> = parts
+        .iter()
+        .filter_map(|p| match p {
+            MultimodalPart::ImageUrl(url) => Some(url),
+            MultimodalPart::Text(_) => None,
+        })
+        .collect();
+    if image_urls.is_empty() {
+        let mut tokens = Vec::with_capacity(prefix.len() + suffix.len());
+        tokens.extend_from_slice(prefix);
+        append_coalesced_parts(&state.frontend, parts, &mut tokens, None)?;
+        tokens.extend_from_slice(suffix);
+        validate_encode_tokens(config, &tokens)?;
+        return Ok((tokens, Vec::new()));
+    }
+
+    let processor = state.images.as_deref().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Feature,
+            "prepared model does not support image inputs",
+        )
+    })?;
+    if image_urls.len() > config.contract.vision.max_images {
+        return Err(Error::admission(
+            AdmissionError::Image,
+            format!(
+                "image count {} exceeds prepared max_images of {}",
+                image_urls.len(),
+                config.contract.vision.max_images
+            ),
+        ));
+    }
+    processor
+        .check_batch(image_urls.len(), 0)
+        .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    let image_token_id = config
+        .contract
+        .frontend
+        .image_tokens
+        .as_ref()
+        .map(|t| t.feature_token)
+        .ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Feature,
+                "prepared model contract has no image feature token",
+            )
+        })?;
+
+    let mut per_image_processed = Vec::with_capacity(image_urls.len());
+    let mut image_inputs = Vec::with_capacity(image_urls.len());
+    let mut cumulative_features = 0usize;
+    for url in &image_urls {
+        let cached = get_or_decode_cached_image(url, processor, processed_cache)?;
+        for g in &cached.processed.geometry {
+            cumulative_features = cumulative_features
+                .checked_add(g.tokens)
+                .filter(|&sum| sum <= config.contract.vision.features_per_request)
+                .ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Image,
+                        format!(
+                            "cumulative image features exceed prepared features_per_request of {}",
+                            config.contract.vision.features_per_request
+                        ),
+                    )
+                })?;
+        }
+        per_image_processed.push(Arc::clone(&cached.processed));
+        image_inputs.push(cached.input.clone());
+    }
+
+    let mut raw_tokens = Vec::with_capacity(prefix.len() + suffix.len() + image_urls.len());
+    raw_tokens.extend_from_slice(prefix);
+    append_coalesced_parts(&state.frontend, parts, &mut raw_tokens, Some(image_token_id))?;
+    raw_tokens.extend_from_slice(suffix);
+
+    let rendered = crate::frontend::RenderedPrompt {
+        image_sources: Vec::new(),
+        image_checkpoint_hints: Vec::new(),
+        text: String::new(),
+        token_ids: raw_tokens,
+        message_boundaries: Vec::new(),
+        ordinary: Vec::new(),
+    };
+    let prepared = crate::model::prepare_image_inputs(
+        config,
+        &state.frontend,
+        Some(processor),
+        &rendered,
+        image_inputs,
+    )
+    .map_err(|error| error.admission_context(AdmissionError::Image))?;
+    validate_encode_tokens(config, &prepared.tokens)?;
+    Ok((prepared.tokens, per_image_processed))
+}
+
 enum EmbeddingInput {
     Strings(Vec<String>),
     TokenLists(Vec<Vec<u32>>),
+    Multimodal(Vec<MultimodalItem>),
 }
 
 struct DecodedEmbeddingRequest {
@@ -86,6 +740,7 @@ fn decode_token_list(value: &Value) -> Result<Vec<u32>> {
 fn decode_input(value: &Value) -> Result<EmbeddingInput> {
     match value {
         Value::String(s) => Ok(EmbeddingInput::Strings(vec![s.clone()])),
+        Value::Object(_) => Ok(EmbeddingInput::Multimodal(vec![parse_multimodal_item(value)?])),
         Value::Array(items) => {
             if items.is_empty() {
                 return Err(Error::admission(
@@ -93,17 +748,21 @@ fn decode_input(value: &Value) -> Result<EmbeddingInput> {
                     "input array must not be empty",
                 ));
             }
+            let check_item_count = |len: usize| -> Result<()> {
+                if len > super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!(
+                            "input array exceeds maximum of {} items per request",
+                            super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST
+                        ),
+                    ));
+                }
+                Ok(())
+            };
             match &items[0] {
                 Value::String(_) => {
-                    if items.len() > super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST {
-                        return Err(Error::admission(
-                            AdmissionError::Invalid,
-                            format!(
-                                "input array exceeds maximum of {} items per request",
-                                super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST
-                            ),
-                        ));
-                    }
+                    check_item_count(items.len())?;
                     let mut out = Vec::with_capacity(items.len());
                     for entry in items {
                         let Some(s) = entry.as_str() else {
@@ -118,14 +777,17 @@ fn decode_input(value: &Value) -> Result<EmbeddingInput> {
                 }
                 Value::Number(_) => Ok(EmbeddingInput::TokenLists(vec![decode_token_list(value)?])),
                 Value::Array(_) => {
-                    if items.len() > super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST {
-                        return Err(Error::admission(
-                            AdmissionError::Invalid,
-                            format!(
-                                "input array exceeds maximum of {} items per request",
-                                super::encode_runtime::MAX_ENCODE_ITEMS_PER_REQUEST
-                            ),
-                        ));
+                    check_item_count(items.len())?;
+                    if items[0]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .is_some_and(Value::is_object)
+                    {
+                        let mut out = Vec::with_capacity(items.len());
+                        for entry in items {
+                            out.push(parse_multimodal_item(entry)?);
+                        }
+                        return Ok(EmbeddingInput::Multimodal(out));
                     }
                     let mut out = Vec::with_capacity(items.len());
                     for entry in items {
@@ -133,9 +795,27 @@ fn decode_input(value: &Value) -> Result<EmbeddingInput> {
                     }
                     Ok(EmbeddingInput::TokenLists(out))
                 }
+                Value::Object(first_obj) => {
+                    if first_obj.contains_key("type") {
+                        // Single multimodal item passed as an array of content parts; every element must be a typed part.
+                        return Ok(EmbeddingInput::Multimodal(vec![parse_multimodal_item(value)?]));
+                    }
+                    check_item_count(items.len())?;
+                    let mut out = Vec::with_capacity(items.len());
+                    for entry in items {
+                        if entry.as_object().is_some_and(|o| o.contains_key("type")) {
+                            return Err(Error::admission(
+                                AdmissionError::Invalid,
+                                "cannot mix typed content parts and multimodal item objects in input array",
+                            ));
+                        }
+                        out.push(parse_multimodal_item(entry)?);
+                    }
+                    Ok(EmbeddingInput::Multimodal(out))
+                }
                 _ => Err(Error::admission(
                     AdmissionError::Invalid,
-                    "input must be a string, array of strings, or array of token ID arrays",
+                    "input must be a string, array of strings, multimodal content, or array of token ID arrays",
                 )),
             }
         }
@@ -225,6 +905,7 @@ fn decode_request(
     let item_count = match &input {
         EmbeddingInput::Strings(s) => s.len(),
         EmbeddingInput::TokenLists(t) => t.len(),
+        EmbeddingInput::Multimodal(m) => m.len(),
     };
     let output_floats = item_count.checked_mul(embedding_dim).ok_or_else(|| {
         Error::admission(
@@ -404,7 +1085,10 @@ pub(super) async fn create(
     let input_vocab = state.runtime.config().contract.input_vocabulary;
     let rejected_tokens = &state.runtime.config().contract.frontend.rejected_tokens;
 
-    let token_lists = match decoded.input {
+    let (token_lists, item_images): (
+        Vec<Vec<u32>>,
+        Vec<Vec<Arc<crate::frontend::images::ProcessedImages>>>,
+    ) = match decoded.input {
         EmbeddingInput::TokenLists(lists) => {
             if !encode_frontend.is_some_and(|e| e.allow_pretokenized) {
                 return rejection(
@@ -443,7 +1127,75 @@ pub(super) async fn create(
                     );
                 }
             }
-            lists
+            (lists, Vec::new())
+        }
+        EmbeddingInput::Multimodal(mm_items) => {
+            let Ok(frontend_permit) = state.frontend_slots.clone().acquire_owned().await else {
+                return with_request_id(
+                    http::error(
+                        Protocol::Chat,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server is shutting down",
+                    ),
+                    &id,
+                );
+            };
+            let state_for_mm = state.clone();
+            let prefix = encode_frontend.map_or_else(Vec::new, |e| e.single_prefix_tokens.clone());
+            let suffix = encode_frontend.map_or_else(Vec::new, |e| e.single_suffix_tokens.clone());
+            let prepared = tokio::task::spawn_blocking(move || {
+                let _permit = frontend_permit;
+                let mut processed_cache = ProcessedImageCache::new();
+                let mut toks = Vec::with_capacity(mm_items.len());
+                let mut imgs = Vec::with_capacity(mm_items.len());
+                let mut total_tokens = 0usize;
+                for item in &mm_items {
+                    let (t, img) = encode_multimodal_parts_with_cache(
+                        &state_for_mm,
+                        &item.parts,
+                        &prefix,
+                        &suffix,
+                        &mut processed_cache,
+                    )?;
+                    total_tokens = total_tokens
+                        .checked_add(t.len())
+                        .filter(|&sum| sum <= super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST)
+                        .ok_or_else(|| {
+                            Error::admission(
+                                AdmissionError::Invalid,
+                                format!(
+                                    "total materialized embedding tokens exceed maximum of {} per request",
+                                    super::encode_runtime::MAX_ENCODE_TOTAL_TOKENS_PER_REQUEST
+                                ),
+                            )
+                        })?;
+                    toks.push(t);
+                    imgs.push(img);
+                }
+                Ok::<_, Error>((toks, imgs))
+            })
+            .await;
+            match prepared {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(error)) => {
+                    let error = match error {
+                        Error::Admission(_) => error,
+                        other => Error::admission(AdmissionError::Invalid, other.to_string()),
+                    };
+                    return rejection(&state, &id, "prepare", error);
+                }
+                Err(_) => {
+                    return rejection(
+                        &state,
+                        &id,
+                        "prepare",
+                        Error::execution(
+                            ExecutionError::Worker,
+                            "frontend multimodal preparation worker failed",
+                        ),
+                    );
+                }
+            }
         }
         EmbeddingInput::Strings(strings) => {
             let Ok(frontend_permit) = state.frontend_slots.clone().acquire_owned().await else {
@@ -502,7 +1254,7 @@ pub(super) async fn create(
                             );
                         }
                     }
-                    lists
+                    (lists, Vec::new())
                 }
                 Ok(Err(error)) => {
                     return rejection(
@@ -536,11 +1288,14 @@ pub(super) async fn create(
         })
         .collect();
 
-    let ticket = match encode_runtime.submit(EncodeRequest {
-        items,
-        output: EncodeOutputSelection::Embedding,
-        core_parameters: decoded.core_parameters,
-    }) {
+    let ticket = match encode_runtime.submit_with_images(
+        EncodeRequest {
+            items,
+            output: EncodeOutputSelection::Embedding,
+            core_parameters: decoded.core_parameters,
+        },
+        item_images,
+    ) {
         Ok(ticket) => ticket,
         Err(error) => return rejection(&state, &id, "submit", error),
     };
@@ -910,5 +1665,136 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multimodal_item_parsing_accepts_empty_text_and_rejects_malformed_fields() {
+        // Explicit empty text object is accepted.
+        let empty = parse_multimodal_item(&json!({"text": ""})).unwrap();
+        assert_eq!(empty.parts.len(), 1);
+        assert!(!empty.has_images());
+
+        // Rerank document objects preserve extra metadata keys while validating known keys.
+        let doc_with_meta =
+            parse_rerank_document_item(&json!({"text": "hello", "meta": 1})).unwrap();
+        assert_eq!(doc_with_meta.parts.len(), 1);
+        assert!(parse_rerank_document_item(&json!({"text": 123, "meta": 1})).is_err());
+
+        // Strict multimodal item parsing rejects unknown fields, mistyped fields, and conflicts.
+        for bad in [
+            json!({"text": "hi", "extra": 1}),
+            json!({"text": 123}),
+            json!({"text": "hi", "images": "not-an-array"}),
+            json!({"content": "hi", "text": "also"}),
+            json!([{"type": "text", "text": "hi", "extra": true}]),
+            json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA==", "detail": "high"}}]),
+        ] {
+            assert!(
+                parse_multimodal_item(&bad).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn embeddings_route_enforces_rejected_tokens_on_multimodal_text_items() {
+        let frontend = Arc::new(raw_text_frontend());
+        let blocked_tok = frontend.encode_ordinary_fast("blocked").unwrap()[0];
+        let enc_fe = EncodeFrontendContract {
+            single_prefix_tokens: vec![0],
+            single_suffix_tokens: vec![2],
+            pair_prefix_tokens: vec![0],
+            pair_query_prefix_tokens: vec![],
+            pair_doc_prefix_tokens: vec![2, 2],
+            pair_suffix_tokens: vec![2],
+            default_instruction: String::new(),
+            allow_pretokenized: false,
+        };
+        let (mut config, manifest) = encode_fixture(
+            &[(1, 16, 16), (4, 32, 64)],
+            OutputKind::EmbeddingF32,
+            4,
+            false,
+            Some(enc_fe),
+        );
+        config.contract.frontend.rejected_tokens = vec![blocked_tok];
+        let capabilities = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+        );
+        let (exec, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        let runtime = Arc::new(
+            EncodeRuntime::start_with_executor(&manifest, config.clone(), 16, move || Ok(exec))
+                .unwrap(),
+        );
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Encode(runtime.clone()),
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::new(crate::server::websocket::WebSocketLimits::for_http_connections(
+                64,
+            )),
+            max_body_bytes: 32 << 20,
+            frontend_capacity: 2,
+            ingress_capacity: 16,
+            run: 11,
+            ids: std::sync::atomic::AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: vec![],
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::try_default().unwrap()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: vec![],
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: config.model_id.clone(),
+            started: std::time::Instant::now(),
+            generated: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            accepting: std::sync::Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: std::sync::Mutex::new(None),
+            chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let app = router(state, &[], 32 << 20);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (status, _, _) = http_json(
+            addr,
+            "POST",
+            "/v1/embeddings",
+            Some(json!({ "input": [{"type": "text", "text": "blocked"}] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 400);
+
+        let (status, _, _) = http_json(
+            addr,
+            "POST",
+            "/v1/embeddings",
+            Some(json!({ "input": [{"type": "text", "text": "ok"}] }).to_string()),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        serving.abort();
+        runtime.close();
     }
 }

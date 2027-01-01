@@ -1376,11 +1376,11 @@ impl PreparedContract {
                 || self.cache.page_tokens != 0
                 || !self.cache.regions.is_empty()
                 || !self.cache.page_tables.is_empty()
-                || self.vision.enabled()
-                || self.audio_input.enabled())
+                || self.audio_input.enabled()
+                || self.frontend.position_dimensions != 0)
         {
             return Err(
-                "stateless encode model contract requires zero vocabulary, cache, vision, and audio input"
+                "stateless encode model contract requires zero vocabulary, cache, audio input, and 1D positions"
                     .into(),
             );
         }
@@ -1488,13 +1488,20 @@ impl PreparedContract {
             }
         }
         let mut names = std::collections::HashSet::new();
+        let mut saw_vision_graph = false;
         for graph in &self.graphs {
             if !names.insert(&graph.graph) {
                 return Err(
                     "duplicate graph contract or invalid continuation-row requirement".into(),
                 );
             }
-            if graph.kind == GraphOperation::Encode || graph.kind.is_patch() {
+            if graph.kind == GraphOperation::Vision {
+                saw_vision_graph = true;
+            }
+            if graph.kind == GraphOperation::Encode
+                || graph.kind.is_patch()
+                || (encode_only && graph.kind == GraphOperation::Vision)
+            {
                 if !graph.state.is_empty()
                     || graph.draft_cursor.is_some()
                     || graph.pending_token.is_some()
@@ -1505,11 +1512,22 @@ impl PreparedContract {
                             .into(),
                     );
                 }
+                if encode_only && graph.kind == GraphOperation::Vision && !graph.outputs.is_empty() {
+                    return Err(
+                        "vision graphs in an encode core cannot declare outputs".into(),
+                    );
+                }
             } else if graph.state_rows_per_request == 0 {
                 return Err(
                     "duplicate graph contract or invalid continuation-row requirement".into(),
                 );
             }
+        }
+        if encode_only && saw_vision_graph != self.vision.enabled() {
+            return Err(
+                "stateless encode core vision capabilities must match declared VISION graphs"
+                    .into(),
+            );
         }
         let mut default_variant_kinds = std::collections::HashSet::new();
         for descriptor in &manifest.graphs {
