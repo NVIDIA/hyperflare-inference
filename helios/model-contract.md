@@ -253,7 +253,9 @@ a common prefix).
 Core archive and catalog validation accept general `SCORE_F32` `ENCODE`
 manifests (`S >= 1`) for direct `EncodeRuntime` consumers, whereas HTTP server
 startup (`flare run`) requires multi-option `SCORE_F32` (`S >= 2`; HTTP `choice`
-questions admit `1..=min(S, 1024)` options per question) `ENCODE`
+questions admit `1..=min(S, 1024)` options on `/v1/systemone` and
+`2..=min(S, 1024)` on `/v1/decisions`, `score` questions admit `1..=min(S, 10)`
+levels, and `noul` questions evaluate `2` options) `ENCODE`
 cores to pass a startup `chat_template` probe verifying non-empty text output
 sensitive to both `decision_state` (string and JSON object) and
 `decision_question` across all three question kinds (`choice`, `noul`, and

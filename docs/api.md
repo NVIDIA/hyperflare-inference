@@ -1613,7 +1613,8 @@ service with 4 slots and 4,096-token prefill chunk).
 ## System One decisions
 
 `POST /v1/systemone` implements the
-[TypeSafe System One schema](https://api.typesafe.ai/openapi.json) for `noul`,
+[TypeSafe System One schema](https://api.typesafe.ai/openapi.json) for `noul`
+(accepting omitted, `null`, `{}`, or `{"false", "true"}` `criteria`),
 `choice` (`1–128` criteria on autoregressive text cores; `1–min(S, 1024)`
 criteria on stateless `ENCODE` decision cores), and `score` (`1–10` nonnull
 levels) across `1–64` named
