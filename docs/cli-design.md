@@ -39,7 +39,13 @@ and mDNS records, see [native inference APIs](api.md).
   including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable);
   `LD_PRELOAD`, `LD_LIBRARY_PATH` (`PATH` on Windows), `CUDA_HOME`, and
   `CUDA_PATH` solely to locate `libnvJitLink` for export-time fat-cubin linking
-  ([core format](core-format-design.md));
+  ([core format](core-format-design.md)); `PYTORCH_CUDA_ALLOC_CONF` and
+  `PYTORCH_ALLOC_CONF` solely for rejecting `expandable_segments:True` before
+  native core export or rebuild (`ignition export`, `ignition rebuild`, and
+  exporting `ignition join` peer handshakes) and attaching a diagnostic note in
+  `RuntimeCore._capture` when capture rejects a null-context VMM pointer
+  (VMM-backed PyTorch allocator pointers carry a null
+  `CU_POINTER_ATTRIBUTE_CONTEXT` during native core capture);
   and on Unix, `HOME` solely as a home-directory fallback when the running UID
   has no system user-database entry (validated as a non-empty absolute path
   without `..` components; see

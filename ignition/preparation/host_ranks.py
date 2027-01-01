@@ -837,7 +837,8 @@ class _RendezvousBase:
     """Shared listener, handshake validation, and peer-topology checks for rank zero."""
 
     def __init__(self, address, world, *, identity, topology,
-                 checkpoint_token_file="~/.config/flare/agent.token", listener_fd=None):
+                 checkpoint_token_file="~/.config/flare/agent.token", listener_fd=None,
+                 exporting: bool = False):
         if type(world) is not int or not 2 <= world <= MAX_WORLD:
             raise ValueError(f"multi-host tensor parallelism requires between 2 and {MAX_WORLD} ranks")
         from .checkpoint_source import token
@@ -846,6 +847,7 @@ class _RendezvousBase:
         self._key = token(checkpoint_token_file)
         self.address, self.world = parse_address(address), world
         self.identity, self.topology = identity, topology
+        self.exporting = bool(exporting)
         if listener_fd is not None:
             self.listener = socket.socket(fileno=listener_fd)
             bound = self.listener.getsockname()
@@ -974,6 +976,18 @@ class _RendezvousBase:
             reason = f"rank {rank} has already joined"
             auth_channel.send_json({"accepted": False, "reason": reason})
             raise ValueError(reason)
+        peer_alloc_var = hello.get("expandable_segments_env")
+        if peer_alloc_var is not None:
+            from ignition.cli.environment import ALLOC_CONF_VARS, expandable_segments_error_message
+
+            if not isinstance(peer_alloc_var, str) or peer_alloc_var not in ALLOC_CONF_VARS:
+                reason = "invalid expandable_segments_env in rank hello"
+                auth_channel.send_json({"accepted": False, "reason": reason})
+                raise ValueError(reason)
+            if self.exporting:
+                reason = expandable_segments_error_message(peer_alloc_var)
+                auth_channel.send_json({"accepted": False, "reason": reason})
+                raise ValueError(reason)
         auth_channel.send_json(reply)
         auth_channel.settimeout(None)
         auth_channel.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -994,7 +1008,7 @@ class HostSessionRendezvous(_RendezvousBase):
                  checkpoint_token_file="~/.config/flare/agent.token"):
         super().__init__(
             address, world, identity=identity, topology=topology,
-            checkpoint_token_file=checkpoint_token_file,
+            checkpoint_token_file=checkpoint_token_file, exporting=True,
         )
         self._closed = False
 
@@ -1137,10 +1151,11 @@ class HostRendezvous(_RendezvousBase):
     """Rank zero's listener: admits one process per peer rank, each on its own host."""
 
     def __init__(self, address, world, *, identity, topology, checkpoint_token_file="~/.config/flare/agent.token",
-                 checkpoint_fabric=None, b12x_environment=(), listener_fd=None):
+                 checkpoint_fabric=None, b12x_environment=(), listener_fd=None, exporting: bool = False):
         super().__init__(
             address, world, identity=identity, topology=topology,
             checkpoint_token_file=checkpoint_token_file, listener_fd=listener_fd,
+            exporting=exporting,
         )
         self.checkpoint_fabric = checkpoint_fabric
         self.b12x_environment = _validate_b12x_environment(b12x_environment)
@@ -1837,10 +1852,18 @@ def knock(address, rank, world, *, identity, topology,
             sock.close()
             raise
 
+    from ignition.cli.environment import expandable_segments_env
+
+    control_hello = {
+        "protocol": PROTOCOL, "channel": "control", "rank": rank, "world": world,
+        "identity": identity, "topology": topology,
+    }
+    alloc_var = expandable_segments_env()
+    if alloc_var is not None:
+        control_hello["expandable_segments_env"] = alloc_var
     control, reply = connect(
         "control",
-        {"protocol": PROTOCOL, "channel": "control", "rank": rank, "world": world,
-         "identity": identity, "topology": topology},
+        control_hello,
         topology_sha256=_topology_digest(topology),
     )
     if reply.get("mode") == "session":
