@@ -10056,7 +10056,7 @@ impl<'a> Worker<'a> {
                 continue;
             }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
-            if !self.scheduler.export_fits(publication.id, next) {
+            if !self.scheduler.copyout_fits(publication.id, next) {
                 blocked_ancestors.insert(publication.key, None);
                 if !prev_deferred_copyouts.contains(&publication.id) {
                     self.metrics
