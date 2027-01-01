@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Extension, Json,
@@ -63,9 +63,15 @@ pub struct VoiceRecord {
     pub ref_text: Option<String>,
 }
 
+/// Minimum directory-mtime age required before recording a directory scan as complete,
+/// ensuring external writers sharing `--audio-voices-dir` within the same coarse filesystem
+/// timestamp tick never match a pre-write directory mtime.
+const RACY_DIR_MTIME_GUARD: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 struct VoiceNameIndex {
     name_to_id: HashMap<String, String>,
+    complete_for_dir_mtime: Option<SystemTime>,
     generation: u64,
 }
 
@@ -80,12 +86,47 @@ pub struct VoiceStore {
     counter: AtomicU64,
     write_lock: Mutex<()>,
     name_index: Mutex<VoiceNameIndex>,
+    default_voice: Option<PreparedAudioInput>,
+    #[cfg(test)]
+    dir_scans: AtomicU64,
+}
+
+enum ResolvedVoice {
+    Stored(VoiceRecord, PreparedAudioInput),
+    ConfiguredDefault(PreparedAudioInput),
+}
+
+/// Decode, resample, and validate a startup `[paths].audio_default_voice` WAV file against `speech`.
+pub fn load_default_voice_file(
+    speech: &SpeechCapabilities,
+    path: &Path,
+) -> Result<PreparedAudioInput> {
+    let wav_bytes = fs::read(path).map_err(|e| {
+        Error::from(format!(
+            "failed to read audio_default_voice {}: {e}",
+            path.display()
+        ))
+    })?;
+    decode_and_prepare_reference_audio(speech, &wav_bytes).map_err(|e| {
+        Error::from(format!(
+            "invalid audio_default_voice {}: {e}",
+            path.display()
+        ))
+    })
 }
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 impl VoiceStore {
+    #[cfg(test)]
     pub fn new(dir: PathBuf) -> Result<Self> {
+        Self::with_default_voice(dir, None)
+    }
+
+    pub fn with_default_voice(
+        dir: PathBuf,
+        default_voice: Option<PreparedAudioInput>,
+    ) -> Result<Self> {
         fs::create_dir_all(&dir)
             .map_err(|e| Error::from(format!("failed to create audio voices directory: {e}")))?;
         let mut hasher = RandomState::new().build_hasher();
@@ -103,8 +144,34 @@ impl VoiceStore {
             run_nonce,
             counter: AtomicU64::new(1),
             write_lock: Mutex::new(()),
-            name_index: Mutex::new(VoiceNameIndex::default()),
+            name_index: Mutex::default(),
+            default_voice,
+            #[cfg(test)]
+            dir_scans: AtomicU64::new(0),
         })
+    }
+
+    pub fn list_with_default(&self) -> (Vec<VoiceRecord>, bool) {
+        let out = self.list();
+        let has_default = self.default_voice.is_some() || out.iter().any(|r| r.name == "default");
+        (out, has_default)
+    }
+
+    fn resolve_voice_entry(
+        &self,
+        key: &str,
+        allow_configured_default: bool,
+    ) -> Result<Option<ResolvedVoice>> {
+        if let Some((record, audio)) = self.resolve(key)? {
+            return Ok(Some(ResolvedVoice::Stored(record, audio)));
+        }
+        if allow_configured_default {
+            return Ok(self
+                .default_voice
+                .clone()
+                .map(ResolvedVoice::ConfiguredDefault));
+        }
+        Ok(None)
     }
 
     fn next_id(&self) -> String {
@@ -186,9 +253,13 @@ impl VoiceStore {
             return Ok(Some(found));
         }
 
-        let (cached_id, mut scan_generation) = {
+        let (cached_id, cached_complete_mtime, mut scan_generation) = {
             let index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
-            (index.name_to_id.get(key).cloned(), index.generation)
+            (
+                index.name_to_id.get(key).cloned(),
+                index.complete_for_dir_mtime,
+                index.generation,
+            )
         };
         if let Some(id) = cached_id {
             if let Some(record) = self.read_metadata_by_id(&id)?
@@ -200,18 +271,41 @@ impl VoiceStore {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             if index.name_to_id.get(key).is_some_and(|cur| cur == &id) {
                 index.name_to_id.remove(key);
+                index.complete_for_dir_mtime = None;
             }
             scan_generation = index.generation;
+        } else if let Some(indexed_mtime) = cached_complete_mtime
+            && self.dir_modified_time() == Some(indexed_mtime)
+        {
+            return Ok(None);
         }
 
-        let Some((record, audio)) = self.find_by_name_on_disk(key)? else {
-            return Ok(None);
+        let dir_mtime_before = self.dir_modified_time();
+        let scan_started_at = SystemTime::now();
+        let (matched, scanned_names, scan_complete) = self.scan_names_on_disk(key)?;
+        let dir_mtime_after = self.dir_modified_time();
+        let complete_mtime = match (scan_complete, dir_mtime_before, dir_mtime_after) {
+            (true, Some(before), Some(after))
+                if before == after
+                    && scan_started_at
+                        .duration_since(before)
+                        .is_ok_and(|age| age >= RACY_DIR_MTIME_GUARD) =>
+            {
+                Some(before)
+            }
+            _ => None,
         };
         let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
         if index.generation == scan_generation {
-            index.name_to_id.insert(record.name.clone(), record.id.clone());
+            if scan_complete {
+                index.name_to_id = scanned_names;
+                index.complete_for_dir_mtime = complete_mtime;
+            } else if let Some((ref record, _)) = matched {
+                index.name_to_id.insert(record.name.clone(), record.id.clone());
+                index.complete_for_dir_mtime = None;
+            }
         }
-        Ok(Some((record, audio)))
+        Ok(matched)
     }
 
     fn read_metadata_by_id(&self, id: &str) -> Result<Option<VoiceRecord>> {
@@ -267,23 +361,58 @@ impl VoiceStore {
         Ok(Some((record, audio)))
     }
 
-    fn find_by_name_on_disk(&self, name: &str) -> Result<Option<(VoiceRecord, PreparedAudioInput)>> {
+    fn dir_modified_time(&self) -> Option<SystemTime> {
+        fs::metadata(&self.dir).and_then(|m| m.modified()).ok()
+    }
+
+    fn scan_names_on_disk(
+        &self,
+        target_name: &str,
+    ) -> Result<(
+        Option<(VoiceRecord, PreparedAudioInput)>,
+        HashMap<String, String>,
+        bool,
+    )> {
+        #[cfg(test)]
+        self.dir_scans.fetch_add(1, Ordering::Relaxed);
         let Ok(entries) = fs::read_dir(&self.dir) else {
-            return Ok(None);
+            return Ok((None, HashMap::new(), false));
         };
-        for entry in entries.flatten() {
+        let mut names = HashMap::new();
+        let mut matched = None;
+        let mut complete = true;
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                complete = false;
+                continue;
+            };
             let path = entry.path();
             let Some(record) = Self::read_indexed_metadata(&path) else {
                 continue;
             };
-            if record.name != name {
+            if record.name == target_name && matched.is_none() {
+                if let Some(audio) = self.load_audio_by_id(&record.id)? {
+                    if names.len() < self.max_voices || names.contains_key(&record.name) {
+                        names.insert(record.name.clone(), record.id.clone());
+                    } else {
+                        complete = false;
+                    }
+                    matched = Some((record, audio));
+                } else {
+                    complete = false;
+                }
                 continue;
             }
-            if let Some(audio) = self.load_audio_by_id(&record.id)? {
-                return Ok(Some((record, audio)));
+            if !self.wav_path(&record.id).is_file() {
+                continue;
+            }
+            if names.len() < self.max_voices || names.contains_key(&record.name) {
+                names.insert(record.name, record.id);
+            } else {
+                complete = false;
             }
         }
-        Ok(None)
+        Ok((matched, names, complete))
     }
 
     fn find_id_by_name_on_disk(&self, name: &str) -> Option<String> {
@@ -383,6 +512,7 @@ impl VoiceStore {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             index.generation = index.generation.wrapping_add(1);
             index.name_to_id.insert(record.name.clone(), record.id.clone());
+            index.complete_for_dir_mtime = None;
         }
         Ok(record)
     }
@@ -429,6 +559,7 @@ impl VoiceStore {
                         let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
                         if index.name_to_id.get(key).is_some_and(|cur| cur == &stale) {
                             index.name_to_id.remove(key);
+                            index.complete_for_dir_mtime = None;
                         }
                     }
                     return Ok(None);
@@ -444,6 +575,7 @@ impl VoiceStore {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             index.generation = index.generation.wrapping_add(1);
             index.name_to_id.retain(|_, id| id != &target_id);
+            index.complete_for_dir_mtime = None;
         }
         remove_voice_file(&meta_path);
         remove_voice_file(&wav_path);
@@ -451,6 +583,7 @@ impl VoiceStore {
             let mut index = self.name_index.lock().unwrap_or_else(|e| e.into_inner());
             index.generation = index.generation.wrapping_add(1);
             index.name_to_id.retain(|_, id| id != &target_id);
+            index.complete_for_dir_mtime = None;
         }
         Ok(Some(target_id))
     }
@@ -854,43 +987,65 @@ fn decode_and_prepare_reference_audio(
     )
 }
 
+async fn lookup_voice_reference(
+    state: &HttpState,
+    speech: Option<&SpeechCapabilities>,
+    key: &str,
+    allow_configured_default: bool,
+) -> Result<Option<(Option<String>, PreparedAudioInput)>> {
+    let Some(speech) = speech.filter(|s| s.voice_cloning).cloned() else {
+        return Ok(None);
+    };
+    let Some(store) = state.voice_store.clone() else {
+        return Ok(None);
+    };
+    let key_owned = key.to_owned();
+    tokio::task::spawn_blocking(move || {
+        match store.resolve_voice_entry(&key_owned, allow_configured_default)? {
+            Some(ResolvedVoice::Stored(record, raw_audio)) => {
+                let prepared = prepare_reference_audio_pcm(
+                    &speech,
+                    raw_audio.channels,
+                    raw_audio.sample_rate,
+                    &raw_audio.planar,
+                )?;
+                Ok(Some((record.ref_text, prepared)))
+            }
+            Some(ResolvedVoice::ConfiguredDefault(prepared)) => Ok(Some((None, prepared))),
+            None => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| Error::from(format!("voice lookup task failed: {e}")))?
+}
+
 async fn resolve_stored_voice(
     state: &HttpState,
     speech: Option<&SpeechCapabilities>,
     id: &str,
     not_found_prefix: &str,
-) -> Result<(VoiceRecord, PreparedAudioInput)> {
-    let speech = speech.filter(|s| s.voice_cloning).cloned().ok_or_else(|| {
-        Error::admission(
+    allow_configured_default: bool,
+) -> Result<(Option<String>, PreparedAudioInput)> {
+    if !speech.is_some_and(|s| s.voice_cloning) {
+        return Err(Error::admission(
             AdmissionError::Feature,
             "voice cloning is not supported by this model core",
-        )
-    })?;
-    let store = state.voice_store.clone().ok_or_else(|| {
-        Error::admission(
+        ));
+    }
+    if state.voice_store.is_none() {
+        return Err(Error::admission(
             AdmissionError::Feature,
             "custom voice storage is not configured",
-        )
-    })?;
-    let id_owned = id.to_owned();
-    let label = not_found_prefix.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let Some((record, raw_audio)) = store.resolve(&id_owned)? else {
-            return Err(Error::admission(
+        ));
+    }
+    lookup_voice_reference(state, speech, id, allow_configured_default)
+        .await?
+        .ok_or_else(|| {
+            Error::admission(
                 AdmissionError::Invalid,
-                format!("{label} {id_owned:?} not found"),
-            ));
-        };
-        let prepared = prepare_reference_audio_pcm(
-            &speech,
-            raw_audio.channels,
-            raw_audio.sample_rate,
-            &raw_audio.planar,
-        )?;
-        Ok((record, prepared))
-    })
-    .await
-    .map_err(|e| Error::from(format!("voice lookup task failed: {e}")))?
+                format!("{not_found_prefix} {id:?} not found"),
+            )
+        })
 }
 
 fn decode_base64_audio(raw: &str) -> Result<Vec<u8>> {
@@ -932,16 +1087,17 @@ pub(super) async fn list_voices(State(state): State<Arc<HttpState>>) -> Response
     let speech = ar_speech
         .then(|| state.capabilities.speech.as_ref())
         .flatten();
-    let uploaded = match state.voice_store.clone() {
-        Some(store) => match tokio::task::spawn_blocking(move || store.list()).await {
-            Ok(list) => list,
+    let (uploaded, has_default_voice) = match state.voice_store.clone() {
+        Some(store) => match tokio::task::spawn_blocking(move || store.list_with_default()).await {
+            Ok(pair) => pair,
             Err(e) => return error_response(&Error::from(format!("voice list task failed: {e}"))),
         },
-        None => Vec::new(),
+        None => (Vec::new(), false),
     };
     let body = json!({
         "object": "list",
         "voices": uploaded,
+        "default_voice": has_default_voice,
         "languages": speech.map(|s| s.languages.clone()).unwrap_or_default(),
         "default_language": speech.map(|s| s.default_language.clone()).unwrap_or_default(),
         "supports_instructions": speech.is_some_and(|s| s.supports_instructions),
@@ -1742,21 +1898,35 @@ async fn handle_ar_speech(
     }
 
     let requested_voice = match req.voice {
-        Some(VoiceSelector::Object { id }) => Some((id, "custom voice")),
-        Some(VoiceSelector::Name(name)) if !name.trim().is_empty() => Some((name, "voice")),
+        Some(VoiceSelector::Object { id }) => Some((id, "custom voice", false)),
+        Some(VoiceSelector::Name(name)) if !name.trim().is_empty() => {
+            let trimmed = name.trim().to_owned();
+            let allow_default = trimmed == "default";
+            Some((trimmed, "voice", allow_default))
+        }
         _ => None,
     };
-    if let Some((voice_key, label)) = requested_voice {
+    if let Some((voice_key, label, allow_default)) = requested_voice {
         if audio_reference.is_some() {
             return Err(Error::admission(
                 AdmissionError::Invalid,
                 "cannot specify both a registered voice and inline ref_audio",
             ));
         }
-        let (record, audio) = resolve_stored_voice(&state, speech, &voice_key, label).await?;
+        let (stored_ref_text, audio) =
+            resolve_stored_voice(&state, speech, &voice_key, label, allow_default).await?;
         audio_reference = Some(audio);
         if resolved_ref_text.is_none() {
-            resolved_ref_text = record.ref_text;
+            resolved_ref_text = stored_ref_text;
+        }
+    } else if voice_cloning
+        && audio_reference.is_none()
+        && let Some((stored_ref_text, audio)) =
+            lookup_voice_reference(&state, speech, "default", true).await?
+    {
+        audio_reference = Some(audio);
+        if resolved_ref_text.is_none() {
+            resolved_ref_text = stored_ref_text;
         }
     }
 
@@ -5484,6 +5654,160 @@ mod tests {
     }
 
     #[test]
+    fn voice_store_negative_lookup_cache_and_cross_instance_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-voice-store-neg-cache-{}-{}",
+            std::process::id(),
+            super::super::images::os_random_seed()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let configured_default = PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_channel: 40,
+            planar: vec![0.15; 40],
+        };
+        let store_writer = VoiceStore::new(dir.clone()).unwrap();
+        let store_reader =
+            VoiceStore::with_default_voice(dir.clone(), Some(configured_default)).unwrap();
+        let custom_audio = PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_channel: 64,
+            planar: vec![0.3; 64],
+        };
+        let uploaded_default_audio = PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_channel: 96,
+            planar: vec![0.45; 96],
+        };
+
+        for idx in 0..8 {
+            store_writer
+                .insert(format!("speaker_{idx}"), None, &custom_audio)
+                .unwrap();
+        }
+
+        // Within the racy-mtime window (<2s), a miss does not latch `complete_for_dir_mtime`, so
+        // same-tick external writes are discovered immediately.
+        assert!(matches!(
+            store_reader.resolve_voice_entry("default", true).unwrap(),
+            Some(ResolvedVoice::ConfiguredDefault(ref a)) if a.samples_per_channel == 40
+        ));
+        assert!(
+            store_reader
+                .name_index
+                .lock()
+                .unwrap()
+                .complete_for_dir_mtime
+                .is_none()
+        );
+        let quick_default = store_writer
+            .insert("default".into(), None, &uploaded_default_audio)
+            .unwrap();
+        assert!(matches!(
+            store_reader.resolve_voice_entry("default", true).unwrap(),
+            Some(ResolvedVoice::Stored(ref rec, ref a))
+                if rec.id == quick_default.id && a.samples_per_channel == 96
+        ));
+        store_writer.delete(&quick_default.id).unwrap();
+        assert!(matches!(
+            store_reader.resolve_voice_entry("default", true).unwrap(),
+            Some(ResolvedVoice::ConfiguredDefault(ref a)) if a.samples_per_channel == 40
+        ));
+
+        // Age the directory mtime past `RACY_DIR_MTIME_GUARD` so steady-state default-voice and
+        // nonexistent-name lookups latch a complete directory snapshot without repeated scans.
+        {
+            #[cfg(unix)]
+            let dir_handle = fs::File::open(&dir).unwrap();
+            #[cfg(windows)]
+            let dir_handle = {
+                use std::os::windows::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES)
+                    .share_mode(
+                        windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                            | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+                            | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+                    )
+                    .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(&dir)
+                    .unwrap()
+            };
+            dir_handle
+                .set_modified(SystemTime::now() - Duration::from_secs(5))
+                .unwrap();
+        }
+        store_reader.dir_scans.store(0, Ordering::Relaxed);
+        assert!(matches!(
+            store_reader.resolve_voice_entry("default", true).unwrap(),
+            Some(ResolvedVoice::ConfiguredDefault(ref a)) if a.samples_per_channel == 40
+        ));
+        assert_eq!(store_reader.dir_scans.load(Ordering::Relaxed), 1);
+        assert!(
+            store_reader
+                .name_index
+                .lock()
+                .unwrap()
+                .complete_for_dir_mtime
+                .is_some()
+        );
+
+        for idx in 0..10 {
+            assert!(matches!(
+                store_reader.resolve_voice_entry("default", true).unwrap(),
+                Some(ResolvedVoice::ConfiguredDefault(ref a)) if a.samples_per_channel == 40
+            ));
+            assert!(
+                store_reader
+                    .resolve(&format!("nonexistent_{idx}"))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            store_reader
+                .resolve("speaker_3")
+                .unwrap()
+                .unwrap()
+                .1
+                .samples_per_channel,
+            64
+        );
+        assert_eq!(
+            store_reader.dir_scans.load(Ordering::Relaxed),
+            1,
+            "steady-state default-voice and unknown-name lookups must not rescan --audio-voices-dir"
+        );
+
+        // External insertion updates the directory mtime and invalidates `store_reader`'s cached
+        // negative snapshot on the next lookup.
+        let external_default = store_writer
+            .insert("default".into(), None, &uploaded_default_audio)
+            .unwrap();
+        assert!(matches!(
+            store_reader.resolve_voice_entry("default", true).unwrap(),
+            Some(ResolvedVoice::Stored(ref rec, ref a))
+                if rec.id == external_default.id && a.samples_per_channel == 96
+        ));
+        assert_eq!(store_reader.dir_scans.load(Ordering::Relaxed), 2);
+
+        // Local delete clears `complete_for_dir_mtime` and falls back to `ConfiguredDefault`.
+        assert_eq!(
+            store_reader.delete("default").unwrap().as_deref(),
+            Some(external_default.id.as_str())
+        );
+        assert!(matches!(
+            store_reader.resolve_voice_entry("default", true).unwrap(),
+            Some(ResolvedVoice::ConfiguredDefault(ref a)) if a.samples_per_channel == 40
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn server_start_rejects_unbound_streaming_audio_output_manifest() {
         let (mut manifest, config) =
             audio_speech_manifest_and_config(true, vec!["english"], false, false);
@@ -7512,5 +7836,251 @@ mod tests {
         let shutdown = runtime.close();
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn audio_speech_default_voice_file_startup_validation_and_uploaded_default_override() {
+        let (manifest, config) = audio_speech_manifest_and_config(true, vec!["en"], false, false);
+        let capabilities =
+            Arc::new(crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap());
+        let speech_caps = capabilities.speech.as_ref().unwrap().clone();
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-audio-default-voice-{}-{}",
+            std::process::id(),
+            super::super::images::os_random_seed()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 0. Startup fail-fast checks on missing and malformed `audio_default_voice` files.
+        assert!(load_default_voice_file(&speech_caps, &dir.join("missing.wav")).is_err());
+        let bad_wav_path = dir.join("corrupt.wav");
+        fs::write(&bad_wav_path, b"not a valid riff wav").unwrap();
+        assert!(load_default_voice_file(&speech_caps, &bad_wav_path).is_err());
+
+        // Unconfigured `VoiceStore` reports `default_voice: false`.
+        let empty_store = VoiceStore::new(dir.join("empty_store")).unwrap();
+        assert_eq!(empty_store.list_with_default(), (Vec::new(), false));
+
+        let default_wav_path = dir.join("configured_default.wav");
+        fs::write(&default_wav_path, make_wav(16_000, 1, 32, 0.35)).unwrap();
+        let loaded_default = load_default_voice_file(&speech_caps, &default_wav_path).unwrap();
+        assert_eq!(loaded_default.sample_rate, 24_000);
+        let expected_default_samples = loaded_default.samples_per_channel as i32;
+
+        let voices_dir = dir.join("store");
+        let store = Arc::new(
+            VoiceStore::with_default_voice(voices_dir, Some(loaded_default)).unwrap(),
+        );
+        let frontend = Arc::new(test_audio_frontend());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let mock_cfg = Arc::new(Mutex::new(MockAudioConfig::default()));
+        let rec_exec = recorded.clone();
+        let cfg_exec = mock_cfg.clone();
+        let runtime = Arc::new(
+            ModelRuntime::start_with_executor(
+                manifest,
+                config,
+                8,
+                64,
+                frontend.clone(),
+                crate::scheduler::PolicyConfig::default(),
+                crate::scheduler::DiffusionPolicyConfig::default(),
+                move |m| Ok(MockAudioExecutor::new(m, rec_exec, cfg_exec, 64)),
+            )
+            .unwrap(),
+        );
+        let served_names = vec!["tts-alias".to_owned()];
+        let state = Arc::new(HttpState {
+            first_response: Arc::new(super::super::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Text {
+                model: runtime.clone(),
+                grammar: None,
+            },
+            capabilities,
+            frontend,
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            websockets: Arc::default(),
+            max_body_bytes: 1024 * 1024,
+            frontend_capacity: 2,
+            ingress_capacity: 4,
+            run: super::super::run_id(),
+            ids: AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: Vec::new(),
+            videos: None,
+            voice_store: Some(store.clone()),
+            responses: Arc::new(crate::server::responses::ResponseStore::default()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: served_names.clone(),
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: "tts-alias".to_owned(),
+            started: std::time::Instant::now(),
+            generated: Mutex::new(std::collections::VecDeque::new()),
+            accepting: Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: Mutex::new(None),
+            chat_prefixes: Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let app = super::super::router(state.clone(), &served_names, 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. GET /v1/audio/voices advertises `default_voice: true` without injecting a synthetic
+        // non-`voice_*` record into `voices[]`.
+        let (st, _, b) = http_call(addr, "GET", "/v1/audio/voices", &[], &[]).await;
+        assert_eq!(st, 200);
+        let list: serde_json::Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(list["default_voice"], true);
+        assert_eq!(list["voices"].as_array().unwrap().len(), 0);
+
+        // 2. Omitted voice/ref_audio and explicit `"voice": "default"` both succeed.
+        for payload in [
+            json!({ "model": "tts-alias", "input": "omitted voice", "response_format": "pcm" }),
+            json!({ "model": "tts-alias", "input": "explicit default", "voice": "default", "response_format": "pcm" }),
+        ] {
+            recorded.lock().unwrap().clear();
+            let (st, _, resp) = http_call(
+                addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&payload).unwrap(),
+            )
+            .await;
+            assert_eq!(st, 200, "payload={payload} resp={}", String::from_utf8_lossy(&resp));
+            let subs = recorded.lock().unwrap();
+            let ae = subs
+                .iter()
+                .find(|s| s.kind == crate::execution::GraphKind::AudioEncode)
+                .expect("expected AudioEncode with default reference audio");
+            assert_eq!(
+                i32::from_le_bytes(ae.uploads["ae_length"][0..4].try_into().unwrap()),
+                expected_default_samples
+            );
+        }
+
+        // 3. Unregistered speaker names (including `"alloy"` or `"DEFAULT"`) and object selectors
+        // `{ "id": "default" }` fail closed with HTTP 400 when not uploaded.
+        for bad in [
+            json!({ "model": "tts-alias", "input": "unknown", "voice": "nonexistent_speaker" }),
+            json!({ "model": "tts-alias", "input": "unregistered alloy", "voice": "alloy" }),
+            json!({ "model": "tts-alias", "input": "case sensitive", "voice": "DEFAULT" }),
+            json!({ "model": "tts-alias", "input": "obj default", "voice": { "id": "default" } }),
+        ] {
+            let (st, _, _) = http_call(
+                addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&bad).unwrap(),
+            )
+            .await;
+            assert_eq!(st, 400, "expected 400 for {bad}");
+        }
+
+        // 4. Uploading a custom voice named `"default"` (96 samples) appears in `voices[]` with a
+        // valid `voice_*` ID, overrides `[paths].audio_default_voice` on both omitted `voice` and
+        // `"voice": "default"`, works via `{ "id": uploaded.id }`, and falls back to
+        // `[paths].audio_default_voice` once deleted!
+        let uploaded_default = store
+            .insert(
+                "default".into(),
+                None,
+                &PreparedAudioInput {
+                    sample_rate: 24_000,
+                    channels: 1,
+                    samples_per_channel: 96,
+                    planar: vec![0.4; 96],
+                },
+            )
+            .unwrap();
+        let (st, _, b_up) = http_call(addr, "GET", "/v1/audio/voices", &[], &[]).await;
+        assert_eq!(st, 200);
+        let list_up: serde_json::Value = serde_json::from_slice(&b_up).unwrap();
+        assert_eq!(list_up["default_voice"], true);
+        assert_eq!(list_up["voices"].as_array().unwrap().len(), 1);
+        assert_eq!(list_up["voices"][0]["id"], uploaded_default.id);
+
+        for payload in [
+            json!({ "model": "tts-alias", "input": "omitted uses uploaded", "response_format": "pcm" }),
+            json!({ "model": "tts-alias", "input": "named default uses uploaded", "voice": "default", "response_format": "pcm" }),
+            json!({ "model": "tts-alias", "input": "object id uses uploaded", "voice": { "id": uploaded_default.id }, "response_format": "pcm" }),
+        ] {
+            recorded.lock().unwrap().clear();
+            let (st, _, _) = http_call(
+                addr,
+                "POST",
+                "/v1/audio/speech",
+                &[("Content-Type", "application/json")],
+                &serde_json::to_vec(&payload).unwrap(),
+            )
+            .await;
+            assert_eq!(st, 200);
+            let subs = recorded.lock().unwrap();
+            let ae = subs
+                .iter()
+                .find(|s| s.kind == crate::execution::GraphKind::AudioEncode)
+                .unwrap();
+            assert_eq!(
+                i32::from_le_bytes(ae.uploads["ae_length"][0..4].try_into().unwrap()),
+                96
+            );
+        }
+
+        let (st_del, _, _) = http_call(
+            addr,
+            "DELETE",
+            &format!("/v1/audio/voices/{}", uploaded_default.id),
+            &[],
+            &[],
+        )
+        .await;
+        assert_eq!(st_del, 200);
+        recorded.lock().unwrap().clear();
+        let (st_fb, _, _) = http_call(
+            addr,
+            "POST",
+            "/v1/audio/speech",
+            &[("Content-Type", "application/json")],
+            &serde_json::to_vec(&json!({
+                "model": "tts-alias",
+                "input": "falls back to configured default file",
+                "response_format": "pcm"
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st_fb, 200);
+        {
+            let subs = recorded.lock().unwrap();
+            let ae = subs
+                .iter()
+                .find(|s| s.kind == crate::execution::GraphKind::AudioEncode)
+                .unwrap();
+            assert_eq!(
+                i32::from_le_bytes(ae.uploads["ae_length"][0..4].try_into().unwrap()),
+                expected_default_samples
+            );
+        }
+
+        serving.abort();
+        let _ = runtime.close();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

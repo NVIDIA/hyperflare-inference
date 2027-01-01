@@ -714,6 +714,9 @@ impl Bootstrap {
             audio_voices_dir: Some(optional_text("audio_voices_dir")?)
                 .filter(|dir| !dir.is_empty())
                 .map(std::path::PathBuf::from),
+            audio_default_voice: Some(optional_text("audio_default_voice")?)
+                .filter(|path| !path.trim().is_empty())
+                .map(std::path::PathBuf::from),
             bind: object
                 .get("bind")
                 .and_then(Value::as_str)
@@ -2571,7 +2574,26 @@ mod tests {
 
         let mut partial = config.clone();
         partial["core_parameter_defaults"] = json!({"gain": 2.0});
+        partial["audio_default_voice"] = json!("/tmp/default.wav");
         let loaded = Bootstrap::load(&partial.to_string(), &manifest).unwrap();
+        assert_eq!(
+            loaded.server.audio_default_voice.as_deref(),
+            Some(std::path::Path::new("/tmp/default.wav"))
+        );
+        for blank in ["", "   "] {
+            let mut blank_voice = config.clone();
+            blank_voice["audio_default_voice"] = json!(blank);
+            assert_eq!(
+                Bootstrap::load(&blank_voice.to_string(), &manifest)
+                    .unwrap()
+                    .server
+                    .audio_default_voice,
+                None
+            );
+        }
+        let mut bad_voice_type = config.clone();
+        bad_voice_type["audio_default_voice"] = json!(123);
+        assert!(Bootstrap::load(&bad_voice_type.to_string(), &manifest).is_err());
         assert_eq!(
             loaded.model.contract.resolve_core_parameters(&BTreeMap::new()).unwrap(),
             BTreeMap::from([("gain".into(), 2.0), ("bias".into(), -1.0)])

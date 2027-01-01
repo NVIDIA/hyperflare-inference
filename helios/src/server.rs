@@ -180,6 +180,10 @@ pub struct ServerConfig {
     /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
     /// Defaults to a per-process temporary directory when unset by the caller.
     pub audio_voices_dir: Option<std::path::PathBuf>,
+    /// Optional default reference WAV file (`[paths].audio_default_voice`) used by `/v1/audio/speech`
+    /// on voice-cloning cores when `ref_audio` and `voice` are omitted or `"voice": "default"` is
+    /// selected.
+    pub audio_default_voice: Option<std::path::PathBuf>,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
     /// Put the server to sleep automatically after this idle duration with no active requests.
@@ -215,6 +219,7 @@ impl Default for ServerConfig {
             capacity_hint: String::new(),
             video_dir: None,
             audio_voices_dir: None,
+            audio_default_voice: None,
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
             diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig::default(),
             sleep_on_idle: None,
@@ -1272,11 +1277,18 @@ impl Server {
         } else {
             None
         };
-        let voice_store = if capabilities.speech.as_ref().is_some_and(|s| s.voice_cloning) {
+        let voice_store = if let Some(speech) = capabilities.speech.as_ref().filter(|s| s.voice_cloning) {
             let dir = config.audio_voices_dir.clone().unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("flare-voices-{}-{run:x}", std::process::id()))
             });
-            Some(Arc::new(audio::VoiceStore::new(dir)?))
+            let default_voice = match config.audio_default_voice.as_deref() {
+                Some(path) => Some(audio::load_default_voice_file(speech, path)?),
+                None => None,
+            };
+            Some(Arc::new(audio::VoiceStore::with_default_voice(
+                dir,
+                default_voice,
+            )?))
         } else {
             None
         };

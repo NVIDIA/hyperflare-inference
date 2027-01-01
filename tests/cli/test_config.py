@@ -483,6 +483,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("paths", "hub_cache"): '"/tmp/hub"',
         ("paths", "video_dir"): '"/tmp/videos"',
         ("paths", "audio_voices_dir"): '"/tmp/voices"',
+        ("paths", "audio_default_voice"): '"/tmp/default_voice.wav"',
         ("paths", "adapter_dirs"): '["/tmp/adapters-a", "~/adapters-b"]',
         ("paths", "embedding_table_share"): '"/tmp/flare-tables"',
         ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',

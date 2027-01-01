@@ -22,6 +22,7 @@ pub struct Settings {
     pub model_directory: PathBuf,
     pub video_directory: PathBuf,
     pub audio_voices_directory: PathBuf,
+    pub audio_default_voice: Option<PathBuf>,
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
@@ -224,6 +225,7 @@ impl Settings {
         let audio_voices_directory = configuration
             .audio_voices_dir(home)
             .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home));
+        let audio_default_voice = configuration.audio_default_voice(home);
         let hub = HubOptions {
             core_cache: Some(model_directory.clone()),
             hub_cache: Some(
@@ -346,6 +348,7 @@ impl Settings {
             model_directory,
             video_directory,
             audio_voices_directory,
+            audio_default_voice,
             state_file: selected.with_file_name("desktop-state.json"),
             bind: SocketAddr::new(
                 configuration

@@ -1558,7 +1558,12 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   `FrontendContract.speech.languages` (rejected with HTTP 400 when unknown);
   voice conditioning uses reference audio via `AUDIO_ENCODE` and
   `AudioInputCapacity` (inline base64/data-URI `ref_audio` or registered
-  `voice`, mutually exclusive and required when `AUDIO_ENCODE` is enabled);
+  `voice`, mutually exclusive; when a default reference voice is configured via
+  `[paths].audio_default_voice` or uploaded under the name `"default"`, requests
+  that omit `ref_audio` and `voice` or pass `"voice": "default"` use the
+  uploaded `"default"` voice when present or `[paths].audio_default_voice`
+  otherwise, whereas unconfigured voice-cloning cores require `ref_audio` or a
+  registered `voice`);
   sampling parameters are clamped to core-declared ranges (`max_tokens: 0` is
   rejected); and prefix-cache keys isolate requests by `language_index` and a
   SHA-256 digest of the prepared `audio_reference` PCM. On standalone diffusion
@@ -1578,8 +1583,10 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   `languages`/`default_language`, and `POST /v1/audio/voices` returns HTTP 400.
 - **`GET /v1/audio/voices`, `POST /v1/audio/voices`, and
   `DELETE /v1/audio/voices/{id}`.** `GET` returns registered reference `voices`
-  (stored under `--audio-voices-dir`), `languages`, `default_language`,
-  `supports_instructions`, `supports_ref_text`, and `voice_cloning`. `POST`
+  (stored under `--audio-voices-dir`), `default_voice` (`true` when an uploaded
+  `"default"` voice or `[paths].audio_default_voice` is active), `languages`,
+  `default_language`, `supports_instructions`, `supports_ref_text`, and
+  `voice_cloning`. `POST`
   accepts `multipart/form-data` with required unique `name` and `audio` (or
   `audio_sample`) WAV, optional `ref_text` (when `audio_input.supports_ref_text`
   is true), and optional UTF-8 `type`/`consent` fields, rejecting unknown

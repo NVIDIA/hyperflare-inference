@@ -3213,6 +3213,8 @@ impl Worker {
         loaded.server_config_mut().video_dir = Some(self.settings.video_directory.clone());
         loaded.server_config_mut().audio_voices_dir =
             Some(self.settings.audio_voices_directory.clone());
+        loaded.server_config_mut().audio_default_voice =
+            self.settings.audio_default_voice.clone();
         phase.finish("Tokenizer loaded");
         let served_names = &mut loaded.server_config_mut().served_names;
         if !served_names.iter().any(|name| name == "flare-local") {

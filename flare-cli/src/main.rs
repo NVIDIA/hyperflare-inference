@@ -803,6 +803,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(dir) = &args.audio_voices_dir {
         config["audio_voices_dir"] = dir.to_string_lossy().into_owned().into();
     }
+    if let Some(wav) = configuration.audio_default_voice(&home) {
+        config["audio_default_voice"] = wav.to_string_lossy().into_owned().into();
+    }
     phase.finish(config["model_id"].as_str().unwrap_or_default());
     serve(
         owner,

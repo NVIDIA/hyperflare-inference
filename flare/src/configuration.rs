@@ -118,6 +118,7 @@ pub struct Paths {
     pub hub_cache: Option<String>,
     pub video_dir: Option<String>,
     pub audio_voices_dir: Option<String>,
+    pub audio_default_voice: Option<String>,
     /// Additional non-cache-managed directories of prepared adapter cores scanned alongside `<core_cache>/adapters`.
     pub adapter_dirs: Vec<String>,
     /// Private host directory through which local replicas share RAM-resident embedding tables.
@@ -325,6 +326,12 @@ impl Configuration {
     /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
     pub fn audio_voices_dir(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.audio_voices_dir.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+    /// Default reference WAV file used by `/v1/audio/speech` on voice-cloning cores when a request
+    /// omits `ref_audio` and `voice` or selects `"voice": "default"`.
+    pub fn audio_default_voice(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.audio_default_voice.as_deref())
+            .map(|path| expand(home, Path::new(path)))
     }
     /// Additional directories of prepared adapter cores scanned alongside `<core_cache>/adapters`.
     pub fn adapter_dirs(&self, home: &Path) -> Result<Vec<PathBuf>, Failure> {
@@ -784,5 +791,15 @@ embedding_table_storage = "disk"
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
         );
+        // `[paths].audio_default_voice` expands leading `~` and treats blank strings as unset.
+        let with_voice =
+            Configuration::parse("[paths]\naudio_default_voice = \"~/voices/default.wav\"\n")
+                .unwrap();
+        assert_eq!(
+            with_voice.audio_default_voice(Path::new("/home/alice")),
+            Some(PathBuf::from("/home/alice/voices/default.wav"))
+        );
+        let blank_voice = Configuration::parse("[paths]\naudio_default_voice = \"  \"\n").unwrap();
+        assert_eq!(blank_voice.audio_default_voice(Path::new("/home/alice")), None);
     }
 }
