@@ -157,3 +157,111 @@ def test_slow_rank_release_preserves_completed_export(tmp_path, capfd, slow_rank
     else:
         assert all((tmp_path / f'released-{rank}').exists() for rank in range(2))
         assert len(manifest(tmp_path / 'model').ranks) == 2
+
+
+def test_export_core_closes_prepared_then_host_regions_on_export_error(monkeypatch, tmp_path):
+    events = []
+
+    def fail_export(*args, **kwargs):
+        raise RuntimeError('export failed')
+
+    monkeypatch.setattr(model_core, 'export_model', fail_export)
+
+    class StubRegion:
+        def __init__(self, label, *, fail=False):
+            self.label = label
+            self.fail = fail
+            self.closed = False
+
+        def close(self):
+            events.append(f'region:{self.label}')
+            if self.fail:
+                raise OSError(f'close failed on {self.label}')
+            self.closed = True
+
+    class StubPrepared:
+        def __init__(self):
+            self.closed = False
+
+        def close(self, *, after_export=False):
+            events.append('prepared')
+            self.closed = True
+
+    prepared = StubPrepared()
+    regions = [StubRegion('first', fail=True), StubRegion('second')]
+    storage = SimpleNamespace(world=1, host_regions=regions)
+
+    with pytest.raises(RuntimeError, match='export failed'):
+        model_core.export_core(prepared, None, storage, tmp_path / 'model', options={}, publisher=publisher())
+
+    assert events == ['prepared', 'region:first', 'region:second']
+    assert prepared.closed is True
+    assert regions[1].closed is True
+
+
+def test_export_core_retains_host_regions_when_prepared_close_fails_to_drain(monkeypatch, tmp_path):
+    events = []
+
+    def fail_export(*args, **kwargs):
+        raise RuntimeError('export failed')
+
+    monkeypatch.setattr(model_core, 'export_model', fail_export)
+
+    class UndrainedPrepared:
+        def __init__(self):
+            self.closed = False
+            self._startup_undrained = True
+
+        def close(self, *, after_export=False):
+            events.append('prepared_close_attempt')
+            raise RuntimeError('native startup could not confirm stream drain')
+
+    region = SimpleNamespace(closed=False, close=lambda: events.append('region_closed'))
+    storage = SimpleNamespace(world=1, host_regions=[region])
+
+    with pytest.raises(RuntimeError, match='export failed') as exc_info:
+        model_core.export_core(
+            UndrainedPrepared(), None, storage, tmp_path / 'model', options={}, publisher=publisher(),
+        )
+
+    assert events == ['prepared_close_attempt']
+    assert any('prepared model cleanup failed' in note for note in getattr(exc_info.value, '__notes__', ()))
+
+
+def test_export_core_closes_remaining_regions_and_raises_first_error_on_happy_path(monkeypatch, tmp_path):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    events = []
+
+    def export(prepared, images, storage, path, **kwargs):
+        source = rank_source(path.parent / path.stem)
+        path.write_bytes(source.read_bytes())
+        return SimpleNamespace(memory_inventory={'rank': 0})
+
+    monkeypatch.setattr(model_core, 'export_model', export)
+
+    class StubRegion:
+        def __init__(self, label, *, fail=False):
+            self.label = label
+            self.fail = fail
+            self.closed = False
+
+        def close(self):
+            events.append(f'region:{self.label}')
+            if self.fail:
+                raise OSError('first region close error')
+            self.closed = True
+
+    prepared = SimpleNamespace(
+        closed=False,
+        close=lambda *, after_export=False: events.append('prepared'),
+    )
+    regions = [StubRegion('first', fail=True), StubRegion('second')]
+    storage = SimpleNamespace(world=1, host_regions=regions)
+
+    with pytest.raises(OSError, match='first region close error'):
+        model_core.export_core(prepared, None, storage, tmp_path / 'model', options={}, publisher=publisher())
+
+    assert events == ['prepared', 'region:first', 'region:second']
+    assert regions[1].closed is True

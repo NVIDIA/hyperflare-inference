@@ -121,6 +121,11 @@ fn step_error(step: &str, path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{step} {}: {error}", path.display()))
 }
 
+fn flock_exclusive_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
+    // SAFETY: `fd` is a live open file descriptor owned by the caller.
+    retry_interrupted(|| unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) })
+}
+
 /// Keep one manager per pool name on this host, independently of its region namespace.
 pub fn lock_pool(name: &str, socket: &Path) -> Result<File> {
     use std::os::unix::fs::MetadataExt;
@@ -148,17 +153,19 @@ pub fn lock_pool(name: &str, socket: &Path) -> Result<File> {
     if unsafe { libc::fchmod(lock.as_raw_fd(), 0o600) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let error = io::Error::last_os_error();
-        let mut holder = String::new();
-        lock.read_to_string(&mut holder)?;
-        return Err(io::Error::new(
-            error.kind(),
-            format!(
-                "pool '{name}' is already in use by {}: {error}",
-                holder.trim()
-            ),
-        ));
+    if let Err(error) = flock_exclusive_nonblocking(lock.as_raw_fd()) {
+        if error.kind() == io::ErrorKind::WouldBlock {
+            let mut holder = String::new();
+            let _ = lock.read_to_string(&mut holder);
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "pool '{name}' is already in use by {}: {error}",
+                    holder.trim()
+                ),
+            ));
+        }
+        return Err(step_error("lock", &path, error));
     }
     lock.set_len(0)?;
     writeln!(lock, "pid {} at {}", std::process::id(), socket.display())?;
@@ -268,12 +275,14 @@ impl Local {
         if unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            return Err(io::Error::new(
-                error.kind(),
-                format!("instance '{instance}' is already in use: {error}"),
-            ));
+        if let Err(error) = flock_exclusive_nonblocking(lock.as_raw_fd()) {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("instance '{instance}' is already in use: {error}"),
+                ));
+            }
+            return Err(step_error("lock", &lock_path, error));
         }
 
         for name in [
@@ -2650,5 +2659,43 @@ mod tests {
         create_private_directory(&created).unwrap();
         let mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn flock_exclusive_nonblocking_reports_contention_and_releases_on_drop() {
+        // Verify real non-blocking flock contention returns WouldBlock while a lock is held
+        // and succeeds once the holder releases it.
+        let name = instance("flock-eintr");
+        let (local, _cleanup) = local(&name, 64 << 10, 64 << 10);
+        let path = local.directory().join("probe.lock");
+        let first = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        flock_exclusive_nonblocking(first.as_raw_fd()).unwrap();
+
+        let second = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let contended = flock_exclusive_nonblocking(second.as_raw_fd()).unwrap_err();
+        assert_eq!(contended.kind(), io::ErrorKind::WouldBlock);
+
+        drop(first);
+        // Retry briefly on WouldBlock so a parallel test's fork/execve window
+        // holding a transient CLOEXEC copy of `first` cannot flake the re-lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match flock_exclusive_nonblocking(second.as_raw_fd()) {
+                Ok(()) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("failed to re-acquire lock after drop: {error}"),
+            }
+        }
     }
 }

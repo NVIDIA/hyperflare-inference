@@ -16,9 +16,10 @@ FlashInfer/b12x RoCE components
 ignition/components/roce/ is an Ignition adapter over the installed
 FlashInfer/b12x RoCE collective package (b12x.comm.roce) binding
 flare_heliopause.RoceProxy and CoreStorage.retained_storage(), and
-helios/src/execution/roce_proxy/ implements the companion native ABI 15
-RoCE RDMA proxy. The upstream FlashInfer Apache-2.0 license is reproduced
-in helios/licenses/FlashInfer.txt in the source tree and
+helios/src/execution/roce_proxy/ implements the companion native RoCE
+RDMA proxy supporting ABI 14, ABI 15, and rail-agnostic ABI 16. The
+upstream FlashInfer Apache-2.0 license is reproduced in
+helios/licenses/FlashInfer.txt in the source tree and
 licenses/FlashInfer.txt in binary distributions.
 
 libibverbs

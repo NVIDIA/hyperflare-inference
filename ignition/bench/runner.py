@@ -407,8 +407,9 @@ def run_benchmark(prepared, tokenizer, *, scenarios, warmup=5, repetitions=20, s
     for index, case in enumerate(cases):
         key = (case.batch, case.context_tokens, getattr(case, "chunk_tokens", 0))
         groups.setdefault(key, []).append(index)
-    generation = int(model.benchmark_requests.generation.max().item())
+    primary = None
     try:
+        generation = int(model.benchmark_requests.generation.max().item())
         for indices in groups.values():
             setup = max((cases[index] for index in indices), key=lambda case: getattr(case, "width", 0))
             for seed in seeds:
@@ -468,6 +469,7 @@ def run_benchmark(prepared, tokenizer, *, scenarios, warmup=5, repetitions=20, s
                 runner.restore()
                 runner.release_snapshot()
     except BaseException as error:
+        primary = error
         if progress is not None:
             try:
                 progress(result("incomplete", failure=f"{type(error).__name__}: {error}"))
@@ -475,5 +477,12 @@ def run_benchmark(prepared, tokenizer, *, scenarios, warmup=5, repetitions=20, s
                 error.add_note(f"could not save incomplete benchmark measurements: {output_error}")
         raise
     finally:
-        runner.close()
+        try:
+            runner.close()
+        except BaseException as close_error:
+            if primary is None:
+                raise
+            primary.add_note(
+                f"benchmark runner teardown failed: {type(close_error).__name__}: {close_error}"
+            )
     return result("complete")

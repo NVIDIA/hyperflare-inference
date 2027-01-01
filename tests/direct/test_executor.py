@@ -226,3 +226,139 @@ def test_startup_rank_storage_mismatch_rejects_before_launch(monkeypatch, buffer
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(run, range(2)))
     assert events == [[], []]
+
+
+def test_rank_steps_stop_notifies_surviving_peers_and_skips_local_sync_on_dead_peer(monkeypatch):
+    import socket
+    import threading
+
+    from ignition.direct import executor
+
+    closed_peers = []
+
+    class TrackingRunner(Runner):
+        def __init__(self, name):
+            super().__init__(1)
+            self.name = name
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+            closed_peers.append(self.name)
+
+    peer_runners = {f"rank{rank}": TrackingRunner(f"rank{rank}") for rank in (2, 3)}
+    monkeypatch.setattr(
+        executor, "StepRunner", lambda model, eager: peer_runners[threading.current_thread().name]
+    )
+
+    dead_root, dead_peer = socket.socketpair()
+    dead_peer.close()
+    dead_root.close()
+
+    live_roots, live_peers, threads = [], [], []
+    for name in ("rank2", "rank3"):
+        root, peer = socket.socketpair()
+        live_roots.append(root)
+        live_peers.append(peer)
+        thread = threading.Thread(
+            target=executor.serve_peer, args=(None, peer), kwargs={"eager": False}, name=name
+        )
+        thread.start()
+        threads.append(thread)
+
+    rank0 = TrackingRunner("rank0")
+    steps = object.__new__(executor.RankSteps)
+    steps.runner = rank0
+    steps.peers = (dead_root, *live_roots)
+    steps.stopped = False
+
+    try:
+        with pytest.raises(OSError):
+            steps.stop()
+        # Second stop() call is an idempotent no-op.
+        steps.stop()
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+    finally:
+        for sock in (*live_roots, *live_peers):
+            sock.close()
+
+    # Surviving peers exited cleanly and closed their runners; rank 0 skipped
+    # unbounded local CUDA sync on peer transport failure so teardown unwinds
+    # to PreparedRankGroup.close()'s watchdog.
+    assert rank0.closed == 0
+    assert peer_runners["rank2"].closed == 1
+    assert peer_runners["rank3"].closed == 1
+    assert set(closed_peers) == {"rank2", "rank3"}
+
+
+def test_rank_steps_stop_preserves_primary_error_and_attaches_secondary_notes(monkeypatch):
+    from ignition.direct import executor
+
+    events = []
+
+    def fake_send(peer, payload):
+        assert payload is None
+        events.append(("send", peer))
+        if peer == "peer1":
+            raise BrokenPipeError("peer1 gone")
+        if peer == "peer2":
+            raise ConnectionResetError("peer2 reset")
+
+    class TrackingRunner:
+        def __init__(self):
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+            events.append(("close", "rank0"))
+
+    monkeypatch.setattr(executor, "send_structured", fake_send)
+    steps = object.__new__(executor.RankSteps)
+    steps.runner = TrackingRunner()
+    steps.peers = ("peer1", "peer2", "peer3")
+    steps.stopped = False
+
+    with pytest.raises(BrokenPipeError, match="peer1 gone") as exc_info:
+        steps.stop()
+
+    assert events == [
+        ("send", "peer1"),
+        ("send", "peer2"),
+        ("send", "peer3"),
+    ]
+    assert steps.runner.closed == 0
+    notes = getattr(exc_info.value, "__notes__", [])
+    assert any("rank 2 stop failed: ConnectionResetError: peer2 reset" in note for note in notes)
+
+    # Idempotent no-op on repeat call.
+    steps.stop()
+    assert steps.runner.closed == 0
+
+
+def test_serve_peer_does_not_sync_runner_on_disconnect_error(monkeypatch):
+    import socket
+
+    from ignition.direct import executor
+
+    class TrackingRunner:
+        def __init__(self):
+            self.closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    runner = TrackingRunner()
+    monkeypatch.setattr(executor, "StepRunner", lambda model, eager: runner)
+    root, peer = socket.socketpair()
+    root.close()
+    try:
+        with pytest.raises(ConnectionError):
+            executor.serve_peer(None, peer, eager=False)
+    finally:
+        peer.close()
+
+    # Error unwind skips unbounded CUDA synchronize so the rank process exits
+    # promptly via os._exit(1) instead of deadlocking on a stranded collective.
+    assert runner.closed == 0

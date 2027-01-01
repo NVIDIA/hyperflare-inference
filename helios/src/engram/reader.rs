@@ -384,17 +384,10 @@ impl ResidentMapping {
         mapping.apply_thp_advice(thp)?;
         // The sealed read-only remap has its own page tables, even after loading
         // populated the backing RAM. Prepare them before row delivery starts.
-        if !writable
-            && unsafe {
-                libc::madvise(
-                    address as *mut libc::c_void,
-                    nbytes,
-                    libc::MADV_POPULATE_READ,
-                )
-            } != 0
-        {
-            let error = std::io::Error::last_os_error();
-            return Err(format!("populate resident embedding page tables: {error}").into());
+        if !writable {
+            unsafe { populate_resident_range(address, nbytes) }.map_err(|error| {
+                format!("populate resident embedding page tables: {error}")
+            })?;
         }
         Ok(mapping)
     }
@@ -575,22 +568,131 @@ pub(super) enum SealPolicy {
     ResidentSealed,
 }
 
+/// Maximum bytes populated per `MADV_POPULATE_READ` call to bound Linux `mmap_lock` hold time.
 #[cfg(target_os = "linux")]
+const POPULATE_READ_CHUNK_BYTES: usize = 64 << 20;
+
+#[cfg(unix)]
+unsafe fn populate_read_volatile(address: usize, nbytes: usize, page_size: usize) {
+    if nbytes == 0 {
+        return;
+    }
+    let step = page_size.max(1);
+    let ptr = address as *const u8;
+    let mut offset = 0usize;
+    while offset < nbytes {
+        // SAFETY: `offset < nbytes` and `[address, address + nbytes)` is valid for reads.
+        let _ = unsafe { ptr.add(offset).read_volatile() };
+        offset = offset.saturating_add(step);
+    }
+    // SAFETY: `nbytes > 0`, so `nbytes - 1 < nbytes` touches any trailing partial page.
+    let _ = unsafe { ptr.add(nbytes - 1).read_volatile() };
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg(unix)]
+unsafe fn populate_read_chunks_with<F>(
+    address: usize,
+    nbytes: usize,
+    chunk_bytes: usize,
+    page_size: usize,
+    mut advise_read: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(usize, usize) -> std::io::Result<()>,
+{
+    if nbytes == 0 {
+        return Ok(());
+    }
+    address.checked_add(nbytes).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "populate resident range overflow",
+        )
+    })?;
+    let page_size = page_size.max(1);
+    let chunk_bytes = chunk_bytes.max(page_size);
+    let mut offset = 0usize;
+    let mut use_volatile = false;
+    while offset < nbytes {
+        let step = (nbytes - offset).min(chunk_bytes);
+        let chunk_addr = address + offset;
+        if use_volatile {
+            unsafe { populate_read_volatile(chunk_addr, step, page_size) };
+            offset += step;
+            continue;
+        }
+        loop {
+            match advise_read(chunk_addr, step) {
+                Ok(()) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::EPERM)
+                    ) =>
+                {
+                    unsafe { populate_read_volatile(chunk_addr, step, page_size) };
+                    use_volatile = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        offset += step;
+    }
+    Ok(())
+}
+
+/// Populate read-only resident page tables for `[address, address + nbytes)`.
+///
+/// On Linux, issues `MADV_POPULATE_READ` in `64 MiB` chunks, retrying `EINTR`
+/// and falling back to page-stride volatile reads when `MADV_POPULATE_READ` is
+/// unavailable (`EINVAL`, `ENOSYS`, or `EPERM`).
+///
+/// # Safety
+///
+/// When `nbytes > 0`, `[address, address + nbytes)` must be a valid readable
+/// mapping for the duration of the call.
+#[cfg(unix)]
 pub(crate) unsafe fn populate_resident_range(address: usize, nbytes: usize) -> std::io::Result<()> {
     if nbytes == 0 {
         return Ok(());
     }
-    let rc = unsafe {
-        libc::madvise(
-            address as *mut libc::c_void,
-            nbytes,
-            libc::MADV_POPULATE_READ,
-        )
-    };
-    if rc == 0 {
+    let page_size = crate::os::page_size().max(1);
+    #[cfg(target_os = "linux")]
+    {
+        unsafe {
+            populate_read_chunks_with(
+                address,
+                nbytes,
+                POPULATE_READ_CHUNK_BYTES.max(page_size),
+                page_size,
+                |chunk_addr, chunk_len| {
+                    let rc = libc::madvise(
+                        chunk_addr as *mut libc::c_void,
+                        chunk_len,
+                        libc::MADV_POPULATE_READ,
+                    );
+                    if rc == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                },
+            )
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        address.checked_add(nbytes).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "populate resident range overflow",
+            )
+        })?;
+        unsafe { populate_read_volatile(address, nbytes, page_size) };
         Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -1293,6 +1395,9 @@ struct UnixLane {
     /// broken lane is never reused, keeping unconsumed or kernel-held slots
     /// quarantined until `ring` drops before `staging`.
     broken: Option<String>,
+    /// Kernel thread ID that ran this lane's most recent gather.
+    #[cfg(all(test, target_os = "linux"))]
+    gather_tid: i32,
 }
 
 #[cfg(unix)]
@@ -1305,8 +1410,9 @@ struct UnixOutput {
 #[cfg(unix)]
 impl UnixOutput {
     // SAFETY: The planner assigns each destination byte to exactly one fragment,
-    // and each read (with its fragments) belongs to one worker lane. The scoped
-    // join finishes every worker before the caller accesses or releases output.
+    // and each read (with its fragments) belongs to one worker lane. The
+    // `WaitGuard` in `LaneHelpers::gather` finishes every worker before
+    // the caller accesses or releases output.
     unsafe fn copy(self, fragment: &Fragment, source: *const u8) {
         assert!(fragment.destination <= self.len);
         assert!(fragment.nbytes <= self.len - fragment.destination);
@@ -1356,6 +1462,8 @@ impl UnixLane {
             slot_read: vec![0; depth],
             in_flight: 0,
             broken: None,
+            #[cfg(all(test, target_os = "linux"))]
+            gather_tid: 0,
         })
     }
 
@@ -1367,6 +1475,10 @@ impl UnixLane {
         stats: &Stats,
         record_progress: bool,
     ) -> Result<()> {
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            self.gather_tid = unsafe { libc::gettid() };
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.read(reads, fragments, output, stats, record_progress)
         }))
@@ -1550,7 +1662,191 @@ impl UnixLane {
     }
 }
 
+/// One lane's share of a multi-lane gather, borrowed from the dispatching caller.
+#[cfg(unix)]
+struct LaneJob {
+    lane: *mut UnixLane,
+    reads: *const [Read],
+    fragments: *const [Fragment],
+    output: UnixOutput,
+    stats: *const Stats,
+    record_progress: bool,
+}
+
+// SAFETY: `LaneHelpers::gather` gives each job exclusive access to one lane, and
+// its `WaitGuard` outlasts every use of the job by the receiving helper.
+#[cfg(unix)]
+unsafe impl Send for LaneJob {}
+
+#[cfg(unix)]
+const HELPER_EXITED: &str = "embedding read worker exited";
+
+#[cfg(unix)]
+struct LaneHelper {
+    jobs: std::sync::mpsc::SyncSender<LaneJob>,
+    results: std::sync::mpsc::Receiver<Result<()>>,
+}
+
+/// Threads that serve lanes `1..workers` of one `DiskReader` and block on their
+/// job channel between gathers. The gathering thread serves lane 0.
+#[cfg(unix)]
+#[derive(Default)]
+struct LaneHelpers {
+    helpers: Vec<LaneHelper>,
+    handles: Vec<std::thread::JoinHandle<()>>,
+}
+
+/// Waits for every dispatched helper to finish with its borrowed job, including
+/// when the gathering thread unwinds.
+#[cfg(unix)]
+struct WaitGuard<'a> {
+    helpers: &'a [LaneHelper],
+    dispatched: usize,
+    received: usize,
+    /// Indices into `helpers` of threads that exited without returning a result.
+    exited: Vec<usize>,
+}
+
+#[cfg(unix)]
+impl WaitGuard<'_> {
+    /// Returns the error of the lowest-numbered failing helper.
+    fn wait(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        while self.received < self.dispatched {
+            let index = self.received;
+            let next = self.helpers[index].results.recv();
+            self.received += 1;
+            let next = next.unwrap_or_else(|_| {
+                self.exited.push(index);
+                Err(HELPER_EXITED.into())
+            });
+            if result.is_ok() {
+                result = next;
+            }
+        }
+        result
+    }
+}
+
+#[cfg(unix)]
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LaneHelpers {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(unix)]
+impl LaneHelpers {
+    fn new(count: usize) -> Result<Self> {
+        // A spawn failure drops `pool`, which joins the helpers already started.
+        let mut pool = Self {
+            helpers: Vec::with_capacity(count),
+            handles: Vec::with_capacity(count),
+        };
+        for index in 1..=count {
+            let (jobs, job_queue) = std::sync::mpsc::sync_channel::<LaneJob>(1);
+            let (result_queue, results) = std::sync::mpsc::sync_channel(1);
+            let handle = std::thread::Builder::new()
+                .name(format!("flare-table-io-{index}"))
+                .spawn(move || {
+                    crate::os::unpin_current_thread();
+                    while let Ok(job) = job_queue.recv() {
+                        // SAFETY: The dispatching caller keeps every referent alive
+                        // and leaves this lane untouched until it receives the
+                        // result or observes `result_queue` disconnect, both of
+                        // which happen after these borrows end.
+                        let result = unsafe {
+                            (*job.lane).gather(
+                                &*job.reads,
+                                &*job.fragments,
+                                job.output,
+                                &*job.stats,
+                                job.record_progress,
+                            )
+                        };
+                        if result_queue.send(result).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|e| format!("start embedding read worker: {e}"))?;
+            pool.helpers.push(LaneHelper { jobs, results });
+            pool.handles.push(handle);
+        }
+        Ok(pool)
+    }
+
+    /// Ends and joins every helper. Later calls do nothing.
+    fn shutdown(&mut self) {
+        // Disconnecting the job channels ends each helper's receive loop.
+        self.helpers.clear();
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+
+    /// Runs `chunk`-sized shares of `reads` on consecutive `lanes`, returning the
+    /// error of the lowest-numbered failing lane.
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &mut self,
+        lanes: &mut [UnixLane],
+        reads: &[Read],
+        chunk: usize,
+        fragments: &[Fragment],
+        output: UnixOutput,
+        stats: &Stats,
+        record_progress: bool,
+    ) -> Result<()> {
+        let (local, remote) = lanes.split_first_mut().unwrap();
+        let mut shares = reads.chunks(chunk);
+        let first = shares.next().unwrap();
+        assert!(shares.len() <= remote.len() && shares.len() <= self.helpers.len());
+        let mut guard = WaitGuard {
+            helpers: &self.helpers,
+            dispatched: 0,
+            received: 0,
+            exited: Vec::new(),
+        };
+        for ((helper, lane), reads) in self.helpers.iter().zip(remote.iter_mut()).zip(shares) {
+            // A helper that exited disconnects both channels, so a failed send
+            // surfaces through `results` in the guard.
+            let _ = helper.jobs.send(LaneJob {
+                lane,
+                reads,
+                fragments,
+                output,
+                stats,
+                record_progress,
+            });
+            guard.dispatched += 1;
+        }
+        let local_result = local.gather(first, fragments, output, stats, record_progress);
+        let remote_result = guard.wait();
+        let exited = std::mem::take(&mut guard.exited);
+        drop(guard);
+        // Helpers hold pointers into `remote` until the guard has heard from all of
+        // them, so the lanes are borrowed again only here.
+        for index in exited {
+            remote[index]
+                .broken
+                .get_or_insert_with(|| HELPER_EXITED.to_string());
+        }
+        local_result.and(remote_result)
+    }
+}
+
 pub(crate) struct DiskReader {
+    // `Drop` joins these threads before `lanes` releases any ring or staging buffer.
+    #[cfg(unix)]
+    helpers: LaneHelpers,
     // Destroying each lane drops its io_uring before its registered staging buffer
     // and backing file descriptors.
     #[cfg(unix)]
@@ -1570,6 +1866,13 @@ pub(crate) struct DiskReader {
     batch_groups: Vec<(usize, usize)>,
     batch_scratch: Vec<u8>,
     stats: Arc<Stats>,
+}
+
+#[cfg(unix)]
+impl Drop for DiskReader {
+    fn drop(&mut self) {
+        self.helpers.shutdown();
+    }
 }
 
 // Accumulate locally so timing does not add atomic operations to each completion.
@@ -1599,6 +1902,8 @@ impl DiskReader {
     #[cfg(test)]
     fn test_stub(stats: Arc<Stats>) -> Self {
         Self {
+            #[cfg(unix)]
+            helpers: LaneHelpers::default(),
             #[cfg(unix)]
             lanes: Vec::new(),
             #[cfg(windows)]
@@ -1640,6 +1945,8 @@ impl DiskReader {
         Ok(Self {
             #[cfg(windows)]
             windows,
+            #[cfg(unix)]
+            helpers: LaneHelpers::new(workers - 1)?,
             #[cfg(unix)]
             lanes,
             #[cfg(unix)]
@@ -1797,35 +2104,15 @@ impl DiskReader {
                 len: output.len(),
             };
             if let Some((active_lanes, chunk)) = lane_fanout(self.reads.len(), self.lanes.len()) {
-                let fragments = &self.fragments;
-                let stats = &self.stats;
-                std::thread::scope(|scope| {
-                    let (local, helpers) = self.lanes[..active_lanes].split_first_mut().unwrap();
-                    let mut jobs = self.reads.chunks(chunk);
-                    let first = jobs.next().unwrap();
-                    let mut joins = Vec::with_capacity(helpers.len());
-                    for (index, (lane, reads)) in helpers.iter_mut().zip(jobs).enumerate() {
-                        joins.push(
-                            std::thread::Builder::new()
-                                .name(format!("flare-table-io-{}", index + 1))
-                                .spawn_scoped(scope, move || {
-                                    crate::os::unpin_current_thread();
-                                    lane.gather(reads, fragments, output, stats, record_progress)
-                                })
-                                .map_err(|e| format!("start embedding read worker: {e}"))?,
-                        );
-                    }
-                    let mut result = local.gather(first, fragments, output, stats, record_progress);
-                    for worker in joins {
-                        let next = worker
-                            .join()
-                            .unwrap_or_else(|_| Err("embedding read worker panicked".into()));
-                        if result.is_ok() {
-                            result = next;
-                        }
-                    }
-                    result
-                })?;
+                self.helpers.gather(
+                    &mut self.lanes[..active_lanes],
+                    &self.reads,
+                    chunk,
+                    &self.fragments,
+                    output,
+                    &self.stats,
+                    record_progress,
+                )?;
             } else {
                 self.lanes[0].gather(&self.reads, &self.fragments, output, &self.stats, record_progress)?;
             }
@@ -5603,6 +5890,311 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    /// Table and row IDs whose `reads` rows each need their own disk read.
+    #[cfg(unix)]
+    fn sparse_disk_table(name: &str, reads: usize) -> (TempFileGuard, Planes, Vec<i64>, Vec<u8>) {
+        const ROW_BYTES: usize = 256;
+        // 300 rows = 76.8 KiB, wider than one coalesced `CHUNK` read.
+        const STRIDE: usize = 300;
+        let bytes: Vec<u8> = (0..reads * STRIDE * ROW_BYTES)
+            .map(|i| (i * 17 + i / 251) as u8)
+            .collect();
+        let path =
+            std::env::temp_dir().join(format!("helios-engram-{name}-{}.bin", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let ids: Vec<i64> = (0..reads).map(|i| (i * STRIDE) as i64).collect();
+        let expected = ids
+            .iter()
+            .flat_map(|&id| &bytes[id as usize * ROW_BYTES..][..ROW_BYTES])
+            .copied()
+            .collect();
+        let planes = Planes::single(Plane::single(0, 0, bytes.len(), ROW_BYTES));
+        (TempFileGuard(path), planes, ids, expected)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_threads_exit(tids: &[i32]) {
+        // The kernel wakes a joiner shortly before it unlinks the thread from procfs.
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        for tid in tids {
+            let task = format!("/proc/self/task/{tid}");
+            while Path::new(&task).exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "helper thread {tid} is still running"
+                );
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn multi_lane_gathers_reuse_helper_threads_across_errors_and_join_on_drop() {
+        let (table, planes, ids, expected) = sparse_disk_table("lane-reuse", 80);
+        let bytes = std::fs::read(&table.0).unwrap();
+        let files = [Arc::new(open_file(&table.0).unwrap())];
+        for workers in [2, 4, 8] {
+            let mut disk =
+                DiskReader::from_files_with_depth(&files, Arc::default(), workers, 8).unwrap();
+            assert_eq!(disk.helpers.handles.len(), workers - 1);
+            let active = lane_fanout(ids.len(), workers).unwrap().0;
+            let mut helper_tids: Option<Vec<i32>> = None;
+            for round in 0..64 {
+                let mut actual = vec![0xA5u8; expected.len()];
+                let truncated = round % 8 == 5;
+                if truncated {
+                    let file = OpenOptions::new().write(true).open(&table.0).unwrap();
+                    file.set_len(BLOCK as u64).unwrap();
+                }
+                // Truncated rounds are odd, so they never record progress.
+                let demand = round % 2 == 0;
+                let progress = disk.stats.disk_progress();
+                let result = disk.gather(
+                    &planes,
+                    &ids,
+                    &mut actual,
+                    GatherPriority::default(),
+                    false,
+                    demand,
+                );
+                let recorded = disk.stats.disk_progress() - progress;
+                assert_eq!(recorded, if demand { ids.len() as u64 } else { 0 });
+                if truncated {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("Engram read at"), "{error}");
+                    std::fs::write(&table.0, &bytes).unwrap();
+                } else {
+                    result.unwrap();
+                    assert_eq!(actual, expected, "workers={workers} round={round}");
+                }
+                assert!(!disk.is_poisoned());
+                assert_eq!(disk.lanes[0].gather_tid, unsafe { libc::gettid() });
+                let tids: Vec<_> = disk.lanes[1..active].iter().map(|l| l.gather_tid).collect();
+                assert_eq!(helper_tids.get_or_insert_with(|| tids.clone()), &tids);
+            }
+            let tids = helper_tids.unwrap();
+            let distinct: std::collections::HashSet<_> = tids
+                .iter()
+                .copied()
+                .chain([disk.lanes[0].gather_tid])
+                .collect();
+            assert_eq!(distinct.len(), active, "each lane needs its own thread");
+            drop(disk);
+            assert_threads_exit(&tids);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn helper_lane_panic_poisons_reader_and_drop_still_joins() {
+        let (table, planes, ids, expected) = sparse_disk_table("lane-panic", 80);
+        let files = [Arc::new(open_file(&table.0).unwrap())];
+        let mut disk = DiskReader::from_files_with_depth(&files, Arc::default(), 4, 8).unwrap();
+        let mut actual = vec![0u8; expected.len()];
+        disk.gather(
+            &planes,
+            &ids,
+            &mut actual,
+            GatherPriority::default(),
+            false,
+            true,
+        )
+        .unwrap();
+        let (active, chunk) = lane_fanout(disk.reads.len(), disk.lanes.len()).unwrap();
+        // Lane 0 owns destinations below this length, so only helper lanes panic in `copy`.
+        let output = UnixOutput {
+            address: actual.as_mut_ptr() as usize,
+            len: chunk * 256,
+        };
+        let error = disk
+            .helpers
+            .gather(
+                &mut disk.lanes[..active],
+                &disk.reads,
+                chunk,
+                &disk.fragments,
+                output,
+                &disk.stats,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("embedding read worker panicked"), "{error}");
+        assert!(disk.lanes[0].broken.is_none());
+        assert!(
+            disk.lanes[1..active]
+                .iter()
+                .all(|l| l.broken.is_some() && l.in_flight == 0)
+        );
+        assert!(disk.is_poisoned());
+        let error = disk
+            .gather(
+                &planes,
+                &ids,
+                &mut actual,
+                GatherPriority::default(),
+                false,
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("lane failed earlier"), "{error}");
+        let tids: Vec<_> = disk.lanes[1..active].iter().map(|l| l.gather_tid).collect();
+        drop(disk);
+        assert_threads_exit(&tids);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn helper_exit_poisons_only_its_lane_after_active_siblings_finish() {
+        use std::sync::{atomic::AtomicUsize, mpsc};
+        let (table, planes, ids, expected) = sparse_disk_table("lane-exit", 128);
+        let files = [Arc::new(open_file(&table.0).unwrap())];
+        let mut disk = DiskReader::from_files_with_depth(&files, Arc::default(), 4, 8).unwrap();
+        assert_eq!(lane_fanout(ids.len(), 4), Some((4, 32)));
+
+        // Lane 1's helper takes a job and exits without a result. Lane 2's helper
+        // starts its gather only after that exit. Lane 3 keeps its own helper.
+        let (exit_jobs, exit_queue) = mpsc::sync_channel::<LaneJob>(1);
+        let (exit_results, results) = mpsc::sync_channel::<Result<()>>(1);
+        disk.helpers.helpers[0] = LaneHelper {
+            jobs: exit_jobs,
+            results,
+        };
+        let (exited, sibling_start) = mpsc::channel::<()>();
+        disk.helpers.handles.push(std::thread::spawn(move || {
+            let _exited = exited;
+            let _ = exit_queue.recv().unwrap();
+            drop(exit_queue);
+            drop(exit_results);
+        }));
+        let (jobs, sibling_queue) = mpsc::sync_channel::<LaneJob>(1);
+        let (sibling_results, results) = mpsc::sync_channel(1);
+        disk.helpers.helpers[1] = LaneHelper { jobs, results };
+        let finished = Arc::new(AtomicUsize::new(0));
+        let sibling_finished = finished.clone();
+        disk.helpers.handles.push(std::thread::spawn(move || {
+            while let Ok(job) = sibling_queue.recv() {
+                // Disconnects once the exiting helper has dropped its channels.
+                let _ = sibling_start.recv();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                // SAFETY: Same contract as the helper loop in `LaneHelpers::new`.
+                let result = unsafe {
+                    (*job.lane).gather(
+                        &*job.reads,
+                        &*job.fragments,
+                        job.output,
+                        &*job.stats,
+                        job.record_progress,
+                    )
+                };
+                sibling_finished.fetch_add(1, Ordering::Release);
+                sibling_results.send(result).unwrap();
+            }
+        }));
+
+        for round in 1..=2 {
+            let mut actual = vec![0xA5u8; expected.len()];
+            let error = disk
+                .gather(
+                    &planes,
+                    &ids,
+                    &mut actual,
+                    GatherPriority::default(),
+                    false,
+                    true,
+                )
+                .unwrap_err()
+                .to_string();
+            assert_eq!(finished.load(Ordering::Acquire), round);
+            assert!(error.contains(HELPER_EXITED), "{error}");
+            let share = 32 * 256;
+            assert_eq!(actual[..share], expected[..share]);
+            assert!(actual[share..2 * share].iter().all(|&byte| byte == 0xA5));
+            assert_eq!(actual[2 * share..], expected[2 * share..]);
+            assert_eq!(disk.lanes[1].broken.as_deref(), Some(HELPER_EXITED));
+            assert!(
+                [0, 2, 3]
+                    .iter()
+                    .all(|&lane| disk.lanes[lane].broken.is_none())
+            );
+            assert!(disk.is_poisoned());
+        }
+        disk.helpers.shutdown();
+        assert!(disk.helpers.handles.is_empty());
+        disk.helpers.shutdown();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn wait_guard_holds_an_unwind_until_dispatched_helpers_finish() {
+        use std::sync::{atomic::AtomicBool, mpsc};
+        let (jobs, _job_queue) = mpsc::sync_channel(1);
+        let (result_queue, results) = mpsc::sync_channel(1);
+        let helpers = [LaneHelper { jobs, results }];
+        let finished = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                finished.store(true, Ordering::Release);
+                result_queue.send(Ok(())).unwrap();
+            });
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = WaitGuard {
+                    helpers: &helpers,
+                    dispatched: 1,
+                    received: 0,
+                    exited: Vec::new(),
+                };
+                panic!("gathering thread panicked");
+            }));
+            assert!(unwound.is_err());
+            assert!(finished.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "microbenchmark"]
+    fn benchmark_multi_lane_disk_gather() {
+        const ITERATIONS: usize = 2000;
+        for (workers, reads) in [(2, 80), (4, 80), (8, 24), (8, 80), (8, 128)] {
+            let (table, planes, ids, expected) = sparse_disk_table("lane-bench", reads);
+            let files = [Arc::new(open_file(&table.0).unwrap())];
+            let mut disk =
+                DiskReader::from_files_with_depth(&files, Arc::default(), workers, DEPTH).unwrap();
+            let mut actual = vec![0u8; expected.len()];
+            let mut durations: Vec<_> = (0..ITERATIONS)
+                .map(|_| {
+                    // Space gathers apart so that helpers park, as they do between decode steps.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    let start = Instant::now();
+                    disk.gather(
+                        &planes,
+                        &ids,
+                        &mut actual,
+                        GatherPriority::default(),
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                    start.elapsed().as_nanos() as f64 / 1e3
+                })
+                .collect();
+            assert_eq!(actual, expected);
+            durations.sort_unstable_by(f64::total_cmp);
+            println!(
+                "multi-lane disk gather: workers={workers} reads={reads} lanes={} \
+                 p50={:.1} us p90={:.1} us mean={:.1} us",
+                lane_fanout(reads, workers).map_or(1, |(lanes, _)| lanes),
+                durations[ITERATIONS / 2],
+                durations[ITERATIONS * 9 / 10],
+                durations.iter().sum::<f64>() / ITERATIONS as f64,
+            );
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn retained_resident_mapping_is_read_only_and_future_seal_rejects_writable_mapping() {
@@ -5854,9 +6446,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn pinned_caller_disk_gather_and_cached_hits_unpin_scoped_helpers() {
+    fn pinned_caller_disk_gather_and_cached_hits_unpin_helpers() {
         // Run from a freshly spawned thread pinned to a single CPU so we exercise both
-        // `DiskReader::gather` (`workers = 2` scoped `flare-table-io-*` helpers) and
+        // `DiskReader::gather` (`workers = 2`, one `flare-table-io-1` helper) and
         // `copy_cached_hits` (`hits.len() >= 2048` scoped fan-out helpers) with
         // `crate::os::unpin_current_thread()` on worker entry.
         let rows = 2304usize;
@@ -5896,7 +6488,7 @@ mod tests {
                 false,
             )
             .unwrap();
-            // First gather spans 72 64 KiB reads (`lane_fanout(72, 2) == Some((2, 36))`) -> spawns `flare-table-io-1`.
+            // First gather spans 72 64 KiB reads (`lane_fanout(72, 2) == Some((2, 36))`) -> runs lane 1 on `flare-table-io-1`.
             let mut out1 = vec![0xAAu8; expected.len()];
             reader.gather(&planes, &ids, &mut out1).unwrap();
             assert_eq!(out1, expected);
@@ -6524,6 +7116,69 @@ mod tests {
         assert_ne!(addr, 0);
         assert_eq!(len, page * 2);
         assert!(!resident.is_shared_memfd());
+        unsafe { populate_resident_range(addr, len) }.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn populate_read_chunks_splits_retries_eintr_falls_back_and_propagates_fatal_errors() {
+        let page = crate::os::page_size().max(4096);
+        let mapping = ResidentMapping::anonymous(page * 5, ThpAdvice::Default).unwrap();
+        mapping.make_read_only().unwrap();
+        let addr = mapping.address;
+        let len = mapping.nbytes;
+
+        // 1. Chunks cleanly at `2 * page` and retries `EINTR` without skipping any chunk.
+        let mut seen = Vec::new();
+        let mut eintr_left = 2usize;
+        unsafe {
+            populate_read_chunks_with(addr, len, page * 2, page, |chunk_addr, chunk_len| {
+                seen.push((chunk_addr - addr, chunk_len));
+                if chunk_addr == addr + page * 2 && eintr_left > 0 {
+                    eintr_left -= 1;
+                    return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+                }
+                Ok(())
+            })
+        }
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (0, page * 2),
+                (page * 2, page * 2),
+                (page * 2, page * 2),
+                (page * 2, page * 2),
+                (page * 4, page),
+            ]
+        );
+
+        // 2. `EINVAL`, `ENOSYS`, and `EPERM` fall back to page-stride volatile reads and stop
+        //    issuing failing `madvise` syscalls for subsequent chunks.
+        for errno in [libc::EINVAL, libc::ENOSYS, libc::EPERM] {
+            let mut calls = 0usize;
+            unsafe {
+                populate_read_chunks_with(addr, len, page * 2, page, |_chunk_addr, _chunk_len| {
+                    calls += 1;
+                    Err(std::io::Error::from_raw_os_error(errno))
+                })
+            }
+            .unwrap();
+            assert_eq!(calls, 1, "errno {errno} should switch remaining chunks to volatile fallback");
+        }
+
+        // 3. Fatal errors (`ENOMEM`, `EFAULT`) propagate immediately instead of being swallowed.
+        for errno in [libc::ENOMEM, libc::EFAULT] {
+            let err = unsafe {
+                populate_read_chunks_with(addr, len, page * 2, page, |_chunk_addr, _chunk_len| {
+                    Err(std::io::Error::from_raw_os_error(errno))
+                })
+            }
+            .unwrap_err();
+            assert_eq!(err.raw_os_error(), Some(errno));
+        }
+
+        // 4. Live sealed read-only mapping population succeeds end-to-end.
         unsafe { populate_resident_range(addr, len) }.unwrap();
     }
 }

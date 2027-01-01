@@ -42,8 +42,10 @@ def startup_core(tmp_path_factory):
 
 @pytest.mark.parametrize("failure", (False, True), ids=("persistent-shared-outputs", "rank-status-failure"))
 def test_exported_startup_producers_precede_native_readiness(startup_core, failure):
+    from ignition.preparation.module_images import cupti_library
+
     root, executable, directory = startup_core
-    command = [str(executable), str(directory), "--tp4-collective"]
+    command = [str(executable), str(directory), "--tp4-collective", "--cupti", str(cupti_library())]
     if failure:
         command.append("--startup-failure")
     result = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=180)
@@ -67,8 +69,11 @@ def test_exported_tp4_collectives_replay_after_preparation_exit(tmp_path):
     ], cwd=root, text=True, capture_output=True, timeout=300)
     assert exported.returncode == 0, exported.stdout + exported.stderr
     assert "all four preparation ranks exited" in exported.stdout
+    from ignition.preparation.module_images import cupti_library
+
     replay = subprocess.run([
         str(target / "debug/test_fixed_runtime_core"), str(tmp_path), "--tp4-collective",
+        "--cupti", str(cupti_library()),
     ], cwd=root, text=True, capture_output=True, timeout=180)
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert "native TP4 collective core replay passed after Python exit" in replay.stdout

@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import warnings
 
 from . import _replace
 
@@ -143,7 +144,7 @@ def declare_cooperative_grid_policy(policy: str, *, min_compute_sms: int | None 
     return _apply
 
 
-def _declared_cooperative_grid_policy(kernel) -> tuple[str, int | None]:
+def _resolve_declared_cooperative_grid_policy(kernel) -> tuple[str, int | None, bool]:
     candidates = [getattr(kernel, "metadata", None)]
     src = getattr(kernel, "src", None)
     fn = getattr(src, "fn", None) if src is not None else None
@@ -159,13 +160,13 @@ def _declared_cooperative_grid_policy(kernel) -> tuple[str, int | None]:
         if policy is not None:
             min_sms = getattr(obj, "_flare_cooperative_min_compute_sms", None)
             _validate_cooperative_policy_args(policy, min_sms)
-            return policy, min_sms
+            return policy, min_sms, True
         policy = getattr(obj, "cooperative_grid_policy", None)
         if policy is not None:
             min_sms = getattr(obj, "cooperative_min_compute_sms", None)
             _validate_cooperative_policy_args(policy, min_sms)
-            return policy, min_sms
-    return "fixed", None
+            return policy, min_sms, True
+    return "fixed", None, False
 
 
 @contextmanager
@@ -375,7 +376,7 @@ def _query_cooperative_blocks_per_sm(function: int, block_threads: int, shared_b
     return int(blocks_per_sm)
 
 
-def record_cooperative_kernel_capture(
+def _record_cooperative_kernel_capture(
     function: int,
     *,
     policy: str,
@@ -387,20 +388,7 @@ def record_cooperative_kernel_capture(
     blocks_per_sm: int | None = None,
     stream: object | None = None,
     node: int | None = None,
-) -> None:
-    """Record cooperative grid policy and minimum SM floor on active capture trackers.
-
-    Callers must declare ``policy`` explicitly (``"clamp_largest_axis"`` or
-    ``"fixed"``). When ``policy == "clamp_largest_axis"``, ``min_compute_sms``
-    records only the kernel's explicit minimum SM floor (when positive) and
-    never pins the graph to the export GPU's full SM count. When
-    ``policy == "fixed"``, ``min_compute_sms`` must be a positive integer or
-    ``None`` (in which case the floor defaults to
-    ``ceil(total_ctas / blocks_per_sm)``). Callers passing ``stream=`` without
-    an explicit ``node=`` must invoke this helper immediately after launching
-    the kernel on ``stream`` so the stream's capture frontier holds that
-    kernel's ``CUgraphNode``.
-    """
+) -> int | None:
     _validate_cooperative_policy_args(policy, min_compute_sms, reserve_sms=reserve_sms)
     if type(function) is not int or function <= 0:
         raise ValueError(f"cooperative function handle must be a positive integer, got {function!r}")
@@ -412,7 +400,7 @@ def record_cooperative_kernel_capture(
     min_sms_active = _has_active_min_compute_sms_tracker()
     binding_active = _has_active_kernel_sm_binding_tracker()
     if not policy_active and not min_sms_active and not binding_active:
-        return
+        return None
     resolved_node = int(node) if node is not None and node > 0 else _captured_frontier_kernel_node(
         stream, function=function
     )
@@ -476,6 +464,47 @@ def record_cooperative_kernel_capture(
             from b12x._lib.utils.device import record_min_compute_sms
 
             record_min_compute_sms(effective_floor)
+    return required_sms
+
+
+def record_cooperative_kernel_capture(
+    function: int,
+    *,
+    policy: str,
+    min_compute_sms: int | None = None,
+    reserve_sms: int = 0,
+    total_ctas: int | None = None,
+    block_threads: int | None = None,
+    shared_bytes: int | None = None,
+    blocks_per_sm: int | None = None,
+    stream: object | None = None,
+    node: int | None = None,
+) -> None:
+    """Record cooperative grid policy and minimum SM floor on active capture trackers.
+
+    Callers must declare ``policy`` explicitly (``"clamp_largest_axis"`` or
+    ``"fixed"``). When ``policy == "clamp_largest_axis"``, ``min_compute_sms``
+    records only the kernel's explicit minimum SM floor (when positive) and
+    never pins the graph to the export GPU's full SM count. When
+    ``policy == "fixed"``, ``min_compute_sms`` must be a positive integer or
+    ``None`` (in which case the floor defaults to
+    ``ceil(total_ctas / blocks_per_sm)``). Callers passing ``stream=`` without
+    an explicit ``node=`` must invoke this helper immediately after launching
+    the kernel on ``stream`` so the stream's capture frontier holds that
+    kernel's ``CUgraphNode``.
+    """
+    _record_cooperative_kernel_capture(
+        function,
+        policy=policy,
+        min_compute_sms=min_compute_sms,
+        reserve_sms=reserve_sms,
+        total_ctas=total_ctas,
+        block_threads=block_threads,
+        shared_bytes=shared_bytes,
+        blocks_per_sm=blocks_per_sm,
+        stream=stream,
+        node=node,
+    )
 
 
 def _record_cooperative_capture(self, function, grid_x, grid_y, grid_z, stream=None) -> None:
@@ -484,7 +513,7 @@ def _record_cooperative_capture(self, function, grid_x, grid_y, grid_z, stream=N
         return
     policy = getattr(self, "cooperative_grid_policy", "fixed")
     min_sms = getattr(self, "cooperative_min_compute_sms", None)
-    record_cooperative_kernel_capture(
+    required_sms = _record_cooperative_kernel_capture(
         int(function),
         policy=policy,
         min_compute_sms=min_sms,
@@ -493,6 +522,23 @@ def _record_cooperative_capture(self, function, grid_x, grid_y, grid_z, stream=N
         shared_bytes=int(self.shared),
         stream=stream,
     )
+    if required_sms is None or getattr(self, "cooperative_grid_policy_declared", False):
+        return
+    from ignition.preparation.kv_codec import active_sm_cap
+
+    device = self._current_device() if getattr(self, "device_agnostic", False) else None
+    sm_cap = active_sm_cap(device)
+    if sm_cap is not None and required_sms > sm_cap:
+        kernel_name = getattr(self, "name", f"{int(function):#x}")
+        warnings.warn(
+            f"unmarked cooperative Triton kernel {kernel_name!r} recorded "
+            f"min_compute_sms={required_sms} with policy={policy!r} during graph capture "
+            f"(grid=({int(grid_x)}, {int(grid_y)}, {int(grid_z)}), total_ctas={total_ctas}), "
+            f"exceeding active SM cap {sm_cap}; annotate clamp-safe kernels with "
+            "@declare_cooperative_grid_policy('clamp_largest_axis') or reduce the cooperative grid",
+            RuntimeWarning,
+            stacklevel=3,
+        )
 
 
 def _attributes_launcher(self):
@@ -555,8 +601,12 @@ def replacements():
             '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
             '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
             '    self.launch_pdl = getattr(kernel.metadata, "launch_pdl", False)\n'
-            '    from ignition.runtime_patches.static_triton import _declared_cooperative_grid_policy\n'
-            '    self.cooperative_grid_policy, self.cooperative_min_compute_sms = _declared_cooperative_grid_policy(kernel)\n'
+            '    from ignition.runtime_patches.static_triton import _resolve_declared_cooperative_grid_policy\n'
+            '    (\n'
+            '        self.cooperative_grid_policy,\n'
+            '        self.cooperative_min_compute_sms,\n'
+            '        self.cooperative_grid_policy_declared,\n'
+            '    ) = _resolve_declared_cooperative_grid_policy(kernel)\n'
             '    self._has_tensordesc = False\n',
         ),
     ), allow_applied=True)

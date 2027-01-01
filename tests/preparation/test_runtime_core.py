@@ -45,6 +45,52 @@ def test_template_export_rejects_released_zero_template():
         _graphs({"decode": SimpleNamespace(raw_cuda_graph=lambda: 0, _flare_instantiation_flags=8)})
 
 
+def _load_operand_pointers():
+    import importlib.util
+
+    tests_dir = Path(__file__).resolve().parents[2] / "helios/tests"
+    spec = importlib.util.spec_from_file_location("runtime_core_fixture", tests_dir / "runtime_core_fixture.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(tests_dir))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        if sys.path and sys.path[0] == str(tests_dir):
+            sys.path.pop(0)
+    return module.operand_pointers
+
+
+def test_runtime_core_fixture_operand_pointers_scans_and_validates():
+    import struct
+
+    operand_pointers = _load_operand_pointers()
+    spans = {
+        "input": (0x7F0000000000, 0x7F0000001000),
+        "scale": (0x7F0000002000, 0x7F0000003000),
+        "rows_32": (0x7F0000004000, 0x7F0000005000),
+    }
+    offsets = {"input": 128, "scale": 0}
+    inp, scale, rows, untracked = 0x7F0000000080, 0x7F0000002000, 0x7F0000004000, 0x7F0000009000
+
+    def scan(layout, *values):
+        return operand_pointers(struct.pack(layout, *values), spans, offsets, lambda value: value == untracked)
+
+    assert scan("<QiiQ", inp, 32, 64, scale) == [(0, "input"), (16, "scale")]
+    assert scan("<3i", 32, 64, 128) == []
+    assert scan("<16Q", inp, *[scale] * 15) == [(0, "input")]
+
+    for layout, values, match in (
+        ("<16Q", [0] * 16, "tensor map base is not a fixture operand"),
+        ("<iQ", [7, scale], "unaligned pointer to scale at byte 4"),
+        ("<Q", [rows], "non-operand rows_32"),
+        ("<Q", [inp + 8], r"input\+136"),
+        ("<Q", [untracked], "untracked device address"),
+    ):
+        with pytest.raises(AssertionError, match=match):
+            scan(layout, *values)
+
+
 @pytest.mark.parametrize("graph", [dict(name="decode"), dict(name="decode", recorded=1, graph=1),
     dict(name="decode", recorded=1, executable=1), dict(name="decode", recorded=1, instantiate_flags=1),
     dict(name="decode", graph=1, executable=1, instantiate_flags=1),
@@ -254,14 +300,19 @@ def test_payload_forms_preserve_signatures_and_replay(tmp_path, fixture, binary,
             assert left.keys() == right.keys() == ["flare.payload"]
             assert left.get_tensor("flare.payload").tobytes() == right.get_tensor("flare.payload").tobytes()
 
+    from ignition.preparation.module_images import cupti_library
+
     for directory in (original, packed, restored):
         if directory != original:
             for fixture_file in original.iterdir():
                 if fixture_file.is_file():
                     shutil.copyfile(fixture_file, directory / fixture_file.name)
-        result = subprocess.run([
-            str(root / "helios/target/debug" / binary), str(directory),
-        ], cwd=root, text=True, capture_output=True, timeout=60)
+        command = [str(root / "helios/target/debug" / binary), str(directory)]
+        if binary == "test_runtime_core":
+            command += ["--cupti", str(cupti_library())]
+        result = subprocess.run(
+            command,
+            cwd=root, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
         assert expected in result.stdout
 
@@ -303,8 +354,11 @@ def test_captured_weight_payloads_survive_relocation_and_capacity_changes(tmp_pa
         assert set(groups) == {"layer-000", "layer-001"}
         payloads.append(groups)
         addresses.append(json.loads((directory / "expected.json").read_text())["addresses"])
+        from ignition.preparation.module_images import cupti_library
+
         result = subprocess.run([
             str(root / "helios/target/debug/test_runtime_core"), str(directory),
+            "--cupti", str(cupti_library()),
         ], cwd=root, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "192 graph launches" in result.stdout
@@ -389,7 +443,12 @@ def test_core_replays_without_python(tmp_path, fixture, binary, expected, exec_h
             assert name in document.SerializeToString()
             assert any(name + b"\0" in contents(module.file) for module in document.modules)
     if not exec_handover:
-        result = subprocess.run([executable, str(tmp_path)],
+        from ignition.preparation.module_images import cupti_library
+
+        command = [executable, str(tmp_path)]
+        if binary == "test_runtime_core":
+            command += ["--cupti", str(cupti_library())]
+        result = subprocess.run(command,
                                 cwd=root, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
     assert expected in result.stdout

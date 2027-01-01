@@ -28,6 +28,9 @@ _TUNING_GROWTH_BYTES = 1 << 30
 _TUNING_GROWTH_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
     "flare_tuning_growth_bytes_override", default=None
 )
+_INTEGRATED_HEADROOM_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
+    "flare_integrated_headroom_bytes_override", default=None
+)
 # Linux unified-memory SoCs with <= 16 GiB DRAM (e.g. 8-16 GiB Jetson Orin) use scaled host
 # budgets; > 16 GiB integrated hosts, Windows WDDM iGPUs, and discrete GPUs use the full budgets
 # above. On 8 GiB Orin Nano (7.37 GiB MemTotal), a spawned PyTorch+CUDA worker used 605 MiB RSS
@@ -79,6 +82,21 @@ def tuning_growth_bytes_override(nbytes: int | None):
         _TUNING_GROWTH_BYTES_OVERRIDE.reset(token)
 
 
+@contextmanager
+def integrated_headroom_bytes_override(nbytes: int | None):
+    """Temporarily scope the integrated-GPU OS-headroom reservation for a preparation block."""
+    if nbytes is not None and (type(nbytes) is not int or nbytes < 0):
+        raise ValueError("integrated_headroom_bytes_override must be None or a nonnegative integer")
+    if nbytes is None:
+        yield
+        return
+    token = _INTEGRATED_HEADROOM_BYTES_OVERRIDE.set(nbytes)
+    try:
+        yield
+    finally:
+        _INTEGRATED_HEADROOM_BYTES_OVERRIDE.reset(token)
+
+
 def is_small_integrated_memory(total_bytes: int) -> bool:
     """Whether a Linux integrated GPU's total DRAM falls in the <= 16 GiB small-SoC tier."""
     # Windows WDDM reports ~50% of system RAM as GPU total, so a 32 GiB laptop can report <= 16 GiB.
@@ -93,21 +111,26 @@ def _resolve_tuning_growth_bytes(tuning_growth_bytes: int | None) -> int | None:
     return _TUNING_GROWTH_BYTES_OVERRIDE.get()
 
 
+def _integrated_headroom_bytes(default: int = _HEADROOM_BYTES) -> int:
+    override = _INTEGRATED_HEADROOM_BYTES_OVERRIDE.get()
+    return default if override is None else override
+
+
 def _integrated_tuning_budget(total_bytes: int, *, tuning_growth_bytes: int | None = None) -> tuple[int, int, int]:
     """Return (os_headroom, tuning_growth, worker_bytes) for an integrated GPU of total_bytes."""
-    if is_small_integrated_memory(total_bytes):
+    small = is_small_integrated_memory(total_bytes)
+    os_headroom = _integrated_headroom_bytes(
+        _SMALL_INTEGRATED_HEADROOM_BYTES if small else _HEADROOM_BYTES
+    )
+    if small:
         growth = (
             _SMALL_INTEGRATED_TUNING_GROWTH_BYTES
             if tuning_growth_bytes is None
             else tuning_growth_bytes
         )
-        return (
-            _SMALL_INTEGRATED_HEADROOM_BYTES,
-            growth,
-            _SMALL_INTEGRATED_WORKER_BYTES,
-        )
+        return (os_headroom, growth, _SMALL_INTEGRATED_WORKER_BYTES)
     growth = _TUNING_GROWTH_BYTES if tuning_growth_bytes is None else tuning_growth_bytes
-    return (_HEADROOM_BYTES, growth, _WORKER_BYTES)
+    return (os_headroom, growth, _WORKER_BYTES)
 
 
 def cpu_workers(requested=None, *, pools=1):
@@ -156,8 +179,8 @@ def _swap_thrash_guarded() -> bool:
     return total > 0 and not is_small_integrated_memory(total)
 
 
-def release_unused(*, generation=2):
-    """Collect preparation temporaries and release unused glibc arenas on Linux."""
+def _effective_generation(generation: int) -> int:
+    """Resolve the GC generation under the host headroom and swap-thrash policy."""
     # Keep the 8 GiB threshold so <= 16 GiB integrated hosts escalate to gen-2 GC whenever
     # available memory is below 8 GiB (always on 8 GiB SoCs) against promoted tensor cycles.
     # On > 16 GiB Linux hosts whose process already has >= 256 MiB swapped out, keep the
@@ -165,14 +188,44 @@ def release_unused(*, generation=2):
     # 1 after retiring a forward so its cyclic payload is collected from gen 1 without faulting
     # cold swapped gen-2 heap back into RAM); phase boundaries still pass generation=2 directly.
     if generation < 2 and available_bytes() < _HEADROOM_BYTES and not _swap_thrash_guarded():
-        generation = 2
-    gc.collect(generation)
+        return 2
+    return generation
+
+
+def release_unused(*, generation=2):
+    """Collect preparation temporaries and release unused glibc arenas on Linux."""
+    gc.collect(_effective_generation(generation))
     if os.name == "nt":
         return
     trim = ctypes.CDLL(None).malloc_trim
     trim.argtypes = (ctypes.c_size_t,)
     trim.restype = ctypes.c_int
     trim(0)
+
+
+def release_pinned_capture(is_pinned, *, collected_generation: int | None = None) -> bool:
+    """Escalate young/full GC when a graph capture leaves a pinned CUDA allocation.
+
+    Returns ``True`` iff a generation-2 collection ran in this capture step (either
+    already via ``collected_generation >= 2`` or newly in this call). Respects the
+    swap-thrash guard on ``> 16 GiB`` Linux hosts so per-graph escalation never faults
+    swapped generation-2 heap back into RAM when ``VmSwap >= 256 MiB``.
+    """
+    if collected_generation is not None and collected_generation >= 2:
+        return True
+    if not is_pinned():
+        return False
+    if collected_generation is None or collected_generation < 1:
+        effective = _effective_generation(1)
+        release_unused(generation=effective)
+        if effective >= 2:
+            return True
+        if not is_pinned():
+            return False
+    if _swap_thrash_guarded():
+        return False
+    release_unused(generation=2)
+    return True
 
 
 def _cgroup_available_bytes(cgroups=Path("/proc/self/cgroup"), mounts=Path("/proc/self/mountinfo")):

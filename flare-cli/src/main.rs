@@ -216,6 +216,20 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .unwrap_or_else(|| home.join(".config/flare/config.toml"));
     let configuration = config::Configuration::load(&config_path, parsed.config.is_some())
         .map_err(|error| error.to_string())?;
+    let (cli_adapter_dirs, core_cache_from_cli) = match &parsed.command {
+        cli::Command::Run(run) => {
+            let cli_dirs: Vec<std::path::PathBuf> = run
+                .adapter_dirs
+                .iter()
+                .map(|dir| config::expand(&home, dir))
+                .collect();
+            let core_cache_from_cli = matches.subcommand_matches("run").is_some_and(|m| {
+                m.value_source("core_cache") == Some(clap::parser::ValueSource::CommandLine)
+            });
+            (cli_dirs, core_cache_from_cli)
+        }
+        _ => (Vec::new(), false),
+    };
     configuration
         .apply(&mut parsed, &matches, &home)
         .map_err(|error| error.to_string())?;
@@ -467,6 +481,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
     args.validate_disaggregated()?;
+    validate_cli_adapter_dirs(
+        &cli_adapter_dirs,
+        !args.hosts.is_empty() || args.rank.is_some() || args.rendezvous.is_some(),
+    )?;
     let prefill_key = if !args.prefill_server.is_empty() {
         configuration
             .prefill_api_key_with_home(args.prefill_api_key_file.as_deref(), Some(&home))
@@ -493,7 +511,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     #[cfg(unix)]
     let _lease: Option<flare_helios::core::cache::Entry>;
     #[cfg(unix)]
-    let (authorized, mut membership) = if args.rank.is_some_and(|rank| rank != 0) {
+    let (authorized, mut membership, adapter_config): (
+        flare_helios::runtime_core::AuthorizedCore,
+        Option<cluster::Membership>,
+        Option<(Vec<std::path::PathBuf>, flare_helios::runtime_core::AdapterTrustPolicy)>,
+    ) = if args.rank.is_some_and(|rank| rank != 0) {
         if !args.hosts.is_empty() {
             return Err("--hosts applies only to rank zero".into());
         }
@@ -507,10 +529,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .apply_model(&mut args.serving, None, &received.authorized.model_names()?)
             .map_err(|error| error.to_string())?;
         _lease = received.lease;
-        (received.authorized, Some(received.membership))
+        (received.authorized, Some(received.membership), None)
     } else {
         let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        let adapter_cfg = build_adapter_config(&root, &args, core_cache_from_cli, &publisher);
         if let Some(expected_hex) = args.expected_envelope.as_deref() {
             let expected = cli::parse_expected_envelope(expected_hex)?;
             if authorized.envelope_digest() != expected {
@@ -528,6 +551,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized) {
+            if !cli_adapter_dirs.is_empty() {
+                return Err(
+                    "--adapter-dir supports single-host serving only (multi-host cores are not supported)"
+                        .into(),
+                );
+            }
             if !args.prefill_server.is_empty() {
                 return Err(
                     "--prefill-server supports single-host serving only (multi-host cores are not supported)"
@@ -631,15 +660,17 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 (authorized, None)
             }
         };
-        (authorized, membership)
+        (authorized, membership, adapter_cfg)
     };
     #[cfg(windows)]
-    let (authorized, _lease): (
+    let (authorized, _lease, adapter_config): (
         flare_helios::runtime_core::AuthorizedCore,
         Option<flare_helios::core::cache::Entry>,
+        Option<(Vec<std::path::PathBuf>, flare_helios::runtime_core::AdapterTrustPolicy)>,
     ) = {
-        let (_, authorized, _, lease, _, probed_topology) =
+        let (root, authorized, publisher, lease, _, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
+        let adapter_cfg = build_adapter_config(&root, &args, core_cache_from_cli, &publisher);
         if let Some(expected_hex) = args.expected_envelope.as_deref() {
             let expected = cli::parse_expected_envelope(expected_hex)?;
             if authorized.envelope_digest() != expected {
@@ -655,7 +686,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             )
             .map_err(|error| error.to_string())?;
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
-        (authorized, lease)
+        (authorized, lease, adapter_cfg)
     };
     #[cfg(windows)]
     let mut membership: Option<cluster::Membership> = None;
@@ -773,7 +804,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         config["audio_voices_dir"] = dir.to_string_lossy().into_owned().into();
     }
     phase.finish(config["model_id"].as_str().unwrap_or_default());
-    serve(owner, config, progress, cluster, routing, advertise, cost_cache)?;
+    serve(
+        owner,
+        config,
+        progress,
+        cluster,
+        routing,
+        advertise,
+        cost_cache,
+        adapter_config,
+    )?;
     #[cfg(unix)]
     if let Some(peers) = launched {
         peers.finish().map_err(|e| e.to_string())?;
@@ -987,6 +1027,7 @@ fn select_core_gpus(
     needs: &[flare_helios::runtime_core::RankNeeds],
     is_cluster: bool,
     caps: Option<&flare_helios::runtime_core::DeploymentCapabilities>,
+    shared_ceiling: flare_helios::runtime_core::policy::SharedMemoryCeiling,
     probed_topology: Option<&flare_helios::runtime_core::policy::GpuTopology>,
 ) -> Result<GpuPlacement, Box<dyn std::error::Error>> {
     let local_ranks = if is_cluster { 1 } else { needs.len() };
@@ -1015,8 +1056,7 @@ fn select_core_gpus(
                     host_snap,
                     fallback_fixed_bytes,
                 )?;
-                let is_resident = !caps.has_device_pool && !caps.has_async_transfers;
-                (is_resident, min_bytes)
+                (!caps.offloads_weights(), min_bytes)
             }
             None => (true, fallback_fixed_bytes),
         };
@@ -1025,6 +1065,7 @@ fn select_core_gpus(
             tensor_parallel: needs.len() as u32,
             architecture: needs[0].architecture,
             resident,
+            shared_ceiling,
             min_per_gpu_bytes,
         })
     } else {
@@ -1052,8 +1093,9 @@ fn configure_core_devices(
         } else {
             core.deployment_capabilities()?
         };
-        args.serving.gpus =
-            select_core_gpus(args, &needs, is_cluster, caps.as_ref(), probed_topology)?.gpus;
+        args.serving.gpus = select_core_gpus(
+            args, &needs, is_cluster, caps.as_ref(), core.shared_ceiling(), probed_topology,
+        )?.gpus;
         progress.with_animation_paused(|| environment::configure(&args.gpus))?;
     }
     Ok(())
@@ -1459,6 +1501,82 @@ fn serve_peer(
     }
 }
 
+/// Validate explicit CLI `--adapter-dir` entries: reject them on multi-host runs and verify each
+/// path exists as a directory at startup.
+fn validate_cli_adapter_dirs(
+    cli_adapter_dirs: &[std::path::PathBuf],
+    is_multi_host: bool,
+) -> Result<(), String> {
+    if cli_adapter_dirs.is_empty() {
+        return Ok(());
+    }
+    if is_multi_host {
+        return Err(
+            "--adapter-dir supports single-host serving only (multi-host serving is not supported)"
+                .into(),
+        );
+    }
+    for dir in cli_adapter_dirs {
+        if !dir.is_dir() {
+            return Err(format!(
+                "--adapter-dir {} does not exist or is not a directory",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve adapter search roots (explicit `--adapter-dir` flags, configured `[paths].adapter_dirs`,
+/// and managed `<core_cache>/adapters`) and the trusted publisher policy for live adapter loading.
+fn build_adapter_config(
+    core_dir: &std::path::Path,
+    args: &cli::Run,
+    core_cache_from_cli: bool,
+    base_publisher: &flare_helios::runtime_core::Publisher,
+) -> Option<(
+    Vec<std::path::PathBuf>,
+    flare_helios::runtime_core::AdapterTrustPolicy,
+)> {
+    let mut adapter_roots: Vec<std::path::PathBuf> = args.adapter_dirs.clone();
+    // Managed `<core_cache>/adapters` is always scanned after any additional `--adapter-dir` /
+    // `[paths].adapter_dirs` roots. Prefer an explicit CLI `--core-cache`, else the core cache
+    // enclosing `core_dir` (`<cache>/models/<key>/<entry>`), else the configured or default root.
+    let cache_root = if core_cache_from_cli {
+        crate::cache_support::model_root(args.hub.core_cache.as_deref()).ok()
+    } else {
+        core_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .filter(|models_dir| models_dir.file_name().and_then(|n| n.to_str()) == Some("models"))
+            .and_then(|models_dir| models_dir.parent())
+            .filter(|root| root.join("blobs").is_dir())
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| crate::cache_support::model_root(args.hub.core_cache.as_deref()).ok())
+    };
+    if let Some(root) = cache_root {
+        adapter_roots.push(root.join("adapters"));
+    }
+    if adapter_roots.is_empty() {
+        return None;
+    }
+    let mut publishers = vec![base_publisher.clone()];
+    if let Ok(accepted) = flare::trust::accepted_profiles(args.trust_store.as_deref()) {
+        for profile in accepted {
+            if !publishers.iter().any(|existing| {
+                existing.fingerprint() == profile.fingerprint()
+                    && existing.namespace == profile.namespace
+            }) {
+                publishers.push(profile);
+            }
+        }
+    }
+    Some((
+        adapter_roots,
+        flare_helios::runtime_core::AdapterTrustPolicy::new(publishers, Vec::new()),
+    ))
+}
+
 fn serve(
     owner: NativeModel,
     config: serde_json::Value,
@@ -1470,9 +1588,20 @@ fn serve(
     routing: cluster::Routing,
     advertise: bool,
     cost_cache: bool,
+    adapter_config: Option<(
+        Vec<std::path::PathBuf>,
+        flare_helios::runtime_core::AdapterTrustPolicy,
+    )>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress, advertise, cost_cache);
+        return serve_local(
+            owner,
+            config,
+            progress,
+            advertise,
+            cost_cache,
+            adapter_config,
+        );
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -1589,10 +1718,17 @@ fn serve_local(
     mut progress: StartupProgress,
     advertise: bool,
     cost_cache: bool,
+    adapter_config: Option<(
+        Vec<std::path::PathBuf>,
+        flare_helios::runtime_core::AdapterTrustPolicy,
+    )>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)
         .map_err(|failure| failure.message)?;
+    if let Some((adapter_roots, adapter_trust)) = adapter_config {
+        loaded.set_adapter_config(adapter_roots, adapter_trust);
+    }
     #[cfg(target_os = "linux")]
     if cost_cache && let Ok(home) = environment::home_directory() {
         loaded.set_graph_cost_cache_root(home.join(".cache/flare/scheduler-costs"));
@@ -1948,6 +2084,7 @@ mod tests {
             nvlink_pairs: vec![],
         };
         let tp2_candidate = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "sm120-tp2".into(),
             tensor_parallel: 2,
             architecture: [12, 0],
@@ -1955,6 +2092,7 @@ mod tests {
             min_per_gpu_bytes: 20 * gib,
         };
         let huge_tp1_candidate = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "sm120-tp1".into(),
             tensor_parallel: 1,
             architecture: [12, 0],
@@ -2096,6 +2234,7 @@ mod tests {
         .unwrap();
         assert!(auto_min < 60 * gib, "auto_min={auto_min}");
         let auto_cand = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: caps.deployment_id.clone(),
             tensor_parallel: 1,
             architecture: [12, 1],
@@ -2201,6 +2340,7 @@ mod tests {
 
         let gib = 1u64 << 30;
         let cand = DeploymentCandidate {
+            shared_ceiling: Default::default(),
             id: "tp2".into(),
             tensor_parallel: 2,
             architecture: [12, 0],
@@ -2355,6 +2495,19 @@ mod tests {
         assert!(!super::command_update_policy(&push_offline).background_update);
         let push_online = parse(&["flare", "orbit", "push", "org/model", "--to", "node1"]);
         assert!(super::command_update_policy(&push_online).background_update);
+    }
+
+    #[test]
+    fn validate_cli_adapter_dirs_rejects_multihost_and_missing_dirs() {
+        let existing = std::env::temp_dir();
+        let missing = existing.join(format!("flare-missing-adapter-dir-{}", std::process::id()));
+        assert!(super::validate_cli_adapter_dirs(&[], true).is_ok());
+        assert!(super::validate_cli_adapter_dirs(&[existing.clone()], false).is_ok());
+        let multihost_err =
+            super::validate_cli_adapter_dirs(&[existing.clone()], true).unwrap_err();
+        assert!(multihost_err.contains("single-host"), "{multihost_err}");
+        let missing_err = super::validate_cli_adapter_dirs(&[missing], false).unwrap_err();
+        assert!(missing_err.contains("does not exist"), "{missing_err}");
     }
 }
 

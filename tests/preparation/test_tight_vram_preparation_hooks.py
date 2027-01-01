@@ -448,6 +448,119 @@ def test_worker_device_bytes_override_and_tuning_growth_bytes_override(monkeypat
     assert compile_pool._default_worker_device_bytes(shared=True) == compile_pool._WORKER_DEVICE_BYTES
 
 
+def test_integrated_headroom_bytes_override(monkeypatch):
+    # Validation: reject negative, bool, and non-int values; None is a no-op.
+    for bad in (-1, True, "1024"):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            with host_memory.integrated_headroom_bytes_override(bad):  # type: ignore[arg-type]
+                pass
+    with host_memory.integrated_headroom_bytes_override(None):
+        assert host_memory._integrated_headroom_bytes() == host_memory._HEADROOM_BYTES
+
+    # Nested overrides restore properly, including when the inner block raises.
+    with host_memory.integrated_headroom_bytes_override(2 << 30):
+        assert host_memory._integrated_headroom_bytes() == 2 << 30
+        with pytest.raises(RuntimeError, match="boom"):
+            with host_memory.integrated_headroom_bytes_override(1 << 30):
+                assert host_memory._integrated_headroom_bytes() == 1 << 30
+                raise RuntimeError("boom")
+        assert host_memory._integrated_headroom_bytes() == 2 << 30
+    assert host_memory._integrated_headroom_bytes() == host_memory._HEADROOM_BYTES
+
+    # >16 GiB integrated GPU: default 8 GiB headroom blocks tuning and compile admission at 4 GiB free.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=True))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (4 << 30, 123 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda dev: (4 << 30, 123 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 4 << 30)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    assert host_memory.candidate_scratch_limit("cuda:0") == 0
+    with pytest.raises(MemoryError, match="kernel tuning needs"):
+        host_memory.tuning_limits("cuda:0", 4)
+    default_res = compile_pool.compiler_resources("cuda:0", compile_workers=4)
+    assert default_res.headroom == host_memory._HEADROOM_BYTES
+
+    with host_memory.integrated_headroom_bytes_override(1 << 30):
+        assert host_memory.candidate_scratch_limit("cuda:0") == 2 << 30
+        workers, race = host_memory.tuning_limits("cuda:0", 4)
+        assert (workers, race) == (0, 512 << 20)
+        # Larger explicit headroom_bytes still takes precedence over the override.
+        assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=2 << 30) == 1 << 30
+        _, explicit_race = host_memory.tuning_limits("cuda:0", 4, headroom_bytes=2 << 30)
+        assert explicit_race == 256 << 20
+
+    # Interaction with worker_device_bytes_override (2 GiB tight default floor) at 3700 MiB free.
+    tight_free = 3700 << 20
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (tight_free, 123 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda dev: (tight_free, 123 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: tight_free)
+
+    with compile_pool.worker_device_bytes_override(256 << 20):
+        # Without integrated_headroom_bytes_override, 2 GiB floor leaves 1652 MiB < 2304 MiB min_worker_bytes.
+        floor_res = compile_pool.compiler_resources("cuda:0", compile_workers=4)
+        assert floor_res.headroom == compile_pool._TIGHT_INTEGRATED_HEADROOM_BYTES
+        with pytest.raises(MemoryError, match="no capacity"):
+            compile_pool.allocate_workers([floor_res], [1], ["spark"])
+
+        # Override below 2 GiB admits one worker.
+        with host_memory.integrated_headroom_bytes_override(1 << 30):
+            low_res = compile_pool.compiler_resources("cuda:0", compile_workers=4)
+            assert low_res.headroom == 1 << 30
+            assert compile_pool.allocate_workers([low_res], [1], ["spark"]) == [1]
+            # Caller headroom_bytes above override still wins.
+            caller_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=2 << 30, compile_workers=4)
+            assert caller_res.headroom == 2 << 30
+
+        # Override above 2 GiB raises the headroom floor and blocks admission.
+        with host_memory.integrated_headroom_bytes_override(3 << 30):
+            high_res = compile_pool.compiler_resources("cuda:0", compile_workers=4)
+            assert high_res.headroom == 3 << 30
+            with pytest.raises(MemoryError, match="no capacity"):
+                compile_pool.allocate_workers([high_res], [1], ["spark"])
+
+        # Exiting integrated_headroom_bytes_override restores the 2 GiB tight floor.
+        restored_floor = compile_pool.compiler_resources("cuda:0", compile_workers=4)
+        assert restored_floor.headroom == compile_pool._TIGHT_INTEGRATED_HEADROOM_BYTES
+
+    # Exiting both overrides restores the 8 GiB default.
+    assert compile_pool.compiler_resources("cuda:0", compile_workers=4).headroom == host_memory._HEADROOM_BYTES
+
+    # <=16 GiB small integrated SoC (Linux).
+    small_total = 8 << 30
+    assert host_memory.is_small_integrated_memory(small_total)
+    assert host_memory._integrated_tuning_budget(small_total)[0] == host_memory._SMALL_INTEGRATED_HEADROOM_BYTES
+    assert compile_pool._worker_memory_budget(shared=True, total_bytes=small_total, headroom_bytes=0)[3] == (
+        host_memory._SMALL_INTEGRATED_HEADROOM_BYTES
+    )
+    with host_memory.integrated_headroom_bytes_override(256 << 20):
+        assert host_memory._integrated_tuning_budget(small_total)[0] == 256 << 20
+        assert compile_pool._worker_memory_budget(shared=True, total_bytes=small_total, headroom_bytes=0)[3] == 256 << 20
+    with host_memory.integrated_headroom_bytes_override(0):
+        assert host_memory._integrated_tuning_budget(small_total)[0] == 0
+        assert compile_pool._worker_memory_budget(shared=True, total_bytes=small_total, headroom_bytes=0)[3] == 0
+        assert (
+            compile_pool._worker_memory_budget(shared=True, total_bytes=small_total, headroom_bytes=64 << 20)[3]
+            == 64 << 20
+        )
+
+    # Discrete GPU ignores integrated_headroom_bytes_override completely.
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda dev: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(host_memory, "device_memory_info", lambda dev: (4 << 30, 96 << 30))
+    monkeypatch.setattr(compile_pool, "device_memory_info", lambda dev: (4 << 30, 96 << 30))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 128 << 30)
+
+    disc_scratch_default = host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=512 << 20)
+    disc_limits_default = host_memory.tuning_limits("cuda:0", 4, headroom_bytes=512 << 20)
+    disc_res_default = compile_pool.compiler_resources("cuda:0", headroom_bytes=512 << 20, compile_workers=4)
+    assert disc_res_default.headroom == host_memory._HEADROOM_BYTES
+    for override in (0, 32 << 30):
+        with host_memory.integrated_headroom_bytes_override(override):
+            assert host_memory.candidate_scratch_limit("cuda:0", headroom_bytes=512 << 20) == disc_scratch_default
+            assert host_memory.tuning_limits("cuda:0", 4, headroom_bytes=512 << 20) == disc_limits_default
+            disc_res = compile_pool.compiler_resources("cuda:0", headroom_bytes=512 << 20, compile_workers=4)
+            assert disc_res.headroom == host_memory._HEADROOM_BYTES
+
+
 def test_graph_instantiation_flags_validation_merge_and_roundtrip(monkeypatch):
     class _FakeGraph:
         def __init__(self, template=1234, executable=5678):

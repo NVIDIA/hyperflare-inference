@@ -139,7 +139,7 @@ limit with no other tier reports `disabled` with the reason.
 | `> 0` | none | none | `MemoryStore`; retain checkpoints in host memory. |
 | `0` | enabled | none | `DiskStore`; stream through automatic intake. |
 | `> 0` | enabled | none | `CompositeStore`; retain warm records, spill under pressure. |
-| `0` | none | enabled | Single-process ranks capture via registered buffer; separate rank processes only restore. |
+| `0` | none | enabled | Uncompressed single-process and separate rank processes (`--rank`) publish directly from GPU VRAM (`PutSource::Gpu`); compressed single-process ranks capture via registered buffer, and compressed separate rank processes only restore. |
 | `> 0` | none | enabled | Warm memory, then pool on retirement. |
 | `0` | enabled | enabled | Local disk, then pool on retirement; automatic local intake. |
 | `> 0` | enabled | enabled | Warm memory, then local disk, then pool on retirement. |
@@ -915,16 +915,21 @@ worker hooks:
   retention is disk-only; internal pool links carry secrets and tokens in
   plaintext on the cluster fabric).
 - **Pool-only direct GPU puts, capture buffer, and shutdown drain:** with only
-  a pool and all ranks in one process, uncompressed serving uses direct GPU
-  puts (`PutSource::Gpu`), sending `PutBegin(ancestors)` before any D2H copy
-  and copying only unheld tail pages straight into manager pool windows with no
-  private capture buffer. When `--lossless-kv-compression` is enabled in
-  pool-only mode, Flare registers a CPU-readable capture buffer of
+  a pool and `--lossless-kv-compression off`, both single-host serving and
+  multi-host rank-process serving (`--rank`) use direct GPU puts
+  (`PutSource::Gpu`), sending `PutBegin(ancestors)` before any D2H copy and
+  copying only unheld tail pages straight into manager pool windows with no
+  private capture buffer (multi-host direct GPU puts are CPU/loopback-tested
+  over shared-memory and TCP data-channel links; live multi-host GPU
+  qualification remains tracked in `docs/TODO.txt`). When
+  `--lossless-kv-compression` is enabled in single-host pool-only mode, Flare
+  registers a CPU-readable capture buffer of
   `max(automatic_intake, min(gpu_pages, ceil(max_seq / page_tokens)) + row_slots)`
   bounded by host budget so records can be encoded before announcing
   `PackedOffer` lengths, capping GPU page capacity so one full chain plus one
   row fits (failing `host budget cannot hold a full pool capture` if even the
-  minimum cannot fit). `HostStore::pool_scope_id` and `HostStore::pool_ready`
+  minimum cannot fit); compressed multi-host pool-only instances restore only.
+  `HostStore::pool_scope_id` and `HostStore::pool_ready`
   expose the negotiated 32-byte pool `scope_id` and session readiness. For
   disaggregated prefill/decode handoff (`--prefill-server`),
   `HostStore::store_handoff` pushes uncompressed raw GPU checkpoints
@@ -938,8 +943,7 @@ worker hooks:
   sessions to keep private remote staging bounded), while each client session
   caps active concurrent claims at 4 (`4 * WINDOW_CREDITS = 8 <= QUEUE_DEPTH`)
   so granted claims do not starve tail windows past Selene's progress timeout
-  under `CopyEngineGate` contention; multi-host pool-only instances only
-  restore. DRAM-to-pool shutdown
+  under `CopyEngineGate` contention. DRAM-to-pool shutdown
   drain skips clean handed-over records, stops early when the manager cannot
   accept, and cancels unfinished puts before closing the copier.
 

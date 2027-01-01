@@ -12,7 +12,11 @@ from b12x._lib.compile_pool import CompileJob
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import DetectedDevice, DeviceIdentity, Knob, MemoryRequirements, Plan, TuningContract
 
-from ignition.preparation.tuning import RecordedPreparationSession, _local_tuning_catalog
+from ignition.preparation.tuning import (
+    RecordedPreparationSession,
+    _TuningHardwareKey,
+    _local_tuning_catalog,
+)
 from ignition.preparation.tuning_replicas import (
     ReplicaPreparation,
     TuningComplete,
@@ -438,12 +442,12 @@ def test_recorded_session_tune_with_unequal_replica_catalogs_reconciles_serving_
         req=req,
         replica_index=0,
         rank=0,
-        # Corresponding ranks match (0==2, 1==3), but TP rank 0 != TP rank 1.
+        # Matching hardware across serving TP ranks, unequal local catalogs (cat0 vs cat1).
         gathered_reports=[
             (DEVICE_A.identity, cat0),
-            (DEVICE_B.identity, cat1),
+            (DEVICE_A.identity, cat1),
             (DEVICE_A.identity, cat0),
-            (DEVICE_B.identity, cat1),
+            (DEVICE_A.identity, cat1),
         ],
         reconcile_return=({req.plan: 2}, True),
         events=events,
@@ -453,6 +457,7 @@ def test_recorded_session_tune_with_unequal_replica_catalogs_reconciles_serving_
 
     session.tune()
 
+    assert session._hardware_matches is True
     assert holder[0].share_across_ranks is False
     # Sharded across replicas (0, 1), temporarily reset to (0, (0,)) for reconciliation replay, then restored.
     assert shard_calls == [(0, (0, 1)), (0, (0,)), (0, (0, 1))]
@@ -460,6 +465,61 @@ def test_recorded_session_tune_with_unequal_replica_catalogs_reconciles_serving_
     assert ("reconcile_selections", 1) in events
     assert ("coordinator.prepare", True, (0, (0,))) in events
     assert all(ev[0] != "agree_selections" for ev in events)
+
+
+def test_recorded_session_tune_with_heterogeneous_serving_replica_skips_reconcile_and_group_finalize(monkeypatch):
+    req = _request("prefill4096.layer0.attention", 32)
+    catalog = _local_tuning_catalog((req,))
+    events, shard_calls, holder = [], [], []
+    session = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        # Corresponding ranks match (0==2 on DEVICE_A, 1==3 on DEVICE_B), but serving TP ranks differ.
+        gathered_reports=[
+            (DEVICE_A.identity, catalog),
+            (DEVICE_B.identity, catalog),
+            (DEVICE_A.identity, catalog),
+            (DEVICE_B.identity, catalog),
+        ],
+        reconcile_return=({req.plan: 2}, True),
+        events=events,
+        shard_calls=shard_calls,
+        replica_holder=holder,
+    )
+
+    class _FakeArena:
+        nbytes = 0
+
+        def parallel_nbytes(self, fn):
+            return 0
+
+        def trim(self, required, *, reallocate=False):
+            pass
+
+        def freeze(self):
+            pass
+
+        def finalize(self, *, group=None):
+            events.append(("arena.finalize", group is not None))
+
+    object.__setattr__(
+        req.plan,
+        "_prepared",
+        SimpleNamespace(closed=False, device=DEVICE_A, selection=SimpleNamespace(source="autotuned", config=1)),
+    )
+    session._scratch_arena = _FakeArena()
+    session._reserve_scratch = lambda reqs: {"candidate_reserved_bytes": 0}
+
+    session.tune()
+
+    assert session._hardware_matches is False
+    assert holder[0].share_across_ranks is False
+    assert shard_calls == [(0, (0, 1))]
+    assert ("replica.prepare", False, (0, (0, 1))) in events
+    assert all(ev[0] not in ("reconcile_selections", "agree_selections", "coordinator.prepare") for ev in events)
+    assert ("arena.finalize", False) in events
 
 
 def test_recorded_session_tune_non_serving_replica_skips_reconcile_and_raises_tuning_complete(monkeypatch):
@@ -1219,5 +1279,844 @@ def test_agree_selections_subgroup_scopes_and_cooperative_failure_over_gloo(tmp_
     for p in procs:
         p.join(timeout=30)
     assert [p.exitcode for p in procs] == [0] * 4
+    results = dict(queue.get(timeout=5) for _ in range(4))
+    assert results == {0: "ok", 1: "ok", 2: "ok", 3: "ok"}
+
+
+def test_recorded_session_tune_with_mixed_branding_same_silicon_replicas_shares_across_ranks(monkeypatch):
+    from ignition.preparation.tuning import _tuning_hardware_key
+
+    req = _request("prefill4096.layer0.attention", 32)
+    catalog = _local_tuning_catalog((req,))
+    workstation = DetectedDevice(
+        0,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    maxq = DetectedDevice(
+        1,
+        DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
+        max_shared_memory_per_block=101376,
+        max_shared_memory_per_multiprocessor=101376,
+        physical_sm_count=188,
+        l2_cache_size=134_217_728,
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda ordinal: SimpleNamespace(name=workstation.identity.product_name if ordinal == 0 else maxq.identity.product_name, is_integrated=False, major=12, minor=0),
+    )
+    from ignition.preparation import tuning as tuning_mod
+
+    monkeypatch.setattr(tuning_mod, "_nvml_enforced_power_limit_mw", lambda uuid: 250_000)
+    wk_key = _tuning_hardware_key(workstation)
+    mq_key = _tuning_hardware_key(maxq)
+    assert wk_key == mq_key
+
+    events, shard_calls, holder = [], [], []
+    session = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_key, catalog), (mq_key, catalog), (mq_key, catalog), (mq_key, catalog)],
+        reconcile_return=({}, False),
+        events=events,
+        shard_calls=shard_calls,
+        replica_holder=holder,
+    )
+    session.device = workstation
+    session.tune()
+    assert holder[0].share_across_ranks is True
+    assert shard_calls == [(0, (0, 1, 2, 3))]
+
+    # Differing SM count on a corresponding replica GPU must still raise.
+    diff_key = _tuning_hardware_key(DEVICE_B)
+    session_bad = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_key, catalog), (mq_key, catalog), (diff_key, catalog), (mq_key, catalog)],
+        reconcile_return=({}, False),
+        events=[],
+        shard_calls=[],
+        replica_holder=[],
+    )
+    session_bad.device = workstation
+    with pytest.raises(ValueError, match="identical hardware geometry"):
+        session_bad.tune()
+
+    # Differing enforced power limit on identical silicon raises when autotune=True,
+    # but is allowed when autotune=False (no timed races).
+    wk_600 = _tuning_hardware_key(workstation, power_limit_mw=600_000)
+    mq_300 = _tuning_hardware_key(maxq, power_limit_mw=300_000)
+    session_tdp = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_600, catalog), (mq_300, catalog), (mq_300, catalog), (mq_300, catalog)],
+        reconcile_return=({}, False),
+        events=[],
+        shard_calls=[],
+        replica_holder=[],
+    )
+    session_tdp.device = workstation
+    with pytest.raises(ValueError, match="identical enforced power limits"):
+        session_tdp.tune()
+
+    session_tdp_off = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(wk_600, catalog), (mq_300, catalog), (mq_300, catalog), (mq_300, catalog)],
+        reconcile_return=({}, False),
+        events=[],
+        shard_calls=[],
+        replica_holder=[],
+    )
+    session_tdp_off.device = workstation
+    session_tdp_off.autotune = False
+    session_tdp_off.tune()
+
+
+def _gloo_replica_mismatch_worker(replica, rank, store_path, failure_mode, queue):
+    from contextlib import nullcontext
+    from ignition.preparation import tuning as tuning_mod
+
+    orig_props = torch.cuda.get_device_properties
+    orig_dev = torch.cuda.device
+    orig_empty = torch.cuda.empty_cache
+    orig_host_empty = torch.accelerator.memory.empty_host_cache
+    orig_release = tuning_mod.release_unused
+    orig_limits = tuning_mod.tuning_limits
+    orig_workers = tuning_mod.cpu_workers
+    orig_power = tuning_mod._nvml_enforced_power_limit_mw
+    try:
+        torch.cuda.get_device_properties = lambda ordinal: SimpleNamespace(
+            name="RTX PRO 6000", is_integrated=False, major=12, minor=0
+        )
+        torch.cuda.device = lambda ordinal: nullcontext()
+        torch.cuda.empty_cache = lambda: None
+        torch.accelerator.memory.empty_host_cache = lambda: None
+        tuning_mod.release_unused = lambda: None
+        tuning_mod.tuning_limits = lambda *a, **kw: (1, 1 << 20)
+        tuning_mod.cpu_workers = lambda *a, **kw: 1
+        tuning_mod._nvml_enforced_power_limit_mw = lambda uuid: 250_000
+
+        req = _request("prefill4096.layer0.attention", 32)
+        if failure_mode == "none_key" and replica == 1 and rank == 0:
+            device = DetectedDevice(0, None)
+        elif failure_mode == "mismatch_pos0" and replica == 1 and rank == 0:
+            device = DEVICE_B
+        else:
+            device = DEVICE_A
+
+        class _MinimalCoord:
+            ranks = (0, 1)
+            local_ranks = 2
+            spans_hosts = False
+
+        import torch.distributed as dist
+
+        orig_get_rank = dist.get_rank
+        dist.get_rank = lambda: rank
+        try:
+            session = object.__new__(RecordedPreparationSession)
+            session._require_collecting = lambda: None
+            session._recorded_requests = {req.name: req}
+            session.is_cancelled = lambda: False
+            session.tuning_replica = TuningReplica(store_path, replica, replicas=2, tensor_parallel=2)
+            session._replica_coordinator = None
+            session._sharded = False
+            session.autotune = True
+            session._coordinator = _MinimalCoord()
+            session.device = device
+            session._scratch_limit = None
+            session.configure_tuning_shard = lambda r, rs: None
+            session._reserve_scratch = lambda items: {}
+            session.requested_compile_workers = None
+            session.compile_workers = 1
+            session.configure_compile_workers = lambda count: None
+            session.headroom_bytes = 0
+            session.race_budget = None
+            session.lock_gpu_clocks = False
+            session._scratch_arena = None
+            session._finalizers = []
+            session.synchronize = lambda: None
+            session._workload_schema = 1
+            session.namespace = SimpleNamespace(to_dict=lambda: {})
+            session.autotune_effort = "default"
+            session.native_dense_activations = False
+            session._benchmark_resources = {}
+            session._benchmark_restorers = {}
+            session._restore_benchmark_resources = lambda: None
+            session._search_limits = {}
+            session.close = lambda: None
+
+            try:
+                session.tune()
+                queue.put((replica * 2 + rank, ("unexpected_ok", "")))
+            except ValueError as err:
+                queue.put((replica * 2 + rank, ("value_error", str(err))))
+        finally:
+            dist.get_rank = orig_get_rank
+    except BaseException as exc:
+        queue.put((replica * 2 + rank, ("err", repr(exc))))
+        raise
+    finally:
+        torch.cuda.get_device_properties = orig_props
+        torch.cuda.device = orig_dev
+        torch.cuda.empty_cache = orig_empty
+        torch.accelerator.memory.empty_host_cache = orig_host_empty
+        tuning_mod.release_unused = orig_release
+        tuning_mod.tuning_limits = orig_limits
+        tuning_mod.cpu_workers = orig_workers
+        tuning_mod._nvml_enforced_power_limit_mw = orig_power
+
+
+@pytest.mark.parametrize("failure_mode,expected_match", [
+    ("mismatch_pos0", "identical hardware geometry"),
+    ("none_key", "detected GPU hardware geometry"),
+])
+def test_replica_hardware_mismatch_fails_cooperatively_on_all_processes(tmp_path, failure_mode, expected_match):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = str(tmp_path / f"replica_fail_{failure_mode}")
+    procs = [
+        ctx.Process(target=_gloo_replica_mismatch_worker, args=(replica, rank, store, failure_mode, queue))
+        for replica in range(2)
+        for rank in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+    assert [p.exitcode for p in procs] == [0, 0, 0, 0]
+    results = dict(queue.get(timeout=5) for _ in range(4))
+    for idx in range(4):
+        kind, msg = results[idx]
+        assert kind == "value_error", (idx, kind, msg)
+        assert expected_match in msg
+
+
+def test_recorded_session_tune_replica_hardware_key_tracks_sm_cap_smem_and_rejects_missing_identity(monkeypatch):
+    from b12x._lib.utils.device import limit_active_sm_count
+
+    req = _request("prefill4096.layer0.attention", 32)
+    catalog = _local_tuning_catalog((req,))
+    gb10_48 = DetectedDevice(
+        0,
+        DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),
+        max_shared_memory_per_block=232448,
+        max_shared_memory_per_multiprocessor=232448,
+    )
+    gathered_payloads = []
+    events, shard_calls, holder = [], [], []
+    session = _make_replica_session(
+        monkeypatch,
+        req=req,
+        replica_index=0,
+        rank=0,
+        gathered_reports=[],
+        reconcile_return=({}, False),
+        events=events,
+        shard_calls=shard_calls,
+        replica_holder=holder,
+    )
+    session.device = gb10_48
+
+    orig_cls = __import__("ignition.preparation.tuning_replicas", fromlist=["ReplicaPreparation"]).ReplicaPreparation
+
+    class _RecordingReplicaPreparation(orig_cls):
+        def gather(self, value):
+            if isinstance(value, tuple):
+                gathered_payloads.append(value)
+                return [value] * self.role.processes
+            return super().gather(value)
+
+    monkeypatch.setattr("ignition.preparation.tuning_replicas.ReplicaPreparation", _RecordingReplicaPreparation)
+    with limit_active_sm_count(40, device=0):
+        session.tune()
+
+    assert gathered_payloads == [(
+        _TuningHardwareKey(
+            silicon=("nvidia", (12, 1), 48, 48, 232448, 232448, None, False, 40),
+            power=("product", "nvidia gb10"),
+        ),
+        catalog,
+    )]
+    assert holder[0].share_across_ranks is True
+
+    # Missing device.identity fails closed even when every corresponding replica reports None.
+    events2, shard_calls2, holder2 = [], [], []
+    missing_session = _make_replica_session(
+        monkeypatch,
+        req=_request("prefill4096.layer0.attention", 32),
+        replica_index=0,
+        rank=0,
+        gathered_reports=[(None, catalog)] * 4,
+        reconcile_return=({}, False),
+        events=events2,
+        shard_calls=shard_calls2,
+        replica_holder=holder2,
+    )
+    missing_session.device = DetectedDevice(0, None)
+    with pytest.raises(ValueError, match="detected GPU hardware geometry"):
+        missing_session.tune()
+
+    # Every TP rank validates all TP slots symmetrically so rank 1 also raises when slot 0 is None.
+    events3, shard_calls3, holder3 = [], [], []
+    peer_missing_session = _make_replica_session(
+        monkeypatch,
+        req=_request("prefill4096.layer0.attention", 32),
+        replica_index=0,
+        rank=1,
+        gathered_reports=[
+            (None, catalog),
+            (DEVICE_A.identity, catalog),
+            (None, catalog),
+            (DEVICE_A.identity, catalog),
+        ],
+        reconcile_return=({}, False),
+        events=events3,
+        shard_calls=shard_calls3,
+        replica_holder=holder3,
+    )
+    peer_missing_session.device = DEVICE_A
+    with pytest.raises(ValueError, match="detected GPU hardware geometry"):
+        peer_missing_session.tune()
+
+
+def _gloo_replica_scratch_and_arena_worker(replica, rank, tp_store_path, replica_store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+    from ignition.preparation import tuning as tuning_mod
+    from ignition.preparation.collectives import CollectivePreparation
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{tp_store_path}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    orig_get_props = torch.cuda.get_device_properties
+    orig_cuda_device = torch.cuda.device
+    orig_empty_cache = torch.cuda.empty_cache
+    orig_empty_host_cache = torch.accelerator.memory.empty_host_cache
+    orig_release_unused = tuning_mod.release_unused
+    orig_tuning_limits = tuning_mod.tuning_limits
+    orig_scratch_limit = tuning_mod.candidate_scratch_limit
+    orig_cpu_workers = tuning_mod.cpu_workers
+
+    def run_case(*, case_id, local_budget, fixed_required, has_arena=True, autotune=True):
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        role = TuningReplica(f"{replica_store_path}_{case_id}", replica, replicas=2, tensor_parallel=2)
+        # Matching hardware across all 4 processes, unequal local catalogs across TP ranks
+        # (rank 0 carries an extra local request so share_across_ranks starts False).
+        device = DetectedDevice(
+            rank,
+            DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000 Blackwell"),
+            max_shared_memory_per_block=101376,
+            max_shared_memory_per_multiprocessor=101376,
+        )
+        shared_req = _request("layer0.proj", 32)
+        reqs = (shared_req, _request("rank0.sample", 64)) if rank == 0 else (shared_req,)
+        reconcile_calls = []
+        orig_reconcile = coordinator.reconcile_selections
+
+        def tracking_reconcile(requests_arg):
+            reconcile_calls.append(len(requests_arg))
+            return orig_reconcile(requests_arg)
+
+        coordinator.reconcile_selections = tracking_reconcile
+
+        class _Arena:
+            def __init__(self):
+                self.nbytes = 0
+                self.reserved = []
+                self.finalized_groups = []
+
+            def parallel_nbytes(self, fn):
+                return 0
+
+            def reserve(self, nbytes):
+                self.reserved.append(nbytes)
+                self.nbytes = max(self.nbytes, nbytes)
+
+            def trim(self, nbytes, *, reallocate=False):
+                self.nbytes = nbytes
+
+            def freeze(self):
+                pass
+
+            def finalize(self, *, group=None):
+                self.finalized_groups.append(group is not None)
+
+        class _FakeJob:
+            def __init__(self, job_requests, selected_configs=None):
+                self._requests = tuple(job_requests)
+                self._selected_configs = selected_configs or {}
+
+            def advance(self, **_allowed):
+                for item in self._requests:
+                    cfg = self._selected_configs.get(item.plan, 2 if rank == 0 else 1)
+                    source = "autotuned" if autotune else "default"
+                    object.__setattr__(
+                        item.plan,
+                        "_prepared",
+                        SimpleNamespace(
+                            closed=False,
+                            device=device,
+                            selection=SimpleNamespace(source=source, config=cfg),
+                        ),
+                    )
+                return SimpleNamespace(
+                    done=True,
+                    ready_collectives=(),
+                    ready_cache=None,
+                    ready_tuning=(),
+                    ready_collective_tuning=None,
+                )
+
+            def result(self):
+                return SimpleNamespace(
+                    coverage={item.name: {} for item in self._requests},
+                    cache_hits=0,
+                    benchmarked_candidates=1 if autotune else 0,
+                    restored_candidates=0,
+                    rejected_candidates=0,
+                    elapsed_seconds=0.0,
+                    parent_cute_compilations=0,
+                    parent_triton_compilations=0,
+                    close=lambda: None,
+                )
+
+            def close(self):
+                pass
+
+        arena = _Arena() if has_arena else None
+        configured_limits = []
+        shard_calls = []
+        tuning_mod.candidate_scratch_limit = lambda *a, **kw: local_budget
+
+        session = object.__new__(RecordedPreparationSession)
+        session._require_collecting = lambda: None
+        session._recorded_requests = {item.name: item for item in reqs}
+        session.is_cancelled = lambda: False
+        session.tuning_replica = role
+        session._replica_coordinator = None
+        session._sharded = False
+        session.autotune = autotune
+        session._coordinator = coordinator
+        session.device = device
+        session._scratch_limit = None
+        session.configure_scratch_limit = lambda limit: (
+            configured_limits.append(limit),
+            setattr(session, "_scratch_limit", limit),
+        )
+        fixed_spec = ScratchBufferSpec(
+            name="tiles",
+            shape=(fixed_required,),
+            dtype=torch.uint8,
+            device=torch.device("cuda", device.ordinal),
+        )
+        session.candidate_memory_envelope = lambda group: MemoryRequirements(scratch=(fixed_spec,))
+        session.configure_tuning_shard = lambda r, rs: shard_calls.append((r, tuple(rs)))
+        session.begin = lambda job_reqs, *, autotune=None, selected_configs=None: _FakeJob(
+            job_reqs, selected_configs=selected_configs
+        )
+        session.requested_compile_workers = None
+        session.compile_workers = 1
+        session.configure_compile_workers = lambda count: None
+        session.headroom_bytes = 0
+        session.race_budget = None
+        session.lock_gpu_clocks = False
+        session._scratch_arena = arena
+        session._finalizers = []
+        session.synchronize = lambda: None
+        session._workload_schema = 1
+        session.namespace = SimpleNamespace(to_dict=lambda: {})
+        session.autotune_effort = "default" if autotune else "off"
+        session.native_dense_activations = False
+        session._benchmark_resources = {}
+        session._benchmark_restorers = {}
+        session._restore_benchmark_resources = lambda: None
+        session._search_limits = {}
+        session.close = lambda: None
+
+        raised_complete = False
+        try:
+            session.tune()
+        except TuningComplete:
+            raised_complete = True
+        assert raised_complete is (replica == 1)
+        return session, arena, configured_limits, reconcile_calls, shared_req
+
+    try:
+        torch.cuda.get_device_properties = lambda ordinal: SimpleNamespace(
+            name="RTX PRO 6000 Blackwell", is_integrated=False, major=12, minor=0
+        )
+        torch.cuda.device = lambda ordinal: nullcontext()
+        torch.cuda.empty_cache = lambda: None
+        torch.accelerator.memory.empty_host_cache = lambda: None
+        tuning_mod.release_unused = lambda: None
+        tuning_mod.tuning_limits = lambda *a, **kw: (1, 1 << 20)
+        tuning_mod.cpu_workers = lambda *a, **kw: 1
+
+        # Case 1 (common-fit): unequal TP catalogs + unequal per-slot budgets (1 GiB vs 512 MiB),
+        # but both slots fit under common_limit (512 MiB). Both TP ranks share common_limit,
+        # _hardware_matches stays True, and serving replica reconciles shared selections.
+        session, arena, configured_limits, reconcile_calls, shared_req = run_case(
+            case_id="common_fit",
+            local_budget=(1 << 30) if rank == 0 else (512 << 20),
+            fixed_required=(256 << 20) if rank == 0 else (128 << 20),
+        )
+        assert session._hardware_matches is True
+        assert session._sharded is False
+        assert configured_limits == [512 << 20]
+        assert session.scratch_limit == (512 << 20)
+        assert arena.finalized_groups == [True]
+        if replica == 0:
+            assert reconcile_calls == [2 if rank == 0 else 1]
+            # Rank 1 adopted rank 0's reconciled config (2) safely under the shared 512 MiB budget.
+            assert shared_req.plan.selection.config == 2
+
+        # Case 2 (local-fallback): unequal TP catalogs + unequal per-slot budgets (1 GiB vs 512 MiB),
+        # where slot 0 needs 768 MiB and rejects common_limit (512 MiB). Both slots fall back to
+        # slot_limit, _hardware_matches becomes False, reconcile_selections is skipped, and rank 1
+        # retains its own tighter-budget selection (1).
+        session, arena, configured_limits, reconcile_calls, shared_req = run_case(
+            case_id="local_fallback",
+            local_budget=(1 << 30) if rank == 0 else (512 << 20),
+            fixed_required=(768 << 20) if rank == 0 else (256 << 20),
+        )
+        assert session._hardware_matches is False
+        assert session._sharded is False
+        assert configured_limits == [512 << 20, (1 << 30) if rank == 0 else (512 << 20)]
+        assert session.scratch_limit == ((1 << 30) if rank == 0 else (512 << 20))
+        assert arena.reserved == [(768 << 20) if rank == 0 else (256 << 20)]
+        assert session.tuning_report["scratch_arena"]["candidate_reserved_bytes"] == (
+            (768 << 20) if rank == 0 else (256 << 20)
+        )
+        assert arena.finalized_groups == [False]
+        assert reconcile_calls == []
+        assert shared_req.plan.selection.config == (2 if rank == 0 else 1)
+
+        # Case 3 (asymmetric _scratch_arena with autotune=True): rank 0 has an arena while rank 1
+        # has None. Neither rank hangs in replica _reserve_scratch gathers or group finalize;
+        # post-reservation scratch_limit parity clears _hardware_matches and skips reconciliation.
+        session, arena, configured_limits, reconcile_calls, shared_req = run_case(
+            case_id="asym_arena_autotune",
+            local_budget=512 << 20,
+            fixed_required=128 << 20,
+            has_arena=(rank == 0),
+            autotune=True,
+        )
+        assert session._all_have_scratch_arena is False
+        assert session._hardware_matches is False
+        assert reconcile_calls == []
+        if rank == 0:
+            assert configured_limits == [512 << 20]
+            assert arena.finalized_groups == [False]
+        else:
+            assert configured_limits == []
+
+        # Case 4 (asymmetric _scratch_arena with autotune=False): scratch_limit stays None on all
+        # ranks so _hardware_matches stays True, but _all_have_scratch_arena=False forces local
+        # finalize on rank 0 instead of blocking in collective finalize.
+        session, arena, configured_limits, reconcile_calls, shared_req = run_case(
+            case_id="asym_arena_no_autotune",
+            local_budget=512 << 20,
+            fixed_required=128 << 20,
+            has_arena=(rank == 0),
+            autotune=False,
+        )
+        assert session._all_have_scratch_arena is False
+        assert session._hardware_matches is True
+        if rank == 0:
+            assert arena.finalized_groups == [False]
+
+        # Case 5 (asymmetric _scratch_arena with autotune=True and local budget overflow):
+        # rank 0 has an arena whose required scratch exceeds local_limit while rank 1 has
+        # _scratch_arena=None. Both ranks participate in the symmetric all_local_ok vote and
+        # raise MemoryError instead of stranding rank 1 in the next blocking collective.
+        if rank == 0:
+            with pytest.raises(MemoryError, match="local tuning budget"):
+                run_case(
+                    case_id="asym_arena_overflow",
+                    local_budget=256 << 20,
+                    fixed_required=512 << 20,
+                    has_arena=True,
+                    autotune=True,
+                )
+        else:
+            with pytest.raises(MemoryError, match="another preparation rank"):
+                run_case(
+                    case_id="asym_arena_overflow",
+                    local_budget=256 << 20,
+                    fixed_required=128 << 20,
+                    has_arena=False,
+                    autotune=True,
+                )
+
+        queue.put((replica * 2 + rank, "ok"))
+    except BaseException as exc:
+        queue.put((replica * 2 + rank, repr(exc)))
+        raise
+    finally:
+        torch.cuda.get_device_properties = orig_get_props
+        torch.cuda.device = orig_cuda_device
+        torch.cuda.empty_cache = orig_empty_cache
+        torch.accelerator.memory.empty_host_cache = orig_empty_host_cache
+        tuning_mod.release_unused = orig_release_unused
+        tuning_mod.tuning_limits = orig_tuning_limits
+        tuning_mod.candidate_scratch_limit = orig_scratch_limit
+        tuning_mod.cpu_workers = orig_cpu_workers
+        dist.destroy_process_group()
+
+
+def test_replica_reserve_scratch_unequal_catalogs_and_asymmetric_arena_over_gloo(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    replica_store = tmp_path / "replica_scratch_gloo"
+    procs = [
+        ctx.Process(
+            target=_gloo_replica_scratch_and_arena_worker,
+            args=(replica, rank, str(tmp_path / f"tp_store_r{replica}"), str(replica_store), queue),
+        )
+        for replica in range(2)
+        for rank in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=45)
+    assert [p.exitcode for p in procs] == [0, 0, 0, 0]
+    results = dict(queue.get(timeout=5) for _ in range(4))
+    assert results == {0: "ok", 1: "ok", 2: "ok", 3: "ok"}
+
+
+def _gloo_replica_split_jobs_alignment_worker(replica, rank, tp_store_path, replica_store_path, queue):
+    from contextlib import nullcontext
+    from datetime import timedelta
+    import torch.distributed as dist
+    from ignition.preparation import host_memory, tuning as tuning_mod
+    from ignition.preparation.collectives import CollectivePreparation
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{tp_store_path}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    orig_get_props = torch.cuda.get_device_properties
+    orig_dev_mem = host_memory.device_memory_info
+    orig_os_name = host_memory.os.name
+    orig_cuda_device = torch.cuda.device
+    orig_empty_cache = torch.cuda.empty_cache
+    orig_empty_host_cache = torch.accelerator.memory.empty_host_cache
+    orig_release_unused = tuning_mod.release_unused
+    orig_tuning_limits = tuning_mod.tuning_limits
+    orig_scratch_limit = tuning_mod.candidate_scratch_limit
+    orig_cpu_workers = tuning_mod.cpu_workers
+
+    def make_collective_request(name, key, ranks):
+        req = _request(name, 32)
+        return SimpleNamespace(
+            plan=req.plan,
+            name=req.name,
+            benchmark_call=req.benchmark_call,
+            prepare_call=req.prepare_call,
+            dependencies=(),
+            collective=SimpleNamespace(key=key, ranks=tuple(ranks)),
+        )
+
+    def run_case(case_id, reqs):
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        role = TuningReplica(f"{replica_store_path}_{case_id}", replica, replicas=2, tensor_parallel=2)
+        # Mixed integrated (TP slot 0) + discrete (TP slot 1) replica group matches
+        # corresponding GPUs across replicas while forcing split_jobs=True on all 4 processes.
+        is_integrated = (rank == 0)
+        device = DetectedDevice(
+            rank,
+            DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"),
+            max_shared_memory_per_block=101376,
+            max_shared_memory_per_multiprocessor=101376,
+        )
+        submitted_job_sizes = []
+
+        class _FakeJob:
+            def __init__(self, job_requests, selected_configs=None):
+                self._requests = tuple(job_requests)
+                self._selected_configs = selected_configs or {}
+                submitted_job_sizes.append(len(self._requests))
+
+            def advance(self, **_allowed):
+                for item in self._requests:
+                    cfg = self._selected_configs.get(item.plan, 1)
+                    object.__setattr__(
+                        item.plan,
+                        "_prepared",
+                        SimpleNamespace(
+                            closed=False,
+                            device=device,
+                            selection=SimpleNamespace(source="autotuned", config=cfg),
+                        ),
+                    )
+                return SimpleNamespace(
+                    done=True,
+                    ready_collectives=(),
+                    ready_cache=None,
+                    ready_tuning=(),
+                    ready_collective_tuning=None,
+                )
+
+            def result(self):
+                return SimpleNamespace(
+                    coverage={item.name: {} for item in self._requests},
+                    cache_hits=0,
+                    benchmarked_candidates=1,
+                    restored_candidates=0,
+                    rejected_candidates=0,
+                    elapsed_seconds=0.0,
+                    parent_cute_compilations=0,
+                    parent_triton_compilations=0,
+                    close=lambda: None,
+                )
+
+            def close(self):
+                pass
+
+        host_memory.os.name = "posix"
+        host_memory.device_memory_info = lambda _dev: (8 << 30, 16 << 30)
+        torch.cuda.get_device_properties = lambda _dev: SimpleNamespace(
+            name="NVIDIA GB10",
+            major=12,
+            minor=1,
+            multi_processor_count=48,
+            is_integrated=is_integrated,
+            shared_memory_per_block_optin=101376,
+            shared_memory_per_multiprocessor=101376,
+            max_shared_memory_per_block=101376,
+            total_memory=128 << 30,
+        )
+        torch.cuda.device = lambda _dev: nullcontext()
+        torch.cuda.empty_cache = lambda: None
+        torch.accelerator.memory.empty_host_cache = lambda: None
+        tuning_mod.release_unused = lambda: None
+        tuning_mod.tuning_limits = lambda *_a, **_kw: (1, 1 << 20)
+        tuning_mod.candidate_scratch_limit = lambda *_a, **_kw: 512 << 20
+        tuning_mod.cpu_workers = lambda *_a, **_kw: 1
+
+        session = object.__new__(RecordedPreparationSession)
+        session._require_collecting = lambda: None
+        session._recorded_requests = {item.name: item for item in reqs}
+        session.is_cancelled = lambda: False
+        session.tuning_replica = role
+        session._replica_coordinator = None
+        session._sharded = False
+        session.autotune = True
+        session._coordinator = coordinator
+        session.device = device
+        session._scratch_limit = None
+        session.configure_scratch_limit = lambda limit: setattr(session, "_scratch_limit", limit)
+        session.candidate_memory_envelope = lambda group: MemoryRequirements(scratch=())
+        session.configure_tuning_shard = lambda r, rs: None
+        session.begin = lambda job_reqs, *, autotune=None, selected_configs=None: _FakeJob(
+            job_reqs, selected_configs=selected_configs,
+        )
+        session.requested_compile_workers = None
+        session.compile_workers = 1
+        session.configure_compile_workers = lambda count: None
+        session.headroom_bytes = 0
+        session.race_budget = None
+        session.lock_gpu_clocks = False
+        session._scratch_arena = None
+        session._finalizers = []
+        session.synchronize = lambda: None
+        session._workload_schema = 1
+        session.namespace = SimpleNamespace(to_dict=lambda: {})
+        session.autotune_effort = "default"
+        session.native_dense_activations = False
+        session._benchmark_resources = {}
+        session._benchmark_restorers = {}
+        session._restore_benchmark_resources = lambda: None
+        session._search_limits = {}
+        session.close = lambda: None
+        try:
+            session.tune()
+        except TuningComplete:
+            assert replica == 1
+        return submitted_job_sizes
+
+    try:
+        # Case 1: unequal split job counts across TP ranks (rank 0 -> 1 job, rank 1 -> 2 jobs).
+        if rank == 0:
+            case1_reqs = (make_collective_request("ar.0", "ar.0", (0, 1)),)
+        else:
+            case1_reqs = (
+                make_collective_request("ar.0", "ar.0", (0, 1)),
+                *(make_collective_request(f"local1.{i}", f"local1.{i}", (1,)) for i in range(100)),
+            )
+        sizes1 = run_case("unequal_lengths", case1_reqs)
+        assert sizes1 == [len(case1_reqs)], f"expected single-job fallback, got {sizes1}"
+
+        # Case 2: equal split job counts [2, 2] with shared collective ar.95 shifted across jobs.
+        if rank == 0:
+            case2_reqs = (
+                *(make_collective_request(f"ar.{i}", f"ar.{i}", (0, 1)) for i in range(96)),
+                make_collective_request("local0.0", "local0.0", (0,)),
+            )
+        else:
+            case2_reqs = (
+                make_collective_request("local1.0", "local1.0", (1,)),
+                *(make_collective_request(f"ar.{i}", f"ar.{i}", (0, 1)) for i in range(96)),
+            )
+        sizes2 = run_case("shifted_boundary", case2_reqs)
+        assert sizes2 == [len(case2_reqs)], f"expected single-job fallback, got {sizes2}"
+
+        queue.put((replica * 2 + rank, "ok"))
+    except BaseException as exc:
+        queue.put((replica * 2 + rank, repr(exc)))
+        raise
+    finally:
+        torch.cuda.get_device_properties = orig_get_props
+        host_memory.device_memory_info = orig_dev_mem
+        host_memory.os.name = orig_os_name
+        torch.cuda.device = orig_cuda_device
+        torch.cuda.empty_cache = orig_empty_cache
+        torch.accelerator.memory.empty_host_cache = orig_empty_host_cache
+        tuning_mod.release_unused = orig_release_unused
+        tuning_mod.tuning_limits = orig_tuning_limits
+        tuning_mod.candidate_scratch_limit = orig_scratch_limit
+        tuning_mod.cpu_workers = orig_cpu_workers
+        dist.destroy_process_group()
+
+
+def test_replica_integrated_asymmetric_split_jobs_falls_back_to_single_job_over_gloo(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    replica_store = tmp_path / "replica_split_align_gloo"
+    procs = [
+        ctx.Process(
+            target=_gloo_replica_split_jobs_alignment_worker,
+            args=(replica, rank, str(tmp_path / f"tp_split_r{replica}"), str(replica_store), queue),
+        )
+        for replica in range(2)
+        for rank in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=45)
+    assert [p.exitcode for p in procs] == [0, 0, 0, 0]
     results = dict(queue.get(timeout=5) for _ in range(4))
     assert results == {0: "ok", 1: "ok", 2: "ok", 3: "ok"}

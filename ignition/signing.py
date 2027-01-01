@@ -3,11 +3,13 @@
 
 """Encrypted Ed25519 signing keys and public publisher profiles."""
 
+from contextlib import suppress
 import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -55,6 +57,35 @@ def load_key(path):
     return key
 
 
+def _write_private_fd(descriptor, path, contents):
+    """Write, flush, and fsync `contents` to `descriptor`, closing it if `os.fdopen` fails."""
+    try:
+        output = os.fdopen(descriptor, 'wb')
+    except BaseException:
+        with suppress(OSError):
+            os.close(descriptor)
+        raise
+    with output:
+        if os.name == 'nt':
+            from ._windows_permissions import restrict_file
+
+            restrict_file(path)
+        output.write(contents)
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def _fsync_directory(path):
+    """Persist directory entry updates on POSIX filesystems."""
+    if os.name != 'posix':
+        return
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def generate(directory, name, namespace, password):
     """Create an encrypted key and a separate public profile in a private directory."""
     validate_namespace(namespace)
@@ -65,24 +96,22 @@ def generate(directory, name, namespace, password):
     if len(password) < 16:
         raise ValueError('use a unique signing passphrase of at least 16 bytes')
     directory = Path(directory).expanduser()
-    directory.mkdir(parents=True, mode=0o700, exist_ok=False)
     key = Ed25519PrivateKey.generate()
     encoded = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                 serialization.BestAvailableEncryption(password))
     public = key.public_key().public_bytes_raw()
     profile = json.dumps([{'name': name, 'namespace': namespace, 'public_key': list(public),
                            'development': False}], indent=2).encode() + b'\n'
-    for filename, contents in (('signing-key.pem', encoded), ('publisher.json', profile)):
-        path = directory / filename
-        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, 'wb') as output:
-            if os.name == 'nt':
-                from ._windows_permissions import restrict_file
-
-                restrict_file(path)
-            output.write(contents)
-            output.flush()
-            os.fsync(output.fileno())
+    directory.mkdir(parents=True, mode=0o700, exist_ok=False)
+    try:
+        for filename, contents in (('signing-key.pem', encoded), ('publisher.json', profile)):
+            path = directory / filename
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            _write_private_fd(descriptor, path, contents)
+        _fsync_directory(directory)
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
     return hashlib.sha256(public).hexdigest()
 
 
@@ -101,28 +130,16 @@ def change_password(path):
     descriptor, temporary = tempfile.mkstemp(prefix=f'.{path.name}-', dir=path.parent)
     temporary = Path(temporary)
     try:
-        with os.fdopen(descriptor, 'wb') as output:
-            if os.name == 'nt':
-                from ._windows_permissions import restrict_file
-
-                restrict_file(temporary)
-            output.write(encoded)
-            output.flush()
-            os.fsync(output.fileno())
+        _write_private_fd(descriptor, temporary, encoded)
         after = path.stat()
         if any(getattr(before, field) != getattr(after, field)
                for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')):
             raise ValueError('signing key changed while entering the passphrase; retry')
         os.replace(temporary, path)
-        if os.name == 'posix':
-            try:
-                directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-            except OSError as error:
-                raise OSError('key passphrase was changed, but syncing its directory failed') from error
+        try:
+            _fsync_directory(path.parent)
+        except OSError as error:
+            raise OSError('key passphrase was changed, but syncing its directory failed') from error
     finally:
         temporary.unlink(missing_ok=True)
     return hashlib.sha256(key.public_key().public_bytes_raw()).hexdigest()

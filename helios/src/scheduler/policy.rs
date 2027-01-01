@@ -1687,9 +1687,12 @@ impl RequestScheduler {
                         .prefill_catalog_for_terminal(r.prefill_kind(), terminal_only)
                         .first()
                         .copied();
-                    let mixed_min = (!r.deferred_prefill)
-                        .then(|| self.mixed_catalog.iter().map(|&(_, _, p)| p).min())
-                        .flatten();
+                    let mixed_min = self
+                        .mixed_catalog
+                        .iter()
+                        .filter(|&&(b, w, p)| self.mixed_allows_prompt(r, b, w, p))
+                        .map(|&(_, _, p)| p)
+                        .min();
                     let min_cap = pure_min.into_iter().chain(mixed_min).min().unwrap_or(0);
                     if remaining <= min_cap
                         && self
@@ -2025,7 +2028,7 @@ impl RequestScheduler {
         (values, age_price, scale)
     }
 
-    fn next_progress(
+    pub(super) fn next_progress(
         &self,
         r: &LiveRequest,
         value: LaneValue,
@@ -2113,8 +2116,7 @@ impl RequestScheduler {
                 continue;
             }
             if r.consumed_tokens < r.prompt_tokens as u64
-                && !r.prompt_logprobs
-                && !r.deferred_prefill
+                && self.mixed_allows_prompt(r, batch, width, prefill)
             {
                 let cut = self.estimated_checkpoint_cut(r);
                 if self.prefill_requires_terminal_completion(r, cut) {
@@ -2232,7 +2234,7 @@ impl RequestScheduler {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn continuation_candidate(
+    pub(super) fn continuation_candidate(
         &self,
         kind: GraphKind,
         capacity: usize,
@@ -2380,10 +2382,12 @@ impl RequestScheduler {
                         .then(|| self.request_kind(request))
                         .flatten();
                     let promoted = if promoted_kind == Some(GraphKind::Prefill)
-                        && !request.deferred_prefill
+                        && self.mixed_allows_prompt(request, batch, width, prefill)
                     {
                         true
-                    } else if ready_kind == Some(GraphKind::Prefill) && !request.deferred_prefill {
+                    } else if ready_kind == Some(GraphKind::Prefill)
+                        && self.mixed_allows_prompt(request, batch, width, prefill)
+                    {
                         false
                     } else {
                         continue;
@@ -2546,8 +2550,10 @@ impl RequestScheduler {
                     .flatten();
                 let accepts = |k: GraphKind| {
                     if mixed {
-                        self.mixed_allows_request(request, batch, width, prefill)
-                            && ((k == GraphKind::Prefill && !request.deferred_prefill) || k == decode)
+                        (k == GraphKind::Prefill
+                            && self.mixed_allows_prompt(request, batch, width, prefill))
+                            || (k == decode
+                                && self.mixed_allows_request(request, batch, width, prefill))
                     } else {
                         k == following
                     }
@@ -3873,7 +3879,7 @@ impl RequestScheduler {
                 };
                 match self.request_kind(r) {
                     Some(GraphKind::Prefill)
-                        if !r.deferred_prefill
+                        if self.mixed_allows_prompt(r, batch, width, prefill)
                             && prompt_slot.is_none_or(|prompt| prompt == slot) =>
                     {
                         let work = self.prefill_work(r, prefill);
@@ -3886,7 +3892,7 @@ impl RequestScheduler {
                                     && w == width
                                     && smaller < prefill
                                     && self.prefill_work(r, smaller) == work
-                                    && self.mixed_allows_request(r, b, w, smaller)
+                                    && self.mixed_allows_prompt(r, b, w, smaller)
                             })
                         {
                             continue;
@@ -4136,10 +4142,15 @@ impl RequestScheduler {
             });
             let ordinary_spec_bin = (ordinary.kind == GraphKind::Speculative)
                 .then(|| self.active_spec_bin_for_mask(ordinary.mask));
+            let ordinary_mixed_prefill =
+                (ordinary.kind == GraphKind::Mixed).then_some(ordinary.prefill_slot.is_some());
             let mut targets: Vec<_> = self
                 .costs
                 .stale_keys_for_refresh(has_deep_spec_candidate)
-                .filter(|key| key.kind == GraphKind::Speculative || *key != ordinary.cost_key())
+                .filter(|key| {
+                    matches!(key.kind, GraphKind::Speculative | GraphKind::Mixed)
+                        || *key != ordinary.cost_key()
+                })
                 .map(|key| {
                     (
                         self.costs
@@ -4164,6 +4175,15 @@ impl RequestScheduler {
                             && Some(bin) == ordinary_spec_bin)
                             || self.costs.duration_for_spec_bin(target, bin).unwrap_or(0) == 0
                             || self.costs.is_fresh_for_spec_bin(target, bin)
+                        {
+                            return false;
+                        }
+                    } else if candidate.kind == GraphKind::Mixed {
+                        let has_prefill = candidate.prefill_slot.is_some();
+                        if (candidate.cost_key() == ordinary.cost_key()
+                            && Some(has_prefill) == ordinary_mixed_prefill)
+                            || !self.costs.has_measured_mixed_mode(target, has_prefill)
+                            || self.costs.is_fresh_for_mixed(target, has_prefill)
                         {
                             return false;
                         }
@@ -4383,6 +4403,9 @@ impl RequestScheduler {
             .min_by_key(|r| (r.accounting.arrival_ns, r.admission_order))
     }
 
+    /// Requests past the TTFT target that have not produced their first token and are not waiting
+    /// on host vision preparation or a window-snapshot handoff. Keeps in-flight (`pending > 0`)
+    /// requests so `note_ttft_round` still observes a non-pipelinable step right after `commit`.
     fn ttft_overdue_requests(&self) -> impl Iterator<Item = &LiveRequest> {
         let target = (self.policy.ttft_target_ms * 1e6) as u64;
         self.slots
@@ -4392,6 +4415,8 @@ impl RequestScheduler {
             .filter(move |r| {
                 awaiting_first_token(r)
                     && self.request_kind(r).is_some()
+                    && !r.window_snapshot_ready
+                    && !(r.phase == RequestPhase::Vision && !r.conditioned_inputs_ready)
                     && self.now_ns.saturating_sub(r.accounting.arrival_ns) >= target
             })
     }
@@ -4663,12 +4688,22 @@ impl RequestScheduler {
                 .filter(|&prefill| {
                     max_prefill_capacity.is_none_or(|cap| prefill <= cap)
                         && bits(candidate.mask).all(|slot| {
-                            self.mixed_allows_request(
-                                self.slots[slot].request.as_ref().unwrap(),
-                                candidate.batch,
-                                candidate.capacity,
-                                prefill,
-                            )
+                            let lane_req = self.slots[slot].request.as_ref().unwrap();
+                            if candidate.prefill_slot == Some(slot) {
+                                self.mixed_allows_prompt(
+                                    lane_req,
+                                    candidate.batch,
+                                    candidate.capacity,
+                                    prefill,
+                                )
+                            } else {
+                                self.mixed_allows_request(
+                                    lane_req,
+                                    candidate.batch,
+                                    candidate.capacity,
+                                    prefill,
+                                )
+                            }
                         })
                 });
             let max_prefill = if age_price > 0.0 {
@@ -4798,7 +4833,11 @@ impl RequestScheduler {
             checkpoint_plans: Vec::new(),
             cold_seed_prefill: candidate.cold_seed_prefill && origin == PlanOrigin::Discovery,
             origin,
-            selected_cost: self.selected_cost_for_spec_bin(candidate.cost_key(), selected_spec_bin),
+            selected_cost: if candidate.kind == GraphKind::Mixed {
+                self.selected_cost_for_mixed(candidate.cost_key(), candidate.prefill_slot.is_some())
+            } else {
+                self.selected_cost_for_spec_bin(candidate.cost_key(), selected_spec_bin)
+            },
             owner: self.plan_owner.clone(),
             epochs,
             estimated_duration_ns: candidate.duration_ns,

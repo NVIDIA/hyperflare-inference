@@ -15,6 +15,7 @@ use serde_json::Value;
 
 pub struct FunctionTags<const WRAPPING_NEWLINES: bool>;
 impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLINES> {
+    type State = ();
     const NAME: &'static str = "function-tag";
     const TRIM_NEWLINES: bool = WRAPPING_NEWLINES;
     const OPEN: &'static str = "<tool_call>";

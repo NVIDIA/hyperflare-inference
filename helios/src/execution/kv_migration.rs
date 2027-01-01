@@ -27,7 +27,7 @@ use flare_selene::CacheGeometry;
 use crate::{
     Error, ExecutionError, Result,
     cache::PageId,
-    cuda::{BATCH_ENTRIES, Event, Stream},
+    cuda::{BATCH_ENTRIES, D2H_TAIL_FENCE_BYTES, DeviceBuffer, Event, Stream, d2h_tail_fence_span},
     execution::SharedHostKvBacking,
     offload::{CopyEngineGate, OffloadPriority},
 };
@@ -391,6 +391,112 @@ impl Drop for KvMigrationWorker {
     }
 }
 
+/// Scratch allocation and reusable batch arrays for same-stream trailing H2D
+/// reads after `copy_batch` quanta while PCIe Relaxed Ordering is active on a
+/// discrete Linux GPU. Because `cuMemcpyBatchAsync_v2` can execute entries in
+/// arbitrary order, every destination receives its own trailing read into a
+/// disjoint 64-byte device slot.
+struct TailFence {
+    scratch: DeviceBuffer,
+    slots: Vec<u64>,
+    tails: Vec<u64>,
+    counts: Vec<usize>,
+}
+
+fn plan_tail_fence_batch(
+    scratch_base: u64,
+    destinations: &[u64],
+    sizes: &[usize],
+    slots: &mut Vec<u64>,
+    tails: &mut Vec<u64>,
+    counts: &mut Vec<usize>,
+) -> Result<()> {
+    if destinations.len() != sizes.len() {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "KV migration tail fence arrays disagree: {} destinations, {} sizes",
+                destinations.len(),
+                sizes.len()
+            ),
+        ));
+    }
+    if sizes.len() > BATCH_ENTRIES {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "KV migration tail fence batch has {} entries; at most {BATCH_ENTRIES} are allowed",
+                sizes.len()
+            ),
+        ));
+    }
+    slots.clear();
+    tails.clear();
+    counts.clear();
+    for (&destination, &bytes) in destinations.iter().zip(sizes) {
+        let slot = scratch_base
+            .checked_add((slots.len() * D2H_TAIL_FENCE_BYTES) as u64)
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "KV migration tail fence scratch address overflowed",
+                )
+            })?;
+        if let Some((tail, count)) = d2h_tail_fence_span(destination, bytes, slot)? {
+            slots.push(slot);
+            tails.push(tail);
+            counts.push(count);
+        }
+    }
+    Ok(())
+}
+
+impl TailFence {
+    fn allocate(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            scratch: stream.alloc_device(BATCH_ENTRIES * D2H_TAIL_FENCE_BYTES)?,
+            slots: Vec::with_capacity(BATCH_ENTRIES),
+            tails: Vec::with_capacity(BATCH_ENTRIES),
+            counts: Vec::with_capacity(BATCH_ENTRIES),
+        })
+    }
+
+    fn open(stream: &Stream) -> Result<Option<Self>> {
+        if !stream.needs_d2h_tail_fence()? {
+            return Ok(None);
+        }
+        Ok(Some(Self::allocate(stream)?))
+    }
+
+    /// Queue one batched non-posted read of up to 64 trailing bytes per
+    /// destination of the copy quantum just issued on `stream`.
+    ///
+    /// # Safety
+    /// `destinations` and `sizes` describe that quantum, and every destination
+    /// VMM range stays mapped until `stream` passes these reads.
+    unsafe fn after_batch(
+        &mut self,
+        stream: &Stream,
+        destinations: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        plan_tail_fence_batch(
+            self.scratch.ptr(),
+            destinations,
+            sizes,
+            &mut self.slots,
+            &mut self.tails,
+            &mut self.counts,
+        )?;
+        if !self.counts.is_empty() {
+            // SAFETY: Every destination slot is disjoint inside `scratch`,
+            // which outlives `stream`'s work (and is retained on unconfirmed drain).
+            unsafe { stream.copy_batch(&self.slots, &self.tails, &self.counts)? };
+        }
+        Ok(())
+    }
+}
+
 fn drain_copy_stream(stream: &Stream, event: &Event) -> bool {
     if stream.record(event).is_ok() && event.synchronize().is_ok() {
         return true;
@@ -401,6 +507,7 @@ fn drain_copy_stream(stream: &Stream, event: &Event) -> bool {
 fn execute_quanta(
     stream: &Stream,
     event: &Event,
+    mut tail_fence: Option<&mut TailFence>,
     copy_gate: Option<&CopyEngineGate>,
     quanta: &[KvMigrationQuantum],
     priority: OffloadPriority,
@@ -422,6 +529,9 @@ fn execute_quanta(
                 // unaliased destination pages whose write fence already completed.
                 unsafe {
                     stream.copy_batch(&quantum.dsts, &quantum.srcs, &quantum.sizes)?;
+                    if let Some(fence) = tail_fence.as_deref_mut() {
+                        fence.after_batch(stream, &quantum.dsts, &quantum.sizes)?;
+                    }
                 }
                 stream.record(event)?;
                 event.synchronize()?;
@@ -449,6 +559,9 @@ fn execute_quanta(
                 // bounds and source/destination pages are quiescent and disjoint.
                 unsafe {
                     stream.copy_batch(&quantum.dsts, &quantum.srcs, &quantum.sizes)?;
+                    if let Some(fence) = tail_fence.as_deref_mut() {
+                        fence.after_batch(stream, &quantum.dsts, &quantum.sizes)?;
+                    }
                 }
             }
             stream.record(event)?;
@@ -489,12 +602,20 @@ fn run_worker(
             return true;
         }
     };
+    let mut tail_fence = match TailFence::open(&stream) {
+        Ok(fence) => fence,
+        Err(error) => {
+            let _ = init.send(Err(error));
+            return true;
+        }
+    };
     let _ = init.send(Ok(()));
     let mut clean = true;
     while let Ok(job) = jobs.recv() {
         let outcome = execute_quanta(
             &stream,
             &event,
+            tail_fence.as_mut(),
             copy_gate.as_deref(),
             &job.quanta,
             job.priority,
@@ -505,6 +626,10 @@ fn run_worker(
         }
     }
     clean &= drain_copy_stream(&stream, &event);
+    if !clean {
+        // Retain scratch VRAM until process exit when stream drain could not be confirmed.
+        std::mem::forget(tail_fence);
+    }
     clean
 }
 
@@ -731,5 +856,158 @@ mod tests {
         assert_eq!(q2[0].dsts, vec![0x2000_0000 + (8 << 20)]);
         assert_eq!(q2[0].srcs, vec![0x2000_0000 + (2 << 20)]);
         assert_eq!(q2[0].sizes, vec![1 << 20]);
+    }
+
+    #[test]
+    fn tail_fence_batch_plan_builds_disjoint_slots_and_validates_bounds() {
+        let scratch = 0x4000_0000u64;
+        let mut slots = Vec::new();
+        let mut tails = Vec::new();
+        let mut counts = Vec::new();
+
+        // Adjacent descriptors stay distinct with disjoint 64-byte scratch slots because
+        // `cuMemcpyBatchAsync_v2` can execute batch entries out of order.
+        plan_tail_fence_batch(
+            scratch,
+            &[0x1000_0000, 0x1000_1000, 0x2000_0000, 0x3000_0000],
+            &[4096, 4096, 0, 24],
+            &mut slots,
+            &mut tails,
+            &mut counts,
+        )
+        .unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                scratch,
+                scratch + D2H_TAIL_FENCE_BYTES as u64,
+                scratch + 2 * D2H_TAIL_FENCE_BYTES as u64,
+            ]
+        );
+        assert_eq!(
+            tails,
+            vec![
+                0x1000_0000 + 4096 - D2H_TAIL_FENCE_BYTES as u64,
+                0x1000_1000 + 4096 - D2H_TAIL_FENCE_BYTES as u64,
+                0x3000_0000,
+            ]
+        );
+        assert_eq!(counts, vec![D2H_TAIL_FENCE_BYTES, D2H_TAIL_FENCE_BYTES, 24]);
+
+        // Reusing scratch vectors clears prior entries rather than appending.
+        plan_tail_fence_batch(
+            scratch,
+            &[0x5000_0000],
+            &[128],
+            &mut slots,
+            &mut tails,
+            &mut counts,
+        )
+        .unwrap();
+        assert_eq!(slots, vec![scratch]);
+        assert_eq!(tails, vec![0x5000_0000 + 128 - D2H_TAIL_FENCE_BYTES as u64]);
+        assert_eq!(counts, vec![D2H_TAIL_FENCE_BYTES]);
+
+        // Mismatched lengths, excess entries, null destination, null scratch, and overflow fail closed.
+        assert!(
+            plan_tail_fence_batch(scratch, &[0x1000], &[64, 64], &mut slots, &mut tails, &mut counts)
+                .is_err()
+        );
+        let over_dst = vec![0x1000u64; BATCH_ENTRIES + 1];
+        let over_len = vec![64usize; BATCH_ENTRIES + 1];
+        assert!(
+            plan_tail_fence_batch(scratch, &over_dst, &over_len, &mut slots, &mut tails, &mut counts)
+                .is_err()
+        );
+        assert!(plan_tail_fence_batch(scratch, &[0], &[64], &mut slots, &mut tails, &mut counts).is_err());
+        assert!(plan_tail_fence_batch(0, &[0x1000], &[64], &mut slots, &mut tails, &mut counts).is_err());
+        assert!(
+            plan_tail_fence_batch(
+                u64::MAX - 32,
+                &[0x1000, 0x2000],
+                &[64, 64],
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn kv_migration_tail_fence_round_trips_batched_d2h_on_gpu() {
+        use crate::runtime_core::driver::Driver;
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut device = 0;
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver.check("cuDeviceGet", (driver.device)(&mut device, 0)).unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        {
+            let stream = Stream::open_lowest_priority(context as usize, 0).unwrap();
+            let event = stream.blocking_event().unwrap();
+            let mut fence = TailFence::allocate(&stream).unwrap();
+            let src = stream.alloc_device(8192).unwrap();
+            let mut host = stream.mapped_host_buffer(8192).unwrap();
+            let pattern: Vec<u8> = (0..8192usize).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            host.bytes_mut().copy_from_slice(&pattern);
+            unsafe {
+                stream.upload(src.ptr() as usize, &host, 0, 8192).unwrap();
+                stream.synchronize().unwrap();
+            }
+            host.bytes_mut().fill(0);
+            let host_uva = stream.mapped_address(&host).unwrap() as u64;
+            let quantum = KvMigrationQuantum {
+                dsts: vec![host_uva, host_uva + 4096],
+                srcs: vec![src.ptr(), src.ptr() + 4096],
+                sizes: vec![4096, 4096],
+                bytes: 8192,
+            };
+            let outcome = execute_quanta(
+                &stream,
+                &event,
+                Some(&mut fence),
+                None,
+                &[quantum],
+                OffloadPriority::Background,
+            );
+            assert!(outcome.drained && outcome.result.is_ok(), "{outcome:?}");
+            assert_eq!(host.bytes(), pattern.as_slice());
+
+            let mut scratch_check = stream.host_buffer(2 * D2H_TAIL_FENCE_BYTES).unwrap();
+            scratch_check.bytes_mut().fill(0);
+            unsafe {
+                stream
+                    .copy_dtoh_async(
+                        scratch_check.address() as *mut std::ffi::c_void,
+                        fence.scratch.ptr(),
+                        2 * D2H_TAIL_FENCE_BYTES,
+                    )
+                    .unwrap();
+                stream.synchronize().unwrap();
+            }
+            assert_eq!(
+                &scratch_check.bytes()[..D2H_TAIL_FENCE_BYTES],
+                &pattern[4096 - D2H_TAIL_FENCE_BYTES..4096],
+            );
+            assert_eq!(
+                &scratch_check.bytes()[D2H_TAIL_FENCE_BYTES..2 * D2H_TAIL_FENCE_BYTES],
+                &pattern[8192 - D2H_TAIL_FENCE_BYTES..8192],
+            );
+        }
+        unsafe {
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
     }
 }

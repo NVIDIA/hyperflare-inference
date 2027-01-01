@@ -975,13 +975,17 @@ where
                                     }
                                 });
                             }
-                            Err(e)
-                                if matches!(
-                                    e.kind(),
-                                    std::io::ErrorKind::WouldBlock
-                                        | std::io::ErrorKind::Interrupted
-                                ) => {}
-                            Err(_) => break,
+                            Err(e) => match classify_probe_accept_error(&e) {
+                                AcceptDisposition::RetryImmediate => {}
+                                AcceptDisposition::RetryBackoff => {
+                                    let backoff = Duration::from_millis(50)
+                                        .min(deadline.saturating_duration_since(Instant::now()));
+                                    if !backoff.is_zero() {
+                                        std::thread::sleep(backoff);
+                                    }
+                                }
+                                AcceptDisposition::Fatal => break,
+                            },
                         }
                     }
                 });
@@ -991,6 +995,52 @@ where
             .map_err(|e| format!("cannot spawn fabric probe listener thread: {e}"))?;
     }
     Ok(ports)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptDisposition {
+    RetryImmediate,
+    RetryBackoff,
+    Fatal,
+}
+
+fn classify_probe_accept_error(error: &std::io::Error) -> AcceptDisposition {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::ConnectionReset
+    ) {
+        return AcceptDisposition::RetryImmediate;
+    }
+    if error.kind() == std::io::ErrorKind::OutOfMemory {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    ) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::ENONET)) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    AcceptDisposition::Fatal
 }
 
 /// Exercise each planned outgoing rail by binding its local IPv4 address, connecting to the peer's
@@ -2321,6 +2371,36 @@ mod tests {
             assert!(outcomes[0].ok, "{outcomes:?}");
             assert_eq!(outcomes[0].rdma_verified, None, "{outcomes:?}");
         }
+    }
+
+    #[test]
+    fn probe_accept_error_classification_retries_transient_errors_and_stops_on_fatal() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                classify_probe_accept_error(&std::io::Error::from(kind)),
+                AcceptDisposition::RetryImmediate
+            );
+        }
+        assert_eq!(
+            classify_probe_accept_error(&std::io::Error::from(std::io::ErrorKind::OutOfMemory)),
+            AcceptDisposition::RetryBackoff
+        );
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM, libc::EPROTO] {
+            assert_eq!(
+                classify_probe_accept_error(&std::io::Error::from_raw_os_error(errno)),
+                AcceptDisposition::RetryBackoff
+            );
+        }
+        assert_eq!(
+            classify_probe_accept_error(&std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+            AcceptDisposition::Fatal
+        );
     }
 
     #[test]

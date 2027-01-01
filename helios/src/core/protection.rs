@@ -2024,6 +2024,7 @@ mod tests {
             prepared_weights: None,
             compressed_prepared_weights: None,
             external_extents: vec![],
+            adapter_base_spans: vec![],
         }
     }
 
@@ -2060,6 +2061,7 @@ mod tests {
                 deployment_id: "sm120-tp2".into(),
                 body_digest: vec![0; 32],
             }],
+            adapter: None,
         };
         let mut body = core_body.clone();
         let ranks: Vec<(u32, Vec<u8>)> = (0..2)

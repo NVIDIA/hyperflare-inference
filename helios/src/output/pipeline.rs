@@ -55,12 +55,14 @@ pub enum OutputPipeline {
     DelimitedArgsJson(super::delimited_args::DelimitedArgsOutput),
     MiniMaxXml(TaggedOutput<super::minimax_xml::MiniMaxXml>),
     GemmaCall(TaggedOutput<super::gemma_call::GemmaCall>),
+    XmlFunctionElements(TaggedOutput<super::xml_function::XmlFunctionElements>),
     TaggedJson(TaggedOutput<super::tagged_json::TaggedJson>),
     Text(TaggedOutput<PlainText>),
 }
 
 pub struct PlainText;
 impl super::tagged::ToolDialect for PlainText {
+    type State = ();
     const NAME: &'static str = "plain text";
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "";
@@ -87,6 +89,7 @@ macro_rules! dispatch {
             OutputPipeline::DelimitedArgsJson($parser) => $body,
             OutputPipeline::MiniMaxXml($parser) => $body,
             OutputPipeline::GemmaCall($parser) => $body,
+            OutputPipeline::XmlFunctionElements($parser) => $body,
             OutputPipeline::TaggedJson($parser) => $body,
             OutputPipeline::Text($parser) => $body,
         }
@@ -141,6 +144,9 @@ impl OutputPipeline {
             Some((ToolParserKind::GemmaCall, _, _)) => Self::GemmaCall(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
+            Some((ToolParserKind::XmlFunctionElements, _, _)) => Self::XmlFunctionElements(
+                TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
+            ),
             Some((ToolParserKind::TaggedJson, _, _)) => {
                 let tool = config.syntax.tools.as_ref().unwrap();
                 Self::TaggedJson(
@@ -166,6 +172,7 @@ impl OutputPipeline {
                 | ToolParserKind::GlmArgumentTags
                 | ToolParserKind::MiniMaxXml
                 | ToolParserKind::GemmaCall
+                | ToolParserKind::XmlFunctionElements
                 | ToolParserKind::TaggedJson
                 | ToolParserKind::DelimitedArgsJson,
             )
@@ -191,6 +198,7 @@ impl OutputPipeline {
             | ToolParserKind::Dsml
             | ToolParserKind::MiniMaxXml
             | ToolParserKind::GemmaCall
+            | ToolParserKind::XmlFunctionElements
             | ToolParserKind::TaggedJson => vec![],
         }
     }
@@ -222,6 +230,11 @@ impl OutputPipeline {
                 .concat(),
                 ToolParserKind::MiniMaxXml => dialect::<super::minimax_xml::MiniMaxXml>(),
                 ToolParserKind::GemmaCall => dialect::<super::gemma_call::GemmaCall>(),
+                ToolParserKind::XmlFunctionElements => [
+                    dialect::<super::xml_function::XmlFunctionElements>(),
+                    super::xml_function::PARAM_MARKERS.to_vec(),
+                ]
+                .concat(),
                 ToolParserKind::TaggedJson => vec![tools.open.as_str(), tools.close.as_str()],
                 ToolParserKind::Dsml => super::dsml::CONTROL_MARKERS.to_vec(),
                 ToolParserKind::Xtml
@@ -325,6 +338,11 @@ impl OutputPipeline {
             }
             Some((ToolParserKind::GemmaCall, _, _)) => {
                 TaggedOutput::<super::gemma_call::GemmaCall>::grammar_envelope(&config.content)
+            }
+            Some((ToolParserKind::XmlFunctionElements, _, _)) => {
+                TaggedOutput::<super::xml_function::XmlFunctionElements>::grammar_envelope(
+                    &config.content,
+                )
             }
             Some((ToolParserKind::TaggedJson, _, _)) => {
                 TaggedOutput::<super::tagged_json::TaggedJson>::grammar_envelope(&config.content)

@@ -17,6 +17,7 @@ from unittest import mock
 
 import pytest
 
+from ignition.declaration import Checkpoint
 from ignition.preparation import checkpoint_source as transport
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.runtime_core import FileSource
@@ -1440,7 +1441,14 @@ def test_local_checkpoint_two_directory_partial_cache_fallback(tmp_path):
     rank0_dir = tmp_path / "rank0"
     (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=False)
     repo, rev = "Org/Model-V4", "2233445566778899001122334455667788990011"
-    desc = SimpleNamespace(repository=repo, revision=rev, overlay=None)
+    desc = Checkpoint(
+        alias="test-model-v4",
+        repository=repo,
+        revision=rev,
+        architecture="TestModel",
+        stored_bytes=1,
+        device_bytes=1,
+    )
 
     # Empty exact-spelling snapshot dir + complete differently capitalized Hub cache dir.
     hub_cache = tmp_path / "hub-two-dir"
@@ -1504,7 +1512,14 @@ def test_local_checkpoint_shared_commit_predicate_mixed_case(tmp_path):
     repo = "Org/Model-Mixed"
     mixed_rev = "AbCdEf0123456789aBcDeF0123456789AbCdEf01"
     lower_rev = mixed_rev.lower()
-    desc = SimpleNamespace(repository=repo, revision=mixed_rev, overlay=None)
+    desc = Checkpoint(
+        alias="test-model-mixed",
+        repository=repo,
+        revision=mixed_rev,
+        architecture="TestModel",
+        stored_bytes=1,
+        device_bytes=1,
+    )
 
     assert is_commit_sha(mixed_rev)
     assert is_commit_sha(lower_rev)
@@ -1564,3 +1579,65 @@ def test_probe_direct_open_fails_closed_when_o_direct_unavailable(tmp_path, monk
         assert client.read(shard_b, off_b, 8) == payload_b[:8]
         assert client.local_stats["payload_bytes"] == 0
         assert server.stats["payload_bytes"] == 16
+
+
+def test_remote_weight_session_close_is_idempotent_and_closes_write_fd_on_read_error():
+    import errno
+    from ignition.preparation import remote_weights
+
+    session = remote_weights.RemoteWeightSession.__new__(remote_weights.RemoteWeightSession)
+    session.buffer_read = 101
+    session.buffer_write = 102
+    session.local_fds = {}
+    session._executor = None
+    session._executor_workers = 0
+    session._reuse_executor = False
+    session._closed = False
+    closed_fds = []
+    super_closed = []
+
+    def fake_close(fd):
+        closed_fds.append(fd)
+        if fd == 101:
+            raise OSError(errno.EBADF, "bad read fd")
+
+    with (
+        mock.patch.object(remote_weights.DirectWeightSession, "_close", lambda self: super_closed.append(True)),
+        mock.patch.object(remote_weights.os, "close", side_effect=fake_close),
+    ):
+        with pytest.raises(OSError, match="bad read fd"):
+            session._close()
+        assert closed_fds == [101, 102]
+        assert session.buffer_read is None
+        assert session.buffer_write is None
+
+        # Second _close() does not double-close either descriptor.
+        session._close()
+        assert closed_fds == [101, 102]
+        assert super_closed == [True, True]
+
+
+def test_remote_weight_session_init_clears_memfd_and_closes_super_when_open_fails(tmp_path):
+    import errno
+    from ignition.preparation import remote_weights
+
+    closed_fds = []
+    super_closed = []
+
+    def failing_close(fd):
+        closed_fds.append(fd)
+        raise OSError(errno.EBADF, "close failed")
+
+    with connected(tmp_path) as (client, _, _), client.activate():
+        manifest = inspect_indexed_checkpoint(client.snapshot)
+        with (
+            mock.patch.object(remote_weights.DirectWeightSession, "__init__", return_value=None),
+            mock.patch.object(remote_weights.DirectWeightSession, "_close", lambda self: super_closed.append(True)),
+            mock.patch.object(remote_weights, "_create_memfd", return_value=205),
+            mock.patch.object(remote_weights.os, "open", side_effect=OSError(errno.EINVAL, "O_DIRECT rejected")),
+            mock.patch.object(remote_weights.os, "close", side_effect=failing_close),
+        ):
+            with pytest.raises(OSError, match="O_DIRECT rejected"):
+                remote_weights.RemoteWeightSession(client, manifest, device=0)
+    assert closed_fds == [205]
+    assert super_closed == [True]

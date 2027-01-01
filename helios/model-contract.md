@@ -343,6 +343,38 @@ diffusion requests in one unified pass (`plan_unified`), sharing one physical
 slot pool (`0..max_active`), one monotonic `Fence` timeline, one GPU-time
 `ServiceAccounting` currency, and `ValueRate` arbitration across modalities.
 
+### Dynamic weight-patching adapter graphs (`PATCH_BEGIN`, `PATCH_ACCUMULATE`, `PATCH_COMMIT`)
+
+Offline-prepared adapter cores declare `ContractMode::Adapter` with
+`CoreBody.adapter` (`AdapterInfo`) and one or more captured patch graphs using
+`PATCH_BEGIN` (`GraphOperation` 20), `PATCH_ACCUMULATE` (`21`), and
+`PATCH_COMMIT` (`22`). Patch operations cannot be mixed with serving graph
+operations in one core. Adapter cores declare zero vocabulary and zero cache
+pages and bind at most one host input source: `ADAPTER_SCALE` (`ValueSource`
+54, scalar `float32 [1]`, carrying the requested FP32 multiplier for that
+adapter).
+
+Patch graphs support two forms that may coexist within one adapter core:
+
+- **Direct whole-adapter graphs** (`GraphContract.patch_target`, field 11,
+  empty): at most one graph per phase (`PATCH_BEGIN`, `PATCH_ACCUMULATE`,
+  `PATCH_COMMIT`) applying in-place updates directly to floating-point base
+  weights.
+- **Staged per-target graphs** (`GraphContract.patch_target` nonempty, bounded
+  to 512 bytes): every distinct `patch_target` key must declare a complete
+  `(PATCH_BEGIN, PATCH_ACCUMULATE, PATCH_COMMIT)` triple, and `AdapterInfo`
+  must declare a nonempty `staging_buffer` naming a zero-payload fixed-VA device
+  buffer at offset 0.
+
+At switch time, single-owner staged targets execute `BEGIN -> ACCUMULATE ->
+COMMIT` back-to-back per adapter with zero intermediate VMM remaps. Multi-owner
+staged targets touched by two or more adapters in a cohort invert the loop per
+target (`BEGIN` once into the cohort-shared physical `staging_buffer`,
+`ACCUMULATE` across every touching adapter, `COMMIT` once back to base storage)
+so quantized weight formats such as paired MXFP8 (`values` + `scale_mma`)
+accumulate all adapter deltas in full precision with a single requantization
+pass while Helios remains agnostic to the underlying weight encoding.
+
 ### Complete speculative generation
 
 `SPECULATIVE` runs proposal generation, optional GPU confidence/prefix
@@ -478,7 +510,9 @@ custom tool delimiters and `tag_separator` require a declared tool parser.
 `close` delimiters; `DELIMITED_ARGS_JSON` requires nonempty `open` and
 `args_marker`, empty `close`, optional `call_id_marker`, pairwise-distinct tool
 and reasoning markers, and either `THINK_TAGS` (activated only when both `open`
-and `close` resolve as single-token controls) or no reasoning; `DSML` pairs only
+and `close` resolve as single-token controls) or no reasoning;
+`XML_FUNCTION_ELEMENTS` parses `<function name="..."><param name="...">...</param></function>`
+calls (including `<![CDATA[...]]>` parameter blocks) with empty custom delimiters; `DSML` pairs only
 with fixed `<think>`/`</think>` or no reasoning; `XTML` and `XTML_THINK` require
 each other; and `RECIPIENT_HEADERS` pairs with `ATEM`. Wrapping newlines, tag
 separators, assistant boundaries, and reasoning terminal markers (matching the
@@ -562,6 +596,23 @@ terminated by row-break and end tokens; load-time validation requires a
 max_rows`) against `prefill_chunk_size` and declared `span.max_tokens`, and
 binds/verifies the feature, row-break, and end token IDs against
 `frontend.image_tokens`.
+For `SlicedCanvas` vision cores, `SLICED_CANVAS_IMAGE_PREPARATION` resizes each
+image into a global thumbnail view and an optional adaptive high-resolution
+`rows * cols` slice grid (up to `max_slice_nums` slices around
+`scale_resolution` on `patch_size * spatial_merge_size` boundaries), computes
+nearest `position_grid_size * position_grid_size` 2D patch position indices
+paired with `[pos_id, view_id]` in `vision_position_ids`, and packs CHW patches
+in hierarchical merge-block order; `SLICED_CANVAS_IMAGE_LAYOUT` replaces
+template-emitted `placeholder_text` sentinels (parenthesized or bare) with
+optional `<image_id>{index}</image_id>` prefixes, `<image>...</image>` thumbnail
+feature spans, and row-broken `<slice>...</slice>` slice feature spans while
+computing 3-axis `[T, H, W]` canvas M-RoPE positions across single images,
+multi-image prompts, and tight-gap frame groups. Load-time validation requires
+a `SLICED_CANVAS_IMAGE_PREPARATION` processor and `frontend.image_tokens`
+(forbidding `frontend.image_tokens.span`),
+checks `patch_features` and `patches_per_feature`, and verifies that all
+declared image, slice, and optional image-ID delimiter tokens resolve to single
+tokens consistent with `frontend.image_tokens.feature_token`.
 For video-capable vision cores, `ImageTokenLayout.video_feature_token` (field
 `3`) declares the optional video feature placeholder token ID (validated within
 `input_vocabulary`, and permitted to equal `feature_token` for layouts that
@@ -586,7 +637,9 @@ preparation profiles and layouts whose video preprocessing or multi-chunk layout
 expansion is not implemented (currently accepting `ImagePreparationKind::Qwen`
 paired with `ImageLayoutKind::Qwen` and `ImagePreparationKind::Glm` paired with
 `ImageLayoutKind::Glm`, each at `temporal_patch_size == 2` and
-`chunk_frames == 2`). Cores declaring
+`chunk_frames == 2`, plus `ImagePreparationKind::SlicedCanvas` paired with
+`ImageLayoutKind::SlicedCanvas` at `temporal_patch_size == 1` and
+`chunk_frames == 1` with a distinct `video_feature_token`). Cores declaring
 `image_tokens.video_feature_token` reserve 256 MiB of
 transient device VRAM headroom for per-clip NVDEC sessions (matching the
 4096×2160 NVDEC decode cap) in both `memory::headroom` and

@@ -173,9 +173,11 @@ def allocated_tensor_bytes(device=None):
     active = [arena for arena in arenas if not arena.closed]
     if not active:
         return allocated
-    target = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
-    if target.type == "cuda" and (target.index is None or target.index == storage.device):
-        allocated += sum(arena.used for arena in active)
+    target = torch.device("cuda") if device is None else torch.device(device)
+    if target.type == "cuda":
+        ordinal = torch.cuda.current_device() if target.index is None else target.index
+        if ordinal == storage.device:
+            allocated += sum(arena.used for arena in active)
     return allocated
 
 

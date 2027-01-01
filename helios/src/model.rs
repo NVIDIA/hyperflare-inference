@@ -86,9 +86,9 @@ impl VisionCapabilities {
         }
     }
 
-    /// Per-patch float width for `ImageLayoutKind::RowBroken`; `0` inherits the default
-    /// single-frame patch width (`3 * 14² = 588`).
-    pub fn row_broken_patch_features(&self) -> usize {
+    /// Per-patch float width for single-frame image layouts (`RowBroken` and `SlicedCanvas`);
+    /// `0` inherits the default single-frame patch width (`3 * 14² = 588`).
+    pub fn single_frame_patch_features(&self) -> usize {
         if self.patch_features != 0 {
             self.patch_features
         } else {
@@ -431,6 +431,61 @@ pub fn scheduler_capabilities_with_manifest(
     Ok(capabilities)
 }
 
+/// Derive each `GraphKind::Mixed` shape's declared prompt-row conditioning inputs from the
+/// validated model contract so the scheduler only routes multimodal prompts to Mixed shapes
+/// that explicitly bind their conditioning tensors.
+pub fn mixed_prompt_conditioning(
+    config: &ModelConfig,
+    manifest: &ExecutionManifest,
+) -> Result<Vec<((usize, usize, usize), crate::scheduler::MixedPromptConditioning)>> {
+    use contract::ValueSource;
+    const VISION_INDEX: u8 = 1 << 0;
+    const VISION_SLOT: u8 = 1 << 1;
+    const VISION_LEFT: u8 = 1 << 2;
+    const VISION_RIGHT: u8 = 1 << 3;
+    let vision_bits = |semantics: &contract::GraphContract| -> u8 {
+        let mut bits = 0u8;
+        for input in &semantics.inputs {
+            match input.source {
+                ValueSource::ImageFeatureIndex => bits |= VISION_INDEX,
+                ValueSource::ImageFeatureSlot => bits |= VISION_SLOT,
+                ValueSource::ImageLeftContext => bits |= VISION_LEFT,
+                ValueSource::ImageRightContext => bits |= VISION_RIGHT,
+                _ => {}
+            }
+        }
+        bits
+    };
+    let mut required_vision_bits = 0u8;
+    for graph in &manifest.graphs {
+        if graph.kind.is_prefill() {
+            let semantics = config.contract.graph(&graph.name)?;
+            required_vision_bits |= vision_bits(semantics);
+        }
+    }
+    let mut entries = Vec::new();
+    for graph in &manifest.graphs {
+        if graph.kind != GraphKind::Mixed {
+            continue;
+        }
+        let semantics = config.contract.graph(&graph.name)?;
+        let bits = vision_bits(semantics);
+        let has_vision_anchor = (bits & (VISION_INDEX | VISION_SLOT)) != 0;
+        let vision = has_vision_anchor && (bits & required_vision_bits) == required_vision_bits;
+        let audio = semantics
+            .inputs
+            .iter()
+            .any(|input| input.source == ValueSource::AudioFeatureSlot);
+        if vision || audio {
+            entries.push((
+                (graph.batch_capacity, graph.token_capacity, graph.prefill_capacity),
+                crate::scheduler::MixedPromptConditioning { vision, audio },
+            ));
+        }
+    }
+    Ok(entries)
+}
+
 pub fn validate_completion(
     config: &ModelConfig,
     contract: &contract::GraphContract,
@@ -559,18 +614,7 @@ pub fn validate_continuation_prompt_data(
         }
     }
     if let Some(audio) = &data.audio_reference {
-        let cap = &config.contract.audio_input;
-        if !cap.enabled()
-            || audio.sample_rate != cap.sample_rate
-            || audio.channels != cap.channels
-            || audio.samples_per_channel == 0
-            || audio.samples_per_channel > cap.max_samples
-            || usize::from(audio.channels)
-                .checked_mul(audio.samples_per_channel)
-                .is_none_or(|expected| expected != audio.planar.len())
-        {
-            return Err("prompt reference audio violates prepared audio_input geometry".into());
-        }
+        validate_audio_reference(config, audio)?;
     }
     if let Some(language_index) = data.language_index {
         let speech_len = config
@@ -595,6 +639,25 @@ pub fn validate_continuation_prompt_data(
         if !valid {
             return Err("prompt language_index violates prepared speech/transcription contract".into());
         }
+    }
+    Ok(())
+}
+
+pub fn validate_audio_reference(
+    config: &ModelConfig,
+    audio: &PreparedAudioInput,
+) -> Result<()> {
+    let cap = &config.contract.audio_input;
+    if !cap.enabled()
+        || audio.sample_rate != cap.sample_rate
+        || audio.channels != cap.channels
+        || audio.samples_per_channel == 0
+        || audio.samples_per_channel > cap.max_samples
+        || usize::from(audio.channels)
+            .checked_mul(audio.samples_per_channel)
+            .is_none_or(|expected| expected != audio.planar.len())
+    {
+        return Err("prompt reference audio violates prepared audio_input geometry".into());
     }
     Ok(())
 }

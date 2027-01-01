@@ -2127,6 +2127,70 @@ fn grammar_mask_cache_discards_unsubmitted_rows_after_pack_error() {
 }
 
 #[test]
+fn grammar_mask_cache_invalidates_after_device_cache_reset() {
+    for indexing in [InputIndexing::RequestRow, InputIndexing::ActiveRow] {
+        let (mut config, manifest, scheduler, admissions, mut step) = grammar_packing_fixture();
+        let words = config.contract.vocabulary.div_ceil(32);
+        step.lanes = [0, 3].map(|slot| step.lanes[slot].clone()).into();
+        for graph in &mut config.contract.graphs {
+            for binding in &mut graph.inputs {
+                if binding.buffer == "sampling_grammar_mask" {
+                    binding.indexing = indexing;
+                }
+            }
+        }
+        let mut inputs = Inputs::new(&config, &manifest).unwrap();
+        // First unconstrained pack uploads 0xFF bytes for both rows and caches them.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        let initial: usize = inputs
+            .uploads()
+            .iter()
+            .filter(|u| u.buffer == "sampling_grammar_mask")
+            .map(|u| u.bytes.len())
+            .sum();
+        assert_eq!(initial, 2 * words * 4, "{indexing:?}: initial upload");
+        // Second unconstrained pack hits the cache.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        assert!(
+            !inputs
+                .uploads()
+                .iter()
+                .any(|u| u.buffer == "sampling_grammar_mask"),
+            "{indexing:?}: cache hit before wake"
+        );
+        // After VMM wake invalidates device caches, the next unconstrained pack re-uploads 0xFF.
+        inputs.invalidate_device_caches();
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        let mut reuploaded = 0usize;
+        for upload in inputs
+            .uploads()
+            .into_iter()
+            .filter(|u| u.buffer == "sampling_grammar_mask")
+        {
+            assert!(
+                upload.bytes.iter().all(|&b| b == 0xff),
+                "{indexing:?}: unconstrained re-upload must be all 0xFF"
+            );
+            reuploaded += upload.bytes.len();
+        }
+        assert_eq!(
+            reuploaded,
+            2 * words * 4,
+            "{indexing:?}: wake invalidation must re-upload both unconstrained rows"
+        );
+        // Steady-state caching resumes on the following step.
+        pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
+        assert!(
+            !inputs
+                .uploads()
+                .iter()
+                .any(|u| u.buffer == "sampling_grammar_mask"),
+            "{indexing:?}: cache hit after post-wake re-upload"
+        );
+    }
+}
+
+#[test]
 #[cfg(any(feature = "runtime-core", feature = "frontend"))]
 fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata() {
     let mut config = config();
@@ -4025,4 +4089,76 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
             "validate_prompt must reject ({max_new}, {plp}, {po})"
         );
     }
+}
+
+#[test]
+fn mixed_prompt_conditioning_derives_audio_and_vision_bindings_from_contract() {
+    let mut cfg = config();
+    let m = mixed_manifest(&mut cfg, 1);
+    let mixed_64 = m
+        .graphs
+        .iter()
+        .find(|g| g.kind == GraphKind::Mixed && g.prefill_capacity == 64)
+        .unwrap()
+        .name
+        .clone();
+
+    // Strip vision conditioning from Mixed(2, 1, 64) so it is text-only while Mixed(2, 1, 128)
+    // retains Prefill's declared vision bindings.
+    let is_vision_input = |s: ValueSource| {
+        matches!(
+            s,
+            ValueSource::ImageFeatureIndex
+                | ValueSource::ImageFeatureSlot
+                | ValueSource::ImageLeftContext
+                | ValueSource::ImageRightContext
+        )
+    };
+    for graph in &mut cfg.contract.graphs {
+        if graph.graph == mixed_64 {
+            graph.inputs.retain(|i| !is_vision_input(i.source));
+        }
+    }
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![(
+            (2, 1, 128),
+            crate::scheduler::MixedPromptConditioning {
+                vision: true,
+                audio: false,
+            },
+        )]
+    );
+
+    // Adding AudioFeatureSlot to Mixed(2, 1, 64) advertises audio conditioning on that shape only.
+    for graph in &mut cfg.contract.graphs {
+        if graph.graph == mixed_64 {
+            graph.inputs.push(testing::binding(
+                "audio_feature_slot",
+                ValueSource::AudioFeatureSlot,
+                InputIndexing::Scalar,
+                0,
+                -1,
+            ));
+        }
+    }
+    assert_eq!(
+        mixed_prompt_conditioning(&cfg, &m).unwrap(),
+        vec![
+            (
+                (2, 1, 64),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: false,
+                    audio: true,
+                },
+            ),
+            (
+                (2, 1, 128),
+                crate::scheduler::MixedPromptConditioning {
+                    vision: true,
+                    audio: false,
+                },
+            ),
+        ]
+    );
 }

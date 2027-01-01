@@ -11881,8 +11881,8 @@ mod tests {
             inner: crate::copier::SharedCopier,
             wall_elapsed: Duration,
             active_elapsed: Duration,
-            delay_inbound: Duration,
-            delayed: std::collections::VecDeque<(Instant, crate::copier::Reply)>,
+            hold_inbound: bool,
+            held_inbound: std::collections::VecDeque<crate::copier::Reply>,
         }
         impl crate::copier::PageCopier for SplitTimingCopier {
             fn layout(&self) -> &Layout {
@@ -11898,25 +11898,19 @@ mod tests {
                     if reply.direction == crate::copier::Direction::In && reply.result.is_ok() {
                         reply.elapsed = self.wall_elapsed;
                         reply.active_elapsed = Some(self.active_elapsed);
-                        if !self.delay_inbound.is_zero() {
-                            self.delayed
-                                .push_back((Instant::now() + self.delay_inbound, reply));
+                        if self.hold_inbound {
+                            self.held_inbound.push_back(reply);
                             continue;
                         }
                     }
                     replies.push(reply);
                 }
-                let now = Instant::now();
-                while self
-                    .delayed
-                    .front()
-                    .is_some_and(|(ready_at, _)| *ready_at <= now)
-                {
-                    replies.push(self.delayed.pop_front().unwrap().1);
+                if !self.hold_inbound {
+                    replies.extend(self.held_inbound.drain(..));
                 }
             }
             fn in_flight(&self) -> usize {
-                self.inner.lock().unwrap().in_flight() + self.delayed.len()
+                self.inner.lock().unwrap().in_flight() + self.held_inbound.len()
             }
             fn close(&mut self) -> Result<()> {
                 self.inner.lock().unwrap().close()
@@ -11936,19 +11930,19 @@ mod tests {
                 inner: base_copier,
                 wall_elapsed: Duration::from_millis(500),
                 active_elapsed: Duration::from_micros(10),
-                delay_inbound: Duration::ZERO,
-                delayed: std::collections::VecDeque::new(),
+                hold_inbound: false,
+                held_inbound: std::collections::VecDeque::new(),
             }));
         let (disk_base_copier, _) = crate::testing::SimulatedGpu::shared_mapped(&geom).unwrap();
-        let disk_copier: crate::copier::SharedCopier =
-            Arc::new(std::sync::Mutex::new(SplitTimingCopier {
-                layout,
-                inner: disk_base_copier,
-                wall_elapsed: Duration::from_millis(800),
-                active_elapsed: Duration::from_micros(10),
-                delay_inbound: Duration::from_millis(800),
-                delayed: std::collections::VecDeque::new(),
-            }));
+        let disk_copier_raw = Arc::new(std::sync::Mutex::new(SplitTimingCopier {
+            layout,
+            inner: disk_base_copier,
+            wall_elapsed: Duration::from_millis(800),
+            active_elapsed: Duration::from_micros(10),
+            hold_inbound: true,
+            held_inbound: std::collections::VecDeque::new(),
+        }));
+        let disk_copier: crate::copier::SharedCopier = disk_copier_raw.clone();
         let memory = MemoryStore::new_flat(IDENTITY, pool.clone(), mem_copier).unwrap();
         let disk = DiskStore::new(
             crate::testing::directory_lock(&directory).unwrap(),
@@ -12053,6 +12047,7 @@ mod tests {
         // `DiskStore`, which prices spills from `DiskStore::active_inbound_rate` rather than
         // contended wall-clock `DiskStore::inbound_rate`.
         let disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
+        let fetch_started = Instant::now();
         store
             .disk
             .fetch(
@@ -12064,9 +12059,40 @@ mod tests {
                 },
             )
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let read_deadline = Instant::now() + Duration::from_secs(30);
+        while disk_copier_raw.lock().unwrap().held_inbound.is_empty() {
+            assert!(
+                Instant::now() < read_deadline,
+                "timed out waiting for disk fetch to reach inbound copier"
+            );
+            let before_progress = store.disk.stats().progress;
+            let mut disk_events = Vec::new();
+            store.disk.poll(&mut disk_events).unwrap();
+            if store.disk.stats().progress == before_progress
+                && disk_copier_raw.lock().unwrap().held_inbound.is_empty()
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let read_elapsed = fetch_started.elapsed();
+
+        // Hold the inbound copier reply for at least 250 ms and 3x the measured disk-read
+        // duration so excluded copier wait dominates direct-I/O latency spikes.
+        let hold = Duration::from_millis(250).max(read_elapsed * 3);
+        let hold_end = Instant::now() + hold;
+        while Instant::now() < hold_end {
+            let mut disk_events = Vec::new();
+            store.disk.poll(&mut disk_events).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        disk_copier_raw.lock().unwrap().hold_inbound = false;
+
+        let complete_deadline = Instant::now() + Duration::from_secs(30);
         while store.disk.stats().fetched < 1 {
-            assert!(Instant::now() < deadline, "timed out waiting for contended disk fetch");
+            assert!(
+                Instant::now() < complete_deadline,
+                "timed out waiting for contended disk fetch"
+            );
             let before_progress = store.disk.stats().progress;
             let mut disk_events = Vec::new();
             store.disk.poll(&mut disk_events).unwrap();
@@ -12077,14 +12103,25 @@ mod tests {
         let contended_disk_hit = store.disk.lookup(&h2, 0, u64::MAX).unwrap();
         let disk_wall_seconds =
             contended_disk_hit.bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
+        let disk_prefill_saved = (read_elapsed + hold).as_secs_f64() * 1.2;
         assert!(
-            !crate::worth_restore(disk_wall_seconds, 0.500),
-            "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s"
+            disk_wall_seconds >= hold.as_secs_f64() * 0.75,
+            "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s (hold={hold:?}, read_elapsed={read_elapsed:?})"
         );
         assert!(
-            crate::worth_restore(contended_disk_hit.estimated_seconds, 0.500),
-            "DiskStore::hit should price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
+            !crate::worth_restore(disk_wall_seconds, disk_prefill_saved),
+            "DiskStore::stats().inbound_rate lost wall-clock wait: wall_seconds={disk_wall_seconds}s (prefill_saved={disk_prefill_saved}s)"
+        );
+        assert!(
+            crate::worth_restore(contended_disk_hit.estimated_seconds, disk_prefill_saved),
+            "DiskStore::hit should price with active_inbound_rate: estimated={}s (prefill_saved={disk_prefill_saved}s, active_rate={}, wall_rate={}, read_elapsed={read_elapsed:?}, hold={hold:?})",
             contended_disk_hit.estimated_seconds,
+            store.disk.stats().active_inbound_rate,
+            store.disk.stats().inbound_rate
+        );
+        assert!(
+            store.disk.stats().active_inbound_rate > store.disk.stats().inbound_rate * 2.0,
+            "DiskStore active_inbound_rate ({}) should exclude copier wait relative to wall inbound_rate ({})",
             store.disk.stats().active_inbound_rate,
             store.disk.stats().inbound_rate
         );
@@ -12104,14 +12141,18 @@ mod tests {
             over_pages,
             StateSlotId(4),
         );
-        // Choose a prefill saving that wall-clock contended inbound_rate still rejects
-        // while allowing uncontended active_inbound_rate on slower direct-I/O volumes.
-        cp3.prefill_saved_ns = 1_500_000_000;
+        // Scale the prefill saving with cp3's byte ratio over cp2 so contended wall-clock
+        // inbound_rate rejects it while uncontended active_inbound_rate admits it regardless
+        // of direct-I/O volume latency.
         let cp3_raw_bytes = over_pages as u64 * PAGE_RECORD + ROW_RECORD;
+        let cp3_prefill_saved =
+            disk_prefill_saved * (cp3_raw_bytes as f64 / contended_disk_hit.bytes as f64);
+        cp3.prefill_saved_ns = (cp3_prefill_saved * 1e9).round() as u64;
+        assert!(cp3.prefill_saved_ns > 0);
         let cp3_wall_estimate = cp3_raw_bytes as f64 / store.disk.stats().inbound_rate.max(1.0);
         assert!(
-            !crate::worth_restore(cp3_wall_estimate, 1.500),
-            "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (inbound_rate={})",
+            !crate::worth_restore(cp3_wall_estimate, cp3_prefill_saved),
+            "cp3 must remain unprofitable under contended wall-clock inbound_rate: estimated={cp3_wall_estimate}s (prefill_saved={cp3_prefill_saved}s, inbound_rate={})",
             store.disk.stats().inbound_rate
         );
         assert!(

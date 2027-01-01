@@ -155,6 +155,8 @@ message CoreBody {
   repeated PayloadDescriptor payloads = 8; // shared frontend payload lengths.
   repeated FrontendAsset assets = 9;
   repeated DeploymentCommitment deployments = 10;
+  // Present only on signed weight-patching adapter cores.
+  flare.runtime.AdapterInfo adapter = 11;
 }
 
 // One prepared deployment: one tensor-parallel topology on one hardware target.
@@ -196,6 +198,8 @@ message RankBody {
   repeated ExternalExtentTable external_extents = 18;
   // Fixed-stride records scattered from authenticated payloads into destination allocations.
   repeated StridedInitializer strided_initializers = 19;
+  // Base-core weight spans patched by this rank's adapter graphs; empty on base model cores.
+  repeated flare.runtime.AdapterBaseSpan adapter_base_spans = 20;
 }
 
 // Authenticated backing segments and packed extent directory for one `AsyncTransfer` channel.

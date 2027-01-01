@@ -95,6 +95,7 @@ impl wire::RankBody {
             compressed_prepared_weights: _,
             external_extents,
             strided_initializers,
+            adapter_base_spans: _,
         } = self;
 
         for initializer in initializers {
@@ -375,7 +376,28 @@ pub fn validate_core(body: &wire::CoreBody) -> Result<Catalog> {
             .as_ref()
             .ok_or_else(|| invalid("core has no publisher metadata"))?,
     )?;
-    if body.frontend.is_none() {
+    if let Some(adapter) = &body.adapter {
+        bounded_name(&adapter.base_model_identity, 256, "adapter base model identity")?;
+        bounded_name(&adapter.adapter_name, 256, "adapter name")?;
+        if !adapter.source_base_core_id.is_empty() {
+            digest(&adapter.source_base_core_id, "adapter source base core id")?;
+        }
+        if !adapter.default_scale.is_finite() {
+            return Err(invalid("adapter default scale must be finite"));
+        }
+        if !adapter.staging_buffer.is_empty() {
+            bounded_name(&adapter.staging_buffer, 128, "adapter staging buffer")?;
+        }
+        if body.frontend.is_some() {
+            return Err(invalid("adapter cores cannot declare frontend settings"));
+        }
+        if body.sampling_defaults.is_some() {
+            return Err(invalid("adapter cores cannot declare sampling defaults"));
+        }
+        if !body.assets.is_empty() {
+            return Err(invalid("adapter cores cannot declare frontend assets"));
+        }
+    } else if body.frontend.is_none() {
         return Err(invalid("core has no frontend settings"));
     }
     let mut catalog = Catalog::new();
@@ -435,13 +457,16 @@ pub enum ContractMode {
     DiffusionOnly,
     Omni,
     Encode,
+    Adapter,
 }
 
 /// Validate graph-operation modality and output-kind compatibility on a protobuf `ModelContract`.
 ///
 /// Rejects contracts that mix `GraphOperation::Encode` with any graph operation other than
-/// output-free `GraphOperation::Vision`, non-encode graphs declaring `EMBEDDING_F32` /
-/// `SCORE_F32` outputs, and `ENCODE` graphs declaring non-encode outputs.
+/// output-free `GraphOperation::Vision`, adapter patch operations (`PATCH_BEGIN`,
+/// `PATCH_ACCUMULATE`, `PATCH_COMMIT`) with serving graph operations, non-encode graphs
+/// declaring `EMBEDDING_F32` / `SCORE_F32` outputs, `ENCODE` graphs declaring non-encode
+/// outputs, and patch graphs declaring any outputs.
 pub fn validate_contract_mode(
     model: &crate::runtime_core::wire::ModelContract,
 ) -> Result<ContractMode> {
@@ -450,16 +475,53 @@ pub fn validate_contract_mode(
     let mut has_diffusion = false;
     let mut has_text = false;
     let mut has_encode = false;
+    let mut has_vision = false;
     let mut has_vision_with_outputs = false;
-    let mut has_non_encode = false;
+    let mut has_patch = false;
+    let mut has_other = false;
+    let mut direct_patch_mask: u8 = 0;
+    let mut staged_patch_masks: BTreeMap<&str, u8> = BTreeMap::new();
     for graph in &model.graphs {
         let op = GraphOperation::try_from(graph.kind).ok();
         let is_encode_graph = op == Some(GraphOperation::Encode);
         let is_vision_graph = op == Some(GraphOperation::Vision);
+        let patch_bit = match op {
+            Some(GraphOperation::PatchBegin) => 1u8 << 0,
+            Some(GraphOperation::PatchAccumulate) => 1u8 << 1,
+            Some(GraphOperation::PatchCommit) => 1u8 << 2,
+            _ => 0u8,
+        };
+        let is_patch_graph = patch_bit != 0;
         if is_encode_graph {
             has_encode = true;
-        } else if !is_vision_graph {
-            has_non_encode = true;
+        } else if is_vision_graph {
+            has_vision = true;
+        } else if is_patch_graph {
+            has_patch = true;
+        } else {
+            has_other = true;
+        }
+        if !graph.patch_target.is_empty() {
+            if !is_patch_graph {
+                return Err(invalid(
+                    "patch_target is only valid on PATCH_BEGIN, PATCH_ACCUMULATE, and PATCH_COMMIT graphs",
+                ));
+            }
+            bounded_name(&graph.patch_target, 512, "adapter patch target")?;
+            let mask = staged_patch_masks
+                .entry(graph.patch_target.as_str())
+                .or_insert(0);
+            if (*mask & patch_bit) != 0 {
+                return Err(invalid(
+                    "duplicate adapter patch phase for the same patch_target",
+                ));
+            }
+            *mask |= patch_bit;
+        } else if is_patch_graph {
+            if (direct_patch_mask & patch_bit) != 0 {
+                return Err(invalid("duplicate ungrouped adapter patch phase"));
+            }
+            direct_patch_mask |= patch_bit;
         }
         if is_vision_graph && !graph.outputs.is_empty() {
             has_vision_with_outputs = true;
@@ -481,6 +543,11 @@ pub fn validate_contract_mode(
             ) => has_text = true,
             _ => {}
         }
+        if is_patch_graph && !graph.outputs.is_empty() {
+            return Err(invalid(
+                "adapter patch graphs cannot declare serving output bindings",
+            ));
+        }
         for output in &graph.outputs {
             let is_encode_output = matches!(
                 OutputKind::try_from(output.kind),
@@ -498,7 +565,7 @@ pub fn validate_contract_mode(
             }
         }
     }
-    if has_encode && has_non_encode {
+    if has_encode && (has_patch || has_other) {
         return Err(invalid(
             "stateless encode graphs cannot be mixed with other graph operations",
         ));
@@ -508,10 +575,21 @@ pub fn validate_contract_mode(
             "vision graphs in an encode core cannot declare outputs",
         ));
     }
-    Ok(match (has_text, has_diffusion, has_encode) {
-        (false, true, false) => ContractMode::DiffusionOnly,
-        (true, true, false) => ContractMode::Omni,
-        (false, false, true) => ContractMode::Encode,
+    if has_patch && (has_encode || has_vision || has_other) {
+        return Err(invalid(
+            "adapter patch graphs cannot be mixed with serving graph operations",
+        ));
+    }
+    if staged_patch_masks.values().any(|&mask| mask != 0b111) {
+        return Err(invalid(
+            "every staged adapter patch_target must declare PATCH_BEGIN, PATCH_ACCUMULATE, and PATCH_COMMIT",
+        ));
+    }
+    Ok(match (has_text, has_diffusion, has_encode, has_patch) {
+        (false, true, false, false) => ContractMode::DiffusionOnly,
+        (true, true, false, false) => ContractMode::Omni,
+        (false, false, true, false) => ContractMode::Encode,
+        (false, false, false, true) => ContractMode::Adapter,
         _ => ContractMode::Text,
     })
 }
@@ -544,11 +622,16 @@ pub fn is_encode_contract(model: &crate::runtime_core::wire::ModelContract) -> b
     contract_mode(model) == ContractMode::Encode
 }
 
-/// Whether a validated protobuf `ModelContract` uses zero paged KV storage (`DiffusionOnly` or `Encode`).
+/// Whether a validated protobuf `ModelContract` declares adapter patch graphs exclusively.
+pub fn is_adapter_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
+    contract_mode(model) == ContractMode::Adapter
+}
+
+/// Whether a validated protobuf `ModelContract` uses zero paged KV storage (`DiffusionOnly`, `Encode`, or `Adapter`).
 pub fn is_zero_kv_contract(model: &crate::runtime_core::wire::ModelContract) -> bool {
     matches!(
         contract_mode(model),
-        ContractMode::DiffusionOnly | ContractMode::Encode
+        ContractMode::DiffusionOnly | ContractMode::Encode | ContractMode::Adapter
     )
 }
 
@@ -654,8 +737,32 @@ pub fn validate_deployment(
         .map(validate_contract_mode)
         .transpose()?
         .unwrap_or(ContractMode::Text);
-    if !matches!(mode, ContractMode::DiffusionOnly | ContractMode::Encode)
-        && core.sampling_defaults.is_none()
+    if (mode == ContractMode::Adapter) != core.adapter.is_some() {
+        return Err(invalid(
+            "adapter metadata and PATCH_* graph operations must be declared together",
+        ));
+    }
+    if mode == ContractMode::Adapter {
+        let has_staged_targets = body
+            .contract
+            .as_ref()
+            .and_then(|c| c.model_contract.as_ref())
+            .is_some_and(|mc| mc.graphs.iter().any(|g| !g.patch_target.is_empty()));
+        if has_staged_targets
+            && core
+                .adapter
+                .as_ref()
+                .is_none_or(|a| a.staging_buffer.is_empty())
+        {
+            return Err(invalid(
+                "adapter cores with staged patch_target graphs must declare adapter.staging_buffer",
+            ));
+        }
+    }
+    if !matches!(
+        mode,
+        ContractMode::DiffusionOnly | ContractMode::Encode | ContractMode::Adapter
+    ) && core.sampling_defaults.is_none()
     {
         return Err(invalid("core has no sampling defaults"));
     }
@@ -1152,6 +1259,296 @@ pub fn validate_rank(
         validate_rank_prepared_weights(body, weights)?;
     }
     validate_external_extents(body, catalog)?;
+    validate_adapter_base_spans(body, &extents)?;
+    Ok(())
+}
+
+/// One contiguous signed payload slice initializing part of a rank allocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedInitializerSpan {
+    pub allocation: String,
+    pub destination_offset: u64,
+    pub payload_id: [u8; 32],
+    pub source_offset: u64,
+    pub nbytes: u64,
+}
+
+/// Extract all contiguous signed `Initializer` payload slices from a verified `RankBody`.
+pub fn rank_signed_initializers(rank: &wire::RankBody) -> Result<Vec<SignedInitializerSpan>> {
+    let mut spans = Vec::with_capacity(rank.initializers.len());
+    for init in &rank.initializers {
+        let Some(slice) = init.source.as_ref().and_then(|s| s.slice.as_ref()) else {
+            continue;
+        };
+        if slice.nbytes == 0 {
+            continue;
+        }
+        let payload_id: [u8; 32] = slice
+            .payload_id
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("initializer payload_id must be 32 bytes"))?;
+        spans.push(SignedInitializerSpan {
+            allocation: init.allocation.clone(),
+            destination_offset: init.destination_offset,
+            payload_id,
+            source_offset: slice.offset,
+            nbytes: slice.nbytes,
+        });
+    }
+    Ok(spans)
+}
+
+/// One coalesced run covering a contiguous slice of an adapter base weight span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BaseSpanRun<P> {
+    Payload {
+        payload_id: P,
+        source_offset: u64,
+        length: u64,
+    },
+    Zero {
+        length: u64,
+    },
+}
+
+/// Resolve and coalesce contiguous payload and sparse zero runs covering
+/// `[byte_offset, byte_offset + byte_length)` from matching
+/// `(destination_offset, nbytes, payload_id, source_offset)` initializer intervals into
+/// caller-provided `scratch` (at least `matching_initializers.len()`) and `runs_out` (at least
+/// `2 * matching_initializers.len() + 1`) buffers.
+///
+/// Adjacent payload slices contiguous within the same content-addressed `payload_id` are coalesced
+/// so chunk-splitting differences over identical weight blobs produce the same run sequence. Any
+/// sub-range inside the caller-validated allocation bounds not covered by a signed initializer
+/// represents sparse zero-initialized bytes omitted by Heliopause and is emitted as a coalesced
+/// `BaseSpanRun::Zero` run. Returns `None` on overflow, zero-length span, or insufficient buffer
+/// capacity.
+fn resolve_base_span_runs_into<P: Copy + PartialEq>(
+    matching_initializers: &[(u64, u64, P, u64)],
+    byte_offset: u64,
+    byte_length: u64,
+    scratch: &mut [(u64, u64, P, u64)],
+    runs_out: &mut [BaseSpanRun<P>],
+) -> Option<usize> {
+    let min_runs_cap = matching_initializers.len().checked_mul(2)?.checked_add(1)?;
+    if byte_length == 0
+        || scratch.len() < matching_initializers.len()
+        || runs_out.len() < min_runs_cap
+    {
+        return None;
+    }
+    let span_end = byte_offset.checked_add(byte_length)?;
+    let mut ov_len = 0usize;
+    for &(destination_offset, nbytes, payload_id, source_offset) in matching_initializers {
+        if nbytes == 0 {
+            continue;
+        }
+        let init_end = destination_offset.checked_add(nbytes)?;
+        if init_end <= byte_offset || destination_offset >= span_end {
+            continue;
+        }
+        let ov_start = destination_offset.max(byte_offset);
+        let ov_end = init_end.min(span_end);
+        let src_off = source_offset.checked_add(ov_start - destination_offset)?;
+        scratch[ov_len] = (ov_start, ov_end, payload_id, src_off);
+        ov_len += 1;
+    }
+    let overlapping = &mut scratch[..ov_len];
+    if matching_initializers.len() <= 16 {
+        let max_n = matching_initializers.len();
+        let mut i = 1usize;
+        while i < ov_len && i < max_n {
+            let mut j = i;
+            while j > 0 && overlapping[j - 1].0 > overlapping[j].0 {
+                overlapping.swap(j - 1, j);
+                j -= 1;
+            }
+            i += 1;
+        }
+    } else {
+        overlapping.sort_by_key(|&(s, _, _, _)| s);
+    }
+    let mut cursor = byte_offset;
+    let mut run_len = 0usize;
+    let push_zero = |runs_out: &mut [BaseSpanRun<P>],
+                     run_len: &mut usize,
+                     gap_len: u64|
+     -> Option<()> {
+        if gap_len == 0 {
+            return Some(());
+        }
+        if *run_len > 0
+            && let BaseSpanRun::Zero { length } = &mut runs_out[*run_len - 1]
+        {
+            *length = length.checked_add(gap_len)?;
+            return Some(());
+        }
+        runs_out[*run_len] = BaseSpanRun::Zero { length: gap_len };
+        *run_len += 1;
+        Some(())
+    };
+    for idx in 0..matching_initializers.len() {
+        if idx >= ov_len {
+            break;
+        }
+        let (ov_start, ov_end, payload_id, mut src_off) = overlapping[idx];
+        if ov_start > cursor {
+            push_zero(runs_out, &mut run_len, ov_start - cursor)?;
+            cursor = ov_start;
+        }
+        if ov_end <= cursor {
+            continue;
+        }
+        let skip = cursor - ov_start;
+        src_off = src_off.checked_add(skip)?;
+        let slice_len = ov_end - cursor;
+        if run_len > 0
+            && let BaseSpanRun::Payload {
+                payload_id: last_pid,
+                source_offset: last_src,
+                length: last_len,
+            } = &mut runs_out[run_len - 1]
+            && *last_pid == payload_id
+            && last_src.checked_add(*last_len) == Some(src_off)
+        {
+            let next_len = last_len.checked_add(slice_len)?;
+            last_src.checked_add(next_len)?;
+            *last_len = next_len;
+            cursor = ov_end;
+            continue;
+        }
+        src_off.checked_add(slice_len)?;
+        runs_out[run_len] = BaseSpanRun::Payload {
+            payload_id,
+            source_offset: src_off,
+            length: slice_len,
+        };
+        run_len += 1;
+        cursor = ov_end;
+    }
+    if cursor < span_end {
+        push_zero(runs_out, &mut run_len, span_end - cursor)?;
+    }
+    Some(run_len)
+}
+
+/// Compute a deterministic SHA-256 commitment over the signed payload slices and implicit
+/// zero-filled gaps covering `[byte_offset, byte_offset + byte_length)` of `allocation`, using
+/// only signed metadata (zero weight-payload disk I/O).
+///
+/// Callers must validate that `allocation` exists and `byte_offset + byte_length <= alloc.nbytes`
+/// before calling this function. Adjacent payload slices contiguous within the same
+/// content-addressed `payload_id` are coalesced so chunk-splitting differences over identical
+/// weight blobs produce the same digest. Sparse zero runs omitted from `RankBody.initializers`
+/// are hashed with the sentinel `(payload_id = [0; 32], source_offset = u64::MAX, length)`,
+/// which is unreachable by any valid payload slice (`source_offset + length <= u64::MAX`,
+/// `length >= 1`), preserving bit-exact v1 commitments for gap-free spans.
+pub fn base_span_metadata_commitment(
+    initializers: &[SignedInitializerSpan],
+    allocation: &str,
+    byte_offset: u64,
+    byte_length: u64,
+) -> Result<[u8; 32]> {
+    let matching: Vec<(u64, u64, [u8; 32], u64)> = initializers
+        .iter()
+        .filter(|init| init.allocation == allocation)
+        .map(|init| {
+            (
+                init.destination_offset,
+                init.nbytes,
+                init.payload_id,
+                init.source_offset,
+            )
+        })
+        .collect();
+    let runs_cap = matching
+        .len()
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| invalid("adapter base span run buffer capacity overflow"))?;
+    let mut scratch = vec![(0u64, 0u64, [0u8; 32], 0u64); matching.len()];
+    let mut runs = vec![BaseSpanRun::Zero { length: 0 }; runs_cap];
+    let run_count =
+        resolve_base_span_runs_into(&matching, byte_offset, byte_length, &mut scratch, &mut runs)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) has invalid bounds or initializer arithmetic overflow"
+                ))
+            })?;
+    let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
+    hasher.update(b"flare.adapter.base_span_meta.v1");
+    hasher.update(&byte_length.to_le_bytes());
+    for &run in &runs[..run_count] {
+        match run {
+            BaseSpanRun::Payload {
+                payload_id,
+                source_offset,
+                length,
+            } => {
+                hasher.update(&payload_id);
+                hasher.update(&source_offset.to_le_bytes());
+                hasher.update(&length.to_le_bytes());
+            }
+            BaseSpanRun::Zero { length } => {
+                hasher.update(&[0u8; 32]);
+                hasher.update(&u64::MAX.to_le_bytes());
+                hasher.update(&length.to_le_bytes());
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(hasher.finish().as_ref());
+    Ok(out)
+}
+
+/// Validate one adapter base span's virtual-address bounds and disjointness from adapter rank
+/// allocations, returning its checked half-open `[span_start, span_end)` interval.
+fn validate_adapter_base_span_range(
+    fixed_va: u64,
+    byte_offset: u64,
+    byte_length: u64,
+    alloc_ranges: &[(u64, u64)],
+) -> Option<(u64, u64)> {
+    if fixed_va == 0 || byte_length == 0 {
+        return None;
+    }
+    let span_start = fixed_va.checked_add(byte_offset)?;
+    let span_end = span_start.checked_add(byte_length)?;
+    for &(alloc_start, alloc_end) in alloc_ranges {
+        if alloc_start < span_end && span_start < alloc_end {
+            return None;
+        }
+    }
+    Some((span_start, span_end))
+}
+
+fn validate_adapter_base_spans(
+    body: &wire::RankBody,
+    extents: &BTreeMap<&str, u64>,
+) -> Result<()> {
+    let mut alloc_ranges: Vec<(u64, u64)> = Vec::new();
+    for alloc in &body.allocations {
+        if let Some(addr) = alloc.address
+            && let Some(&extent) = extents.get(alloc.name.as_str())
+            && let Some(end) = addr.checked_add(extent)
+        {
+            alloc_ranges.push((addr, end));
+        }
+    }
+    for span in &body.adapter_base_spans {
+        bounded_name(&span.allocation, 128, "adapter base allocation name")?;
+        validate_adapter_base_span_range(
+            span.fixed_va,
+            span.byte_offset,
+            span.byte_length,
+            &alloc_ranges,
+        )
+        .ok_or_else(|| {
+            invalid("adapter base span has invalid bounds or overlaps an adapter rank allocation")
+        })?;
+        digest(&span.base_payload_sha256, "adapter base payload digest")?;
+    }
     Ok(())
 }
 
@@ -2183,6 +2580,7 @@ mod tests {
                 deployment_id: "sm120-tp1".into(),
                 body_digest: vec![3; 32],
             }],
+            adapter: None,
         };
         assert!(validate_core(&body).is_ok());
         let mut wrong_version = body.clone();
@@ -4153,12 +4551,261 @@ mod tests {
             &[StridedDestination { inner_count: 0, ..base_item }]
         ));
     }
+
+    #[test]
+    fn adapter_core_schema_and_base_span_validation() {
+        let mut core = wire::CoreBody {
+            format_version: 2,
+            core_id: vec![0xab; 32],
+            model_identity: "style-a".into(),
+            hardware_identity: "gb202".into(),
+            publisher: Some(wire::PublisherMetadata {
+                namespace: "local-development".into(),
+                official_source: "local-development".into(),
+                development: true,
+                license_name: "Apache-2.0".into(),
+                license_link: "https://apache.org/licenses/LICENSE-2.0".into(),
+                ranks: 1,
+            }),
+            frontend: None,
+            sampling_defaults: None,
+            payloads: vec![],
+            assets: vec![],
+            deployments: vec![wire::DeploymentCommitment {
+                deployment_id: "gb202-tp1".into(),
+                body_digest: vec![0xcd; 32],
+            }],
+            adapter: Some(runtime::AdapterInfo {
+                base_model_identity: "98e0fe118d17c9e3547fbb2e25acdbae2cadf7c7".into(),
+                adapter_name: "style-a".into(),
+                default_scale: 1.0,
+                source_base_core_id: vec![0x11; 32],
+                staging_buffer: "adapter_staging".into(),
+            }),
+        };
+        validate_core(&core).expect("valid adapter CoreBody must validate");
+
+        // Reject invalid AdapterInfo fields.
+        let mut bad_name = core.clone();
+        bad_name.adapter.as_mut().unwrap().adapter_name.clear();
+        assert!(validate_core(&bad_name).is_err());
+
+        let mut bad_scale = core.clone();
+        bad_scale.adapter.as_mut().unwrap().default_scale = f32::NAN;
+        assert!(validate_core(&bad_scale).is_err());
+
+        let mut bad_core_id = core.clone();
+        bad_core_id.adapter.as_mut().unwrap().source_base_core_id = vec![0x11; 16];
+        assert!(validate_core(&bad_core_id).is_err());
+
+        // Adapter core with frontend metadata must fail.
+        core.frontend = Some(runtime::FrontendSettings::default());
+        assert!(validate_core(&core).is_err());
+        core.frontend = None;
+
+        // validate_adapter_base_spans enforces non-zero VA/length, 32-byte digest, and VA disjointness.
+        let (mut rank, catalog) = module_rank();
+        // module_rank defines a 4096-byte allocation at fixed VA 0x1000_0000.
+        rank.adapter_base_spans = vec![runtime::AdapterBaseSpan {
+            allocation: "base_weights".into(),
+            fixed_va: 0x800_0000_0000,
+            byte_offset: 0,
+            byte_length: 4096,
+            base_payload_sha256: vec![0x33; 32],
+        }];
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new())
+            .expect("disjoint adapter base span must validate");
+
+        // Overlapping adapter allocation VA must fail (module_rank allocates at 0x1000_0000).
+        let mut overlapping = rank.clone();
+        overlapping.adapter_base_spans[0].fixed_va = 0x1000_0000;
+        overlapping.adapter_base_spans[0].byte_length = 32;
+        assert!(validate_rank(&overlapping, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // Zero byte length or short digest must fail.
+        let mut zero_len = rank.clone();
+        zero_len.adapter_base_spans[0].byte_length = 0;
+        assert!(validate_rank(&zero_len, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        let mut bad_sha = rank.clone();
+        bad_sha.adapter_base_spans[0].base_payload_sha256 = vec![0x33; 12];
+        assert!(validate_rank(&bad_sha, 1, &mut catalog.clone(), &mut BTreeSet::new()).is_err());
+
+        // ContractMode::Adapter rejects mixing serving and patch ops.
+        let patch_graph = runtime::GraphContract {
+            graph: "patch_accumulate".into(),
+            kind: runtime::GraphOperation::PatchAccumulate as i32,
+            ..Default::default()
+        };
+        let adapter_model = runtime::ModelContract {
+            version: 3,
+            graphs: vec![patch_graph.clone()],
+            ..Default::default()
+        };
+        assert_eq!(validate_contract_mode(&adapter_model).unwrap(), ContractMode::Adapter);
+
+        let mixed_model = runtime::ModelContract {
+            version: 3,
+            graphs: vec![
+                patch_graph.clone(),
+                runtime::GraphContract {
+                    graph: "decode".into(),
+                    kind: runtime::GraphOperation::DiffusionDecode as i32,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(validate_contract_mode(&mixed_model).is_err());
+
+        // Staged per-target patch graphs require BEGIN + ACCUMULATE + COMMIT per target.
+        let staged_ok = runtime::ModelContract {
+            version: 3,
+            graphs: vec![
+                patch_graph,
+                runtime::GraphContract {
+                    graph: "patch_begin_0".into(),
+                    kind: runtime::GraphOperation::PatchBegin as i32,
+                    patch_target: "dit.0.values".into(),
+                    ..Default::default()
+                },
+                runtime::GraphContract {
+                    graph: "patch_accumulate_0".into(),
+                    kind: runtime::GraphOperation::PatchAccumulate as i32,
+                    patch_target: "dit.0.values".into(),
+                    ..Default::default()
+                },
+                runtime::GraphContract {
+                    graph: "patch_commit_0".into(),
+                    kind: runtime::GraphOperation::PatchCommit as i32,
+                    patch_target: "dit.0.values".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(validate_contract_mode(&staged_ok).unwrap(), ContractMode::Adapter);
+
+        // Missing COMMIT fails closed.
+        let mut missing_commit = staged_ok.clone();
+        missing_commit.graphs.pop();
+        assert!(validate_contract_mode(&missing_commit).is_err());
+
+        // Duplicate phase for the same target fails closed.
+        let mut dup_target_phase = staged_ok.clone();
+        dup_target_phase.graphs.push(runtime::GraphContract {
+            graph: "patch_commit_0_dup".into(),
+            kind: runtime::GraphOperation::PatchCommit as i32,
+            patch_target: "dit.0.values".into(),
+            ..Default::default()
+        });
+        assert!(validate_contract_mode(&dup_target_phase).is_err());
+
+        // patch_target on a non-patch graph fails closed.
+        let bad_target_op = runtime::ModelContract {
+            version: 3,
+            graphs: vec![runtime::GraphContract {
+                graph: "decode".into(),
+                kind: runtime::GraphOperation::DiffusionDecode as i32,
+                patch_target: "dit.0.values".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(validate_contract_mode(&bad_target_op).is_err());
+    }
+
+    #[test]
+    fn base_span_metadata_commitment_coalesces_splits_and_commits_zero_gaps() {
+        let blob_a = [0xaa; 32];
+        let blob_b = [0xbb; 32];
+        let split_inits = vec![
+            SignedInitializerSpan {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                payload_id: blob_a,
+                source_offset: 512,
+                nbytes: 2048,
+            },
+            SignedInitializerSpan {
+                allocation: "device-0".into(),
+                destination_offset: 2048,
+                payload_id: blob_a,
+                source_offset: 2560,
+                nbytes: 2048,
+            },
+            SignedInitializerSpan {
+                allocation: "device-0".into(),
+                destination_offset: 4096,
+                payload_id: blob_b,
+                source_offset: 0,
+                nbytes: 4096,
+            },
+            // Gap at [8192..12288) before next chunk.
+            SignedInitializerSpan {
+                allocation: "device-0".into(),
+                destination_offset: 12288,
+                payload_id: blob_b,
+                source_offset: 4096,
+                nbytes: 1024,
+            },
+        ];
+        let merged_inits = vec![
+            SignedInitializerSpan {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                payload_id: blob_a,
+                source_offset: 512,
+                nbytes: 4096,
+            },
+            SignedInitializerSpan {
+                allocation: "device-0".into(),
+                destination_offset: 4096,
+                payload_id: blob_b,
+                source_offset: 0,
+                nbytes: 4096,
+            },
+        ];
+
+        // Coalescing adjacent same-payload slices yields identical commitment.
+        let c_split = base_span_metadata_commitment(&split_inits, "device-0", 1024, 5000).unwrap();
+        let c_merged =
+            base_span_metadata_commitment(&merged_inits, "device-0", 1024, 5000).unwrap();
+        assert_eq!(c_split, c_merged);
+
+        // Changing a payload_id or source_offset changes the commitment.
+        let mut altered = merged_inits.clone();
+        altered[1].payload_id = [0xcc; 32];
+        let c_altered = base_span_metadata_commitment(&altered, "device-0", 1024, 5000).unwrap();
+        assert_ne!(c_split, c_altered);
+
+        // Sparse zero-run gaps (leading, interior, trailing, or all-zero) commit deterministically
+        // and differ from non-zero payloads and differently positioned gaps.
+        let c_interior_gap =
+            base_span_metadata_commitment(&split_inits, "device-0", 6000, 7000).unwrap();
+        let c_shifted_gap =
+            base_span_metadata_commitment(&split_inits, "device-0", 6000, 7001).unwrap();
+        assert_ne!(c_interior_gap, c_shifted_gap);
+        let c_leading_gap =
+            base_span_metadata_commitment(&split_inits, "device-0", 10240, 2560).unwrap();
+        let c_tail_zero =
+            base_span_metadata_commitment(&split_inits, "device-0", 12288, 2048).unwrap();
+        let c_all_zero =
+            base_span_metadata_commitment(&split_inits, "missing", 0, 2048).unwrap();
+        assert_ne!(c_leading_gap, c_tail_zero);
+        assert_ne!(c_tail_zero, c_all_zero);
+
+        // Zero length and offset overflow fail closed.
+        assert!(base_span_metadata_commitment(&split_inits, "device-0", 0, 0).is_err());
+        assert!(base_span_metadata_commitment(&split_inits, "device-0", u64::MAX, 1).is_err());
+    }
 }
 
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        align_up_product, checked_strided_span, collapse_periodic_cluster, validate_strided_field,
+        BaseSpanRun, align_up_product, checked_strided_span, collapse_periodic_cluster,
+        resolve_base_span_runs_into, validate_adapter_base_span_range, validate_strided_field,
         validate_strided_field_3d, validate_strided_source,
     };
 
@@ -4549,5 +5196,235 @@ mod kani_proofs {
         let members = [(base, 4u64), (base + 4, 4u64), (base + 8, 4u64)];
         let got = collapse_periodic_cluster(&members, 0, repeat_count, 16, Some(repeat_count * 16));
         assert_eq!(got, Some((3, base, (repeat_count - 1) * 16 + 12)));
+    }
+
+    /// Prove `validate_adapter_base_span_range` exact against a `u128` oracle across unconstrained
+    /// `u64` base VAs, offsets, lengths, and up to two allocation intervals.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn adapter_base_span_range_matches_u128_oracle() {
+        let fixed_va: u64 = kani::any();
+        let byte_offset: u64 = kani::any();
+        let byte_length: u64 = kani::any();
+        let r0 = (kani::any::<u64>(), kani::any::<u64>());
+        let r1 = (kani::any::<u64>(), kani::any::<u64>());
+        let all_ranges = [r0, r1];
+        let alloc_ranges: &[(u64, u64)] = match kani::any::<u8>() % 3 {
+            0 => &all_ranges[..0],
+            1 => &all_ranges[..1],
+            _ => &all_ranges[..2],
+        };
+
+        let got = validate_adapter_base_span_range(fixed_va, byte_offset, byte_length, alloc_ranges);
+
+        let start = (fixed_va as u128) + (byte_offset as u128);
+        let end = start + (byte_length as u128);
+        let mut overlaps = false;
+        for &(a_start, a_end) in alloc_ranges {
+            if (a_start as u128) < end && start < (a_end as u128) {
+                overlaps = true;
+            }
+        }
+        let expected = fixed_va > 0
+            && byte_length > 0
+            && start <= u64::MAX as u128
+            && end <= u64::MAX as u128
+            && !overlaps;
+
+        match got {
+            Some((got_start, got_end)) => {
+                assert!(expected);
+                assert_eq!(got_start as u128, start);
+                assert_eq!(got_end as u128, end);
+            }
+            None => {
+                assert!(!expected);
+            }
+        }
+    }
+
+    /// Prove `resolve_base_span_runs_into` is overflow-safe across unconstrained `u64` spans and
+    /// initializers (0, 1, or 2 entries), conserves exact byte length, maintains positive
+    /// non-overflowing run lengths, and maximally coalesces adjacent runs.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn base_span_runs_overflow_length_and_coalescing_sound() {
+        let byte_offset: u64 = kani::any();
+        let byte_length: u64 = kani::any();
+        let p0: u8 = kani::any::<u8>() & 1;
+        let p1: u8 = kani::any::<u8>() & 1;
+        let i0 = (kani::any::<u64>(), kani::any::<u64>(), p0, kani::any::<u64>());
+        let i1 = (kani::any::<u64>(), kani::any::<u64>(), p1, kani::any::<u64>());
+        let check = |slice: &[(u64, u64, u8, u64)]| {
+            let mut scratch = [(0u64, 0u64, 0u8, 0u64); 2];
+            let mut runs = [BaseSpanRun::Zero { length: 0 }; 5];
+
+            let got = resolve_base_span_runs_into(
+                slice,
+                byte_offset,
+                byte_length,
+                &mut scratch,
+                &mut runs,
+            );
+
+            let span_end = (byte_offset as u128) + (byte_length as u128);
+            if let Some(run_count) = got {
+                assert!(byte_length > 0);
+                assert!(span_end <= u64::MAX as u128);
+                assert!(run_count >= 1 && run_count <= 2 * slice.len() + 1);
+                let mut total: u64 = 0;
+                for idx in 0..run_count {
+                    let run_len = match runs[idx] {
+                        BaseSpanRun::Payload {
+                            payload_id: pid,
+                            source_offset: src_off,
+                            length: slice_len,
+                        } => {
+                            assert!(slice_len > 0);
+                            assert!(src_off.checked_add(slice_len).is_some());
+                            if idx + 1 < run_count
+                                && let BaseSpanRun::Payload {
+                                    payload_id: next_pid,
+                                    source_offset: next_src,
+                                    ..
+                                } = runs[idx + 1]
+                            {
+                                assert!(
+                                    pid != next_pid || src_off + slice_len != next_src
+                                );
+                            }
+                            slice_len
+                        }
+                        BaseSpanRun::Zero { length: gap_len } => {
+                            assert!(gap_len > 0);
+                            if idx + 1 < run_count {
+                                assert!(!matches!(runs[idx + 1], BaseSpanRun::Zero { .. }));
+                            }
+                            gap_len
+                        }
+                    };
+                    total = total.checked_add(run_len).unwrap();
+                }
+                assert_eq!(total, byte_length);
+            }
+        };
+        match kani::any::<u8>() % 3 {
+            0 => check(&[]),
+            1 => check(&[i0]),
+            _ => check(&[i0, i1]),
+        }
+    }
+
+    /// Prove that every byte in `[byte_offset, byte_offset + byte_length)` falls inside a
+    /// `BaseSpanRun::Payload` run if and only if at least one initializer covers it, and inside a
+    /// `BaseSpanRun::Zero` run if and only if no initializer covers it.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn base_span_runs_byte_partition_matches_oracle() {
+        let byte_offset = u64::from(kani::any::<u16>());
+        let byte_length = u64::from(kani::any::<u16>()) + 1;
+        let p0: u8 = kani::any::<u8>() & 1;
+        let p1: u8 = kani::any::<u8>() & 1;
+        let i0 = (
+            u64::from(kani::any::<u16>()),
+            u64::from(kani::any::<u16>()),
+            p0,
+            u64::from(kani::any::<u16>()),
+        );
+        let i1 = (
+            u64::from(kani::any::<u16>()),
+            u64::from(kani::any::<u16>()),
+            p1,
+            u64::from(kani::any::<u16>()),
+        );
+        let check = |slice: &[(u64, u64, u8, u64)]| {
+            let mut scratch = [(0u64, 0u64, 0u8, 0u64); 2];
+            let mut runs = [BaseSpanRun::Zero { length: 0 }; 5];
+            let run_count = resolve_base_span_runs_into(
+                slice,
+                byte_offset,
+                byte_length,
+                &mut scratch,
+                &mut runs,
+            )
+            .unwrap();
+
+            let probe_rel = u64::from(kani::any::<u16>());
+            kani::assume(probe_rel < byte_length);
+            let probe = byte_offset + probe_rel;
+            let mut covered = false;
+            for &(dst, nbytes, _, _) in slice {
+                if nbytes > 0 && probe >= dst && (probe - dst) < nbytes {
+                    covered = true;
+                }
+            }
+            let mut pos: u64 = 0;
+            let mut probe_is_payload = false;
+            let mut found = false;
+            for idx in 0..run_count {
+                let (is_payload, run_len) = match runs[idx] {
+                    BaseSpanRun::Payload { length, .. } => (true, length),
+                    BaseSpanRun::Zero { length } => (false, length),
+                };
+                let next_pos = pos + run_len;
+                if probe_rel >= pos && probe_rel < next_pos {
+                    probe_is_payload = is_payload;
+                    found = true;
+                }
+                pos = next_pos;
+            }
+            assert_eq!(pos, byte_length);
+            assert!(found);
+            assert_eq!(probe_is_payload, covered);
+        };
+        match kani::any::<u8>() % 3 {
+            0 => check(&[]),
+            1 => check(&[i0]),
+            _ => check(&[i0, i1]),
+        }
+    }
+
+    /// Prove that splitting one contiguous initializer into two adjacent pieces within the same
+    /// payload identifier produces identical coalesced runs (including when surrounded by leading
+    /// or trailing sparse zero gaps).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn base_span_runs_chunk_split_invariant() {
+        let base_dst = u64::from(kani::any::<u32>());
+        let base_src = u64::from(kani::any::<u32>());
+        let left_len = u64::from(kani::any::<u16>()) + 1;
+        let right_len = u64::from(kani::any::<u16>()) + 1;
+        let total_len = left_len + right_len;
+        let lead_gap = u64::from(kani::any::<u8>());
+        let tail_gap = u64::from(kani::any::<u8>());
+        kani::assume(base_dst >= lead_gap);
+        let pid = 0x5au8;
+
+        let whole = [(base_dst, total_len, pid, base_src)];
+        let split = [
+            (base_dst + left_len, right_len, pid, base_src + left_len),
+            (base_dst, left_len, pid, base_src),
+        ];
+        let win_start = base_dst - lead_gap;
+        let win_end = base_dst + total_len + tail_gap;
+        let sub_off = win_start + u64::from(kani::any::<u16>());
+        kani::assume(sub_off < win_end);
+        let sub_len = u64::from(kani::any::<u16>()) + 1;
+        kani::assume(sub_off + sub_len <= win_end);
+
+        let mut scratch_a = [(0u64, 0u64, 0u8, 0u64); 2];
+        let mut runs_a = [BaseSpanRun::Zero { length: 0 }; 5];
+        let count_a =
+            resolve_base_span_runs_into(&whole, sub_off, sub_len, &mut scratch_a, &mut runs_a)
+                .unwrap();
+
+        let mut scratch_b = [(0u64, 0u64, 0u8, 0u64); 2];
+        let mut runs_b = [BaseSpanRun::Zero { length: 0 }; 5];
+        let count_b =
+            resolve_base_span_runs_into(&split, sub_off, sub_len, &mut scratch_b, &mut runs_b)
+                .unwrap();
+
+        assert_eq!(count_a, count_b);
+        assert_eq!(&runs_a[..count_a], &runs_b[..count_b]);
     }
 }

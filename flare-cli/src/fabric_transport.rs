@@ -433,8 +433,53 @@ fn drain_results(receiver: &mpsc::Receiver<Result<(), Failure>>, error: &mut Opt
     }
 }
 
-fn retry_accept(kind: io::ErrorKind) -> bool {
-    matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AcceptDisposition {
+    WouldBlock,
+    RetryImmediate,
+    RetryBackoff,
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(error: &io::Error) -> AcceptDisposition {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return AcceptDisposition::WouldBlock;
+    }
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    ) {
+        return AcceptDisposition::RetryImmediate;
+    }
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    ) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::ENONET)) {
+        return AcceptDisposition::RetryBackoff;
+    }
+    AcceptDisposition::Fatal
 }
 
 fn serve(
@@ -483,11 +528,14 @@ fn serve(
                         }));
                     }
                 }
-                Err(e) if retry_accept(e.kind()) => {}
-                Err(e) => {
-                    error = Some(e.into());
-                    break;
-                }
+                Err(e) => match classify_accept_error(&e) {
+                    AcceptDisposition::WouldBlock | AcceptDisposition::RetryImmediate => {}
+                    AcceptDisposition::RetryBackoff => thread::sleep(Duration::from_millis(50)),
+                    AcceptDisposition::Fatal => {
+                        error = Some(e.into());
+                        break;
+                    }
+                },
             }
             if let Some(local_listener) = &local_listener {
                 match local_listener.accept() {
@@ -506,11 +554,16 @@ fn serve(
                             let _ = sender.send(local(socket, config, topology, held, slots));
                         }));
                     }
-                    Err(e) if retry_accept(e.kind()) => {}
-                    Err(e) => {
-                        error = Some(e.into());
-                        break;
-                    }
+                    Err(e) => match classify_accept_error(&e) {
+                        AcceptDisposition::WouldBlock | AcceptDisposition::RetryImmediate => {}
+                        AcceptDisposition::RetryBackoff => {
+                            thread::sleep(Duration::from_millis(50))
+                        }
+                        AcceptDisposition::Fatal => {
+                            error = Some(e.into());
+                            break;
+                        }
+                    },
                 }
             }
             #[cfg(test)]
@@ -785,9 +838,35 @@ mod tests {
 
     #[test]
     fn interrupted_and_nonblocking_accepts_are_retryable() {
-        assert!(retry_accept(io::ErrorKind::Interrupted));
-        assert!(retry_accept(io::ErrorKind::WouldBlock));
-        assert!(!retry_accept(io::ErrorKind::InvalidInput));
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::WouldBlock)),
+            AcceptDisposition::WouldBlock
+        );
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from(kind)),
+                AcceptDisposition::RetryImmediate
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::OutOfMemory)),
+            AcceptDisposition::RetryBackoff
+        );
+        #[cfg(unix)]
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM, libc::EPROTO] {
+            assert_eq!(
+                classify_accept_error(&io::Error::from_raw_os_error(errno)),
+                AcceptDisposition::RetryBackoff
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&io::Error::from(io::ErrorKind::InvalidInput)),
+            AcceptDisposition::Fatal
+        );
     }
 
     #[test]

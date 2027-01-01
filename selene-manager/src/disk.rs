@@ -222,7 +222,7 @@ fn read_pool_name_at(dir: &File, root: &Path) -> Result<Option<String>> {
 fn validate_pool_name(pool_name: &str) -> Result<()> {
     if !crate::config::valid_name(pool_name) {
         return Err(invalid(format!(
-            "pool name must be 1-{} bytes of letters, digits, '.', '_' or '-'",
+            "pool name must be 1-{} bytes of letters, digits, '.', '_' or '-', and cannot be '.' or '..'",
             crate::config::MAX_NAME
         )));
     }
@@ -1177,5 +1177,28 @@ mod tests {
         drop(second);
         drop(recovered);
         drop(extent);
+    }
+
+    #[test]
+    fn pool_name_checks_reject_dot_and_parent_directory_names() {
+        let root = temp_probe_dir("pool-name-dots");
+        for bad in [".", ".."] {
+            let err = check_pool_name(&root.0, bad).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                err.to_string().contains("cannot be '.' or '..'"),
+                "unexpected error for {bad:?}: {err}"
+            );
+
+            fs::write(root.0.join(POOL_NAME_FILE), format!("{bad}\n")).unwrap();
+            let marker_err = check_pool_name(&root.0, "alpha").unwrap_err();
+            assert_eq!(marker_err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                marker_err.to_string().contains("invalid pool name"),
+                "unexpected marker error for {bad:?}: {marker_err}"
+            );
+            fs::remove_file(root.0.join(POOL_NAME_FILE)).unwrap();
+        }
+        check_pool_name(&root.0, "pool.1").unwrap();
     }
 }

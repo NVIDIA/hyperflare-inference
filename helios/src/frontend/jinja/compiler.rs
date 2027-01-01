@@ -1000,12 +1000,22 @@ impl Compiler {
             let stop = self.body(&["elif", "else", "endif"])?.unwrap();
             exits.push(self.emit(Instruction::Jump(0)));
             self.jump(branch, self.pc());
-            if let Some(s) = stop.strip_prefix("elif ") {
-                condition = s.into();
+            let (stop_keyword, stop_rest) = stop
+                .split_once(char::is_whitespace)
+                .unwrap_or((&stop, ""));
+            if stop_keyword == "elif" {
+                let rest = stop_rest.trim();
+                if rest.is_empty() {
+                    return Err(Error::new("invalid conditional terminator"));
+                }
+                condition = rest.into();
                 continue;
             }
             if stop == "else" {
-                self.body(&["endif"])?;
+                let end = self.body(&["endif"])?.unwrap();
+                if end != "endif" {
+                    return Err(Error::new("invalid conditional terminator"));
+                }
             } else if stop != "endif" {
                 return Err(Error::new("invalid conditional terminator"));
             }
@@ -1257,5 +1267,37 @@ mod tests {
             .unwrap()
             .text;
         assert_eq!(actual_many, expected_many);
+    }
+
+    #[test]
+    fn elif_accepts_any_whitespace_and_rejects_malformed_terminators() {
+        let ctx = json!({"a": false, "b": true, "c": true});
+        for (source, expected) in [
+            ("{% if a %}1{% elif\n  b %}2{% else %}3{% endif %}", "2"),
+            ("{% if a %}1{% elif\tb %}2{% else %}3{% endif %}", "2"),
+            (
+                "{% if a %}1{% elif\r\n\tnot b %}2{% elif\n  c %}3{% else %}4{% endif %}",
+                "3",
+            ),
+            ("{%- if\n  a -%}1{%- elif\n  b -%}2{%- endif -%}", "2"),
+        ] {
+            compare_minijinja(source, &ctx, expected);
+        }
+
+        for invalid in [
+            "{% if a %}1{% elif %}2{% endif %}",
+            "{% if a %}1{% else extra %}2{% endif %}",
+            "{% if a %}1{% endif extra %}",
+            "{% if a %}1{% else %}2{% endif extra %}",
+        ] {
+            let err = CompiledTemplate::compile(invalid)
+                .err()
+                .expect("malformed conditional terminator must be rejected");
+            assert!(
+                err.message.contains("invalid conditional terminator"),
+                "{invalid:?}: {}",
+                err.message
+            );
+        }
     }
 }

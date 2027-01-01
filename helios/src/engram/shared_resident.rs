@@ -308,12 +308,12 @@ impl PlaneDirectory {
                     survivors.push((path, stream));
                     continue;
                 }
-                // Readiness was delivered by poll; the timeout only bounds
-                // the descriptor receive against a peer that became wedged
-                // between poll and recvmsg.
+                // Readiness was delivered by poll; bound the descriptor receive
+                // by both PEER_TIMEOUT and the overall discovery deadline so
+                // repeated EINTR cannot outlive either budget or ignore cancel.
                 stream.set_nonblocking(false)?;
-                stream.set_read_timeout(Some(remaining.min(PEER_TIMEOUT)))?;
-                match receive_descriptor(&stream) {
+                let receive_deadline = deadline.min(Instant::now() + PEER_TIMEOUT);
+                match receive_descriptor(&stream, receive_deadline, cancel) {
                     Ok(Some(file)) => return Ok(Some(file)),
                     Ok(None) => waiting.push(path),
                     Err(error) if peer_unavailable(&error) => waiting.push(path),
@@ -688,25 +688,48 @@ fn send_descriptor(socket: &UnixStream, file: &File) -> io::Result<()> {
     }
 }
 
-fn receive_descriptor(socket: &UnixStream) -> io::Result<Option<File>> {
+fn receive_descriptor(
+    socket: &UnixStream,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<Option<File>> {
     let (mut byte, mut control) = (0, Control::default());
     let mut iov = libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: 0,
     };
-    let mut message = message(&mut byte, &mut iov, &mut control);
-    // SAFETY: message points to the live iovec and aligned control buffer.
-    let count = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) };
-    if count < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let mut hdr = message(&mut byte, &mut iov, &mut control);
+    let count = loop {
+        check_cancelled(cancel)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        // Shrink SO_RCVTIMEO on every attempt so repeated EINTR cannot extend
+        // blocking past `deadline`. Keep at least 1 us because a zero timeval
+        // disables SO_RCVTIMEO on Linux.
+        socket.set_read_timeout(Some(remaining.max(Duration::from_micros(1))))?;
+        // SAFETY: hdr points to the live iovec and aligned control buffer.
+        let count =
+            unsafe { libc::recvmsg(socket.as_raw_fd(), &mut hdr, libc::MSG_CMSG_CLOEXEC) };
+        if count >= 0 {
+            break count;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            control = Control::default();
+            hdr = message(&mut byte, &mut iov, &mut control);
+            continue;
+        }
+        return Err(error);
+    };
     if count == 0 {
         return Ok(None);
     }
     let mut files = Vec::new();
     // SAFETY: The kernel initialized the returned ancillary headers and their descriptor arrays.
     unsafe {
-        let mut header = libc::CMSG_FIRSTHDR(&message);
+        let mut header = libc::CMSG_FIRSTHDR(&hdr);
         while let Some(item) = header.as_ref() {
             if item.cmsg_level == libc::SOL_SOCKET && item.cmsg_type == libc::SCM_RIGHTS {
                 let descriptors = item.cmsg_len.saturating_sub(libc::CMSG_LEN(0) as usize)
@@ -719,10 +742,10 @@ fn receive_descriptor(socket: &UnixStream) -> io::Result<Option<File>> {
                     files.push(File::from_raw_fd(fd));
                 }
             }
-            header = libc::CMSG_NXTHDR(&message, header);
+            header = libc::CMSG_NXTHDR(&hdr, header);
         }
     }
-    if message.msg_flags & libc::MSG_CTRUNC != 0 || files.len() != 1 {
+    if hdr.msg_flags & libc::MSG_CTRUNC != 0 || files.len() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected one embedding table descriptor",
@@ -789,7 +812,7 @@ mod tests {
 
         let client = UnixStream::connect_addr(&addr).unwrap();
         client.set_read_timeout(Some(PEER_TIMEOUT)).unwrap();
-        let received = receive_descriptor(&client);
+        let received = receive_descriptor(&client, Instant::now() + PEER_TIMEOUT, None);
         drop(wake);
         assert!(worker.join().unwrap() >= 2);
         assert!(received.unwrap().is_some());
@@ -1069,5 +1092,111 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         drop(first);
         wait_for_plane_lock(&second, Instant::now() + RETRY_DELAY, None).unwrap();
+    }
+
+    #[test]
+    fn receive_descriptor_retries_across_eintr() {
+        use std::sync::atomic::AtomicUsize;
+
+        static HANDLED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn handle_usr1(_: libc::c_int) {
+            HANDLED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        struct SigUsr1Guard {
+            previous: libc::sigaction,
+        }
+        impl Drop for SigUsr1Guard {
+            fn drop(&mut self) {
+                // SAFETY: Restores the signal action captured when installing the test handler.
+                unsafe {
+                    libc::sigaction(libc::SIGUSR1, &self.previous, std::ptr::null_mut());
+                }
+            }
+        }
+
+        // Install a SIGUSR1 handler without SA_RESTART so delivering SIGUSR1 to a thread
+        // blocked in recvmsg(2) interrupts it with EINTR.
+        let _sig_guard = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_usr1 as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &action, &mut previous), 0);
+            SigUsr1Guard { previous }
+        };
+
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let before = HANDLED.load(Ordering::Relaxed);
+        let worker = thread::spawn(move || {
+            // SAFETY: pthread_self returns the identifier of the calling thread.
+            let tid = unsafe { libc::pthread_self() };
+            tid_tx.send(tid).unwrap();
+            receive_descriptor(&receiver, Instant::now() + Duration::from_secs(5), None)
+        });
+
+        let tid = tid_rx.recv().unwrap();
+        // Wait briefly for the worker to enter blocking recvmsg, then deliver SIGUSR1
+        // until the handler has run at least once before sending the descriptor.
+        thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while HANDLED.load(Ordering::Relaxed) == before && Instant::now() < deadline {
+            // SAFETY: tid refers to the live worker thread spawned above.
+            let rc = unsafe { libc::pthread_kill(tid, libc::SIGUSR1) };
+            assert_eq!(rc, 0);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            HANDLED.load(Ordering::Relaxed) > before,
+            "SIGUSR1 handler did not run"
+        );
+        // Give the worker time to hit EINTR and either fail (bug) or re-enter recvmsg (fix).
+        thread::sleep(Duration::from_millis(20));
+        send_descriptor(&sender, &File::open("/dev/null").unwrap()).unwrap();
+
+        let received = worker
+            .join()
+            .unwrap()
+            .expect("receive_descriptor must retry on EINTR")
+            .expect("expected shared file descriptor");
+        assert!(received.metadata().is_ok());
+    }
+
+    #[test]
+    fn receive_descriptor_honors_deadline_and_cancellation() {
+        let (_sender, receiver) = UnixStream::pair().unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let cancel_err = receive_descriptor(
+            &receiver,
+            Instant::now() + Duration::from_secs(5),
+            Some(&cancelled),
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            cancel_err
+                .to_string()
+                .contains(super::super::reader::LOAD_CANCELLED),
+            "unexpected cancel error: {cancel_err}"
+        );
+
+        let start = Instant::now();
+        let timeout_err =
+            receive_descriptor(&receiver, start + Duration::from_millis(40), None).unwrap_err();
+        assert!(
+            matches!(
+                timeout_err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "unexpected timeout error: {timeout_err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "receive_descriptor exceeded its deadline: {:?}",
+            start.elapsed()
+        );
     }
 }

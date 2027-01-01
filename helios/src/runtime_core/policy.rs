@@ -17,9 +17,12 @@
 
 use crate::{
     engram::Storage,
-    execution::roce_fabric::Shape,
+    execution::{
+        roce_fabric::Shape,
+        roce_proxy::{RoceSeqAbi, abi::ROCE_MAX_RAILS},
+    },
     runtime_core::{
-        KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit,
+        DeviceCapability, KvCacheExtend, KvCacheLimit, MemoryLimit, NumericMemoryLimit,
         memory::{DEFAULT_KV_TARGET, MemorySnapshot, limited_budget},
     },
 };
@@ -176,8 +179,10 @@ pub struct DeploymentCandidate {
     pub id: String,
     pub tensor_parallel: u32,
     pub architecture: [i32; 2],
-    /// True when the deployment keeps weights resident without `DEVICE_POOL`/`async_transfers`.
+    /// True when the deployment keeps weights resident on the device.
     pub resident: bool,
+    /// Automatic workstation ceiling selected with this deployment.
+    pub shared_ceiling: SharedMemoryCeiling,
     /// Minimum per-GPU bytes needed to load fixed weights, mandatory pools, and minimum KV.
     pub min_per_gpu_bytes: u64,
 }
@@ -234,9 +239,60 @@ impl std::fmt::Display for PlacementError {
     }
 }
 
+/// Automatic shared-workstation budget, applied to free memory before context creation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SharedMemoryCeiling {
+    installed_ram_bytes: Option<u64>,
+    /// Used only to skip retry steps that cannot raise the budget during selection.
+    initial_free_bytes: u64,
+    /// A successful retry fixes the fraction for placement and loading.
+    pub(super) free_percent: Option<u8>,
+}
+
+impl SharedMemoryCeiling {
+    const MAX_FREE_PERCENT: u8 = 80;
+
+    /// Resolve automatic sizing from the target host, preserving any successful retry.
+    pub fn for_devices(self, devices: &[DeviceCapability]) -> Self {
+        if self.free_percent.is_some() {
+            return self;
+        }
+        let installed_ram_bytes = devices
+            .iter()
+            .filter(|d| d.memory_class == DeviceMemoryClass::UnifiedShared)
+            .filter_map(|d| d.installed_ram_bytes)
+            .filter(|&bytes| bytes > 0)
+            .min();
+        let initial_free_bytes = ServingMemoryBudget::unified_snapshot(
+            devices.iter().map(|d| (d.memory_class, d.memory)),
+        )
+        .map_or(0, |(_, memory)| memory.free.min(memory.total));
+        Self { installed_ram_bytes, initial_free_bytes, ..self }
+    }
+
+    pub(super) fn trials(self) -> impl Iterator<Item = Self> {
+        let free = self.initial_free_bytes;
+        let initial = self.occupied(free);
+        (55..=Self::MAX_FREE_PERCENT)
+            .step_by(5)
+            .map(move |percent| Self {
+                free_percent: Some(percent),
+                ..self
+            })
+            .filter(move |trial| trial.occupied(free) > initial)
+    }
+
+    fn occupied(self, free: u64) -> u64 {
+        let fraction = |percent: u8| (u128::from(free) * u128::from(percent) / 100) as u64;
+        let target = self.installed_ram_bytes.unwrap_or(free) / 2;
+        // A retry may only raise the default, even if free memory changes before loading.
+        let retry = self.free_percent.map_or(0, fraction);
+        target.max(retry).min(fraction(Self::MAX_FREE_PERCENT))
+    }
+}
+
 /// Resolved per-device serving memory budget combining explicit user limits with device-class
-/// defaults. Only numeric overrides replace the core, driver, and unified host reserves; the
-/// shared unified-memory 50% ceiling and available memory after reserves are independent bounds.
+/// defaults. Only numeric overrides replace the core, driver, and unified host reserves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServingMemoryBudget {
     pub(super) numeric: Option<NumericMemoryLimit>,
@@ -250,10 +306,26 @@ impl ServingMemoryBudget {
         memory_class: DeviceMemoryClass,
         total: u64,
     ) -> Self {
+        Self::for_snapshot(
+            limit,
+            memory_class,
+            MemorySnapshot { free: total, total },
+            Default::default(),
+        )
+    }
+
+    fn for_snapshot(
+        limit: Option<MemoryLimit>,
+        memory_class: DeviceMemoryClass,
+        memory: MemorySnapshot,
+        shared_ceiling: SharedMemoryCeiling,
+    ) -> Self {
         let numeric = limit.and_then(MemoryLimit::numeric);
         let occupied = match (limit, numeric) {
-            (None, _) if memory_class == DeviceMemoryClass::UnifiedShared => Some(total / 2),
-            (_, Some(limit)) => limit.occupied_bytes(total),
+            (None, _) if memory_class == DeviceMemoryClass::UnifiedShared => {
+                Some(shared_ceiling.occupied(memory.free.min(memory.total)))
+            }
+            (_, Some(limit)) => limit.occupied_bytes(memory.total),
             _ => None,
         };
         Self { numeric, occupied }
@@ -264,8 +336,17 @@ impl ServingMemoryBudget {
     /// `free` and `total` snapshots.
     pub fn for_unified_host(
         limit: Option<MemoryLimit>,
+        shared_ceiling: SharedMemoryCeiling,
         devices: impl IntoIterator<Item = (DeviceMemoryClass, MemorySnapshot)>,
     ) -> Option<(DeviceMemoryClass, MemorySnapshot, Self)> {
+        let (unified_class, memory) = Self::unified_snapshot(devices)?;
+        let budget = Self::for_snapshot(limit, unified_class, memory, shared_ceiling);
+        Some((unified_class, memory, budget))
+    }
+
+    pub(super) fn unified_snapshot(
+        devices: impl IntoIterator<Item = (DeviceMemoryClass, MemorySnapshot)>,
+    ) -> Option<(DeviceMemoryClass, MemorySnapshot)> {
         let mut iter = devices.into_iter().filter(|(class, _)| class.is_unified());
         let (mut unified_class, mut memory) = iter.next()?;
         for (class, snap) in iter {
@@ -273,8 +354,7 @@ impl ServingMemoryBudget {
             memory.free = memory.free.min(snap.free);
             memory.total = memory.total.min(snap.total);
         }
-        let budget = Self::for_device(limit, unified_class, memory.total);
-        Some((unified_class, memory, budget))
+        Some((unified_class, memory))
     }
 
     pub fn shared_unified_ceiling(self) -> bool {
@@ -283,7 +363,7 @@ impl ServingMemoryBudget {
 
     pub(super) fn ceiling_hint(self, required: u64) -> &'static str {
         if self.shared_unified_ceiling() && self.occupied.is_some_and(|cap| required > cap) {
-            ". Use --memory-limit greedy to remove the 50% shared unified-memory ceiling"
+            ". Use --memory-limit greedy to remove the shared unified-memory ceiling"
         } else {
             ""
         }
@@ -298,20 +378,19 @@ impl ServingMemoryBudget {
 }
 
 impl VisibleGpu {
-    fn serving_budget(&self, limit: Option<MemoryLimit>) -> ServingMemoryBudget {
-        ServingMemoryBudget::for_device(limit, self.memory_class, self.total_bytes)
+    fn serving_budget(
+        &self,
+        limit: Option<MemoryLimit>,
+        shared_ceiling: SharedMemoryCeiling,
+        free: u64,
+    ) -> ServingMemoryBudget {
+        ServingMemoryBudget::for_snapshot(
+            limit,
+            self.memory_class,
+            MemorySnapshot { free, total: self.total_bytes },
+            shared_ceiling,
+        )
     }
-}
-
-/// Effective per-GPU upper ceiling from total memory and optional `--memory-limit`.
-fn effective_gpu_capacity(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    gpu.serving_budget(limit).bound(gpu.total_bytes)
-}
-
-/// Effective available memory on `gpu` right now under optional `--memory-limit`.
-fn effective_gpu_free(gpu: &VisibleGpu, limit: Option<MemoryLimit>) -> u64 {
-    gpu.serving_budget(limit)
-        .bound(gpu.free_bytes.min(gpu.total_bytes))
 }
 
 /// Enumerate all `k`-combinations of `items` in ascending lexicographical order.
@@ -375,12 +454,24 @@ pub fn select_deployment_and_gpus(
         });
     }
 
-    let ceiling_hint = |indices: &[usize], required: u64| {
+    let effective_gpu_free = |gpu: &VisibleGpu, cand: &DeploymentCandidate| {
+        gpu.serving_budget(memory_limit, cand.shared_ceiling, gpu.free_bytes)
+            .bound(gpu.free_bytes.min(gpu.total_bytes))
+    };
+    let ceiling_hint = |indices: &[usize], cand: &DeploymentCandidate| {
+        let required = cand.min_per_gpu_bytes;
         indices.iter().find_map(|&index| {
             let gpu = &topology.gpus[index];
-            let policy = gpu.serving_budget(memory_limit);
+            // Explicit placement checks live availability. Automatic placement
+            // checks structural capacity before reporting a busy GPU separately.
+            let available = if explicit_gpus.is_some() {
+                gpu.free_bytes.min(gpu.total_bytes)
+            } else {
+                gpu.total_bytes
+            };
+            let policy = gpu.serving_budget(memory_limit, cand.shared_ceiling, available);
             let hint = policy.ceiling_hint(required);
-            (required <= gpu.total_bytes && !hint.is_empty()).then_some(hint)
+            (required <= available && !hint.is_empty()).then_some(hint)
         }).unwrap_or("")
     };
 
@@ -423,7 +514,7 @@ pub fn select_deployment_and_gpus(
             }
             let fits_free = selected_indices
                 .iter()
-                .all(|&idx| effective_gpu_free(&topology.gpus[idx], memory_limit) >= cand.min_per_gpu_bytes);
+                .all(|&idx| effective_gpu_free(&topology.gpus[idx], cand) >= cand.min_per_gpu_bytes);
             if fits_free {
                 return Ok(GpuDeploymentSelection {
                     deployment_id: cand.id.clone(),
@@ -436,7 +527,7 @@ pub fn select_deployment_and_gpus(
                 "deployment {} needs {:.2} GiB per GPU{}",
                 cand.id,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
-                ceiling_hint(&selected_indices, cand.min_per_gpu_bytes),
+                ceiling_hint(&selected_indices, cand),
             );
         }
         return Err(PlacementError::Infeasible {
@@ -492,7 +583,9 @@ pub fn select_deployment_and_gpus(
             .into_iter()
             .filter(|subset| {
                 subset.iter().all(|&idx| {
-                    effective_gpu_capacity(&topology.gpus[idx], memory_limit)
+                    let gpu = &topology.gpus[idx];
+                    gpu.serving_budget(memory_limit, cand.shared_ceiling, gpu.total_bytes)
+                        .bound(gpu.total_bytes)
                         >= cand.min_per_gpu_bytes
                 })
             })
@@ -503,7 +596,7 @@ pub fn select_deployment_and_gpus(
                 cand.id,
                 cand.tensor_parallel,
                 cand.min_per_gpu_bytes as f64 / (1u64 << 30) as f64,
-                ceiling_hint(&compatible, cand.min_per_gpu_bytes),
+                ceiling_hint(&compatible, cand),
             );
             continue;
         }
@@ -523,12 +616,12 @@ pub fn select_deployment_and_gpus(
         // Fail closed if any GPU in the target lower-ordinal subset is occupied by another job
         // rather than silently migrating to higher ordinals or silently shrinking TP/offload.
         if let Some(&busy_idx) = target_subset.iter().find(|&&idx| {
-            effective_gpu_free(&topology.gpus[idx], memory_limit) < cand.min_per_gpu_bytes
+            effective_gpu_free(&topology.gpus[idx], cand) < cand.min_per_gpu_bytes
         }) {
             let gpu = &topology.gpus[busy_idx];
             return Err(PlacementError::BusyCompatibleGpu {
                 ordinal: gpu.ordinal,
-                free_bytes: effective_gpu_free(gpu, memory_limit),
+                free_bytes: effective_gpu_free(gpu, cand),
                 required_bytes: cand.min_per_gpu_bytes,
             });
         }
@@ -806,7 +899,7 @@ pub fn effective_kv_limit_label(
 ///   minimum floor.
 /// - `UnifiedShared` (`--memory-limit` omitted): `KvCacheLimit::Auto` caps growth at
 ///   `context + (active - 1) * min(context, 32,768)` tokens (`+ active * draft_pages`) so small
-///   models do not pin the entire 50% shared unified-memory ceiling at startup, while retaining
+///   models do not pin the entire shared unified-memory budget at startup, while retaining
 ///   the `8,192`-token/request progressive-concurrency floor (clamped when `context < 8,192`).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_kv_cache_limit(
@@ -1311,6 +1404,7 @@ pub struct UnifiedMemoryRequest {
     /// Pre-allocation unified DRAM snapshot (`free` still includes `fixed_model_bytes`).
     pub memory: MemorySnapshot,
     pub memory_limit: Option<MemoryLimit>,
+    pub shared_ceiling: SharedMemoryCeiling,
     pub default_headroom: u64,
     pub fixed_model_bytes: u64,
     pub min_device_pool_bytes: u64,
@@ -1342,10 +1436,11 @@ pub fn plan_unified_memory(req: UnifiedMemoryRequest) -> Result<UnifiedMemoryPla
     let budget_after_fixed = limited_budget(
         req.memory,
         0,
-        ServingMemoryBudget::for_device(
+        ServingMemoryBudget::for_snapshot(
             req.memory_limit,
             req.memory_class,
-            req.memory.total,
+            req.memory,
+            req.shared_ceiling,
         ),
         req.default_headroom,
         true,
@@ -1499,6 +1594,103 @@ pub fn infer_roce_shape(
     Err(format!(
         "RDMA fabric across {world} ranks forms neither a full mesh, a closed ring, nor an open chain"
     ))
+}
+
+/// Outcome of the load-time baked-rail probe for legacy ABI <= 15 RoCE cores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LegacyRoceRailProbe {
+    /// Probed a matched engine-owned two-slot legacy kernel and decoded its baked rail count
+    /// (`1` or `2`).
+    Detected(usize),
+    /// No compatible engine-owned two-slot legacy kernel was captured (or the core uses ABI 16).
+    NoCandidateKernel,
+    /// A matched engine-owned two-slot legacy kernel failed to execute or decode its rail count.
+    Failed(String),
+}
+
+impl LegacyRoceRailProbe {
+    /// Return the detected legacy baked rail count when `Self::Detected`.
+    pub fn detected_rails(&self) -> Option<usize> {
+        match *self {
+            Self::Detected(rails) => Some(rails),
+            Self::NoCandidateKernel | Self::Failed(_) => None,
+        }
+    }
+}
+
+/// Resolved RoCE rail plan derived from the core's proxy ABI, legacy baked-rail probe outcome
+/// (ABI <= 15), and the serving cluster's discovered physical topology.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoceRailPlan {
+    /// Logical rail count passed to `RoceProxy::connect()` (`1..=ROCE_MAX_RAILS`).
+    pub core_rails: usize,
+    /// Physical rail count discovered on the serving fabric (`1..=ROCE_MAX_RAILS`).
+    pub physical_rails: usize,
+    /// True when a legacy ABI <= 15 two-rail mesh core folds onto one physical rail via
+    /// single-write chained dual-flag posting on the shared queue pair.
+    pub folded_shared_hca: bool,
+}
+
+/// Resolve the serving RoCE rail plan from the core's shared-memory ABI, legacy baked-rail probe
+/// outcome (for ABI <= 15 cores), and discovered physical topology.
+///
+/// - ABI 16 (`RoceSeqAbi::V16U64`) cores are natively rail-agnostic: `core_rails` always matches
+///   `physical_rails` across every topology (`Mesh`, `Ring`, `Chain`, `HairpinRing`,
+///   `HairpinChain`).
+/// - Legacy ABI <= 15 (`V14U32`, `V15U64`) cores bake their preparation rail count into captured
+///   kernels:
+///   - `LegacyRoceRailProbe::Failed(reason)`: fails closed at startup with the probe error.
+///   - `LegacyRoceRailProbe::NoCandidateKernel`: defaults to `physical_rails` (for synthetic or
+///     twoshot-only legacy cores lacking a compatible two-slot kernel).
+///   - `LegacyRoceRailProbe::Detected(n)`:
+///     - `n <= physical_rails`: serves natively over `n` rails (leaving extra physical rails unused
+///       when `n < physical_rails`).
+///     - `n > physical_rails` on `Shape::Mesh`: folds `n` logical rails onto the single physical
+///       route (`folded_shared_hca = true`).
+///     - `n > physical_rails` on non-mesh topologies: rejected at startup.
+pub fn resolve_roce_rails(
+    seq_abi: RoceSeqAbi,
+    legacy_probe: &LegacyRoceRailProbe,
+    shape: Shape,
+    physical_rails: usize,
+) -> Result<RoceRailPlan, String> {
+    if !(1..=ROCE_MAX_RAILS).contains(&physical_rails) {
+        return Err(format!(
+            "invalid discovered physical RoCE rail count {physical_rails} (expected 1..={ROCE_MAX_RAILS})"
+        ));
+    }
+    if seq_abi == RoceSeqAbi::V16U64 {
+        return Ok(RoceRailPlan {
+            core_rails: physical_rails,
+            physical_rails,
+            folded_shared_hca: false,
+        });
+    }
+    let core_rails = match legacy_probe {
+        LegacyRoceRailProbe::Detected(n) => *n,
+        LegacyRoceRailProbe::NoCandidateKernel => physical_rails,
+        LegacyRoceRailProbe::Failed(reason) => {
+            return Err(format!(
+                "legacy ABI <= 15 RoCE baked rail probe failed: {reason}"
+            ));
+        }
+    };
+    if !(1..=ROCE_MAX_RAILS).contains(&core_rails) {
+        return Err(format!(
+            "invalid detected legacy RoCE core rail count {core_rails} (expected 1..={ROCE_MAX_RAILS})"
+        ));
+    }
+    if core_rails > physical_rails && shape != Shape::Mesh {
+        return Err(format!(
+            "legacy ABI <= 15 core requires {core_rails} RoCE rails, but serving fabric discovered {physical_rails} physical rail on {} topology; folding onto a single physical rail is supported only for mesh topology (re-export with ABI 16 for rail-agnostic ring/chain/hairpin serving)",
+            shape.name()
+        ));
+    }
+    Ok(RoceRailPlan {
+        core_rails,
+        physical_rails,
+        folded_shared_hca: core_rails > physical_rails,
+    })
 }
 
 /// Saved Orbit cluster summary for zero-flag `flare run <MULTI_HOST_CORE>` targeting.
@@ -1699,13 +1891,15 @@ mod tests {
                     device.memory_class = memory_class;
                     let total = device.total_bytes;
                     let shared = memory_class == DeviceMemoryClass::UnifiedShared;
-                    let resolve = |limit| device.serving_budget(limit);
+                    let resolve = |limit| {
+                        device.serving_budget(limit, Default::default(), device.free_bytes)
+                    };
                     let auto = resolve(None);
                     assert_eq!(auto.shared_unified_ceiling(), shared);
-                    assert_eq!(auto.occupied, shared.then_some(total / 2));
+                    assert_eq!(auto.occupied, shared.then_some(device.free_bytes / 2));
                     assert_eq!(
                         auto.bound(total - GIB),
-                        if shared { total / 2 } else { total - GIB }
+                        if shared { device.free_bytes / 2 } else { total - GIB }
                     );
                     assert_eq!(auto.bound(10 * GIB), 10 * GIB);
                     let greedy = resolve(Some(MemoryLimit::Greedy));
@@ -1752,6 +1946,7 @@ mod tests {
         assert_eq!(most_conservative_memory_class([]), DeviceMemoryClass::Discrete);
         let (class, snap, budget) = ServingMemoryBudget::for_unified_host(
             None,
+            Default::default(),
             [
                 (
                     DeviceMemoryClass::Discrete,
@@ -1785,10 +1980,11 @@ mod tests {
                 total: 14 * GIB,
             }
         );
-        assert_eq!(budget.occupied, Some(7 * GIB));
+        assert_eq!(budget.occupied, Some(6 * GIB));
         assert!(
             ServingMemoryBudget::for_unified_host(
                 None,
+                Default::default(),
                 [(
                     DeviceMemoryClass::Discrete,
                     MemorySnapshot {
@@ -1799,6 +1995,93 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn desktop_budget_targets_half_installed_ram_within_the_free_memory_ceiling() {
+        let shared = DeviceMemoryClass::UnifiedShared;
+        for (installed, total, free, expected, next) in [
+            (32, 16, 16, 16 * GIB * 4 / 5, None),
+            (32, 17, 17, 17 * GIB * 4 / 5, None),
+            (32, 22, 22, 16 * GIB, Some(75)),
+            (32, 22, 21, 16 * GIB, Some(80)),
+            (32, 22, 20, 16 * GIB, None),
+            (32, 22, 19, 19 * GIB * 4 / 5, None),
+            (32, 22, 0, 0, None),
+            (128, 102, 102, 64 * GIB, Some(65)),
+            (128, 102, 90, 64 * GIB, Some(75)),
+            (128, 102, 80, 64 * GIB, None),
+            (128, 128, 128, 64 * GIB, Some(55)),
+            (128, 132, 80, 64 * GIB, None),
+            (128, 32, 36, 32 * GIB * 4 / 5, None),
+            (0, 16, 12, 6 * GIB, Some(55)),
+        ] {
+            let memory = MemorySnapshot { free: free * GIB, total: total * GIB };
+            let device = DeviceCapability {
+                architecture: [12, 1],
+                memory_class: shared,
+                memory,
+                installed_ram_bytes: Some(installed * GIB),
+                multi_processor_count: None,
+            };
+            let ceiling = SharedMemoryCeiling::default().for_devices(&[device]);
+            let budget = |class, limit| {
+                ServingMemoryBudget::for_snapshot(limit, class, memory, ceiling).occupied
+            };
+            assert_eq!(budget(shared, None), Some(expected));
+            assert_eq!(ceiling.trials().next().and_then(|s| s.free_percent), next);
+            assert_eq!(budget(DeviceMemoryClass::Discrete, None), None);
+            assert_eq!(budget(DeviceMemoryClass::UnifiedDedicated, None), None);
+            assert_eq!(budget(shared, Some(MemoryLimit::Greedy)), None);
+            assert_eq!(budget(shared, Some(MemoryLimit::Fraction(0.5))), Some(memory.total / 2));
+        }
+    }
+
+    #[test]
+    fn resident_retry_respects_the_installed_target_and_live_free_ceiling() {
+        let ceiling = SharedMemoryCeiling {
+            installed_ram_bytes: Some(128 * GIB),
+            initial_free_bytes: 100 * GIB,
+            ..Default::default()
+        };
+        let mut trials = ceiling.trials();
+        let step = trials.next().unwrap();
+        assert_eq!(step.free_percent, Some(65));
+        assert_eq!(step.occupied(100 * GIB), 65 * GIB);
+        // Other applications can start between the deployment probe and context creation.
+        assert_eq!(step.occupied(90 * GIB), 64 * GIB);
+        assert_eq!(step.occupied(75 * GIB), 60 * GIB);
+        assert_eq!(trials.map(|s| s.free_percent.unwrap()).collect::<Vec<_>>(), [70, 75, 80]);
+    }
+
+    #[test]
+    fn resident_budget_uses_initial_host_free_memory_and_preserves_reserves() {
+        let initial = MemorySnapshot { free: 100 * GIB, total: 128 * GIB };
+        let shared = DeviceMemoryClass::UnifiedShared;
+        let other = MemorySnapshot { free: 108 * GIB, ..initial };
+        let trials = SharedMemoryCeiling {
+            initial_free_bytes: initial.free,
+            ..Default::default()
+        }
+        .trials();
+        let mut caps = Vec::new();
+        for step in trials {
+            let resolve = |limit| {
+                ServingMemoryBudget::for_unified_host(limit, step, [(shared, other), (shared, initial)])
+                    .unwrap().2
+            };
+            let budget = resolve(None);
+            caps.push(budget.occupied.unwrap());
+            assert_eq!(budget.numeric, None);
+            assert_eq!(resolve(Some(MemoryLimit::Fraction(0.5))).occupied, Some(64 * GIB));
+            assert_eq!(resolve(Some(MemoryLimit::Greedy)).occupied, None);
+            let live = MemorySnapshot { free: 30 * GIB, ..initial };
+            let available = limited_budget(live, 70 * GIB, budget, GIB, true, GIB);
+            if budget.occupied == Some(80 * GIB) {
+                assert_eq!(available.unwrap(), 9 * GIB);
+            }
+        }
+        assert_eq!(caps, [55, 60, 65, 70, 75, 80].map(|pct| pct * GIB));
     }
 
     #[test]
@@ -1923,6 +2206,7 @@ mod tests {
             tensor_parallel: tp,
             architecture: arch,
             resident,
+            shared_ceiling: Default::default(),
             min_per_gpu_bytes: min_gib * GIB,
         }
     }
@@ -1984,6 +2268,30 @@ mod tests {
                 assert!(!error.to_string().contains("greedy"));
             }
         }
+    }
+
+    #[test]
+    fn explicit_gpu_ceiling_hint_uses_free_memory_while_automatic_placement_reports_busy() {
+        let topology = GpuTopology {
+            gpus: vec![VisibleGpu {
+                memory_class: DeviceMemoryClass::UnifiedShared,
+                ..spark(0, 128, 100)
+            }],
+            ..Default::default()
+        };
+        let mut resident = cand("resident", 1, [12, 1], true, 78);
+        resident.shared_ceiling = SharedMemoryCeiling { free_percent: Some(75), ..Default::default() };
+        let select = |devices, limit| {
+            select_deployment_and_gpus(&topology, std::slice::from_ref(&resident), devices, None, None, limit)
+        };
+        // 78 GiB fits 75% of total capacity but exceeds 75% of free memory.
+        let error = select(Some(&[0]), None).unwrap_err();
+        assert!(error.to_string().contains("--memory-limit greedy"));
+        assert_eq!(select(Some(&[0]), Some(MemoryLimit::Greedy)).unwrap().gpus, [0]);
+        assert!(matches!(
+            select(None, None),
+            Err(PlacementError::BusyCompatibleGpu { free_bytes, .. }) if free_bytes == 75 * GIB
+        ));
     }
 
     #[test]
@@ -2504,6 +2812,7 @@ mod tests {
 
         // Case 1: Ample surplus above concurrency*context KV -> promotes full Ram.
         let request = UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: None,
@@ -2524,7 +2833,7 @@ mod tests {
             ..request
         };
         let capped = plan_unified_memory(shared).unwrap();
-        assert_eq!(capped.budget_after_fixed, 34 * GIB);
+        assert_eq!(capped.budget_after_fixed, 32 * GIB);
         assert_eq!(capped.embedding.storage, Storage::Disk);
         let greedy = plan_unified_memory(UnifiedMemoryRequest {
             memory_limit: Some(MemoryLimit::Greedy),
@@ -2536,6 +2845,7 @@ mod tests {
 
         // The automatic budget charges fixed weights before promotion.
         let tight_unlimited = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 60 * GIB,
@@ -2557,6 +2867,7 @@ mod tests {
 
         // Case 2: Tight --memory-limit 80G leaves 8 GiB above 40 GiB weights + 32 GiB KV -> Disk with promotion budget!
         let promoted = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(80 * GIB)),
@@ -2577,6 +2888,7 @@ mod tests {
 
         // Case 3: Tight --memory-limit 74G leaves only 2 GiB (< 3 GiB table) -> Disk (capped, scales on disk)!
         let disk = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: DeviceMemoryClass::UnifiedDedicated,
             memory: spark_mem,
             memory_limit: Some(MemoryLimit::Bytes(74 * GIB)),
@@ -2741,6 +3053,142 @@ mod tests {
             infer_roce_shape(4, false, None, &chain4, true, false).unwrap(),
             Shape::Chain
         );
+    }
+
+    #[test]
+    fn roce_rail_policy_adapts_abi16_natively_and_folds_legacy_mesh_only() {
+        let all_shapes = [
+            Shape::Mesh,
+            Shape::Ring,
+            Shape::Chain,
+            Shape::HairpinRing,
+            Shape::HairpinChain,
+        ];
+        // ABI 16 adapts natively to 1 or 2 physical rails on every topology, ignoring any legacy probe.
+        for shape in all_shapes {
+            for physical in [1usize, 2usize] {
+                for probe in [
+                    LegacyRoceRailProbe::NoCandidateKernel,
+                    LegacyRoceRailProbe::Detected(1),
+                    LegacyRoceRailProbe::Detected(2),
+                    LegacyRoceRailProbe::Failed("ignored on ABI 16".into()),
+                ] {
+                    let plan = resolve_roce_rails(RoceSeqAbi::V16U64, &probe, shape, physical)
+                        .expect("ABI 16 must adapt to any valid physical rail count and shape");
+                    assert_eq!(
+                        plan,
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                }
+            }
+        }
+
+        // Legacy ABI 14 and 15: 2-rail core on 1-rail mesh folds onto shared HCA; non-mesh fails.
+        for seq_abi in [RoceSeqAbi::V14U32, RoceSeqAbi::V15U64] {
+            assert_eq!(
+                resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(2), Shape::Mesh, 1)
+                    .unwrap(),
+                RoceRailPlan {
+                    core_rails: 2,
+                    physical_rails: 1,
+                    folded_shared_hca: true,
+                }
+            );
+            for non_mesh in [
+                Shape::Ring,
+                Shape::Chain,
+                Shape::HairpinRing,
+                Shape::HairpinChain,
+            ] {
+                let err =
+                    resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(2), non_mesh, 1)
+                        .expect_err("legacy 2-rail core on 1-rail non-mesh must fail");
+                assert!(err.contains("mesh topology"), "{non_mesh:?}: {err}");
+            }
+            // Legacy 1-rail core on 2-rail fabric uses 1 rail without folding on every shape.
+            for shape in all_shapes {
+                assert_eq!(
+                    resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(1), shape, 2)
+                        .unwrap(),
+                    RoceRailPlan {
+                        core_rails: 1,
+                        physical_rails: 2,
+                        folded_shared_hca: false,
+                    }
+                );
+                // Matching counts and NoCandidateKernel use physical rails without folding;
+                // probe execution/decode failures fail closed across every topology and rail count.
+                for physical in [1usize, 2usize] {
+                    assert_eq!(
+                        resolve_roce_rails(
+                            seq_abi,
+                            &LegacyRoceRailProbe::Detected(physical),
+                            shape,
+                            physical
+                        )
+                        .unwrap(),
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                    assert_eq!(
+                        resolve_roce_rails(
+                            seq_abi,
+                            &LegacyRoceRailProbe::NoCandidateKernel,
+                            shape,
+                            physical
+                        )
+                        .unwrap(),
+                        RoceRailPlan {
+                            core_rails: physical,
+                            physical_rails: physical,
+                            folded_shared_hca: false,
+                        }
+                    );
+                    let err = resolve_roce_rails(
+                        seq_abi,
+                        &LegacyRoceRailProbe::Failed("err_seq=0, err_hca=0".into()),
+                        shape,
+                        physical,
+                    )
+                    .expect_err("legacy probe failure must fail closed");
+                    assert!(err.contains("err_seq=0, err_hca=0"), "{shape:?}: {err}");
+                }
+            }
+            // Out-of-range counts are rejected.
+            assert!(
+                resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(0), Shape::Mesh, 1)
+                    .is_err()
+            );
+            assert!(
+                resolve_roce_rails(seq_abi, &LegacyRoceRailProbe::Detected(3), Shape::Mesh, 2)
+                    .is_err()
+            );
+            assert!(
+                resolve_roce_rails(
+                    seq_abi,
+                    &LegacyRoceRailProbe::NoCandidateKernel,
+                    Shape::Mesh,
+                    0
+                )
+                .is_err()
+            );
+            assert!(
+                resolve_roce_rails(
+                    seq_abi,
+                    &LegacyRoceRailProbe::NoCandidateKernel,
+                    Shape::Mesh,
+                    3
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

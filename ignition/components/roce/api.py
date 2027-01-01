@@ -13,7 +13,7 @@ from typing import Optional
 import torch
 from torch.distributed import ProcessGroup
 
-from b12x.comm.roce import intrinsics
+from b12x.comm.roce import _proxy as _b12x_proxy, intrinsics
 from b12x.comm.roce._preparation import (
     plan as _b12x_plan,
     query_from_runtime,
@@ -41,7 +41,8 @@ from b12x.preparation import FrozenMapping
 
 from . import _proxy
 
-PROXY_ABI_VERSION = _proxy.ABI_VERSION
+PROXY_ABI_VERSION = int(_b12x_proxy.ABI_VERSION)
+_BOUND_PROXY = _proxy.for_abi(PROXY_ABI_VERSION)
 
 
 def _retained_storage_scope():
@@ -108,7 +109,7 @@ class AllReduce(_B12xRoceAllReduce):
             relay=True if relay is None else relay,
             spin_limit=spin_limit,
             traffic_class=traffic_class,
-            proxy_backend=_proxy,
+            proxy_backend=_BOUND_PROXY,
             use_env=False,
             resource_scope=_retained_storage_scope,
         )

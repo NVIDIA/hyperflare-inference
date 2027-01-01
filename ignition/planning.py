@@ -61,6 +61,8 @@ class Gpu:
     free_bytes: int
     capability: tuple[int, int]
     integrated: bool = False
+    cuda_cores: int | None = None
+    power_limit_mw: int | None = None
 
     @property
     def supported(self) -> bool:
@@ -109,8 +111,27 @@ def discover_gpus() -> tuple[Gpu, ...]:
                     bus_id = None
                 total, free = _integrated_memory(bus_id, index=index)
                 integrated = True
+            cuda_cores = None
+            get_cores = getattr(nvml, "device_get_num_gpu_cores", None)
+            if callable(get_cores):
+                try:
+                    raw_cores = int(get_cores(handle))
+                    if raw_cores > 0:
+                        cuda_cores = raw_cores
+                except Exception:  # noqa: BLE001 - Older drivers or iGPUs may omit core counts.
+                    cuda_cores = None
+            power_limit_mw = None
+            get_power_limit = getattr(nvml, "device_get_enforced_power_limit", None)
+            if callable(get_power_limit):
+                try:
+                    raw_limit = int(get_power_limit(handle))
+                    if raw_limit > 0:
+                        power_limit_mw = raw_limit
+                except Exception:  # noqa: BLE001 - Integrated GPUs and some drivers omit power limits.
+                    power_limit_mw = None
             gpus.append(Gpu(index, nvml.device_get_name(handle), nvml.device_get_uuid(handle), total,
-                            free, capability, integrated=integrated))
+                            free, capability, integrated=integrated, cuda_cores=cuda_cores,
+                            power_limit_mw=power_limit_mw))
         return tuple(gpus)
     finally:
         nvml.shutdown()

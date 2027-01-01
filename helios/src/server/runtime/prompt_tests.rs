@@ -211,7 +211,8 @@ mod retained_cost_qual_tests {
         let mut prev_sample: Option<(u64, u64)> = None;
 
         for s in samples {
-            let orig_idx = match s.selection.origin {
+            let selection = s.selection.expect("text graph timing");
+            let orig_idx = match selection.origin {
                 TimingOrigin::Ordinary => 0,
                 TimingOrigin::Discovery => 1,
                 TimingOrigin::Refresh => 2,
@@ -220,14 +221,14 @@ mod retained_cost_qual_tests {
             by_origin[orig_idx] += 1;
             ns_by_origin[orig_idx] = ns_by_origin[orig_idx].saturating_add(sample_observed_ns(s));
 
-            let fresh_idx = match s.selection.freshness {
+            let fresh_idx = match selection.freshness {
                 CostFreshness::Unknown => 0,
                 CostFreshness::Fresh => 1,
                 CostFreshness::Stale => 2,
             };
             by_freshness[fresh_idx] += 1;
 
-            plan_ns.push(s.selection.commit_ns.saturating_sub(s.selection.selected_at_ns));
+            plan_ns.push(selection.commit_ns.saturating_sub(selection.selected_at_ns));
             if let Some(gpu) = s.gpu_ns {
                 gpu_all.push(gpu);
                 let delta = s.wall_ns.saturating_sub(gpu);
@@ -236,7 +237,7 @@ mod retained_cost_qual_tests {
                     queued_wait_plus_host_ns.push(delta);
                     if let Some((prev_fence, prev_at)) = prev_sample {
                         if prev_fence.saturating_add(1) == s.fence.0 {
-                            queued_overlap_ns.push(prev_at.saturating_sub(s.selection.commit_ns));
+                            queued_overlap_ns.push(prev_at.saturating_sub(selection.commit_ns));
                         }
                     }
                 } else {
@@ -692,11 +693,11 @@ mod retained_cost_qual_tests {
         }));
         let cold_discovery = cold_samples
             .iter()
-            .filter(|s| s.selection.origin == TimingOrigin::Discovery)
+            .filter(|s| s.selection.unwrap().origin == TimingOrigin::Discovery)
             .count();
         let cold_ordinary = cold_samples
             .iter()
-            .filter(|s| s.selection.origin == TimingOrigin::Ordinary)
+            .filter(|s| s.selection.unwrap().origin == TimingOrigin::Ordinary)
             .count();
         assert!(cold_discovery > 0, "cold session must perform graph cost discovery");
         assert!(cold_ordinary > 0, "cold session must execute ordinary steps");
@@ -741,7 +742,7 @@ mod retained_cost_qual_tests {
         let warm_c1_persisted_discovery = warm_c1_samples
             .iter()
             .filter(|s| {
-                s.selection.origin == TimingOrigin::Discovery
+                s.selection.unwrap().origin == TimingOrigin::Discovery
                     && persisted_measured_keys.contains(&s2.meta[s.graph].persistent_key)
             })
             .count();
@@ -751,7 +752,7 @@ mod retained_cost_qual_tests {
         );
         let warm_c1_stale = warm_c1_samples
             .iter()
-            .filter(|s| s.selection.freshness == CostFreshness::Stale)
+            .filter(|s| s.selection.unwrap().freshness == CostFreshness::Stale)
             .count();
         assert!(
             warm_c1_stale > 0,
@@ -917,7 +918,7 @@ mod retained_cost_qual_tests {
                 }
             }));
             for s in &samples {
-                if s.selection.origin == TimingOrigin::Ordinary {
+                if s.selection.unwrap().origin == TimingOrigin::Ordinary {
                     post_idle_ordinary_ns =
                         post_idle_ordinary_ns.saturating_add(sample_observed_ns(s));
                 }
@@ -926,7 +927,7 @@ mod retained_cost_qual_tests {
             post_idle_samples.extend(samples);
             let refreshes = post_idle_samples
                 .iter()
-                .filter(|s| s.selection.origin == TimingOrigin::Refresh)
+                .filter(|s| s.selection.unwrap().origin == TimingOrigin::Refresh)
                 .count();
             if post_idle_ordinary_ns >= 6_000_000_000 && refreshes >= 1 {
                 break;
@@ -935,17 +936,17 @@ mod retained_cost_qual_tests {
         let post_idle_persisted_discovery = post_idle_samples
             .iter()
             .filter(|s| {
-                s.selection.origin == TimingOrigin::Discovery
+                s.selection.unwrap().origin == TimingOrigin::Discovery
                     && persisted_measured_keys.contains(&s2.meta[s.graph].persistent_key)
             })
             .count();
         let post_idle_stale = post_idle_samples
             .iter()
-            .filter(|s| s.selection.freshness == CostFreshness::Stale)
+            .filter(|s| s.selection.unwrap().freshness == CostFreshness::Stale)
             .count();
         let post_idle_refresh: Vec<_> = post_idle_samples
             .iter()
-            .filter(|s| s.selection.origin == TimingOrigin::Refresh)
+            .filter(|s| s.selection.unwrap().origin == TimingOrigin::Refresh)
             .collect();
         assert_eq!(
             post_idle_persisted_discovery, 0,
@@ -978,7 +979,7 @@ mod retained_cost_qual_tests {
         // and only the final Refresh probe can drive credit_ns below zero.
         let ordinary_credited_ns: u64 = session_all_samples
             .clone()
-            .filter(|s| s.selection.origin == TimingOrigin::Ordinary)
+            .filter(|s| s.selection.unwrap().origin == TimingOrigin::Ordinary)
             .filter_map(|s| {
                 s.gpu_ns
                     .filter(|&g| g > 0)
@@ -986,7 +987,7 @@ mod retained_cost_qual_tests {
             })
             .sum();
         let last_refresh_probe_ns = session_all_samples
-            .filter(|s| s.selection.origin == TimingOrigin::Refresh)
+            .filter(|s| s.selection.unwrap().origin == TimingOrigin::Refresh)
             .map(sample_observed_ns)
             .last()
             .unwrap_or(0);
@@ -1019,7 +1020,7 @@ mod retained_cost_qual_tests {
 
         let mut c1_ordinary_counts: BTreeMap<usize, usize> = BTreeMap::new();
         for s in &post_idle_samples {
-            if s.selection.origin == TimingOrigin::Ordinary
+            if s.selection.unwrap().origin == TimingOrigin::Ordinary
                 && matches!(s2.meta[s.graph].kind, GraphKind::Decode | GraphKind::Speculative)
                 && s2.meta[s.graph].batch == 1
             {
@@ -1121,7 +1122,7 @@ mod retained_cost_qual_tests {
             }));
             for s in &samples {
                 let gmeta = &s3.meta[s.graph];
-                if s.selection.origin == TimingOrigin::Ordinary {
+                if s.selection.unwrap().origin == TimingOrigin::Ordinary {
                     rec_ordinary_ns = rec_ordinary_ns.saturating_add(sample_observed_ns(s));
                     if matches!(gmeta.kind, GraphKind::Decode | GraphKind::Speculative) {
                         if gmeta.persistent_key == target_key {
@@ -1131,7 +1132,7 @@ mod retained_cost_qual_tests {
                                 pre_refresh_target_ordinary += 1;
                             }
                         } else if refresh_hit_target_gpu_ns.is_none()
-                            && s.selection.freshness != CostFreshness::Unknown
+                            && s.selection.unwrap().freshness != CostFreshness::Unknown
                             && (gmeta.kind == winning_c1_meta.kind
                                 || (winning_c1_meta.kind == GraphKind::Speculative
                                     && gmeta.kind == GraphKind::Decode))
@@ -1143,7 +1144,7 @@ mod retained_cost_qual_tests {
                             displaced_ordinary += 1;
                         }
                     }
-                } else if s.selection.origin == TimingOrigin::Refresh
+                } else if s.selection.unwrap().origin == TimingOrigin::Refresh
                     && gmeta.persistent_key == target_key
                 {
                     assert!(
@@ -1152,7 +1153,7 @@ mod retained_cost_qual_tests {
                     );
                     if refresh_hit_target_gpu_ns.is_none() {
                         assert_eq!(
-                            s.selection.retained_ns, poisoned_nanos,
+                            s.selection.unwrap().retained_ns, poisoned_nanos,
                             "first Refresh probe must observe the exact 10x restored poisoned cost"
                         );
                     }

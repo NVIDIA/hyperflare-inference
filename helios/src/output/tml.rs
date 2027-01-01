@@ -127,12 +127,6 @@ fn escape(text: &str) -> String {
 fn unescape(text: &str) -> String {
     text.replace("&lt;", "<").replace("&amp;", "&")
 }
-fn partial(text: &str, marker: &str) -> usize {
-    (1..marker.len())
-        .rev()
-        .find(|&n| text.ends_with(&marker[..n]))
-        .unwrap_or(0)
-}
 fn first(buffer: &str, markers: &[&'static str]) -> Option<(usize, &'static str)> {
     markers
         .iter()
@@ -196,7 +190,8 @@ impl TmlOutput {
                 self.pending_text.drain(..at + marker.len());
                 self.pending_controls.pop_front();
             } else {
-                let n = self.pending_text.len() - partial(&self.pending_text, marker);
+                let n = self.pending_text.len()
+                    - super::tagged::partial_marker(&self.pending_text, &[marker.as_str()]);
                 self.buffer.push_str(&escape(&self.pending_text[..n]));
                 self.pending_text.drain(..n);
                 break;
@@ -1496,5 +1491,30 @@ mod tests {
         assert!(reasoning2.is_empty());
         assert!(content2.is_empty(), "truncated unclosed call must not leak: {content2:?}");
         assert!(calls2.is_empty(), "truncated unclosed call must not execute: {calls2:?}");
+    }
+
+    #[test]
+    fn multibyte_control_marker_does_not_panic_when_split_across_chunks() {
+        let marker = "<｜ctrl｜>";
+        let mut p = TmlOutput::new(
+            OutputConfig {
+                structured: false,
+                start: OutputStart::Content,
+                tools: vec![],
+            },
+            vec![(99, marker.into())],
+        );
+        p.push(Input::Token(99)).unwrap();
+        let mut events = p.push(Input::Text("hi<｜")).unwrap();
+        events.extend(p.push(Input::Text("ctrl｜>bye")).unwrap());
+        events.extend(p.finish(Termination::Eos).unwrap());
+        let content: String = events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Content(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, format!("hi{marker}bye"));
     }
 }

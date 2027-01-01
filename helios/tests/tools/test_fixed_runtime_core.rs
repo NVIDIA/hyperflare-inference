@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .nth(1)
             .ok_or("expected fixture directory")?,
     );
-    if std::env::args().nth(2).as_deref() == Some("--tp4-collective") {
+    if std::env::args().skip(2).any(|arg| arg == "--tp4-collective") {
         return tp4_collective::run(root);
     }
     let expected: Expected = serde_json::from_slice(&std::fs::read(root.join("expected.json"))?)?;

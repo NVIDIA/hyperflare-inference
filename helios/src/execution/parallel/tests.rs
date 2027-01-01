@@ -357,7 +357,7 @@ fn prepare_packets_preserve_large_and_partial_uploads_on_both_transports() {
     manifest.graphs[0].input_bindings[2].nbytes = buffer.nbytes;
     manifest.input_frame_bytes = 16 + buffer.nbytes;
     manifest.validate().unwrap();
-    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 16);
+    assert_eq!(u64::from_le_bytes(layout(&manifest)[..8].try_into().unwrap()), 17);
     for (sender, receiver) in [crate::execution::rank_stream::test_pair().unwrap(),
                                (client.into(), server.into())] {
         let mut sender = Channel::new(sender).unwrap();
@@ -3943,6 +3943,9 @@ mod coordinator_tests {
             tune_next: usize,                // 0..=2
             peer_wake_tune_state: [usize; 2], // 0=Closed, 1=Ready, 2=Active
             peer_undrained_tuning: [bool; 2],
+            coord_pages: usize,              // 0=shrunk, 1=full
+            peer_pages: [usize; 2],          // 0=shrunk, 1=full
+            resize_active: bool,
         }
 
         impl ModelSnapshot {
@@ -3972,10 +3975,13 @@ mod coordinator_tests {
                     tune_next: 0,
                     peer_wake_tune_state: [0; 2],
                     peer_undrained_tuning: [false; 2],
+                    coord_pages: 1,
+                    peer_pages: [1; 2],
+                    resize_active: false,
                 }
             }
 
-            fn proj(&self) -> [usize; 31] {
+            fn proj(&self) -> [usize; 35] {
                 let b = |v: bool| usize::from(v);
                 let pb = |f: [bool; 2]| b(f[0]) + 2 * b(f[1]);
                 [
@@ -4010,6 +4016,10 @@ mod coordinator_tests {
                     self.peer_wake_tune_state[0],
                     self.peer_wake_tune_state[1],
                     pb(self.peer_undrained_tuning),
+                    self.coord_pages,
+                    self.peer_pages[0],
+                    self.peer_pages[1],
+                    b(self.resize_active),
                 ]
             }
         }
@@ -4700,6 +4710,229 @@ mod coordinator_tests {
                 s.sleep_cycle = 1;
                 s.poisoned = true;
             });
+
+            assert!(!coord.close().drained);
+            let _ = h1.join().unwrap();
+            let _ = h2.join().unwrap();
+            emit(&mut st, [16, 0, 0], &|s| {
+                s.coord_phase = 1;
+                s.drain_sent = [true; 2];
+            });
+            for p in 0..2 {
+                emit(&mut st, [17, p, 0], &|s| s.peer_phase[p] = 3);
+                emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
+            }
+            emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 3);
+        }
+
+        // Helper resize-capable controller for Traces 8-9.
+        struct ModelPeerResize {
+            active: Mutex<u32>,
+            history: Mutex<Vec<u32>>,
+            fail_once: AtomicBool,
+            wrong_reply: AtomicBool,
+        }
+        impl crate::execution::SleepController for ModelPeerResize {
+            fn validate(&self, _level: crate::execution::SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, level: crate::execution::SleepLevel) -> Result<crate::execution::SleepOutcome> {
+                Ok(crate::execution::SleepOutcome {
+                    level: level.as_u8(),
+                    ..Default::default()
+                })
+            }
+            fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+                Ok(crate::execution::WakeOutcome::default())
+            }
+            fn status(&self) -> crate::execution::SleepStatus {
+                crate::execution::SleepStatus::default()
+            }
+            fn cache_capacity_geometry(&self) -> Option<crate::execution::CacheCapacityVmmGeometry> {
+                let active = *self.active.lock().unwrap();
+                Some(crate::execution::CacheCapacityVmmGeometry {
+                    max_device_pages: 16,
+                    resizable_device_end: 16,
+                    active_device_pages: active,
+                    page_bytes: 2 << 20,
+                    granule_pages: 4,
+                    min_device_pages: 4,
+                    max_device_bytes: 16 * (2 << 20),
+                    active_device_bytes: u64::from(active) * (2 << 20),
+                })
+            }
+            fn align_cache_capacity_pages(&self, target_device_pages: u32) -> Result<u32> {
+                Ok(target_device_pages.max(4).div_ceil(4).saturating_mul(4).min(16))
+            }
+            fn resize_device_kv(&self, target_device_pages: u32) -> Result<crate::execution::CacheResizeVmmOutcome> {
+                if self.fail_once.swap(false, Ordering::AcqRel) {
+                    return Err(Error::admission(
+                        crate::AdmissionError::Capacity,
+                        "simulated peer grow OOM",
+                    ));
+                }
+                let mut active = self.active.lock().unwrap();
+                let prev = *active;
+                *active = target_device_pages;
+                self.history.lock().unwrap().push(target_device_pages);
+                let reported = if self.wrong_reply.load(Ordering::Acquire) {
+                    target_device_pages.saturating_add(4)
+                } else {
+                    target_device_pages
+                };
+                Ok(crate::execution::CacheResizeVmmOutcome {
+                    active_device_pages: reported,
+                    active_device_bytes: u64::from(target_device_pages) * (2 << 20),
+                    reclaimed_bytes: u64::from(prev.saturating_sub(target_device_pages)) * (2 << 20),
+                    restored_bytes: u64::from(target_device_pages.saturating_sub(prev)) * (2 << 20),
+                })
+            }
+        }
+
+        // Trace 8: Idle RESIZE_KV (QUERY/ALIGN/EXECUTE) + partial grow OOM rollback + step + clean close.
+        {
+            let manifest = crate::execution::tests::manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer2, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            let resize1 = Arc::new(ModelPeerResize {
+                active: Mutex::new(16),
+                history: Mutex::new(Vec::new()),
+                fail_once: AtomicBool::new(false),
+                wrong_reply: AtomicBool::new(false),
+            });
+            let resize2 = Arc::new(ModelPeerResize {
+                active: Mutex::new(16),
+                history: Mutex::new(Vec::new()),
+                fail_once: AtomicBool::new(false),
+                wrong_reply: AtomicBool::new(false),
+            });
+            let sc1: Arc<dyn crate::execution::SleepController> = resize1.clone();
+            let sc2: Arc<dyn crate::execution::SleepController> = resize2.clone();
+            let (r1, s1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (r2, s2) = crate::execution::rank_stream::test_pair().unwrap();
+            let h1 = spawn_peer_with_sleep(peer1, s1, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sc1));
+            let h2 = spawn_peer_with_sleep(peer2, s2, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sc2));
+            let mut coord = test_coordinator(local, [r1, r2]);
+            let mut st = ModelSnapshot::initial();
+            let page_bit = |pages: u32| usize::from(pages == 16);
+
+            assert_eq!(coord.query_peers_cache_capacity().unwrap().len(), 2);
+            assert_eq!(coord.align_peers_cache_capacity(8).unwrap().0, 8);
+            coord.resize_kv_peers(8, 16, Duration::from_secs(5)).unwrap();
+            let p0_after_shrink = page_bit(*resize1.active.lock().unwrap());
+            let p1_after_shrink = page_bit(*resize2.active.lock().unwrap());
+            emit(&mut st, [30, 0, 0], &|s| {
+                s.coord_pages = 0;
+                s.peer_pages = [p0_after_shrink, p1_after_shrink];
+            });
+
+            // Peer 2 rejects grow with recoverable Capacity; peer 1 committed 16 then rolled back to 8.
+            resize1.history.lock().unwrap().clear();
+            resize2.history.lock().unwrap().clear();
+            resize2.fail_once.store(true, Ordering::Release);
+            assert!(matches!(
+                coord.resize_kv_peers(16, 8, Duration::from_secs(5)),
+                Err(Error::Admission(crate::AdmissionError::Capacity(_)))
+            ));
+            assert_eq!(*resize1.history.lock().unwrap(), vec![16, 8]);
+            assert!(resize2.history.lock().unwrap().is_empty());
+            let p0_after_rb = page_bit(*resize1.active.lock().unwrap());
+            let p1_after_rb = page_bit(*resize2.active.lock().unwrap());
+            emit(&mut st, [31, 0, 1], &|s| {
+                s.resize_active = true;
+                s.peer_pages[0] = 1;
+            });
+            emit(&mut st, [32, 0, 0], &|s| {
+                s.resize_active = false;
+                s.peer_pages = [p0_after_rb, p1_after_rb];
+            });
+
+            // Steps still execute normally after rollback.
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            emit(&mut st, [1, 0, 0], &|s| {
+                s.pending |= 1;
+                s.coord_epoch = 2;
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while coord.local.outstanding() == 0 {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            for p in 0..2 {
+                emit(&mut st, [2, p, 1], &|s| {
+                    s.peer_prepared[p] = 1;
+                    s.peer_ready_sent[p] = true;
+                });
+            }
+            emit(&mut st, [5, 1, 0], &|s| {
+                s.committed |= 1;
+                s.local_in_flight |= 1;
+            });
+            for p in 0..2 {
+                emit(&mut st, [6, p, 0], &|s| {
+                    s.peer_in_flight[p] |= 1;
+                    s.peer_launched[p] |= 1;
+                    s.peer_prepared[p] = 0;
+                    s.peer_ready_sent[p] = false;
+                });
+            }
+            release.store(1, Ordering::Release);
+            assert_eq!(poll_until(&mut coord, Duration::from_secs(5)).unwrap().fence, Fence(1));
+            emit(&mut st, [8, 1, 0], &|s| s.local_in_flight &= !1);
+            for p in 0..2 {
+                emit(&mut st, [7, p, 1], &|s| s.peer_in_flight[p] &= !1);
+            }
+            emit(&mut st, [9, 1, 0], &|s| s.pending &= !1);
+
+            assert!(coord.close().drained);
+            assert!(h1.join().unwrap().drained);
+            assert!(h2.join().unwrap().drained);
+            emit(&mut st, [16, 0, 0], &|s| {
+                s.coord_phase = 1;
+                s.drain_sent = [true; 2];
+            });
+            for p in 0..2 {
+                emit(&mut st, [17, p, 0], &|s| s.peer_phase[p] = 3);
+                emit(&mut st, [22, p, 0], &|s| s.drain_acked[p] = true);
+            }
+            emit(&mut st, [23, 0, 0], &|s| s.coord_phase = 2);
+        }
+
+        // Trace 9: Non-conforming RESIZE_KV reply poisons coordinator and blocks subsequent submit.
+        {
+            let manifest = crate::execution::tests::manifest();
+            let release = Arc::new(AtomicU64::new(0));
+            let (local, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer1, _) = FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let (peer2, _) = FakeParallelEngine::new(manifest, Arc::clone(&release));
+            let sc1: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerResize {
+                active: Mutex::new(16),
+                history: Mutex::new(Vec::new()),
+                fail_once: AtomicBool::new(false),
+                wrong_reply: AtomicBool::new(true),
+            });
+            let sc2: Arc<dyn crate::execution::SleepController> = Arc::new(ModelPeerResize {
+                active: Mutex::new(16),
+                history: Mutex::new(Vec::new()),
+                fail_once: AtomicBool::new(false),
+                wrong_reply: AtomicBool::new(false),
+            });
+            let (r1, s1) = crate::execution::rank_stream::test_pair().unwrap();
+            let (r2, s2) = crate::execution::rank_stream::test_pair().unwrap();
+            let h1 = spawn_peer_with_sleep(peer1, s1, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sc1));
+            let h2 = spawn_peer_with_sleep(peer2, s2, Arc::new(WatchdogState::new()), Duration::from_secs(5), Some(sc2));
+            let mut coord = test_coordinator(local, [r1, r2]);
+            let mut st = ModelSnapshot::initial();
+
+            assert!(matches!(
+                coord.resize_kv_peers(8, 16, Duration::from_secs(5)),
+                Err(Error::Execution(_))
+            ));
+            emit(&mut st, [33, 0, 0], &|s| s.poisoned = true);
+            assert!(coord.submit(0, &[], false).is_err());
 
             assert!(!coord.close().drained);
             let _ = h1.join().unwrap();

@@ -4,6 +4,7 @@
 """Prepare a selected graph catalog and report complete GPU graph latency."""
 
 import argparse
+from contextlib import nullcontext
 import json
 import sys
 from dataclasses import dataclass, replace
@@ -239,6 +240,36 @@ def _progress(verbose):
     return Progress()
 
 
+def _prepared_is_drained(prepared) -> bool:
+    """Return True only when `prepared` is absent or affirmatively confirms cleanup/drain."""
+    if prepared is None:
+        return True
+    if getattr(prepared, "_startup_undrained", False):
+        return False
+    if hasattr(prepared, "closed") and not prepared.closed:
+        return False
+    if hasattr(prepared, "_closed") and not prepared._closed:
+        return False
+    studies = getattr(prepared, "studies", None)
+    if studies is not None:
+        items = studies.values() if isinstance(studies, dict) else studies
+        if not all(_prepared_is_drained(study) for study in items):
+            return False
+    if hasattr(prepared, "model"):
+        return prepared.model is not None and _prepared_is_drained(prepared.model)
+    return bool(getattr(prepared, "closed", False) or getattr(prepared, "_closed", False))
+
+
+def _storage_retains_persistent(storage) -> bool:
+    """Return True when `storage` still holds unclosed persistent device mappings."""
+    has_persistent = (
+        bool(getattr(storage, "_persistent_arenas", None))
+        or getattr(storage, "_persistent_arena", None) is not None
+        or bool(getattr(storage, "_persistent_model_owned", False))
+    )
+    return has_persistent and not bool(getattr(storage, "_persistent_closed", False))
+
+
 def _measure(model, plan, configuration, settings, progress, *, compile_forwards, output=None):
     import torch
     from tokenizers import Tokenizer
@@ -292,12 +323,42 @@ def _measure(model, plan, configuration, settings, progress, *, compile_forwards
         world=plan.world_size,
         worker_sm_count=getattr(plan, "worker_sm_count", 0),
     )
+    prepared = None
+    prepared_drained = True
+    failure: BaseException | None = None
+
+    def _close_unentered_prepared(exc: BaseException, label: str) -> None:
+        nonlocal prepared_drained
+        if prepared is None:
+            return
+        close = getattr(prepared, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except BaseException as close_error:
+            exc.add_note(f"prepared close failed after {label}: {close_error!r}")
+        else:
+            prepared_drained = _prepared_is_drained(prepared)
+
     try:
-        with storage:
-            prepared = prepare_recipe(model.recipe.prepare, snapshot, plan, compile_forwards=compile_forwards,
-                kernel_cache=configuration.directory("kernel_cache"), progress=progress, core_storage=storage)
-        with prepared:
-            root = getattr(prepared, "model", prepared)
+        try:
+            with storage:
+                prepared = prepare_recipe(model.recipe.prepare, snapshot, plan, compile_forwards=compile_forwards,
+                    kernel_cache=configuration.directory("kernel_cache"), progress=progress, core_storage=storage)
+                prepared_drained = False
+        except BaseException as exc:
+            _close_unentered_prepared(exc, "storage exit error")
+            raise
+
+        try:
+            entered = prepared.__enter__()
+        except BaseException as exc:
+            _close_unentered_prepared(exc, "prepared enter error")
+            raise
+        body_exc: tuple[object, object, object] = (None, None, None)
+        try:
+            root = getattr(entered, "model", entered)
             details["operator_selections"] = dict(rank=root.memory_report["rank"],
                 selections=root.memory_report["tuning"]["selections"])
             tokenizer_asset = root.server_config["assets"]["tokenizer"]
@@ -317,15 +378,69 @@ def _measure(model, plan, configuration, settings, progress, *, compile_forwards
                                   for batch, width, packed in plan.benchmark_selection.speculative_round_shapes
                                   for context in settings.contexts)
             execute = run_study if settings.speculation_study else run_benchmark
-            result = execute(prepared, tokenizer, scenarios=scenarios, warmup=settings.warmup,
+            result = execute(entered, tokenizer, scenarios=scenarios, warmup=settings.warmup,
                 repetitions=settings.repetitions, seeds=settings.seeds, progress=record)
-    except FlareError:
+        except BaseException as exc:
+            body_exc = (type(exc), exc, exc.__traceback__)
+            raise
+        finally:
+            try:
+                prepared.__exit__(*body_exc)
+            except BaseException as exit_error:
+                if body_exc[1] is not None:
+                    body_exc[1].add_note(f"prepared exit failed during unwind: {exit_error!r}")
+                else:
+                    raise
+            else:
+                prepared_drained = _prepared_is_drained(prepared)
+    except FlareError as exc:
+        failure = exc
         raise
     except Exception as error:
-        raise PreparationError(f"GPU graph benchmark failed: {type(error).__name__}: {error}") from error
+        wrapped = PreparationError(f"GPU graph benchmark failed: {type(error).__name__}: {error}")
+        failure = wrapped
+        raise wrapped from error
+    except BaseException as exc:
+        failure = exc
+        raise
     finally:
-        torch.cuda.synchronize()
-        for region in storage.host_regions:
-            region.close()
+        teardown_error: BaseException | None = None
+        if prepared_drained and not _storage_retains_persistent(storage):
+            storage_device = getattr(storage, "device", 0)
+            device_ctx = (
+                torch.cuda.device(storage_device)
+                if torch.cuda.is_available()
+                else nullcontext()
+            )
+            try:
+                with device_ctx:
+                    torch.cuda.synchronize()
+                    for region in tuple(storage.host_regions):
+                        if getattr(region, "closed", False):
+                            continue
+                        try:
+                            region.close()
+                        except BaseException as close_error:
+                            if failure is not None:
+                                failure.add_note(f"host region close failed: {close_error!r}")
+                            elif teardown_error is None:
+                                teardown_error = close_error
+                            else:
+                                teardown_error.add_note(
+                                    f"additional host region close failure: {close_error!r}"
+                                )
+            except BaseException as sync_error:
+                if failure is not None:
+                    failure.add_note(
+                        f"CUDA teardown on device {storage_device} failed: {sync_error!r}"
+                    )
+                elif teardown_error is None:
+                    teardown_error = sync_error
+                else:
+                    teardown_error.add_note(
+                        f"CUDA teardown on device {storage_device} failed: {sync_error!r}"
+                    )
+        if failure is None and teardown_error is not None:
+            raise teardown_error
     result.update(details)
     return result

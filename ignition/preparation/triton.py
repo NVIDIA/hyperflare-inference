@@ -4,10 +4,35 @@
 
 """Prepared Triton launches that remain visible to whole-forward compilation."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
 from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+
+def _cuda_device_for_args(args):
+    """Return the shared CUDA device for tensor arguments, or None when none are on CUDA."""
+    target = None
+    has_non_cuda_tensor = False
+    for arg in args:
+        if not isinstance(arg, torch.Tensor):
+            continue
+        if arg.device.type == "cuda":
+            if has_non_cuda_tensor or (target is not None and arg.device != target):
+                raise ValueError("Triton tensor arguments must share one device")
+            target = arg.device
+        else:
+            if target is not None:
+                raise ValueError("Triton tensor arguments must share one device")
+            has_non_cuda_tensor = True
+    return target
+
+
+def _cuda_device_scope(device):
+    if device is None or not torch.cuda.is_available():
+        return nullcontext()
+    return torch.cuda.device(device)
 
 
 def _launch_options(options):
@@ -34,15 +59,19 @@ class PreparedTriton:
     options: dict
 
     def __call__(self):
+        target = _cuda_device_for_args(self.args)
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
             torch.library.wrap_triton(self.kernel)[self.grid](*self.args, **self.options)
         else:
-            self.compiled[self.grid](*self.args)
+            with _cuda_device_scope(target):
+                self.compiled[self.grid](*self.args)
 
 
 def warmup_triton(kernel, args, grid, **options):
     """Prepare the same raw specialization as the later wrapped launch."""
-    return kernel.warmup(*args, grid=grid, **_launch_options(options))
+    target = _cuda_device_for_args(args)
+    with _cuda_device_scope(target):
+        return kernel.warmup(*args, grid=grid, **_launch_options(options))
 
 
 def prepare_triton(kernel, args, grid, **options):
@@ -52,7 +81,9 @@ def prepare_triton(kernel, args, grid, **options):
 
 
 def launch_triton(kernel, compiled, args, grid, **options):
+    target = _cuda_device_for_args(args)
     if torch.compiler.is_compiling() or get_proxy_mode() is not None:
         torch.library.wrap_triton(kernel)[grid](*args, **options)
     else:
-        compiled[grid](*args)
+        with _cuda_device_scope(target):
+            compiled[grid](*args)

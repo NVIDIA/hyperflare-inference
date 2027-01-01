@@ -452,6 +452,21 @@ pub trait SleepController: Send + Sync {
         self.align_cache_capacity_pages(raw_pages)
     }
 
+    /// Return the total physical mapped device KV bytes across all local ranks when active
+    /// capacity is aligned to `target_device_pages`.
+    fn cache_capacity_bytes_at_pages(&self, target_device_pages: u32) -> Result<u64> {
+        let Some(geom) = self.cache_capacity_geometry() else {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "live KV cache resizing is not supported by this runtime",
+            ));
+        };
+        let aligned = self.align_cache_capacity_pages(target_device_pages)?;
+        Ok(u64::from(aligned)
+            .saturating_mul(geom.page_bytes)
+            .min(geom.max_device_bytes))
+    }
+
     /// Unmap every alias of eligible device KV cache chunks at or above
     /// `target_device_pages` on shrink (the KV-plane mapping and any withheld snapshot
     /// `STATE_ROWS` alias, so the driver frees the physical allocation), or allocate one physical

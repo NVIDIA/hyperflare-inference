@@ -40,6 +40,7 @@ pub enum Part {
     Text(String),
     Image(String),
     Video(String),
+    Audio(String),
     Reasoning(String),
     ToolCall {
         id: Option<String>,
@@ -304,7 +305,7 @@ pub fn unsupported(message: impl Into<String>) -> Error {
     Error::admission(AdmissionError::Feature, message.into())
 }
 
-fn content(parts: &[Part]) -> Result<Value> {
+fn content(parts: &[Part], allow_audio: bool) -> Result<Value> {
     let mut values = Vec::new();
     for part in parts {
         match part {
@@ -312,6 +313,13 @@ fn content(parts: &[Part]) -> Result<Value> {
             Part::ToolReference(name) => values.push(json!({"type":"text","text":name})),
             Part::Image(url) => values.push(json!({"type":"image_url","image_url":{"url":url}})),
             Part::Video(url) => values.push(json!({"type":"video_url","video_url":{"url":url}})),
+            Part::Audio(_) if allow_audio => values.push(json!({"type":"audio"})),
+            Part::Audio(_) => {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    "input_audio is only supported in user messages",
+                ));
+            }
             _ => return Err("tool result content must contain text, images, or videos".into()),
         }
     }
@@ -403,7 +411,7 @@ pub fn template_messages(
                      additions: &mut Vec<String>,
                      out: &mut Vec<Value>|
          -> Result<()> {
-            current["content"] = content(ordinary)?;
+            current["content"] = content(ordinary, message.role == Role::User)?;
             ordinary.clear();
             if !hints.is_empty() {
                 current["_checkpoint_hints"] = json!(hints);
@@ -424,7 +432,7 @@ pub fn template_messages(
         };
         for (part_index, part) in message.parts.iter().enumerate() {
             match part {
-                Part::Text(_) | Part::Image(_) | Part::Video(_) => {
+                Part::Text(_) | Part::Image(_) | Part::Video(_) | Part::Audio(_) => {
                     if current.get("tool_calls").is_some() {
                         flush(
                             &mut current,
@@ -506,7 +514,7 @@ pub fn template_messages(
                         parts.insert(0, Part::Text("Tool execution failed:".into()));
                     }
                     let mut result =
-                        json!({"role":"tool","content":content(&parts)?,"is_error":is_error});
+                        json!({"role":"tool","content":content(&parts, false)?,"is_error":is_error});
                     if let Some(id) = id {
                         result["tool_call_id"] = json!(id);
                     }
@@ -577,6 +585,13 @@ fn order_tool_result_batch(messages: &mut [Value]) {
         if message["role"] != "tool" {
             continue;
         }
+        if message.get("tool_call_id").is_none()
+            && message["name"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        {
+            continue;
+        }
         let Some(id) = message.get("tool_call_id").and_then(Value::as_str) else {
             return;
         };
@@ -588,7 +603,7 @@ fn order_tool_result_batch(messages: &mut [Value]) {
         }
         slots.push((index, rank));
     }
-    // ID-less or ambiguous histories retain their template-defined behavior.
+    // Named standalone deliveries stay in their original slots.
     // Only complete messages move; intervening text and each payload stay intact.
     let mut results: Vec<_> = slots
         .iter()
@@ -700,6 +715,30 @@ mod tool_result_order_tests {
         );
         assert_eq!(reversed[2]["content"][1]["image_url"]["url"], "image:user");
         assert_eq!(reversed[3]["content"][0]["text"], "beta");
+    }
+
+    #[test]
+    fn standalone_delivery_stays_between_reordered_multimodal_results() {
+        let mut delivery = result(None, "delivery");
+        let Part::ToolResult { name, .. } = &mut delivery.parts[0] else {
+            unreachable!()
+        };
+        *name = Some("inbox".into());
+        let messages = lower(&[
+            calls(&[Some("a"), Some("b")]),
+            result(Some("b"), "beta"),
+            delivery,
+            result(Some("a"), "alpha"),
+        ]);
+        for (message, label) in messages[1..].iter().zip(["alpha", "delivery", "beta"]) {
+            assert_eq!(message["content"][0]["text"], label);
+            assert_eq!(
+                message["content"][1]["image_url"]["url"],
+                format!("image:{label}:1")
+            );
+        }
+        assert_eq!(messages[2]["name"], "inbox");
+        assert!(messages[2].get("tool_call_id").is_none());
     }
 
     #[test]

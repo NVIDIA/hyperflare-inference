@@ -5772,6 +5772,7 @@ fn gpu_device_capability(gpu: &GpuStatus, architecture: [i32; 2]) -> runtime_cor
             free: gpu.memory_free,
             total: gpu.memory_total,
         },
+        installed_ram_bytes: None,
         multi_processor_count: None,
     }
 }

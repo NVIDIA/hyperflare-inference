@@ -118,6 +118,19 @@ class FabricSource:
                 try:
                     connection, _ = self.listener.accept()
                 except TimeoutError:
+                    if self.stopping.is_set():
+                        break
+                    process = getattr(self.transport, "process", None)
+                    if process is not None:
+                        exit_code = process.poll()
+                        if exit_code is not None:
+                            if self.stopping.is_set():
+                                break
+                            raise RuntimeError(
+                                f"checkpoint fabric helper exited ({exit_code}) before all streams connected"
+                            )
+                    continue
+                except (ConnectionAbortedError, ConnectionResetError):
                     continue
                 try:
                     connection.settimeout(30)
@@ -125,10 +138,15 @@ class FabricSource:
                     rank, stream = struct.unpack("<II", _exact(connection, 8))
                     if not 1 <= rank < self.world or not 0 <= stream < self.streams or (rank, stream) in self.readers:
                         raise ValueError("checkpoint channel is outside its admitted stream slots")
+                except (OSError, EOFError, struct.error, ValueError):
+                    connection.close()
+                    continue
+                try:
                     reader = self.server_factory(self.source, connection, self.key, rank, self.identity)
                     self.readers[rank, stream] = reader
                     reader.thread.start()
                 except BaseException:
+                    self.readers.pop((rank, stream), None)
                     connection.close()
                     raise
         except BaseException as error:

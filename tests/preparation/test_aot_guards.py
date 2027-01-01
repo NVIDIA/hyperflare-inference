@@ -13,6 +13,7 @@ import torch
 from ignition.preparation.aot import (
     BindingMismatch, BoundForward, StorageBackend, _guard_code_cache, _load_inductor,
 )
+from ignition.preparation.compilation import _artifact_kernel_table
 
 
 class GuardedForward:
@@ -149,8 +150,10 @@ def test_finalization_releases_portable_owners_and_retains_live_checks(tmp_path,
     portable_refs = ()
     execution_refs = ()
     if restored:
+        with _artifact_kernel_table():
+            serialized = backend.artifact.serialize()
         backend.artifact, backend._serialized_artifact = _load_inductor(
-            backend.artifact.serialize(), torch.device("cpu"))
+            serialized, torch.device("cpu"))
         compiled = backend.artifact.inner_fn.compiled_fn
         portable = compiled.serialize()
         portable_refs = (weakref.ref(portable), weakref.ref(portable.compiled_fw.result),

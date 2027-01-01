@@ -100,7 +100,8 @@ pub fn run(root: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
             assert_ne!(ticks, process.start_ticks, "Python preparation process is still alive");
         }
     }
-    let allocations = allocation_watch::AllocationWatch::new()?;
+    let cupti = allocation_watch::cupti_arg()?;
+    let allocations = allocation_watch::AllocationWatch::new(cupti.as_deref())?;
     // Bound the toy cache to its declared 128-token context. Memory mode's
     // 8192-token minimum is intended for model-serving memory allocation.
     let options = LoadOptions { kv_cache_limit: KvCacheLimit::Context, ..LoadOptions::default() };

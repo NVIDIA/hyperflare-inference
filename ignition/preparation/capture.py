@@ -28,7 +28,7 @@ from .aot import (
 )
 from .collectives import warmup_wait
 from .compilation import _defer_full_collection
-from .host_memory import release_unused
+from .host_memory import release_pinned_capture, release_unused
 from .runtime_core import capture_graph, instantiate_graph, record_export_graph
 
 _warmup_streams = {}
@@ -709,6 +709,29 @@ def _cuda_memory_snapshot(device):
     return torch.cuda.memory_snapshot(include_traces=False)
 
 
+def _cuda_memory_allocated(device):
+    if type(device) is not int and torch.device(device).type != "cuda":
+        return 0
+    return torch.cuda.memory_allocated(device)
+
+
+def _has_pinned_capture_allocation(device, pool, allocated_before, *, trim_cublas: bool) -> bool:
+    """Return True when capture leaves unexpected active CUDA allocations pinned."""
+    if _cuda_memory_allocated(device) <= allocated_before:
+        return False
+    if pool is not None:
+        segments = _pool_segments(pool, device=_canonical_device(device))
+        if segments is not None:
+            ignored_sizes = set() if trim_cublas else _cublas_workspace_sizes()
+            return any(
+                block.get("state") == "active_allocated"
+                and block.get("requested_size", block.get("size")) not in ignored_sizes
+                for segment in segments
+                for block in segment.get("blocks", ())
+            )
+    return True
+
+
 def _record_captured_pool(device, pool):
     if torch.device(device).type != "cuda":
         return
@@ -1143,12 +1166,15 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 if forward_ns is None:
                     forward_ns = session.namespace
                 session_compile_gpus = getattr(session, "compile_gpus", None)
+                cache_kwargs = {} if getattr(session, "_hardware_matches", True) else {"shared_hardware": False}
+                if session_compile_gpus is not None:
+                    cache_kwargs["compile_gpus"] = session_compile_gpus
                 cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
                                      headroom_bytes=getattr(session, "headroom_bytes", 0),
                                      options=compile_options,
                                      compile_workers=getattr(session, "requested_compile_workers", None),
-                                     **({"compile_gpus": session_compile_gpus} if session_compile_gpus is not None else {}),
-                                     lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune)
+                                     lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune,
+                                     **cache_kwargs)
                 forwards = {name: function for name, function in functions.items()
                             if name in names and signatures[name].kind in compile_kinds}
                 stream_compiled = not retain_forwards
@@ -1317,6 +1343,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
             pool_primed = not prime_sizes
             stage_cache = None if retain_forwards else _capture_stage_template_cache(ordered_names, compiled)
             stage_scope = nullcontext(None) if stage_cache is None else stage_cache
+            last_step_ran_gen2 = False
             with stage_scope, phase(progress, label, total=len(names)) as stage:
                 for step, name in enumerate(ordered_names):
                     function = compiled.get(name, functions[name])
@@ -1358,6 +1385,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                                 before_run(name)
                             stream.wait_stream(warm)
                         _check_capture_stream_available(device=device, stream=stream)
+                        allocated_before = _cuda_memory_allocated(device)
                         with (
                             _track_capture_min_compute_sms() as sm_tracker,
                             _track_capture_cooperative_policies() as coop_policies,
@@ -1419,8 +1447,11 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     except Exception as error:
                         error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                         raise
+                    collected_gen = None
                     if name in compiled and not retain_forwards:
-                        _retire_composite_after_capture(function, stage_cache=stage_cache, step=step)
+                        collected_gen = _retire_composite_after_capture(
+                            function, stage_cache=stage_cache, step=step,
+                        )
                         compiled[name] = function
                         retired = True
                     stage.update(advance=1)
@@ -1428,13 +1459,21 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
                         progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
                     del function
+                    # Reclaim promoted gen-1/gen-2 reference cycles holding graph-pool
+                    # intermediates before the next capture can overflow into new segments.
+                    last_step_ran_gen2 = release_pinned_capture(
+                        lambda: _has_pinned_capture_allocation(
+                            device, pool, allocated_before, trim_cublas=trim_cublas,
+                        ),
+                        collected_generation=collected_gen,
+                    )
         if graphs:
             _record_captured_pool(device, pool)
             if trim_cublas:
                 ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
                 if ws_pool is not None:
                     _record_captured_pool(device, ws_pool)
-        if retired:
+        if retired and not last_step_ran_gen2:
             release_unused()
         torch.cuda.synchronize(device)
     except BaseException as error:

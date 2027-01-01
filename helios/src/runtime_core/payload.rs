@@ -247,6 +247,147 @@ impl DeviceLoadPlan {
         planned_bytes(&self.chunks)
     }
 
+    /// Build a selective [`DeviceLoadPlan`] containing only the payload slices overlapping
+    /// `dirty_ranges` (half-open GPU VA `[start, end)` intervals), together with any disjoint
+    /// zero-filled VA intervals inside `dirty_ranges` not covered by payload chunks (sparse zero
+    /// runs omitted from `RankBody.initializers` and unwritten strided chunk holes).
+    ///
+    /// Every contiguous chunk overlapping any dirty interval is sliced down to the exact overlap
+    /// `[ov_start, ov_end)`, preserving `O_DIRECT` alignment guarantees (`sub.read_range().2 <=
+    /// orig.read_range().2`). Any strided chunk overlapping a dirty interval is retained verbatim
+    /// with `scan_span` cleared. Callers must validate that `dirty_ranges` lie within mapped
+    /// reloadable device allocations before invoking CUDA operations on the returned ranges.
+    pub(super) fn subset_for_va_ranges(
+        &self,
+        dirty_ranges: &[(u64, u64)],
+    ) -> Result<(Self, Vec<(u64, u64)>)> {
+        let merged = crate::execution::merge_va_ranges(dirty_ranges.to_vec());
+        if merged.is_empty() {
+            return Ok((
+                Self {
+                    chunks: Vec::new(),
+                    plan: self.plan,
+                    scan_spans: Vec::new(),
+                    unified_memory: self.unified_memory,
+                },
+                Vec::new(),
+            ));
+        }
+        let mut selected = Vec::new();
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        for chunk in &self.chunks {
+            match &chunk.target {
+                ChunkTarget::Contiguous {
+                    destination,
+                    memory,
+                    alloc_offset,
+                    ..
+                } => {
+                    let chunk_start = *destination;
+                    let chunk_end = chunk_start
+                        .checked_add(chunk.nbytes as u64)
+                        .ok_or_else(|| invalid("device chunk virtual address overflow"))?;
+                    let first = merged.partition_point(|&(_, r_end)| r_end <= chunk_start);
+                    for &(r_start, r_end) in &merged[first..] {
+                        if r_start >= chunk_end {
+                            break;
+                        }
+                        let ov_start = chunk_start.max(r_start);
+                        let ov_end = chunk_end.min(r_end);
+                        if ov_start >= ov_end {
+                            continue;
+                        }
+                        let delta = ov_start - chunk_start;
+                        let ov_nbytes = usize::try_from(ov_end - ov_start)
+                            .map_err(|_| invalid("dirty reload slice size overflow"))?;
+                        let file_offset = chunk
+                            .file_offset
+                            .checked_add(delta)
+                            .ok_or_else(|| invalid("dirty reload file offset overflow"))?;
+                        let sliced_alloc_offset = alloc_offset
+                            .checked_add(usize::try_from(delta).map_err(|_| {
+                                invalid("dirty reload allocation offset overflow")
+                            })?)
+                            .ok_or_else(|| invalid("dirty reload allocation offset overflow"))?;
+                        selected.push(Chunk {
+                            file: Arc::clone(&chunk.file),
+                            file_offset,
+                            nbytes: ov_nbytes,
+                            target: ChunkTarget::Contiguous {
+                                destination: ov_start,
+                                memory: *memory,
+                                scan_span: None,
+                                alloc_offset: sliced_alloc_offset,
+                            },
+                        });
+                        covered.push((ov_start, ov_end));
+                    }
+                }
+                ChunkTarget::Strided {
+                    record_stride,
+                    record_count,
+                    fields,
+                } => {
+                    if *record_count == 0 {
+                        continue;
+                    }
+                    let mut overlaps = false;
+                    for field in fields {
+                        if collect_strided_field_coverage(
+                            field,
+                            *record_count,
+                            &merged,
+                            &mut covered,
+                        )? {
+                            overlaps = true;
+                        }
+                    }
+                    if overlaps {
+                        let cleared_fields = fields
+                            .iter()
+                            .map(|field| {
+                                let mut cloned = field.clone();
+                                cloned.scan_span = None;
+                                cloned
+                            })
+                            .collect();
+                        selected.push(Chunk {
+                            file: Arc::clone(&chunk.file),
+                            file_offset: chunk.file_offset,
+                            nbytes: chunk.nbytes,
+                            target: ChunkTarget::Strided {
+                                record_stride: *record_stride,
+                                record_count: *record_count,
+                                fields: cleared_fields,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+        let covered = crate::execution::merge_va_ranges(covered);
+        let zero_ranges = subtract_va_ranges(&merged, &covered);
+        Ok((
+            Self {
+                chunks: selected,
+                plan: self.plan,
+                scan_spans: Vec::new(),
+                unified_memory: self.unified_memory,
+            },
+            zero_ranges,
+        ))
+    }
+
+    /// Return all sub-intervals of `target_ranges` not covered by any chunk in this plan
+    /// (sparse zero runs omitted from `RankBody.initializers` and unwritten strided chunk holes).
+    pub(super) fn uncovered_va_ranges(
+        &self,
+        target_ranges: &[(u64, u64)],
+    ) -> Result<Vec<(u64, u64)>> {
+        let (_, zero_ranges) = self.subset_for_va_ranges(target_ranges)?;
+        Ok(zero_ranges)
+    }
+
     /// Replace every chunk's container handle with a deduplicated direct-I/O handle so retaining
     /// the reload plan across serving never keeps buffered startup descriptors open.
     pub(super) fn rebind_to_direct(&mut self) -> Result<()> {
@@ -268,6 +409,165 @@ impl DeviceLoadPlan {
         }
         Ok(())
     }
+}
+
+/// Subtract sorted disjoint half-open `covered` intervals from sorted disjoint `need` intervals.
+pub(super) fn subtract_va_ranges(need: &[(u64, u64)], covered: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    for &(n_start, n_end) in need {
+        if n_start >= n_end {
+            continue;
+        }
+        let mut cursor = n_start;
+        let first = covered.partition_point(|&(_, c_end)| c_end <= n_start);
+        for &(c_start, c_end) in &covered[first..] {
+            if c_start >= n_end {
+                break;
+            }
+            if c_start > cursor {
+                out.push((cursor, c_start));
+            }
+            if c_end > cursor {
+                cursor = c_end.min(n_end);
+            }
+            if cursor >= n_end {
+                break;
+            }
+        }
+        if cursor < n_end {
+            out.push((cursor, n_end));
+        }
+    }
+    out
+}
+
+/// Collect exact written virtual-address runs of one strided field overlapping `merged` (sorted,
+/// coalesced half-open intervals), returning `true` if at least one written byte overlapped.
+///
+/// Unwritten inter-record and inter-inner stride holes are never credited as covered.
+fn collect_strided_field_coverage(
+    field: &StridedChunkField,
+    record_count: usize,
+    merged: &[(u64, u64)],
+    covered: &mut Vec<(u64, u64)>,
+) -> Result<bool> {
+    if record_count == 0 || field.nbytes == 0 {
+        return Ok(false);
+    }
+    let inner_count = field.inner_count.max(1);
+    if inner_count > 1 && field.inner_destination_stride < field.nbytes {
+        return Err(invalid("strided field inner stride is smaller than field width"));
+    }
+    let inner_span = (inner_count - 1)
+        .checked_mul(field.inner_destination_stride)
+        .and_then(|s| s.checked_add(field.nbytes))
+        .ok_or_else(|| invalid("strided field inner span overflow"))?;
+    if record_count > 1 && field.destination_stride < inner_span {
+        return Err(invalid(
+            "strided field destination stride is smaller than inner span",
+        ));
+    }
+    let outer_span = (record_count - 1)
+        .checked_mul(field.destination_stride)
+        .and_then(|s| s.checked_add(inner_span))
+        .ok_or_else(|| invalid("strided field virtual address span overflow"))?;
+    let env_start = field.destination_base;
+    let env_end = env_start
+        .checked_add(outer_span as u64)
+        .ok_or_else(|| invalid("strided field virtual address overflow"))?;
+    let first = merged.partition_point(|&(_, r_end)| r_end <= env_start);
+    if merged
+        .get(first)
+        .is_none_or(|&(r_start, _)| r_start >= env_end)
+    {
+        return Ok(false);
+    }
+
+    let inner_dense = inner_count == 1 || field.inner_destination_stride == field.nbytes;
+    let inner_run_len = if inner_dense {
+        inner_count
+            .checked_mul(field.nbytes)
+            .ok_or_else(|| invalid("strided field dense inner length overflow"))?
+    } else {
+        field.nbytes
+    };
+    let outer_dense =
+        inner_dense && (record_count == 1 || field.destination_stride == inner_run_len);
+
+    let mut overlaps = false;
+    for &(r_start, r_end) in &merged[first..] {
+        if r_start >= env_end {
+            break;
+        }
+        let ov_start = env_start.max(r_start);
+        let ov_end = env_end.min(r_end);
+        if ov_start >= ov_end {
+            continue;
+        }
+        if outer_dense {
+            overlaps = true;
+            covered.push((ov_start, ov_end));
+            continue;
+        }
+        let rec_stride = field.destination_stride as u64;
+        let (r_lo, r_hi) = if record_count == 1 {
+            (0usize, 0usize)
+        } else {
+            let lo = usize::try_from((ov_start - env_start) / rec_stride).unwrap_or(record_count);
+            let hi = usize::try_from(((ov_end - 1) - env_start) / rec_stride)
+                .unwrap_or(record_count - 1)
+                .min(record_count - 1);
+            (lo, hi)
+        };
+        if r_lo > r_hi || r_lo >= record_count {
+            continue;
+        }
+        for r in r_lo..=r_hi {
+            let rec_base = env_start
+                .checked_add((r as u64).checked_mul(rec_stride).ok_or_else(|| {
+                    invalid("strided field record offset overflow")
+                })?)
+                .ok_or_else(|| invalid("strided field record address overflow"))?;
+            let rec_end = rec_base
+                .checked_add(inner_span as u64)
+                .ok_or_else(|| invalid("strided field record end overflow"))?;
+            let rec_ov_start = rec_base.max(ov_start);
+            let rec_ov_end = rec_end.min(ov_end);
+            if rec_ov_start >= rec_ov_end {
+                continue;
+            }
+            if inner_dense {
+                overlaps = true;
+                covered.push((rec_ov_start, rec_ov_end));
+                continue;
+            }
+            let in_stride = field.inner_destination_stride as u64;
+            let lo = usize::try_from((rec_ov_start - rec_base) / in_stride).unwrap_or(inner_count);
+            let hi = usize::try_from(((rec_ov_end - 1) - rec_base) / in_stride)
+                .unwrap_or(inner_count - 1)
+                .min(inner_count - 1);
+            if lo > hi || lo >= inner_count {
+                continue;
+            }
+            for i in lo..=hi {
+                let run_start = rec_base
+                    .checked_add((i as u64).checked_mul(in_stride).ok_or_else(|| {
+                        invalid("strided field inner offset overflow")
+                    })?)
+                    .ok_or_else(|| invalid("strided field inner address overflow"))?;
+                let run_end = run_start
+                    .checked_add(field.nbytes as u64)
+                    .ok_or_else(|| invalid("strided field inner end overflow"))?;
+                let s = run_start.max(rec_ov_start);
+                let e = run_end.min(rec_ov_end);
+                if s < e {
+                    overlaps = true;
+                    covered.push((s, e));
+                }
+            }
+        }
+    }
+    Ok(overlaps)
 }
 
 pub(super) struct HostLoadPlan {
@@ -2410,6 +2710,32 @@ pub(super) unsafe fn load_mapped_host_chunks_with_unready(
     Ok(ScannedTables {
         peer_spans,
         unready_spans,
+    })
+}
+
+/// Collect `Device` payload chunks for explicit allocation base addresses (for example adapter
+/// cores whose VMM allocations are mapped on demand rather than held by a `NativeResources`).
+pub(super) fn collect_device_chunks_for_addresses<F: Files>(
+    alloc_address: impl Fn(&str) -> u64,
+    files: &F,
+    core: &Core,
+    ranks: usize,
+    unified_memory: bool,
+) -> Result<DeviceLoadPlan> {
+    let plan = tier_io_plan(files, core, ranks, Memory::Device)?;
+    let (chunks, scan_spans) = collect_tier_chunks_for_addresses_with_scratch(
+        alloc_address,
+        files,
+        core,
+        plan.chunk_bytes,
+        plan.scratch_chunk_bytes,
+        Memory::Device,
+    )?;
+    Ok(DeviceLoadPlan {
+        chunks,
+        plan,
+        scan_spans,
+        unified_memory,
     })
 }
 
@@ -8065,5 +8391,255 @@ mod tests {
             }
         }
         verify_direct_regions(&host_out);
+    }
+
+    #[test]
+    fn device_load_plan_subset_for_va_ranges_slices_multi_chunk_and_tracks_zero_gaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-dirty-subset-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("weights.bin");
+        std::fs::write(&file_path, vec![0xabu8; 32768]).unwrap();
+        let file = Arc::new(File::open(&file_path).unwrap());
+
+        let plan = DeviceLoadPlan {
+            chunks: vec![
+                Chunk {
+                    file: file.clone(),
+                    file_offset: 512,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_0000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 0,
+                    },
+                },
+                Chunk {
+                    file: file.clone(),
+                    file_offset: 8192,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_1000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 4096,
+                    },
+                },
+                // Untouched chunk between two dirty regions.
+                Chunk {
+                    file: file.clone(),
+                    file_offset: 12288,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_2000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 8192,
+                    },
+                },
+                Chunk {
+                    file,
+                    file_offset: 16384,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_3000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 12288,
+                    },
+                },
+            ],
+            plan: IoPlan {
+                chunk_bytes: MIN_CHUNK,
+                scratch_chunk_bytes: MIN_CHUNK,
+                readers: 2,
+                slots: 2,
+                per_rank_budget: 2 * MIN_CHUNK,
+            },
+            scan_spans: Vec::new(),
+            unified_memory: false,
+        };
+
+        // Empty dirty ranges -> empty plan and no zero gaps.
+        let (empty, empty_zeros) = plan.subset_for_va_ranges(&[]).unwrap();
+        assert!(empty.chunks.is_empty());
+        assert_eq!(empty.planned_bytes(), 0);
+        assert!(empty_zeros.is_empty());
+
+        // Two dirty regions: one spanning chunks 0..1 (unaligned) and one inside chunk 3; chunk 2 skipped.
+        let (sub, sub_zeros) = plan
+            .subset_for_va_ranges(&[
+                (0x1000_0800, 0x1000_1400), // 3072 bytes across chunks 0 and 1
+                (0x1000_3200, 0x1000_3600), // 1024 bytes inside chunk 3
+                (0x1000_3400, 0x1000_3800), // overlaps previous -> merged to [0x1000_3200..0x1000_3800) (1536 bytes)
+            ])
+            .unwrap();
+        assert_eq!(sub.chunks.len(), 3);
+        assert_eq!(sub.planned_bytes(), 3072 + 1536);
+        assert!(sub_zeros.is_empty());
+
+        // Verify exact sliced file offsets, destinations, and read_range bounds.
+        assert_eq!(sub.chunks[0].file_offset, 512 + 0x800);
+        assert_eq!(sub.chunks[0].nbytes, 0x800);
+        assert!(sub.chunks[0].read_range().2 <= plan.chunks[0].read_range().2);
+        assert_eq!(sub.chunks[1].file_offset, 8192);
+        assert_eq!(sub.chunks[1].nbytes, 0x400);
+        assert!(sub.chunks[1].read_range().2 <= plan.chunks[1].read_range().2);
+        assert_eq!(sub.chunks[2].file_offset, 16384 + 0x200);
+        assert_eq!(sub.chunks[2].nbytes, 0x600);
+        assert!(sub.chunks[2].read_range().2 <= plan.chunks[3].read_range().2);
+
+        // Uncovered sparse zero-run spans are returned in zero_ranges rather than rejected.
+        let (tail_sub, tail_zeros) = plan
+            .subset_for_va_ranges(&[(0x1000_3800, 0x1000_5000)])
+            .unwrap();
+        assert_eq!(tail_sub.planned_bytes(), 0x800);
+        assert_eq!(tail_zeros, vec![(0x1000_4000, 0x1000_5000)]);
+
+        let (all_zero_sub, all_zeros) = plan
+            .subset_for_va_ranges(&[(0x2000_0000, 0x2000_1000)])
+            .unwrap();
+        assert_eq!(all_zero_sub.planned_bytes(), 0);
+        assert_eq!(all_zeros, vec![(0x2000_0000, 0x2000_1000)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subset_for_va_ranges_clears_strided_scan_span_and_tracks_stride_holes() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-subset-strided-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("payload.bin");
+        std::fs::write(&file_path, vec![0u8; 4096]).unwrap();
+        let file = Arc::new(File::open(&file_path).unwrap());
+
+        // Two records at stride 64 bytes; field writes 2 inner runs of 8 bytes at inner stride 16.
+        // Written VAs:
+        //   record 0: [0x2000..0x2008), [0x2010..0x2018)  (holes: [0x2008..0x2010), [0x2018..0x2040))
+        //   record 1: [0x2040..0x2048), [0x2050..0x2058)
+        let base_field = StridedChunkField {
+            destination_base: 0x2000,
+            destination_stride: 64,
+            source_offset: 0,
+            nbytes: 8,
+            inner_count: 2,
+            inner_source_stride: 8,
+            inner_destination_stride: 16,
+            memory: Memory::Device,
+            scan_span: Some(0),
+            alloc_offset_base: 0,
+        };
+        let plan = DeviceLoadPlan {
+            chunks: vec![Chunk {
+                file: file.clone(),
+                file_offset: 0,
+                nbytes: 64,
+                target: ChunkTarget::Strided {
+                    record_stride: 32,
+                    record_count: 2,
+                    fields: vec![base_field.clone()],
+                },
+            }],
+            plan: IoPlan {
+                chunk_bytes: MIN_CHUNK,
+                scratch_chunk_bytes: MIN_CHUNK,
+                readers: 2,
+                slots: 2,
+                per_rank_budget: 2 * MIN_CHUNK,
+            },
+            scan_spans: vec![(0x2000, 0x2058)],
+            unified_memory: false,
+        };
+
+        // 1. Exact written sub-run succeeds with no zero gaps and clears `scan_span` to `None`.
+        let (sub, sub_zeros) = plan
+            .subset_for_va_ranges(&[(0x2010, 0x2018), (0x2040, 0x2048)])
+            .unwrap();
+        assert!(sub.scan_spans.is_empty());
+        assert!(sub_zeros.is_empty());
+        assert_eq!(sub.chunks.len(), 1);
+        match &sub.chunks[0].target {
+            ChunkTarget::Strided { fields, .. } => {
+                assert!(fields.iter().all(|f| f.scan_span.is_none()));
+            }
+            other => panic!("expected strided chunk, got {:?}", std::mem::discriminant(other)),
+        }
+
+        // 2. Dirty range inside an inter-inner or inter-record hole yields exact zero-fill gaps
+        //    rather than falsely crediting the bounding envelope as covered.
+        let (inner_hole_sub, inner_hole_zeros) =
+            plan.subset_for_va_ranges(&[(0x2008, 0x2010)]).unwrap();
+        assert!(inner_hole_sub.chunks.is_empty());
+        assert_eq!(inner_hole_zeros, vec![(0x2008, 0x2010)]);
+
+        let (rec_hole_sub, rec_hole_zeros) =
+            plan.subset_for_va_ranges(&[(0x2018, 0x2040)]).unwrap();
+        assert!(rec_hole_sub.chunks.is_empty());
+        assert_eq!(rec_hole_zeros, vec![(0x2018, 0x2040)]);
+
+        // Spanning across an uncovered hole inside the outer bounding envelope selects the strided
+        // chunk and reports the exact inner hole for zeroing.
+        let (span_sub, span_zeros) = plan.subset_for_va_ranges(&[(0x2000, 0x2018)]).unwrap();
+        assert_eq!(span_sub.chunks.len(), 1);
+        assert_eq!(span_zeros, vec![(0x2008, 0x2010)]);
+
+        // 3. Interleaved second field filling the inner hole [0x2008..0x2010) leaves no zero gaps
+        //    for [0x2000..0x2018).
+        let filler_field = StridedChunkField {
+            destination_base: 0x2008,
+            destination_stride: 64,
+            source_offset: 16,
+            nbytes: 8,
+            inner_count: 1,
+            inner_source_stride: 8,
+            inner_destination_stride: 8,
+            memory: Memory::Device,
+            scan_span: Some(0),
+            alloc_offset_base: 8,
+        };
+        let interleaved_plan = DeviceLoadPlan {
+            chunks: vec![Chunk {
+                file,
+                file_offset: 0,
+                nbytes: 64,
+                target: ChunkTarget::Strided {
+                    record_stride: 32,
+                    record_count: 2,
+                    fields: vec![base_field, filler_field],
+                },
+            }],
+            plan: plan.plan,
+            scan_spans: vec![(0x2000, 0x2058)],
+            unified_memory: false,
+        };
+        let (ok, ok_zeros) = interleaved_plan
+            .subset_for_va_ranges(&[(0x2000, 0x2018)])
+            .unwrap();
+        assert_eq!(ok.chunks.len(), 1);
+        assert!(ok_zeros.is_empty());
+        match &ok.chunks[0].target {
+            ChunkTarget::Strided { fields, .. } => {
+                assert!(fields.iter().all(|f| f.scan_span.is_none()));
+            }
+            _ => unreachable!(),
+        }
+        // Inter-record hole [0x2018..0x2040) is still uncovered and reported in zero_ranges.
+        let (inter_sub, inter_zeros) = interleaved_plan
+            .subset_for_va_ranges(&[(0x2000, 0x2048)])
+            .unwrap();
+        assert_eq!(inter_sub.chunks.len(), 1);
+        assert_eq!(inter_zeros, vec![(0x2018, 0x2040)]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

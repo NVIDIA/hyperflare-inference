@@ -49,7 +49,7 @@ if [[ ! "$version" =~ ^[0-9][A-Za-z0-9.+:~\-]*$ ]]; then
     exit 2
 fi
 inputs=(
-    flare flare-cli helios eos selene selene-manager
+    flare flare-cli flare-code helios eos selene selene-manager
     LICENSE NOTICE THIRD_PARTY_NOTICES.md
     packaging/licenses.py packaging/license-supplements packaging/debian
 )

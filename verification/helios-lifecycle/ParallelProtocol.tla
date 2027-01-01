@@ -39,13 +39,17 @@ Initial == [
     tuneNext |-> 0,
     peerWakeTuneState |-> [p \in Peers |-> "Closed"],
     peerUndrainedTuning |-> [p \in Peers |-> FALSE],
+    coordPages |-> 1,
+    peerPages |-> [p \in Peers |-> 1],
+    resizeActive |-> FALSE,
     strandedCollective |-> FALSE,
     committedAfterUndrained |-> FALSE,
     submittedAfterPoison |-> FALSE,
     abandonedInFlight |-> FALSE,
     tunedWithoutWake |-> FALSE,
     servedWhileUntuned |-> FALSE,
-    partialSleepWithoutPoison |-> FALSE
+    partialSleepWithoutPoison |-> FALSE,
+    servedWithSplitPages |-> FALSE
 ]
 
 Init == state = Initial
@@ -56,6 +60,8 @@ CoordPrepare(before, after) ==
     /\ before.coordPhase = "Idle"
     /\ ~before.poisoned
     /\ before.sleepState = "Awake"
+    /\ ~before.resizeActive
+    /\ \A p \in Peers : before.peerPages[p] = before.coordPages
     /\ before.coordEpoch <= MaxEpochs
     /\ Cardinality(before.pending) < 2
     /\ (before.pending = {} \/ before.pending \subseteq before.committed)
@@ -63,7 +69,8 @@ CoordPrepare(before, after) ==
         !.pending = @ \cup {before.coordEpoch},
         !.coordEpoch = @ + 1,
         !.submittedAfterPoison = @ \/ before.poisoned,
-        !.servedWhileUntuned = @ \/ (before.sleepState # "Awake")]
+        !.servedWhileUntuned = @ \/ (before.sleepState # "Awake"),
+        !.servedWithSplitPages = @ \/ before.resizeActive \/ (\E p \in Peers : before.peerPages[p] # before.coordPages)]
 
 \* Peer validates PREPARE(e) and sends READY(e) immediately when offload leases do not defer it.
 PeerPrepareReady(before, after, p, e) ==
@@ -161,6 +168,7 @@ CoordStartMigration(before, after) ==
     /\ before.coordPhase = "Idle"
     /\ ~before.poisoned
     /\ before.sleepState = "Awake"
+    /\ ~before.resizeActive
     /\ ~before.coordMigActive
     /\ before.migEpoch < MaxMigrations
     /\ \A p \in Peers : before.peerMigState[p] # "InFlight" /\ before.peerMigReplyPending[p] = "None"
@@ -251,7 +259,7 @@ CoordMigrationTimeout(before, after) ==
 \* abandons and closes sockets so peers observe EOF.
 CoordBeginClose(before, after) ==
     /\ before.coordPhase = "Idle"
-    /\ ((before.pending = {} /\ ~before.coordMigActive /\ before.sleepState # "WakeTuning") \/ before.poisoned)
+    /\ ((before.pending = {} /\ ~before.coordMigActive /\ ~before.resizeActive /\ before.sleepState # "WakeTuning") \/ before.poisoned)
     /\ IF before.pending = {} /\ ~before.coordMigActive
        THEN after = [before EXCEPT
            !.coordPhase = "Draining",
@@ -346,6 +354,7 @@ ClusterIdle(st) ==
 \* All peers accept SLEEP while the cluster is idle.
 CoordSleepPeersOk(before, after) ==
     /\ ClusterIdle(before)
+    /\ ~before.resizeActive
     /\ before.sleepState = "Awake"
     /\ before.sleepCycle < MaxSleepCycles
     /\ after = [before EXCEPT
@@ -358,6 +367,7 @@ CoordSleepPeersOk(before, after) ==
 \* without rolling back the sleeping subset via WAKE.
 CoordSleepPeersPartialFail(before, after) ==
     /\ ClusterIdle(before)
+    /\ ~before.resizeActive
     /\ before.sleepState = "Awake"
     /\ before.sleepCycle < MaxSleepCycles
     /\ after = [before EXCEPT
@@ -421,6 +431,51 @@ CoordTuneGraphFailUndrained(before, after, g, p) ==
         !.peerPhase[p] = "Abandoned",
         !.tunedWithoutWake = @ \/ (\E q \in Peers : before.peerWakeTuneState[q] = "Closed")]
 
+\* All peers complete an idle RESIZE_KV (QUERY/ALIGN/EXECUTE) transition to `target` while awake,
+\* updating both rank zero and every peer to the same active KV page ceiling.
+CoordResizeKvOk(before, after, target) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ before.sleepState = "Awake"
+    /\ target \in {0, 1}
+    /\ target # before.coordPages
+    /\ after = [before EXCEPT
+        !.coordPages = target,
+        !.peerPages = [p \in Peers |-> target]]
+
+\* Peer `p` committed `target` while another peer rejected recoverably; the cluster enters
+\* `resizeActive` with split peer page state until subset rollback or fail-closed poison finishes.
+CoordResizeKvPartialCommit(before, after, p, target) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ before.sleepState = "Awake"
+    /\ p \in Peers
+    /\ target \in {0, 1}
+    /\ target # before.coordPages
+    /\ after = [before EXCEPT
+        !.resizeActive = TRUE,
+        !.peerPages[p] = target]
+
+\* Partial peer RESIZE_KV recoverable failure rolls back the diverged peer subset to
+\* `before.coordPages` and clears `resizeActive` without poisoning the coordinator.
+CoordResizeKvRollbackSubset(before, after) ==
+    /\ ClusterIdle(before)
+    /\ before.resizeActive
+    /\ before.sleepState = "Awake"
+    /\ \E p \in Peers : before.peerPages[p] # before.coordPages
+    /\ after = [before EXCEPT
+        !.resizeActive = FALSE,
+        !.peerPages = [p \in Peers |-> before.coordPages]]
+
+\* Non-recoverable RESIZE_KV protocol violation (downward alignment, mismatched active pages,
+\* or failed rollback) poisons the coordinator immediately so no new step can commit or launch.
+CoordResizeKvPoison(before, after) ==
+    /\ ClusterIdle(before)
+    /\ before.sleepState = "Awake"
+    /\ after = [before EXCEPT
+        !.poisoned = TRUE,
+        !.resizeActive = FALSE]
+
 Next ==
     \/ CoordPrepare(state, state')
     \/ (\E p \in Peers, e \in Epochs : PeerPrepareReady(state, state', p, e))
@@ -451,6 +506,10 @@ Next ==
     \/ (\E g \in TuningGraphs : CoordTuneGraphOk(state, state', g))
     \/ (\E g \in TuningGraphs, p \in Peers : CoordTuneGraphFailDrained(state, state', g, p))
     \/ (\E g \in TuningGraphs, p \in Peers : CoordTuneGraphFailUndrained(state, state', g, p))
+    \/ (\E target \in {0, 1} : CoordResizeKvOk(state, state', target))
+    \/ (\E p \in Peers, target \in {0, 1} : CoordResizeKvPartialCommit(state, state', p, target))
+    \/ CoordResizeKvRollbackSubset(state, state')
+    \/ CoordResizeKvPoison(state, state')
     \/ UNCHANGED state
 
 WellTyped(st) ==
@@ -478,6 +537,9 @@ WellTyped(st) ==
     /\ st.tuneNext \in 0..MaxTuningGraphs
     /\ st.peerWakeTuneState \in [Peers -> WakeTuneStates]
     /\ st.peerUndrainedTuning \in [Peers -> BOOLEAN]
+    /\ st.coordPages \in {0, 1}
+    /\ st.peerPages \in [Peers -> {0, 1}]
+    /\ st.resizeActive \in BOOLEAN
     /\ st.strandedCollective \in BOOLEAN
     /\ st.committedAfterUndrained \in BOOLEAN
     /\ st.submittedAfterPoison \in BOOLEAN
@@ -485,6 +547,7 @@ WellTyped(st) ==
     /\ st.tunedWithoutWake \in BOOLEAN
     /\ st.servedWhileUntuned \in BOOLEAN
     /\ st.partialSleepWithoutPoison \in BOOLEAN
+    /\ st.servedWithSplitPages \in BOOLEAN
 
 CommitRequiresEveryPeerAt(st) ==
     \A e \in st.committed :
@@ -529,6 +592,13 @@ UndrainedTuningAbandonsPeerAt(st) ==
     /\ \A p \in Peers :
         st.peerUndrainedTuning[p] => (st.peerPhase[p] = "Abandoned" /\ st.poisoned)
 
+ResizeKeepsRanksAlignedAt(st) ==
+    /\ ~st.servedWithSplitPages
+    /\ (~st.poisoned /\ ~st.resizeActive) =>
+        (\A p \in Peers : st.peerPages[p] = st.coordPages)
+    /\ st.resizeActive =>
+        (st.coordPhase = "Idle" /\ st.sleepState = "Awake" /\ st.pending = {})
+
 WindowAndOrderAt(st) ==
     /\ Cardinality(st.pending) <= 2
     /\ st.localInFlight \subseteq st.committed
@@ -545,6 +615,7 @@ ObservedSafe(st) ==
     /\ DrainCompletesCleanlyAt(st)
     /\ WakeTuningRequiresPriorWakeAt(st)
     /\ UndrainedTuningAbandonsPeerAt(st)
+    /\ ResizeKeepsRanksAlignedAt(st)
     /\ WindowAndOrderAt(st)
 
 TypeOK == WellTyped(state)
@@ -555,6 +626,7 @@ NoAbandonedInFlightWork == NoAbandonedInFlightWorkAt(state)
 DrainCompletesCleanly == DrainCompletesCleanlyAt(state)
 WakeTuningRequiresPriorWake == WakeTuningRequiresPriorWakeAt(state)
 UndrainedTuningAbandonsPeer == UndrainedTuningAbandonsPeerAt(state)
+ResizeKeepsRanksAligned == ResizeKeepsRanksAlignedAt(state)
 WindowAndOrder == WindowAndOrderAt(state)
 
 Spec == Init /\ [][Next]_state
@@ -669,7 +741,11 @@ Projection(st) == <<
     st.tuneNext,
     WakeTuneCode(st.peerWakeTuneState[0]),
     WakeTuneCode(st.peerWakeTuneState[1]),
-    PeerBoolMask(st.peerUndrainedTuning)
+    PeerBoolMask(st.peerUndrainedTuning),
+    st.coordPages,
+    st.peerPages[0],
+    st.peerPages[1],
+    BoolCode(st.resizeActive)
 >>
 
 Decode(v) == [
@@ -697,13 +773,17 @@ Decode(v) == [
     tuneNext |-> v[28],
     peerWakeTuneState |-> [p \in Peers |-> WakeTuneOf(v[29 + p])],
     peerUndrainedTuning |-> PeerBoolsOf(v[31]),
+    coordPages |-> v[32],
+    peerPages |-> [p \in Peers |-> v[33 + p]],
+    resizeActive |-> v[35] = 1,
     strandedCollective |-> FALSE,
     committedAfterUndrained |-> FALSE,
     submittedAfterPoison |-> FALSE,
     abandonedInFlight |-> FALSE,
     tunedWithoutWake |-> FALSE,
     servedWhileUntuned |-> FALSE,
-    partialSleepWithoutPoison |-> FALSE
+    partialSleepWithoutPoison |-> FALSE,
+    servedWithSplitPages |-> FALSE
 ]
 
 ObservedState(v) == Decode(v)
@@ -745,5 +825,9 @@ AllowedEdge(edge) ==
          [] action[1] = 27 -> CoordTuneGraphOk(before, after, action[2])
          [] action[1] = 28 -> CoordTuneGraphFailDrained(before, after, action[2], action[3])
          [] action[1] = 29 -> CoordTuneGraphFailUndrained(before, after, action[2], action[3])
+         [] action[1] = 30 -> CoordResizeKvOk(before, after, action[2])
+         [] action[1] = 31 -> CoordResizeKvPartialCommit(before, after, action[2], action[3])
+         [] action[1] = 32 -> CoordResizeKvRollbackSubset(before, after)
+         [] action[1] = 33 -> CoordResizeKvPoison(before, after)
          [] OTHER -> FALSE
 =========================================================================

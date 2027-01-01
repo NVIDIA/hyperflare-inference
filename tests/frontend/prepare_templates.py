@@ -32,6 +32,15 @@ def _annotate(source: bytes, patch_path: Path) -> bytes:
     return contents
 
 
+def _prepare_source(recipe: str, original: bytes) -> bytes:
+    if recipe not in ("step5", "muse_glimmer"):
+        return original
+    opening, closing = b"{%- generation %}", b"{%- endgeneration %}"
+    if original.count(opening) != 1 or original.count(closing) != 1:
+        raise ValueError(f"{recipe} chat template must contain one assistant generation span")
+    return original.replace(opening, b"{%- if true %}").replace(closing, b"{%- endif %}")
+
+
 def main():
     from huggingface_hub import hf_hub_download
 
@@ -49,12 +58,7 @@ def main():
         path = hf_hub_download(source["repository"], source["filename"],
                                revision=source["revision"], cache_dir=args.hub_cache)
         original = Path(path).read_bytes()
-        to_patch = original
-        if recipe == "step5":
-            opening, closing = b"{%- generation %}", b"{%- endgeneration %}"
-            if original.count(opening) != 1 or original.count(closing) != 1:
-                raise ValueError("Step-5 chat template must contain one assistant generation span")
-            to_patch = original.replace(opening, b"{%- if true %}").replace(closing, b"{%- endif %}")
+        to_patch = _prepare_source(recipe, original)
         annotated = _annotate(to_patch, patch_path)
         output = args.output / recipe
         output.mkdir(parents=True, exist_ok=True)

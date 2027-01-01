@@ -75,7 +75,7 @@ jobs:
       ARCHIVE: flare-linux-${{ matrix.arch }}.tgz
       SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
       DEB_VERSION: ${{ needs.version.outputs.version }}-1
-      DEB_PACKAGE: flare-inference_${{ needs.version.outputs.version }}-1_${{ matrix.arch }}.deb
+      DEB_PACKAGE: flare-linux-${{ matrix.arch }}.deb
     steps:
       - uses: actions/checkout@v4
       - name: Set up sccache
@@ -765,8 +765,8 @@ jobs:
             assets/flare-linux-amd64.tgz assets/flare-linux-arm64.tgz \
             assets/flare-windows-amd64.zip assets/flare-windows-arm64.zip \
             assets/SHA256SUMS assets/install.sh assets/install.ps1 \
-            "assets/flare-inference_${VERSION}-1_amd64.deb" \
-            "assets/flare-inference_${VERSION}-1_arm64.deb"
+            assets/flare-linux-amd64.deb \
+            assets/flare-linux-arm64.deb
           gh release edit "$GITHUB_REF_NAME" --draft=false
 
   publish-apt:
@@ -789,7 +789,7 @@ jobs:
         env:
           APT_BRANCH: ${{ vars.FLARE_APT_BRANCH }}
           APT_VALID_DAYS: ${{ vars.FLARE_APT_VALID_DAYS }}
-          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.FLARE_APT_GPG_PRIVATE_KEY }}
           APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
           APT_GPG_KEY_ID: ${{ vars.FLARE_APT_GPG_KEY_ID }}
           VERSION: ${{ needs.version.outputs.version }}
@@ -797,7 +797,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if [[ -z "${APT_GPG_PRIVATE_KEY:-}" || -z "${APT_BRANCH:-}" ]]; then
-            echo "::notice::APT_GPG_PRIVATE_KEY and vars.FLARE_APT_BRANCH must both be configured; skipping signed APT repository publication."
+            echo "::notice::secrets.FLARE_APT_GPG_PRIVATE_KEY and vars.FLARE_APT_BRANCH must both be configured; skipping signed APT repository publication."
             exit 0
           fi
           apt_branch=$APT_BRANCH

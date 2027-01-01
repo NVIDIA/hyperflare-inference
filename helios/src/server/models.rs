@@ -6,7 +6,11 @@
 
 //! Model discovery uses the same effective configuration as request admission.
 
-use crate::model::{CoreCapabilities, Modality, ModelConfig};
+use crate::{
+    AdmissionError, Error, Result,
+    execution::{AdapterCohort, AdapterSpec},
+    model::{CoreCapabilities, Modality, ModelConfig},
+};
 use axum::{
     Json, RequestExt, Router,
     extract::{Path, Request, State},
@@ -430,6 +434,151 @@ impl ModelCatalog {
 
     pub(super) fn accepts(&self, name: &str) -> bool {
         self.names.contains(name)
+    }
+}
+
+pub(super) fn parse_request_adapters(
+    object: &serde_json::Map<String, Value>,
+) -> Result<Vec<AdapterSpec>> {
+    let Some(raw) = object.get("adapters") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = raw.as_array().ok_or_else(|| {
+        Error::admission(
+            AdmissionError::Invalid,
+            "adapters must be an array of {id, scale?} objects",
+        )
+    })?;
+    let mut specs = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let entry = item.as_object().ok_or_else(|| {
+            Error::admission(
+                AdmissionError::Invalid,
+                format!("adapters[{idx}] must be a JSON object with an 'id' field"),
+            )
+        })?;
+        for key in entry.keys() {
+            if key != "id" && key != "scale" {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "adapters[{idx}] contains unsupported field '{key}'; supported fields: id, scale"
+                    ),
+                ));
+            }
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!("adapters[{idx}].id must be a nonempty string"),
+                )
+            })?
+            .to_owned();
+        let scale = match entry.get("scale") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let number = value.as_f64().ok_or_else(|| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!("adapters[{idx}].scale must be a finite number"),
+                    )
+                })?;
+                let narrowed = number as f32;
+                if !narrowed.is_finite() || (number != 0.0 && narrowed == 0.0) {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        format!("adapters[{idx}].scale is outside the finite FP32 range"),
+                    ));
+                }
+                Some(narrowed)
+            }
+        };
+        specs.push(AdapterSpec { id, scale });
+    }
+    Ok(specs)
+}
+
+pub(super) async fn resolve_request_cohort(
+    controller: Option<&Arc<dyn crate::execution::AdapterController>>,
+    specs: &[AdapterSpec],
+) -> Result<AdapterCohort> {
+    if specs.is_empty() {
+        return Ok(AdapterCohort::base());
+    }
+    let Some(ctrl) = controller else {
+        return Err(Error::admission(
+            AdmissionError::Feature,
+            "dynamic adapters are not configured for this server",
+        ));
+    };
+    let ctrl = Arc::clone(ctrl);
+    let owned_specs = specs.to_vec();
+    tokio::task::spawn_blocking(move || ctrl.resolve_cohort(&owned_specs))
+        .await
+        .map_err(|error| {
+            Error::execution(
+                crate::ExecutionError::Worker,
+                format!("adapter cohort resolution task failed: {error}"),
+            )
+        })?
+}
+
+pub(super) async fn list_adapters(State(state): State<Arc<super::HttpState>>) -> Response {
+    let Some(ctrl) = state.runtime.adapter_controller() else {
+        return Json(json!({
+            "object": "list",
+            "data": [],
+            "active_cohort": [],
+        }))
+        .into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<(AdapterCohort, Vec<crate::execution::AdapterDescriptor>)> {
+        let active = ctrl.active_cohort();
+        let adapters = ctrl.list_adapters()?;
+        Ok((active, adapters))
+    })
+    .await;
+    let listed = match result {
+        Ok(res) => res,
+        Err(error) => Err(Error::execution(
+            crate::ExecutionError::Worker,
+            format!("adapter listing task failed: {error}"),
+        )),
+    };
+    match listed {
+        Ok((active, adapters)) => {
+            let active_cohort: Vec<Value> = active
+                .entries()
+                .iter()
+                .map(|entry| {
+                    let core_id: String = entry.core_id.iter().map(|b| format!("{b:02x}")).collect();
+                    json!({
+                        "id": entry.id,
+                        "adapter_name": entry.adapter_name,
+                        "core_id": core_id,
+                        "scale": entry.scale,
+                    })
+                })
+                .collect();
+            Json(json!({
+                "object": "list",
+                "data": adapters,
+                "active_cohort": active_cohort,
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            let (status, body) = super::http::failure_body(&state, super::protocol::Protocol::Chat, error);
+            (status, Json(body)).into_response()
+        }
     }
 }
 
@@ -1214,5 +1363,46 @@ mod tests {
             .unwrap()
             .iter()
             .any(|v| v == "completion"));
+    }
+
+    #[test]
+    fn parse_request_adapters_validates_entries_and_rejects_malformed_input() {
+        let empty = serde_json::Map::new();
+        assert!(parse_request_adapters(&empty).unwrap().is_empty());
+
+        let parsed = parse_request_adapters(
+            json!({"adapters": [{"id": "style-a"}, {"id": "style-b", "scale": 0.5}]})
+                .as_object()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "style-a");
+        assert_eq!(parsed[0].scale, None);
+        assert_eq!(parsed[1].id, "style-b");
+        assert_eq!(parsed[1].scale, Some(0.5));
+
+        assert!(
+            parse_request_adapters(json!({"adapters": "bad"}).as_object().unwrap()).is_err()
+        );
+        assert!(
+            parse_request_adapters(json!({"adapters": [{"id": ""}]}).as_object().unwrap()).is_err()
+        );
+        assert!(
+            parse_request_adapters(
+                json!({"adapters": [{"id": "a", "weight": 1.0}]})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_adapters(
+                json!({"adapters": [{"id": "a", "scale": "high"}]})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
     }
 }

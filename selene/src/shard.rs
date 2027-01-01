@@ -13,7 +13,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
@@ -1876,6 +1876,163 @@ impl PeerListeners {
             .into_iter()
             .chain(self.v6.as_ref().map(|(listener, _)| listener))
     }
+
+    pub(crate) fn accept_links(
+        &self,
+        links: &mut [Option<Link>],
+        deadline: Instant,
+        timeout_message: &str,
+        accept_context: &str,
+        on_accepted: impl FnMut(TcpStream, SocketAddr, &mut [Option<Link>]) -> Result<()>,
+    ) -> Result<()> {
+        let active: Vec<&TcpListener> = self.listeners().collect();
+        accept_peer_slots_with(
+            links,
+            active.len(),
+            deadline,
+            ACCEPT_BACKOFF,
+            timeout_message,
+            accept_context,
+            |idx| active[idx].accept(),
+            on_accepted,
+        )
+    }
+}
+
+pub(crate) const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+const ACCEPT_WARN_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptDisposition {
+    /// Non-blocking listener has no pending peer connection or hit a per-connection or
+    /// interrupted accept error: continue polling without backing off.
+    RetryNow,
+    /// Transient resource or network pressure: back off briefly (bounded by remaining
+    /// deadline) and retry. Cross-platform `ErrorKind::OutOfMemory` maps here on all
+    /// targets; raw errno classification (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, and
+    /// transient network errnos, plus `ENONET` on Linux) is Unix-specific.
+    Backoff,
+    /// Non-transient listener error (for example `EBADF`, `EINVAL`): fail immediately.
+    Fatal,
+}
+
+pub(crate) fn classify_accept_error(error: &io::Error) -> AcceptDisposition {
+    match error.kind() {
+        ErrorKind::WouldBlock
+        | ErrorKind::Interrupted
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset => return AcceptDisposition::RetryNow,
+        ErrorKind::OutOfMemory => return AcceptDisposition::Backoff,
+        _ => {}
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EPROTO
+                | libc::ENETDOWN
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::EHOSTDOWN
+                | libc::ENOPROTOOPT
+                | libc::EOPNOTSUPP
+        )
+    ) {
+        return AcceptDisposition::Backoff;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(error.raw_os_error(), Some(libc::ENONET)) {
+        return AcceptDisposition::Backoff;
+    }
+    AcceptDisposition::Fatal
+}
+
+fn accept_timeout_error(timeout_message: &str, last_backoff_error: Option<&io::Error>) -> Error {
+    match last_backoff_error {
+        Some(error) => invalid(&format!(
+            "{timeout_message} (last transient accept error: {error})"
+        )),
+        None => invalid(timeout_message),
+    }
+}
+
+/// Poll all `listener_count` non-blocking listeners until every slot in `slots` is filled or
+/// `deadline` expires. Transient resource/network accept errors (`Backoff`) emit a rate-limited
+/// warning and continue scanning the remaining listeners in the same pass; if no listener made
+/// progress during the pass, the loop sleeps up to `backoff` (or `IDLE` when no backoff error
+/// occurred), bounded by the remaining time until `deadline`. If the deadline expires after
+/// transient backoff errors, the last observed error is attached to the timeout failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accept_peer_slots_with<T, S>(
+    slots: &mut [Option<T>],
+    listener_count: usize,
+    deadline: Instant,
+    backoff: Duration,
+    timeout_message: &str,
+    accept_context: &str,
+    mut accept_at: impl FnMut(usize) -> io::Result<(S, SocketAddr)>,
+    mut on_accepted: impl FnMut(S, SocketAddr, &mut [Option<T>]) -> Result<()>,
+) -> Result<()> {
+    let mut last_backoff_error: Option<io::Error> = None;
+    let mut last_warn: Option<Instant> = None;
+    while slots.iter().any(Option::is_none) {
+        let mut accepted_any = false;
+        let mut backed_off = false;
+        for idx in 0..listener_count {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(accept_timeout_error(
+                    timeout_message,
+                    last_backoff_error.as_ref(),
+                ));
+            }
+            let (stream, address) = match accept_at(idx) {
+                Ok(pair) => {
+                    accepted_any = true;
+                    last_backoff_error = None;
+                    pair
+                }
+                Err(error) => match classify_accept_error(&error) {
+                    AcceptDisposition::RetryNow => continue,
+                    AcceptDisposition::Backoff => {
+                        let now = Instant::now();
+                        if last_warn.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= ACCEPT_WARN_INTERVAL
+                        }) {
+                            eprintln!("warning: {accept_context}: {error}; retrying");
+                            last_warn = Some(now);
+                        }
+                        last_backoff_error = Some(error);
+                        backed_off = true;
+                        continue;
+                    }
+                    AcceptDisposition::Fatal => {
+                        return Err(record::io_failure(accept_context, error));
+                    }
+                },
+            };
+            on_accepted(stream, address, slots)?;
+            if slots.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        if !accepted_any && slots.iter().any(Option::is_none) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(accept_timeout_error(
+                    timeout_message,
+                    last_backoff_error.as_ref(),
+                ));
+            }
+            let delay = if backed_off { backoff } else { IDLE };
+            std::thread::sleep(delay.min(remaining));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

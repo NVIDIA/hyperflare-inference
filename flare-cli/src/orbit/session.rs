@@ -125,6 +125,9 @@ pub struct Session {
     remaining: u64,
     /// A failed streaming write must close the connection, never append another frame.
     incomplete_write: bool,
+    /// A failed or rejected frame read must poison further reads, never skip an
+    /// unbounded peer-declared body or reuse a desynchronized receive nonce.
+    incomplete_read: bool,
     /// Cumulative wall-clock deadline covering the handshake and pre-authorization reads/writes.
     auth_deadline: Option<Instant>,
 }
@@ -493,6 +496,7 @@ impl Session {
             pending: Vec::new(),
             remaining: 0,
             incomplete_write: false,
+            incomplete_read: false,
             auth_deadline: None,
         })
     }
@@ -568,6 +572,7 @@ impl Session {
             pending: Vec::new(),
             remaining: 0,
             incomplete_write: false,
+            incomplete_read: false,
             auth_deadline: deadline,
         })
     }
@@ -682,18 +687,37 @@ impl Session {
         Ok(())
     }
 
+    fn poison_read(&mut self) {
+        self.incomplete_read = true;
+        self.pending.clear();
+        self.remaining = 0;
+    }
+
+    fn read_plain_record(&mut self) -> Result<Vec<u8>, Failure> {
+        let result = read_record(&mut self.stream, self.auth_deadline)
+            .and_then(|raw| self.receive.open(raw));
+        if result.is_err() {
+            self.poison_read();
+        }
+        result
+    }
+
     /// Read the next frame's header. Its body is then read with [`Self::body`] or
     /// [`Self::read_body`]; a body left unread is skipped by the next header read.
     pub fn read_header(&mut self) -> Result<(u8, u64), Failure> {
+        if self.incomplete_read {
+            return Err("session stream corrupted by prior incomplete read".into());
+        }
         self.skip_body()?;
-        let raw = read_record(&mut self.stream, self.auth_deadline)?;
-        let record = self.receive.open(raw)?;
+        let record = self.read_plain_record()?;
         if record.len() < HEADER_LEN {
+            self.poison_read();
             return Err("truncated frame header".into());
         }
         let tag = record[0];
         let length = u64::from_le_bytes(record[1..HEADER_LEN].try_into().unwrap());
         if (record.len() - HEADER_LEN) as u64 > length {
+            self.poison_read();
             return Err("frame body exceeds its declared length".into());
         }
         self.pending = record[HEADER_LEN..].to_vec();
@@ -704,15 +728,16 @@ impl Session {
     fn skip_body(&mut self) -> Result<(), Failure> {
         self.pending.clear();
         while self.remaining > 0 {
-            let raw = read_record(&mut self.stream, self.auth_deadline)?;
-            let record = self.receive.open(raw)?;
+            let record = self.read_plain_record()?;
             if record.is_empty() {
+                self.poison_read();
                 return Err("empty frame body record".into());
             }
-            self.remaining = self
-                .remaining
-                .checked_sub(record.len() as u64)
-                .ok_or("frame body exceeds its declared length")?;
+            let Some(remaining) = self.remaining.checked_sub(record.len() as u64) else {
+                self.poison_read();
+                return Err("frame body exceeds its declared length".into());
+            };
+            self.remaining = remaining;
         }
         Ok(())
     }
@@ -729,12 +754,19 @@ impl Session {
 
     /// The current frame's body, which must not exceed `limit` bytes.
     pub fn read_body(&mut self, length: u64, limit: u64) -> Result<Vec<u8>, Failure> {
+        if self.incomplete_read {
+            return Err("session stream corrupted by prior incomplete read".into());
+        }
         if length > limit {
+            if self.remaining > 0 || !self.pending.is_empty() {
+                self.poison_read();
+            }
             return Err(format!("frame body of {length} bytes exceeds {limit}").into());
         }
         let mut body = Vec::with_capacity(length.min(READ_BODY_INITIAL_CAP) as usize);
         self.body().read_to_end(&mut body)?;
         if body.len() as u64 != length {
+            self.poison_read();
             return Err(format!(
                 "frame body length mismatch: read {} bytes, expected {length}",
                 body.len()
@@ -830,21 +862,28 @@ impl Read for OwnedBody {
 
 impl Read for Body<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let session = &mut *self.session;
+        if session.incomplete_read {
+            return Err(io::Error::other(
+                "session stream corrupted by prior incomplete read",
+            ));
+        }
         if buffer.is_empty() {
             return Ok(0);
         }
-        let session = &mut *self.session;
         if session.pending.is_empty() {
             if session.remaining == 0 {
                 return Ok(0);
             }
-            let record = read_record(&mut session.stream, session.auth_deadline)
-                .and_then(|record| session.receive.open(record))
+            let record = session
+                .read_plain_record()
                 .map_err(|e| io::Error::other(e.to_string()))?;
             if record.is_empty() {
+                session.poison_read();
                 return Err(io::Error::other("empty frame body record"));
             }
             if record.len() as u64 > session.remaining {
+                session.poison_read();
                 return Err(io::Error::other("frame body exceeds its declared length"));
             }
             session.remaining -= record.len() as u64;
@@ -1194,6 +1233,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("empty frame body record"), "{err}");
+        assert_read_poisoned(&mut server);
 
         // 2. skip_body (via read_header) must reject a 0-byte continuation record instead of
         // spinning forever with remaining > 0.
@@ -1207,6 +1247,7 @@ mod tests {
         assert_eq!(server2.read_header().unwrap(), (frame::OK, 100));
         let err = server2.read_header().unwrap_err().to_string();
         assert!(err.contains("empty frame body record"), "{err}");
+        assert_read_poisoned(&mut server2);
     }
 
     #[test]
@@ -1468,5 +1509,215 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("length mismatch"), "{err}");
+        assert_read_poisoned(&mut server);
+    }
+
+    fn assert_read_poisoned(session: &mut Session) {
+        assert!(session.incomplete_read);
+        assert_eq!(session.remaining, 0);
+        assert!(session.pending.is_empty());
+        let header_err = session.read_header().unwrap_err().to_string();
+        assert!(
+            header_err.contains("corrupted by prior incomplete read"),
+            "{header_err}"
+        );
+        let body_err = session.read_body(1, FRAME_LIMIT).unwrap_err().to_string();
+        assert!(
+            body_err.contains("corrupted by prior incomplete read"),
+            "{body_err}"
+        );
+        let over_body_err = session
+            .read_body(FRAME_LIMIT + 1, FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            over_body_err.contains("corrupted by prior incomplete read"),
+            "{over_body_err}"
+        );
+        let zero_err = session.body().read(&mut []).unwrap_err().to_string();
+        assert!(
+            zero_err.contains("corrupted by prior incomplete read"),
+            "{zero_err}"
+        );
+        let mut scratch = [0u8; 8];
+        let stream_err = session.body().read(&mut scratch).unwrap_err().to_string();
+        assert!(
+            stream_err.contains("corrupted by prior incomplete read"),
+            "{stream_err}"
+        );
+    }
+
+    #[test]
+    fn malformed_frame_and_boundary_oversize_rejections_poison_receive_stream() {
+        // 1. Truncated header (< HEADER_LEN) poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let short = client.send.seal(&[frame::OK, 1, 2, 3]).unwrap();
+        write_record(&mut raw, &short, None).unwrap();
+        let err = server.read_header().unwrap_err().to_string();
+        assert!(err.contains("truncated frame header"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 2. Inline body exceeding declared length poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut inline_excess = Vec::with_capacity(HEADER_LEN + 8);
+        inline_excess.push(frame::OK);
+        inline_excess.extend_from_slice(&4u64.to_le_bytes());
+        inline_excess.extend_from_slice(b"01234567");
+        let rec = client.send.seal(&inline_excess).unwrap();
+        write_record(&mut raw, &rec, None).unwrap();
+        let err = server.read_header().unwrap_err().to_string();
+        assert!(err.contains("exceeds its declared length"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 3. skip_body excess continuation record poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut header = Vec::with_capacity(HEADER_LEN);
+        header.push(frame::OK);
+        header.extend_from_slice(&4u64.to_le_bytes());
+        let r1 = client.send.seal(&header).unwrap();
+        let r2 = client.send.seal(b"01234567").unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        write_record(&mut raw, &r2, None).unwrap();
+        assert_eq!(server.read_header().unwrap(), (frame::OK, 4));
+        let err = server.read_header().unwrap_err().to_string();
+        assert!(err.contains("exceeds its declared length"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 4. Body::read excess continuation record poisons receive stream.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let r1 = client.send.seal(&header).unwrap();
+        let r2 = client.send.seal(b"01234567").unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        write_record(&mut raw, &r2, None).unwrap();
+        assert_eq!(server.read_header().unwrap(), (frame::OK, 4));
+        let mut buf = [0u8; 8];
+        let err = server.body().read(&mut buf).unwrap_err().to_string();
+        assert!(err.contains("exceeds its declared length"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 5. Header-only u64::MAX oversized frame (remaining > 0 && pending.is_empty())
+        //    exercises the left operand of `self.remaining > 0 || !self.pending.is_empty()`.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut header_only = Vec::with_capacity(HEADER_LEN);
+        header_only.push(frame::HELLO);
+        header_only.extend_from_slice(&u64::MAX.to_le_bytes());
+        let r1 = client.send.seal(&header_only).unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::HELLO, u64::MAX));
+        assert!(server.pending.is_empty());
+        assert_eq!(server.remaining, u64::MAX);
+        let err = server
+            .read_body(length, PREAUTH_FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert_read_poisoned(&mut server);
+
+        // 6. Single-record oversized frame (remaining == 0 && !pending.is_empty())
+        //    exercises the right operand of `self.remaining > 0 || !self.pending.is_empty()`.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut inline_oversize = Vec::with_capacity(HEADER_LEN + 16);
+        inline_oversize.push(frame::OK);
+        inline_oversize.extend_from_slice(&16u64.to_le_bytes());
+        inline_oversize.extend_from_slice(&[b'y'; 16]);
+        let r1 = client.send.seal(&inline_oversize).unwrap();
+        write_record(&mut raw, &r1, None).unwrap();
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::OK, 16));
+        assert_eq!(server.remaining, 0);
+        assert_eq!(server.pending.len(), 16);
+        let err = server.read_body(length, 8).unwrap_err().to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        assert_read_poisoned(&mut server);
+    }
+
+    #[test]
+    fn oversized_frame_rejection_poisons_receive_and_blocks_unbounded_skip_body() {
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        // Send a header declaring u64::MAX body bytes and hold the socket open without
+        // sending continuation records.
+        let mut header = Vec::with_capacity(HEADER_LEN + 16);
+        header.push(frame::HELLO);
+        header.extend_from_slice(&u64::MAX.to_le_bytes());
+        header.extend_from_slice(&[b'x'; 16]);
+        let record = client.send.seal(&header).unwrap();
+        write_record(&mut raw, &record, None).unwrap();
+
+        let err = server
+            .read_frame_with_limit(PREAUTH_FRAME_LIMIT)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds"), "{err}");
+        // Follow-up reads must fail immediately without entering skip_body() over u64::MAX.
+        let started = Instant::now();
+        assert_read_poisoned(&mut server);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "poisoned follow-up reads stalled for {:?}",
+            started.elapsed()
+        );
+
+        // The send half remains usable to report an ERROR frame before closing.
+        server.error("frame too large").unwrap();
+        assert_eq!(
+            client.read_frame().unwrap(),
+            (frame::ERROR, b"frame too large".to_vec())
+        );
+    }
+
+    #[test]
+    fn mid_body_auth_and_eof_failures_poison_receive_stream() {
+        // 1. Mid-body authentication failure poisons the receive stream and clears remaining.
+        let (mut client, mut server) = pair();
+        let mut raw = client.try_clone_stream().unwrap();
+        let mut first = Vec::with_capacity(HEADER_LEN + 8);
+        first.push(frame::OK);
+        first.extend_from_slice(&32u64.to_le_bytes());
+        first.extend_from_slice(b"01234567");
+        let r1 = client.send.seal(&first).unwrap();
+        let mut r2 = client.send.seal(&[b'b'; 24]).unwrap();
+        r2[0] ^= 0xff;
+        write_record(&mut raw, &r1, None).unwrap();
+        write_record(&mut raw, &r2, None).unwrap();
+
+        let (tag, length) = server.read_header().unwrap();
+        assert_eq!((tag, length), (frame::OK, 32));
+        let mut buf = Vec::new();
+        let err = server.body().read_to_end(&mut buf).unwrap_err().to_string();
+        assert!(err.contains("record authentication failed"), "{err}");
+        assert!(server.incomplete_read);
+        assert_eq!(server.remaining, 0);
+        let next = server.read_header().unwrap_err().to_string();
+        assert!(
+            next.contains("corrupted by prior incomplete read"),
+            "{next}"
+        );
+
+        // 2. Mid-body EOF poisons the receive stream.
+        let (mut client2, mut server2) = pair();
+        let mut raw2 = client2.try_clone_stream().unwrap();
+        let r1 = client2.send.seal(&first).unwrap();
+        write_record(&mut raw2, &r1, None).unwrap();
+        drop(raw2);
+        drop(client2);
+
+        assert_eq!(server2.read_header().unwrap(), (frame::OK, 32));
+        let mut buf2 = Vec::new();
+        assert!(server2.body().read_to_end(&mut buf2).is_err());
+        assert!(server2.incomplete_read);
+        assert_eq!(server2.remaining, 0);
+        let next2 = server2.read_header().unwrap_err().to_string();
+        assert!(
+            next2.contains("corrupted by prior incomplete read"),
+            "{next2}"
+        );
     }
 }

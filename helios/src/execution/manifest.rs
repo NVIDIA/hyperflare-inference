@@ -84,6 +84,9 @@ pub enum GraphKind {
     DiffusionDecode,
     AudioEncode,
     Encode,
+    PatchBegin,
+    PatchAccumulate,
+    PatchCommit,
 }
 
 impl GraphKind {
@@ -100,6 +103,13 @@ impl GraphKind {
 
     pub fn is_encode(self) -> bool {
         self == Self::Encode
+    }
+
+    pub fn is_patch(self) -> bool {
+        matches!(
+            self,
+            Self::PatchBegin | Self::PatchAccumulate | Self::PatchCommit
+        )
     }
 
     pub fn pipelines(self) -> bool {
@@ -173,6 +183,9 @@ impl TryFrom<&str> for GraphKind {
             "diffusion_decode" => Ok(Self::DiffusionDecode),
             "audio_encode" => Ok(Self::AudioEncode),
             "encode" => Ok(Self::Encode),
+            "patch_begin" => Ok(Self::PatchBegin),
+            "patch_accumulate" => Ok(Self::PatchAccumulate),
+            "patch_commit" => Ok(Self::PatchCommit),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),
@@ -1701,6 +1714,11 @@ impl ExecutionManifest {
                 }
                 // `GraphKind::Encode` B/T/P geometry was validated above.
                 GraphKind::Encode => true,
+                GraphKind::PatchBegin
+                | GraphKind::PatchAccumulate
+                | GraphKind::PatchCommit => {
+                    graph.batch_capacity == 1 && graph.token_capacity == 1
+                }
                 _ => {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && graph.token_capacity == 1

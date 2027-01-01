@@ -387,6 +387,7 @@ fn build_plan(
             &profile.ranks,
             false,
             cap,
+            profile.shared_ceiling.for_devices(&selection.devices),
             if pinned { None } else { topology },
         )?;
         used_nvlink_clique = placement.used_nvlink_clique;
@@ -417,6 +418,7 @@ fn build_plan(
     let estimate = profile.estimate(&devices, selection.host_ram.unwrap_or_default(), &options)?;
     let unified_budget = policy::ServingMemoryBudget::for_unified_host(
         options.memory_limit,
+        profile.shared_ceiling.for_devices(&devices),
         devices.iter().map(|d| (d.memory_class, d.memory)),
     );
     let ranks = devices
@@ -641,6 +643,7 @@ mod tests {
                 free: 12 << 30,
                 total: 16 << 30,
             },
+            installed_ram_bytes: None,
             multi_processor_count: None,
         }
     }
@@ -938,6 +941,7 @@ mod tests {
             "--api-key-file",
             "--video-dir",
             "--audio-voices-dir",
+            "--adapter-dir",
             "--no-advertise",
             "--bypass-performance-check",
             "--no-scheduler-cost-cache",
@@ -992,6 +996,7 @@ mod tests {
 
         let shared_dev = DeviceCapability {
             memory_class: DeviceMemoryClass::UnifiedShared,
+            installed_ram_bytes: Some(32 << 30),
             ..device([12, 0], true)
         };
         let shared_auto = plan(
@@ -1000,7 +1005,7 @@ mod tests {
             vec![shared_dev],
         )
         .unwrap();
-        assert_eq!(shared_auto.ranks[0].occupied_limit_bytes, Some(8 << 30));
+        assert_eq!(shared_auto.ranks[0].occupied_limit_bytes, Some((12u64 << 30) * 4 / 5));
         assert_eq!(shared_auto.ranks[0].memory_class, DeviceMemoryClass::UnifiedShared);
         let shared_est = shared_auto.estimates.unwrap();
         assert!(shared_est.memory.device_headroom_bytes > 0);
@@ -1008,6 +1013,13 @@ mod tests {
         assert_eq!(shared_est.concurrency, 4);
         assert_eq!(shared_est.effective_kv_limit.as_deref(), Some("shared"));
         assert_eq!(shared_est.device_kv_tokens, 4 * 32768);
+        let pinned = plan(
+            arguments(dir, &core, &profile, &config, &["--deployment", "test-tp1"]),
+            &config,
+            vec![shared_dev],
+        )
+        .unwrap();
+        assert_eq!(pinned.ranks[0].occupied_limit_bytes, shared_auto.ranks[0].occupied_limit_bytes);
         let greedy = plan(
             arguments(dir, &core, &profile, &config, &["--memory-limit", "greedy"]),
             &config,
@@ -1043,6 +1055,111 @@ mod tests {
     }
 
     #[test]
+    fn shared_workstation_plan_and_authorized_core_keep_the_first_resident_budget() {
+        use flare_helios::core::{export::{PublishDeployment, PublishRank}, schema::wire::Allocation};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile, publisher, _) =
+            crate::hub::tests::publish_fixture(dir, "fixed", "sm121", "org/test", |request| {
+                let fixed = &mut request.deployments[0];
+                fixed.body.architecture = vec![12, 1];
+                configure_caches(fixed, 4);
+                fixed.body.contract.as_mut().unwrap().max_sequence_tokens = 262_144;
+                let mut body = fixed.body.clone();
+                body.deployment_id = "pooled".into();
+                let rank = &mut fixed.ranks[0];
+                let mut rank_body = rank.body.clone();
+                rank_body.deployment_id = body.deployment_id.clone();
+                rank_body.allocations.push(Allocation {
+                    name: "pool".into(),
+                    alignment: 65536,
+                    address: Some(0x400000000),
+                    sizing: Some(wire::Sizing {
+                        capacity: wire::Capacity::DevicePool as i32,
+                        unit_bytes: 65536,
+                        minimum: 1,
+                        maximum: 16384,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                rank.body.allocations.push(Allocation {
+                    name: "fixed-storage".into(),
+                    nbytes: 8 << 30,
+                    alignment: 65536,
+                    address: Some(0x400000000),
+                    ..Default::default()
+                });
+                let mut payloads = rank.payloads.clone();
+                payloads[0].relative = "weights/pooled.safetensors".into();
+                let resources = rank.resources.clone();
+                request.deployments.push(PublishDeployment {
+                    body,
+                    ranks: vec![PublishRank {
+                        body: rank_body,
+                        payloads,
+                        resources,
+                    }],
+                    payloads: vec![],
+                });
+            });
+        let config = Configuration::default();
+        let shared = DeviceCapability {
+            memory_class: DeviceMemoryClass::UnifiedShared,
+            installed_ram_bytes: Some(16 << 30),
+            ..device([12, 1], true)
+        };
+        let preview = |flags: &[&str]| {
+            plan(arguments(dir, &core, &profile, &config, flags), &config, vec![shared])
+        };
+        // Half of installed RAM and 70% of 12 GiB free both miss 8 GiB plus context overhead.
+        let report = preview(&[]).unwrap();
+        assert_eq!(report.deployment.as_deref(), Some("fixed"));
+        assert_eq!(report.ranks[0].occupied_limit_bytes, Some(9 << 30));
+        assert_eq!(report.memory_limit, None);
+        assert!(report.to_string().contains("75% of free unified memory"));
+        let estimates = report.estimates.unwrap();
+        assert!(estimates.device_kv_tokens >= 131_072);
+        assert_eq!(estimates.effective_kv_limit.as_deref(), Some("shared"));
+        assert!(estimates.memory.host_reserve_bytes > 0);
+        assert!(estimates.memory.device_headroom_bytes > 0);
+        let capped = preview(&["--memory-limit", "0.5"]).unwrap();
+        assert_eq!(capped.deployment.as_deref(), Some("pooled"));
+        assert_eq!(capped.ranks[0].occupied_limit_bytes, Some(8 << 30));
+
+        // The same 32 GiB workstation can expose different CUDA capacities across carveouts.
+        let gib = 1u64 << 30;
+        for (total, free, expected) in [
+            (214 * gib / 10, 2058 * gib / 100, 16 * gib),
+            (214 * gib / 10, 20 * gib, 16 * gib),
+            (16 * gib, 16 * gib, 16 * gib * 4 / 5),
+        ] {
+            let laptop = DeviceCapability {
+                installed_ram_bytes: Some(32 * gib),
+                memory: MemorySnapshot { free, total },
+                ..shared
+            };
+            let plan = plan(arguments(dir, &core, &profile, &config, &[]), &config, vec![laptop]).unwrap();
+            assert_eq!(plan.ranks[0].occupied_limit_bytes, Some(expected));
+            assert_eq!(plan.deployment.as_deref(), Some("fixed"));
+        }
+
+        let selection = CapabilitySelection {
+            devices: vec![shared],
+            host_ram: Some(shared.memory),
+            ..Default::default()
+        };
+        let (verified, _) = VerifiedCore::open_for_capabilities(
+            &core, &[publisher], &selection, None, None,
+        ).unwrap();
+        let authorized = verified.authorize("local-development", false).unwrap();
+        let (_, _, budget) = policy::ServingMemoryBudget::for_unified_host(
+            None, authorized.shared_ceiling(), [(shared.memory_class, shared.memory)],
+        ).unwrap();
+        assert_eq!(budget.occupied, Some(9 << 30));
+    }
+
+    #[test]
     fn multi_rank_unified_preview_reports_shared_host_occupied_ceiling_across_ranks() {
         use flare_helios::core::export::PublishRank;
         let temp = tempfile::tempdir().unwrap();
@@ -1072,6 +1189,7 @@ mod tests {
                 free: free_gib << 30,
                 total: total_gib << 30,
             },
+            installed_ram_bytes: None,
             multi_processor_count: None,
         };
         let report = plan(
@@ -1081,10 +1199,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.ranks.len(), 2);
-        assert_eq!(report.ranks[0].occupied_limit_bytes, Some(7 << 30));
-        assert_eq!(report.ranks[1].occupied_limit_bytes, Some(7 << 30));
+        assert_eq!(report.ranks[0].occupied_limit_bytes, Some(6 << 30));
+        assert_eq!(report.ranks[1].occupied_limit_bytes, Some(6 << 30));
         assert!(report.to_string().contains("Rank 0"));
-        assert!(report.to_string().contains("7.0 GiB cap"));
+        assert!(report.to_string().contains("6.0 GiB cap"));
     }
 
     struct MockHubServer {

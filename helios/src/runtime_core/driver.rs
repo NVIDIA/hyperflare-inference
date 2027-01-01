@@ -178,6 +178,8 @@ pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x2;
 pub const CUDA_ERROR_INVALID_VALUE: c_int = 1;
 /// `CUDA_ERROR_OUT_OF_MEMORY`: device or unified-memory allocation failed.
 pub const CUDA_ERROR_OUT_OF_MEMORY: c_int = 2;
+/// `CUDA_ERROR_NO_DEVICE`: no CUDA-capable device is detected or visible.
+pub const CUDA_ERROR_NO_DEVICE: c_int = 100;
 /// `CUDA_ERROR_INVALID_CONTEXT`: context is invalid or incompatible with the operation.
 pub const CUDA_ERROR_INVALID_CONTEXT: c_int = 201;
 /// `CUDA_ERROR_INVALID_HANDLE`: resource or stream handle is invalid for the operation.
@@ -350,7 +352,7 @@ macro_rules! driver {
     ($($field:ident: $symbol:literal($($arg:ty),*) );* $(;)?) => {
         #[derive(Clone, Copy)]
         pub struct Driver {
-            _library: &'static Library,
+            _library: Option<&'static Library>,
             pub green_ctx: Option<GreenCtxDriver>,
             pub stream_write_value64:
                 Option<unsafe extern "C" fn(Handle, u64, u64, c_uint) -> c_int>,
@@ -403,7 +405,7 @@ macro_rules! driver {
                         .ok()
                         .map(|symbol| *symbol);
                     Ok::<Self, crate::Error>(Self {
-                        _library: library,
+                        _library: Some(library),
                         green_ctx,
                         stream_write_value64,
                         memcpy_batch,
@@ -416,6 +418,51 @@ macro_rules! driver {
                         }
                     })
                     .copied()
+            }
+
+            #[cfg(test)]
+            pub(super) fn test_stub() -> Self {
+                $(
+                    unsafe extern "C" fn $field($(_: $arg),*) -> c_int {
+                        0
+                    }
+                )*
+                let mut stub = Self {
+                    _library: None,
+                    green_ctx: None,
+                    stream_write_value64: None,
+                    memcpy_batch: None,
+                    stream_get_green_ctx: None,
+                    parameter_count: None,
+                    occupancy_max_potential_cluster_size: None,
+                    occupancy_max_active_clusters: None,
+                    $($field,)*
+                };
+                unsafe extern "C" fn stub_error_name(
+                    _code: c_int,
+                    out: *mut *const c_char,
+                ) -> c_int {
+                    if !out.is_null() {
+                        unsafe {
+                            *out = c"CUDA_ERROR_TEST".as_ptr();
+                        }
+                    }
+                    0
+                }
+                unsafe extern "C" fn stub_error_string(
+                    _code: c_int,
+                    out: *mut *const c_char,
+                ) -> c_int {
+                    if !out.is_null() {
+                        unsafe {
+                            *out = c"stub driver error".as_ptr();
+                        }
+                    }
+                    0
+                }
+                stub.error_name = stub_error_name;
+                stub.error_string = stub_error_string;
+                stub
             }
         }
     };
@@ -436,6 +483,7 @@ driver! {
     context_set: "cuCtxSetCurrent"(Handle);
     context_pop: "cuCtxPopCurrent_v2"(*mut Handle);
     context_get: "cuCtxGetCurrent"(*mut Handle);
+    context_device: "cuCtxGetDevice"(*mut c_int);
     context_sync: "cuCtxSynchronize"();
     context_destroy: "cuCtxDestroy_v2"(Handle);
     ctx_get_stream_priority_range: "cuCtxGetStreamPriorityRange"(*mut c_int, *mut c_int);
@@ -563,7 +611,6 @@ impl Driver {
 
     /// Enumerate visible devices in CUDA ordinal order without creating a context.
     pub fn visible_device_uuids(&self) -> Result<Vec<[u8; 16]>> {
-        const CUDA_ERROR_NO_DEVICE: c_int = 100;
         let mut count = 0;
         let mut uuids = Vec::new();
         // SAFETY: These calls use live entrypoints and valid output storage.
@@ -729,7 +776,7 @@ mod tests {
         let first_lib = crate::os::cuda_library().expect("load CUDA library");
         for _ in 0..4 {
             let driver = Driver::load().expect("load runtime-core Driver");
-            assert!(std::ptr::eq(driver._library, first_lib));
+            assert!(std::ptr::eq(driver._library.expect("loaded CUDA library"), first_lib));
             unsafe {
                 driver.check("cuInit", (driver.init)(0)).unwrap();
                 let mut device = 0;

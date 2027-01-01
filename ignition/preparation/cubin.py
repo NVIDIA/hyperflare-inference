@@ -6,14 +6,91 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 
-_CACHE: dict[tuple[Path, tuple[int, int], Path | None], Path] = {}
+_CACHE: dict[tuple[Path, tuple[int, int], Path | None, str], Path] = {}
+_FALLBACK_LOCK = threading.Lock()
+_FALLBACK_DIRS: dict[str, tuple[int, Path]] = {}
+_FALLBACK_CLEANUP_REGISTERED = False
+
+
+def _is_private_dir(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    if hasattr(os, "getuid"):
+        return st.st_uid == os.getuid() and (st.st_mode & 0o077) == 0
+    return True
+
+
+def _cleanup_fallback_dirs() -> None:
+    pid = os.getpid()
+    with _FALLBACK_LOCK:
+        owned = [
+            path
+            for owner_pid, path in _FALLBACK_DIRS.values()
+            if owner_pid == pid
+        ]
+        for key, (owner_pid, _) in list(_FALLBACK_DIRS.items()):
+            if owner_pid == pid:
+                _FALLBACK_DIRS.pop(key, None)
+    for path in owned:
+        if _is_private_dir(path):
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def _fallback_cache_dir(cache_name: str) -> Path:
+    global _FALLBACK_CLEANUP_REGISTERED
+    pid = os.getpid()
+    prefix = f"flare-{cache_name.replace('_', '-')}-cubins-"
+    with _FALLBACK_LOCK:
+        existing = _FALLBACK_DIRS.get(cache_name)
+        if existing is not None:
+            owner_pid, path = existing
+            if owner_pid == pid and _is_private_dir(path):
+                return path
+            if owner_pid == pid:
+                _FALLBACK_DIRS.pop(cache_name, None)
+        created = Path(tempfile.mkdtemp(prefix=prefix))
+        _FALLBACK_DIRS[cache_name] = (pid, created)
+        if not _FALLBACK_CLEANUP_REGISTERED:
+            atexit.register(_cleanup_fallback_dirs)
+            _FALLBACK_CLEANUP_REGISTERED = True
+        return created
+
+
+def _resolve_cache_dir(cache_dir: Path | None, cache_name: str) -> Path:
+    if cache_dir is not None:
+        candidate = Path(cache_dir) / cache_name
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return candidate
+        except OSError:
+            pass
+    if hasattr(os, "getuid"):
+        uid = os.getuid()
+        candidate = (
+            Path(tempfile.gettempdir())
+            / f"flare-{cache_name.replace('_', '-')}-cubins-{uid}"
+        )
+        try:
+            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if _is_private_dir(candidate):
+                return candidate
+        except OSError:
+            pass
+    return _fallback_cache_dir(cache_name)
 
 
 def _find_nvcc() -> str:
@@ -45,7 +122,12 @@ def _target_arch(capability: tuple[int, int]) -> str:
 def compile_cubin(
     source: Path, capability: tuple[int, int], cache_dir: Path | None, cache_name: str
 ) -> Path:
-    cache_key = (source, capability, None if cache_dir is None else Path(cache_dir))
+    cache_key = (
+        source,
+        capability,
+        None if cache_dir is None else Path(cache_dir),
+        cache_name,
+    )
     cached = _CACHE.get(cache_key)
     if cached is not None and cached.is_file():
         return cached
@@ -65,26 +147,7 @@ def compile_cubin(
         arch.encode() + b"\0" + version.encode() + b"\0" + source_bytes
     ).hexdigest()[:24]
 
-    resolved_dir: Path | None = None
-    if cache_dir is not None:
-        candidate = Path(cache_dir) / cache_name
-        try:
-            candidate.mkdir(parents=True, exist_ok=True)
-            resolved_dir = candidate
-        except OSError:
-            pass
-    if resolved_dir is None and hasattr(os, "getuid"):
-        uid = os.getuid()
-        candidate = Path(tempfile.gettempdir()) / f"flare-{cache_name.replace('_', '-')}-cubins-{uid}"
-        try:
-            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
-            st = os.lstat(candidate)
-            if not os.path.islink(candidate) and st.st_uid == uid and (st.st_mode & 0o077) == 0:
-                resolved_dir = candidate
-        except OSError:
-            pass
-    if resolved_dir is None:
-        resolved_dir = Path(tempfile.mkdtemp(prefix=f"flare-{cache_name}-cubins-"))
+    resolved_dir = _resolve_cache_dir(cache_dir, cache_name)
     out = resolved_dir / f"{source.stem}-{arch}-{digest}.cubin"
     if out.is_file():
         cached_data = out.read_bytes()

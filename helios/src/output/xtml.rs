@@ -90,7 +90,8 @@ impl XtmlOutput {
                 self.pending_text.drain(..index + marker.len());
                 self.pending_controls.pop_front();
             } else {
-                let visible = self.pending_text.len() - partial(&self.pending_text, marker);
+                let visible = self.pending_text.len()
+                    - super::tagged::partial_marker(&self.pending_text, &[marker.as_str()]);
                 encoded.push_str(&escape(&self.pending_text[..visible]));
                 self.pending_text.drain(..visible);
                 break;
@@ -111,7 +112,8 @@ impl XtmlOutput {
                 Channel::Reasoning => {
                     let boundary = self.buffer.find(THINK_CLOSE);
                     let visible = boundary.unwrap_or_else(|| {
-                        self.buffer.len() - partial(&self.buffer, THINK_CLOSE)
+                        self.buffer.len()
+                            - super::tagged::partial_marker(&self.buffer, &[THINK_CLOSE])
                     });
                     let text: String = self.buffer.drain(..visible).collect();
                     if !text.is_empty() {
@@ -272,7 +274,7 @@ impl XtmlOutput {
         // On OutputLimit or UserStop, discard any trailing partial control token
         // before escaping ordinary pending text so a truncated marker never leaks.
         if let Some(marker) = self.pending_controls.front() {
-            let held = partial(&self.pending_text, marker);
+            let held = super::tagged::partial_marker(&self.pending_text, &[marker.as_str()]);
             let keep = self.pending_text.len() - held;
             self.pending_text.truncate(keep);
         }
@@ -283,7 +285,7 @@ impl XtmlOutput {
                 .map(|at| self.buffer.truncate(at))
                 .is_some()
         } else {
-            let held = partial(&self.buffer, THINK_CLOSE);
+            let held = super::tagged::partial_marker(&self.buffer, &[THINK_CLOSE]);
             if held > 0 {
                 self.buffer.truncate(self.buffer.len() - held);
                 true
@@ -319,13 +321,6 @@ fn escape(text: &str) -> String {
 
 fn unescape(text: &str) -> String {
     text.replace("&lt;", "<").replace("&amp;", "&")
-}
-
-fn partial(text: &str, marker: &str) -> usize {
-    (1..marker.len())
-        .rev()
-        .find(|&length| text.ends_with(&marker[..length]))
-        .unwrap_or(0)
 }
 
 fn attributes<'a>(text: &'a str, tag: &str) -> Result<(Map<String, Value>, &'a str)> {
@@ -1071,5 +1066,52 @@ mod tests {
                 assert_eq!(result.unwrap(), Vec::<Event>::new());
             }
         }
+    }
+
+    #[test]
+    fn multibyte_control_marker_does_not_panic_when_split_across_chunks() {
+        let marker = "<｜ctrl｜>";
+        let mut p = XtmlOutput::new(
+            OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Reasoning,
+                tools: vec![],
+            },
+            vec![(99, marker.into())],
+        );
+        p.push(Input::Token(99)).unwrap();
+        let mut events = p.push(Input::Text("hi<｜")).unwrap();
+        events.extend(p.push(Input::Text("ctrl｜>bye")).unwrap());
+        events.extend(p.finish(Termination::Eos).unwrap());
+        let reasoning: String = events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Reasoning(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, format!("hi{marker}bye"));
+
+        // Truncated multibyte control marker at OutputLimit also uses char-boundary matching
+        // and strips the trailing partial control prefix without panicking.
+        let mut p_limit = XtmlOutput::new(
+            OutputConfig {
+                structured: false,
+                start: crate::output::tagged::OutputStart::Reasoning,
+                tools: vec![],
+            },
+            vec![(99, marker.into())],
+        );
+        p_limit.push(Input::Token(99)).unwrap();
+        let mut limit_events = p_limit.push(Input::Text("hi<｜")).unwrap();
+        limit_events.extend(p_limit.finish(Termination::OutputLimit).unwrap());
+        let limit_reasoning: String = limit_events
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Reasoning(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limit_reasoning, "hi");
     }
 }

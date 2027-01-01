@@ -12,6 +12,7 @@ use crate::proto::v2::{
 };
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::{Request, Response, Status, Streaming};
@@ -20,6 +21,9 @@ use tonic::{Request, Response, Status, Streaming};
 const OUTBOUND: usize = 4096;
 /// Maximum concurrent open `Session` and `Rank` streams served by one pool manager.
 const MAX_SESSIONS: usize = 1024;
+/// Maximum time a newly opened `Session` or `Rank` stream may stall before sending
+/// its initial `Open` or `Attach` message while holding a session permit.
+const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 type SessionStream = Pin<Box<dyn Stream<Item = Result<ServerMessage, Status>> + Send>>;
 type RankStream = Pin<Box<dyn Stream<Item = Result<v2::RankServerMessage, Status>> + Send>>;
@@ -50,6 +54,7 @@ pub struct PoolService {
     session_permits: Arc<Semaphore>,
     /// BLAKE2b-256 digest of `--auth-token-file`, enforced on non-Unix (`--listen`) RPCs.
     auth_token: Option<Arc<[u8; 32]>>,
+    first_message_timeout: Duration,
 }
 
 impl PoolService {
@@ -62,6 +67,30 @@ impl PoolService {
             handle,
             session_permits: Arc::new(Semaphore::new(MAX_SESSIONS)),
             auth_token: auth_token.map(Arc::new),
+            first_message_timeout: FIRST_MESSAGE_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_first_message_timeout(mut self, timeout: Duration) -> Self {
+        self.first_message_timeout = timeout;
+        self
+    }
+
+    async fn next_initial_message<I>(
+        &self,
+        inbound: &mut Streaming<I>,
+        expected: &'static str,
+    ) -> Result<I, Status> {
+        match tokio::time::timeout(self.first_message_timeout, inbound.message()).await {
+            Ok(Ok(Some(message))) => Ok(message),
+            Ok(Ok(None)) => Err(Status::invalid_argument(format!(
+                "the stream ended before `{expected}`"
+            ))),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(Status::deadline_exceeded(format!(
+                "timed out waiting for initial `{expected}` message"
+            ))),
         }
     }
 
@@ -164,10 +193,7 @@ impl Pool for PoolService {
             ));
         };
         let mut inbound = request.into_inner();
-        let first = inbound
-            .message()
-            .await?
-            .ok_or_else(|| Status::invalid_argument("the stream ended before `attach`"))?;
+        let first = self.next_initial_message(&mut inbound, "attach").await?;
         let Some(v2::rank_client_message::M::Attach(attach)) = first.m else {
             return Err(Status::invalid_argument(
                 "the first message must be `attach`",
@@ -230,10 +256,7 @@ impl Pool for PoolService {
             ));
         };
         let mut inbound = request.into_inner();
-        let first = inbound
-            .message()
-            .await?
-            .ok_or_else(|| Status::invalid_argument("the stream ended before `open`"))?;
+        let first = self.next_initial_message(&mut inbound, "open").await?;
         let Some(v2::client_message::M::Open(open)) = first.m else {
             return Err(Status::invalid_argument("the first message must be `open`"));
         };
@@ -421,6 +444,63 @@ mod tests {
         assert!(stream.next().await.is_none());
         task.await.unwrap();
         assert_eq!(svc.session_permits.available_permits(), MAX_SESSIONS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_initial_session_and_rank_streams_time_out_and_release_permits() {
+        let (_core, handle, _rx) = Core::new(
+            PoolConfig::default(),
+            v2::SharedMemory::default(),
+            Arena::new(4096).unwrap(),
+            None,
+        );
+        let svc = PoolService::new(handle).with_first_message_timeout(Duration::from_millis(50));
+        // Hold all permits except one so a stalled stream temporarily exhausts the pool
+        // and must release its permit upon initial-message timeout.
+        let _held: Vec<_> = (0..MAX_SESSIONS - 1)
+            .map(|_| svc.session_permits.clone().try_acquire_owned().unwrap())
+            .collect();
+        assert_eq!(svc.session_permits.available_permits(), 1);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_svc = svc.clone();
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(v2::pool_server::PoolServer::new(server_svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = v2::pool_client::PoolClient::new(channel);
+        let bound = Duration::from_secs(2);
+
+        // 1. Stalled Session stream (sender stays open, sends no `Open` message) times out
+        // and returns the permit to the semaphore.
+        let (_session_tx, session_rx) = mpsc::channel::<ClientMessage>(1);
+        let err = tokio::time::timeout(bound, client.session(ReceiverStream::new(session_rx)))
+            .await
+            .expect("stalled Session RPC must time out promptly")
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded, "{err}");
+        assert_eq!(svc.session_permits.available_permits(), 1);
+
+        // 2. Stalled Rank stream (sender stays open, sends no `Attach` message) times out
+        // and returns the permit to the semaphore.
+        let (_rank_tx, rank_rx) = mpsc::channel::<v2::RankClientMessage>(1);
+        let err = tokio::time::timeout(bound, client.rank(ReceiverStream::new(rank_rx)))
+            .await
+            .expect("stalled Rank RPC must time out promptly")
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::DeadlineExceeded, "{err}");
+        assert_eq!(svc.session_permits.available_permits(), 1);
+
+        server.abort();
     }
 }
 

@@ -133,7 +133,7 @@ def text_inputs(kind):
     return {v["buffer"]: v for v in values}
 
 
-from .execution import _DIFFUSION_KINDS
+from .execution import _DIFFUSION_KINDS, _PATCH_KINDS
 _TEXT_FORWARD_KINDS = frozenset({
     "prefill",
     "terminal_prefill",
@@ -169,6 +169,14 @@ _ENCODE_GRAPH_OPS = frozenset({
 _VISION_GRAPH_OPS = frozenset({
     p.VISION,
     "VISION",
+})
+_PATCH_GRAPH_OPS = frozenset({
+    p.PATCH_BEGIN,
+    p.PATCH_ACCUMULATE,
+    p.PATCH_COMMIT,
+    "PATCH_BEGIN",
+    "PATCH_ACCUMULATE",
+    "PATCH_COMMIT",
 })
 _DIFFUSION_GRAPH_OPS = frozenset({
     p.DIFFUSION_ENCODE,
@@ -351,8 +359,15 @@ def encode_inputs(*, core_parameters=(), core_parameter_indexing=p.SUBMISSION_RO
     return result
 
 
+def patch_inputs():
+    """Uploads for weight-patching adapter graphs (`PATCH_BEGIN`, `PATCH_ACCUMULATE`, `PATCH_COMMIT`)."""
+    return {
+        "adapter_scale": binding("adapter_scale", p.ADAPTER_SCALE, p.SCALAR),
+    }
+
+
 def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=None, rows=1,
-                    embedding_tables=(), outputs=None, buffers=None):
+                    embedding_tables=(), outputs=None, buffers=None, patch_targets=None):
     """Bind semantic uploads and outputs to the captured catalog; omitted transfers retain device bytes."""
     result = []
     is_encode_core = continuation is None and any(s.kind == "encode" for s in signatures.values())
@@ -364,10 +379,10 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
         values = [selected[field] for field in signature.inputs if field in selected]
         states = (
             []
-            if kind in ("vision", "audio_encode", "encode") or continuation is None
+            if kind in ("vision", "audio_encode", "encode", *_PATCH_KINDS) or continuation is None
             else [dict(view=continuation, access=p.READ_WRITE)]
         )
-        if pending is not None and kind not in ("snapshot", "vision", "audio_encode", "encode", *_DIFFUSION_KINDS):
+        if pending is not None and kind not in ("snapshot", "vision", "audio_encode", "encode", *_DIFFUSION_KINDS, *_PATCH_KINDS):
             states.append(dict(view=pending, access=p.WRITE if kind in ("init", "restore") else p.READ_WRITE))
         if outputs is not None and name in outputs:
             graph_outputs = list(outputs[name])
@@ -381,16 +396,19 @@ def graph_contracts(signatures, inputs, *, continuation, pending=None, cursor=No
             graph_outputs = []
         state_rows = (
             0
-            if kind == "encode" or (kind == "vision" and is_encode_core)
+            if kind in ("encode", *_PATCH_KINDS) or (kind == "vision" and is_encode_core)
             else (signature.token_capacity if rows is None and kind == "speculative" else (rows or 1))
         )
-        result.append(dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, outputs=graph_outputs,
+        entry = dict(graph=name, kind=p.GraphOperation.Value(kind.upper()), inputs=values, outputs=graph_outputs,
             state=states, tuned_bindings=[],
             state_rows_per_request=state_rows,
             draft_cursor=cursor if signature.speculation_enabled and kind in ("speculative", "mixed") else None,
             embedding_tables=list(embedding_tables) if kind in (
                 "prefill", "terminal_prefill", "scored_prefill", "decode", "speculative", "mixed") else [],
-            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", "encode", *_DIFFUSION_KINDS) else None))
+            pending_token=pending if kind not in ("init", "restore", "snapshot", "vision", "audio_encode", "encode", *_DIFFUSION_KINDS, *_PATCH_KINDS) else None)
+        if patch_targets is not None and name in patch_targets and patch_targets[name]:
+            entry["patch_target"] = str(patch_targets[name])
+        result.append(entry)
     return result
 
 
@@ -439,8 +457,19 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
     if tools_kind is None:
         if tag_separator:
             raise ValueError("tag_separator requires a tool parser")
+        expected_tool_open = None
         tool_spec = None
     else:
+        if tools_kind in (p.DELIMITED_ARGS_JSON, p.TAGGED_JSON):
+            expected_tool_open = tool_open
+        elif tools_kind in (p.QWEN_CODER, p.GLM_ARGUMENT_TAGS):
+            expected_tool_open = "<tool_call>"
+        elif tools_kind == p.GEMMA_CALL:
+            expected_tool_open = "<|tool_call>"
+        elif tools_kind == p.XML_FUNCTION_ELEMENTS:
+            expected_tool_open = "<function"
+        else:
+            expected_tool_open = None
         tool_spec = dict(kind=tools_kind, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
         if tool_open:
             tool_spec["open"] = tool_open
@@ -450,6 +479,8 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
             tool_spec["args_marker"] = args_marker
         if call_id_marker:
             tool_spec["call_id_marker"] = call_id_marker
+    if any(marker != expected_tool_open for marker in terminal_markers):
+        raise ValueError("terminal_markers must match the selected tool parser opening delimiter")
     result = dict(tools=tool_spec,
         reasoning=dict(kind=p.THINK_TAGS, open=reasoning_open, close=reasoning_close,
                        wrapping_newlines=wrapping_newlines, terminal_markers=list(terminal_markers)),
@@ -781,13 +812,16 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
     has_diffusion = any(graph.get("kind") in _DIFFUSION_GRAPH_OPS for graph in graphs)
     has_encode = any(graph.get("kind") in _ENCODE_GRAPH_OPS for graph in graphs)
     has_vision_graph = any(graph.get("kind") in _VISION_GRAPH_OPS for graph in graphs)
+    has_patch = any(graph.get("kind") in _PATCH_GRAPH_OPS for graph in graphs)
+    if has_patch and (has_text or has_diffusion or has_encode or has_vision_graph):
+        raise ValueError("adapter patch graphs cannot be mixed with text, diffusion, encode, or vision graphs")
     if has_encode and (has_text or has_diffusion):
         raise ValueError("stateless encode graphs cannot be mixed with text or diffusion graphs")
     if (iteration_bounds is not None) != has_diffusion:
         if has_diffusion:
             raise ValueError("diffusion model_contract requires iteration_bounds")
         raise ValueError("iteration_bounds is only valid on a diffusion model_contract")
-    if has_text or (not has_diffusion and not has_encode):
+    if has_text or (not has_diffusion and not has_encode and not has_patch):
         if not vocabulary or not page_tokens:
             raise ValueError("text-generation model_contract requires positive vocabulary and page_tokens")
     if has_diffusion:
@@ -811,12 +845,22 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
             raise ValueError("encode model_contract requires positive input_vocabulary")
         if isinstance(frontend, Mapping) and frontend.get("position_dimensions", 0) != 0:
             raise ValueError("encode model_contract requires 1D positions (position_dimensions == 0)")
+    if has_patch:
+        if vocabulary != 0 or resolved_input_vocabulary != 0 or page_tokens != 0 or page_tables or regions or codec_layout is not None:
+            raise ValueError("adapter model_contract requires zero vocabularies and zero-KV cache contract")
+        if not is_disabled_vision(vision):
+            raise ValueError("adapter model_contract cannot enable vision")
+        if not is_disabled_audio_input(audio_input):
+            raise ValueError("adapter model_contract cannot enable audio_input")
+        if frontend is not None:
+            raise ValueError("adapter model_contract cannot declare frontend metadata")
     if resolved_input_vocabulary < vocabulary:
         raise ValueError("input_vocabulary must be at least vocabulary")
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,
         vision=normalized_vision if normalized_vision is not None else {**disabled_vision(), **(vision or {})},
         cache=dict(page_tokens=page_tokens, page_tables=list(page_tables), regions=list(regions),
-                   **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs, frontend=frontend)
+                   **({"codec_layout": codec_layout} if codec_layout else {})), graphs=graphs,
+        **({"frontend": frontend} if frontend is not None else {}))
     if core_parameters:
         result["core_parameters"] = list(core_parameters)
     if iteration_bounds is not None:

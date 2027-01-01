@@ -96,11 +96,8 @@ fn unique_companion_path(
     identity: PayloadId,
     used: &mut BTreeSet<String>,
 ) -> Result<String> {
-    let candidate = crate::core::container::normalized_payload_companion(file, tensor, identity);
-    if candidate != "model.safetensors"
-        && container::validate_relative_path(&candidate).is_ok()
-        && !container::path_conflicts(&candidate, used)
-    {
+    let candidate = container::normalized_payload_companion(file, tensor, identity);
+    if !container::path_conflicts(&candidate, used) {
         used.insert(candidate.clone());
         return Ok(candidate);
     }
@@ -1181,23 +1178,6 @@ fn engram_payload_ids(engram: &wire::Engram) -> Vec<Vec<u8>> {
     ids
 }
 
-fn normalized_relative(file: &str, tensor: &str, identity: PayloadId) -> Option<String> {
-    let valid = |relative: &str| {
-        schema::location_path(relative).is_ok()
-            && container::validate_relative_path(relative).is_ok()
-    };
-    let relative = container::normalized_payload_companion(file, tensor, identity);
-    if valid(&relative) {
-        return Some(relative);
-    }
-    let fallback = container::normalized_payload_companion(
-        "",
-        &format!("packed.{}", identity.to_hex()),
-        identity,
-    );
-    valid(&fallback).then_some(fallback)
-}
-
 struct AssembledSource {
     metadata: Metadata,
     core: wire::CoreBody,
@@ -1816,6 +1796,7 @@ pub fn assemble_deployments_with(
             || source.core.sampling_defaults != canonical_source.core.sampling_defaults
             || source.core.publisher != canonical_source.core.publisher
             || source.core.assets != canonical_source.core.assets
+            || source.core.adapter != canonical_source.core.adapter
         {
             return Err(invalid(
                 "source cores do not describe the same prepared model",
@@ -1961,8 +1942,8 @@ pub fn assemble_deployments_with(
                 },
             );
         } else {
-            let preferred = normalized_relative(&location.file, &location.tensor, id)
-                .unwrap_or_else(|| format!("weights/assembled/{id}.safetensors"));
+            let preferred =
+                container::normalized_payload_companion(&location.file, &location.tensor, id);
             let candidate = CompanionCandidate {
                 priority: companion_path_priority(&preferred),
                 order: companion_order,
@@ -2008,8 +1989,8 @@ pub fn assemble_deployments_with(
             }
             return Ok(());
         };
-        let preferred = normalized_relative(&location.file, &location.tensor, id)
-            .unwrap_or_else(|| format!("weights/assembled/{id}.safetensors"));
+        let preferred =
+            container::normalized_payload_companion(&location.file, &location.tensor, id);
         let candidate = CompanionCandidate {
             priority: companion_path_priority(&preferred),
             order: companion_order,
@@ -2902,6 +2883,7 @@ mod tests {
                 deployment_id: "sm120-tp1".into(),
                 body_digest: protect::sha256(&deployment_bytes).to_vec(),
             }],
+            adapter: None,
         };
         let mut builder =
             protect::EnvelopeBuilder::new(core.encode_to_vec(), public_key, core_id).unwrap();
@@ -4279,6 +4261,7 @@ mod tests {
                 },
             ],
             deployments: vec![],
+            adapter: None,
         };
         let core_id = [tp as u8; 32];
         let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
@@ -8425,11 +8408,10 @@ mod tests {
                 .iter_mut()
                 .find(|l| l.file == "engram/weights-rank-0.safetensors")
                 .unwrap();
-            fs::rename(
-                engram_tp2.join("engram/weights-rank-0.safetensors"),
-                engram_tp2.join("engram/tp1-weights.safetensors"),
-            )
-            .unwrap();
+            crate::core::cache::replace_sealed(
+                &engram_tp2.join("engram/weights-rank-0.safetensors"),
+                &engram_tp2.join("engram/tp1-weights.safetensors"),
+            );
             first_engram.file = "engram/tp1-weights.safetensors".into();
             let manifest = meta.primary().tensor(reader::MANIFEST).unwrap();
             let primary_path = engram_tp2.join("model.safetensors");
@@ -8456,7 +8438,7 @@ mod tests {
             writer.finish().unwrap();
             drop(out);
             drop(meta);
-            fs::rename(temp_primary, primary_path).unwrap();
+            crate::core::cache::replace_sealed(&temp_primary, &primary_path);
         }
         let engram_out = scratch.join("engram-assembled");
         assemble_deployments(&CombineRequest {
@@ -8850,7 +8832,7 @@ mod tests {
             )
             .unwrap();
         writer.finish().unwrap();
-        fs::rename(&temp, &primary_path).unwrap();
+        crate::core::cache::replace_sealed(&temp, &primary_path);
         encoded
     }
 

@@ -383,6 +383,17 @@ impl Inputs {
         self.staging.uploads()
     }
 
+    /// Drop cached device-resident unconstrained grammar masks after VMM sleep/wake remaps and
+    /// reinitializes device buffers so the next submission re-uploads every required row.
+    pub fn invalidate_device_caches(&mut self) {
+        self.unconstrained_masks.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_unconstrained_mask_count(&self) -> usize {
+        self.unconstrained_masks.len()
+    }
+
     pub fn completion_contract(
         &self,
         step: &crate::scheduler::ScheduledStep,

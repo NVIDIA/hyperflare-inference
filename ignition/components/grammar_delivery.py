@@ -15,7 +15,12 @@ import triton
 import triton.language as tl
 
 from ignition.components.capacity import MAX_CONCURRENCY
-from ignition.components.readiness import PreparedReadinessWait, ReadinessTimings, wait_for_readiness
+from ignition.components.readiness import (
+    PreparedReadinessWait,
+    ReadinessTimings,
+    wait_external_event,
+    wait_for_readiness,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.storage_views import MappedHostAllocation
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -448,13 +453,7 @@ def _wait_grammar_masks(
     if interval >= 0:
         wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
         return
-    from cuda.bindings import driver
-
-    stream = torch.cuda.current_stream(source.device)
-    flags = int(torch.cuda.is_current_stream_capturing())
-    status, = driver.cuStreamWaitEvent(driver.CUstream(stream.cuda_stream), driver.CUevent(event), flags)
-    if int(status):
-        raise RuntimeError(f"grammar readiness wait failed: {status}")
+    wait_external_event(source.device, event, label="grammar readiness wait")
 
 
 @_wait_grammar_masks.register_fake

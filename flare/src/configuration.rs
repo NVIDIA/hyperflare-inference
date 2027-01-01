@@ -118,6 +118,8 @@ pub struct Paths {
     pub hub_cache: Option<String>,
     pub video_dir: Option<String>,
     pub audio_voices_dir: Option<String>,
+    /// Additional non-cache-managed directories of prepared adapter cores scanned alongside `<core_cache>/adapters`.
+    pub adapter_dirs: Vec<String>,
     /// Private host directory through which local replicas share RAM-resident embedding tables.
     pub embedding_table_share: Option<String>,
 }
@@ -323,6 +325,21 @@ impl Configuration {
     /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
     pub fn audio_voices_dir(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.audio_voices_dir.as_deref()).map(|path| expand(home, Path::new(path)))
+    }
+    /// Additional directories of prepared adapter cores scanned alongside `<core_cache>/adapters`.
+    pub fn adapter_dirs(&self, home: &Path) -> Result<Vec<PathBuf>, Failure> {
+        let mut dirs = Vec::with_capacity(self.paths.adapter_dirs.len());
+        for raw in &self.paths.adapter_dirs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("paths.adapter_dirs entries must not be empty".into());
+            }
+            let path = expand(home, Path::new(trimmed));
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        Ok(dirs)
     }
     /// Host directory through which local replicas share RAM-resident embedding tables
     /// (`--embedding-table-share-directory`).

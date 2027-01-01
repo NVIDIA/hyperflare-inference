@@ -193,6 +193,8 @@ pub(crate) struct Ranks {
     queries: HashMap<u64, (XferOwner, BTreeSet<usize>)>,
     /// Terminal events queued synchronously (e.g., Bind send failure) for delivery on next `poll()`.
     pending_events: Vec<RankEvent>,
+    /// True once `close_all()` has sent `Msg::Close` to all peers.
+    closed_all: bool,
 }
 
 impl Ranks {
@@ -295,6 +297,7 @@ impl Ranks {
             next_query: 0,
             queries: HashMap::new(),
             pending_events: Vec::new(),
+            closed_all: false,
         })
     }
 
@@ -442,11 +445,20 @@ impl Ranks {
             .collect()
     }
 
-    /// Every open transfer, on any rank.
-    /// Tell every agent the pool is off for this instance.
+    /// Tell every agent the pool is off for this instance and flush the notice under
+    /// one shared deadline so a stalled earlier peer does not delay healthy later peers.
     pub(crate) fn close_all(&mut self) {
+        if self.closed_all {
+            return;
+        }
+        self.closed_all = true;
         for peer in &mut self.peers {
             let _ = peer.end.send_rank(Msg::Close);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        for peer in &mut self.peers {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = peer.end.drain_outgoing(remaining);
         }
     }
 

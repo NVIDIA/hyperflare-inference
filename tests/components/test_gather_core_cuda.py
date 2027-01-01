@@ -24,7 +24,12 @@ def test_exported_gather_profiles_and_native_replay(tmp_path):
         cwd=root, text=True, capture_output=True, timeout=600)
     assert exported.returncode == 0, exported.stdout + exported.stderr
     assert "all four preparation ranks exited" in exported.stdout
-    replay = subprocess.run([str(target / "debug/test_fixed_runtime_core"), str(tmp_path), "--tp4-collective"],
+    from ignition.preparation.module_images import cupti_library
+
+    replay = subprocess.run([
+        str(target / "debug/test_fixed_runtime_core"), str(tmp_path),
+        "--tp4-collective", "--cupti", str(cupti_library()),
+    ],
         cwd=root, text=True, capture_output=True, timeout=180)
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert "native TP4 collective core replay passed after Python exit" in replay.stdout

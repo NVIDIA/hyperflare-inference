@@ -15,7 +15,10 @@ use std::{
 use crate::{
     cache::Fence,
     execution::{ExecutionTiming, GraphDescriptor, GraphKind, REQUEST_LANES},
-    scheduler::{RequestHandle, RequestPhase, ScheduledPlan, ScheduledStep, SubmittedTiming},
+    scheduler::{
+        RequestHandle, RequestPhase, RequestScheduler, ScheduledStep, SubmittedTiming,
+        diffusion::DiffusionProgress,
+    },
 };
 
 pub(in crate::server) const TRACE_CAPACITY: usize = 1024;
@@ -37,7 +40,7 @@ pub(in crate::server) struct GraphSample {
     pub gpu_ns: Option<u64>,
     pub wall_ns: u64,
     pub queued: bool,
-    pub selection: SubmittedTiming,
+    pub selection: Option<SubmittedTiming>,
     pub credit_after_ns: f64,
     pub generations: [u64; REQUEST_LANES],
 }
@@ -52,15 +55,27 @@ pub(in crate::server) struct Dispatch {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::server) struct RequestDetail {
-    pub handle: RequestHandle,
-    pub phase: RequestPhase,
-    pub consumed: u64,
-    pub prompt: usize,
-    pub generated: u32,
-    pub last_progress_ns: u64,
-    pub last_output_ns: Option<u64>,
-    pub published_deliveries: u64,
+pub(in crate::server) enum RequestDetail {
+    Text {
+        handle: RequestHandle,
+        phase: RequestPhase,
+        consumed: u64,
+        prompt: usize,
+        generated: u32,
+        last_progress_ns: u64,
+        last_output_ns: Option<u64>,
+        published_deliveries: u64,
+    },
+    Diffusion(DiffusionProgress),
+}
+
+impl RequestDetail {
+    pub fn handle(&self) -> RequestHandle {
+        match self {
+            Self::Text { handle, .. } => *handle,
+            Self::Diffusion(request) => request.handle,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -149,13 +164,13 @@ impl SchedulerMetrics {
         }
     }
 
-    pub fn submitted(&self, at_ns: u64, graph: usize, plan: &ScheduledPlan, feedback: bool) {
+    pub fn submitted(&self, graph: usize, requests: usize, estimate_ns: u64, feedback: bool) {
         self.write(|trace| {
             trace.dispatch = Some(Dispatch {
-                at_ns,
+                at_ns: super::super::observation::monotonic_ns(),
                 graph,
-                requests: plan.lanes.len(),
-                estimate_ns: plan.estimated_duration_ns(),
+                requests,
+                estimate_ns,
                 feedback,
             })
         });
@@ -180,10 +195,26 @@ impl SchedulerMetrics {
             .unwrap_or(if timing.queued { 0 } else { timing.wall_ns });
         self.execution_ns[reason].fetch_add(duration, Ordering::Relaxed);
         self.executions[reason].fetch_add(1, Ordering::Relaxed);
+        self.record_completion(
+            at_ns, fence, graph, timing, step.lanes.iter().map(|lane| lane.request),
+            Some(selection), credit_after_ns,
+        );
+    }
+
+    pub fn record_completion(
+        &self,
+        at_ns: u64,
+        fence: Fence,
+        graph: usize,
+        timing: ExecutionTiming,
+        requests: impl Iterator<Item = RequestHandle>,
+        selection: Option<SubmittedTiming>,
+        credit_after_ns: f64,
+    ) {
         self.write(|trace| {
             let mut generations = [0; REQUEST_LANES];
-            for lane in &step.lanes {
-                generations[lane.request.slot as usize] = lane.request.generation;
+            for handle in requests {
+                generations[handle.slot as usize] = handle.generation;
             }
             if trace.samples.len() == TRACE_CAPACITY {
                 trace.samples.pop_front();
@@ -205,6 +236,35 @@ impl SchedulerMetrics {
                     .max()
                     .filter(|ns| *ns > 0),
             });
+        });
+    }
+
+    pub fn sample_requests(
+        &self,
+        scheduler: &RequestScheduler,
+        text: impl Fn(usize) -> Option<RequestHandle>,
+    ) {
+        self.details(|| SchedulerDetail {
+            at_ns: super::super::observation::monotonic_ns(),
+            outstanding: scheduler.outstanding_frames(),
+            requests: std::array::from_fn(|slot| {
+                if let Some(handle) = text(slot) {
+                    let live = scheduler.request(handle).ok()?;
+                    let accounting = live.accounting();
+                    Some(RequestDetail::Text {
+                        handle,
+                        phase: live.phase,
+                        consumed: live.consumed_tokens,
+                        prompt: live.prompt_tokens,
+                        generated: live.generated_tokens,
+                        last_progress_ns: accounting.last_progress_ns,
+                        last_output_ns: accounting.last_output_ns,
+                        published_deliveries: accounting.published_deliveries,
+                    })
+                } else {
+                    scheduler.diffusion_progress(slot).map(RequestDetail::Diffusion)
+                }
+            }),
         });
     }
 
@@ -287,7 +347,7 @@ mod tests {
         );
         assert!(samples.iter().all(|sample| {
             sample.fence.0 == sample.at_ns + 1
-                && sample.selection.retained_ns == sample.at_ns + 100
+                && sample.selection.unwrap().retained_ns == sample.at_ns + 100
                 && sample.credit_after_ns == -(sample.at_ns as f64)
         }));
         metrics.stop();
@@ -342,11 +402,12 @@ mod tests {
         let (_, dispatch) = metrics.drain(&mut samples);
         assert_eq!(dispatch.unwrap().graph, 9);
         let sample = samples.front().unwrap();
-        assert_eq!((sample.fence, sample.graph, sample.selection.retained_ns), (Fence(1), 3, 40));
-        assert!(matches!(sample.selection.origin, TimingOrigin::Refresh));
-        assert!(matches!(sample.selection.freshness, CostFreshness::Stale));
-        assert_eq!(sample.selection.observed_at_ns, Some(10));
-        assert_eq!((sample.selection.commit_ns, sample.selection.credit_ns), (100, 5.0));
+        let selection = sample.selection.unwrap();
+        assert_eq!((sample.fence, sample.graph, selection.retained_ns), (Fence(1), 3, 40));
+        assert!(matches!(selection.origin, TimingOrigin::Refresh));
+        assert!(matches!(selection.freshness, CostFreshness::Stale));
+        assert_eq!(selection.observed_at_ns, Some(10));
+        assert_eq!((selection.commit_ns, selection.credit_ns), (100, 5.0));
         assert_eq!((sample.gpu_ns, sample.wall_ns, sample.credit_after_ns), (None, 60, -55.0));
         metrics.stop();
         metrics.start();
@@ -361,8 +422,37 @@ mod tests {
         metrics.drain(&mut samples);
         assert_eq!(samples.len(), 1);
         let sample = samples.front().unwrap();
-        assert_eq!((sample.fence, sample.graph, sample.selection.retained_ns), (Fence(2), 9, 18));
+        assert_eq!((sample.fence, sample.graph, sample.selection.unwrap().retained_ns), (Fence(2), 9, 18));
         assert_eq!((sample.gpu_ns, sample.wall_ns, sample.queued), (Some(20), 500, true));
+    }
+
+    #[test]
+    fn sampling_observes_live_diffusion_slots_and_clears_cancelled_handles() {
+        use crate::scheduler::{DiffusionCatalog, DiffusionPhase, DiffusionRequestSpec};
+        let (manifest, config) =
+            crate::server::diffusion_runtime::tests::test_diffusion_manifest_and_config(Vec::new());
+        let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        let mut scheduler = RequestScheduler::new_diffusion(catalog, Default::default()).unwrap();
+        let handle = scheduler.admit_diffusion(DiffusionRequestSpec {
+            resolution_index: 0,
+            prompt_tokens: 1,
+            total_steps: 8,
+            vision_patches: Vec::new(),
+        }).unwrap();
+        let trace = SchedulerMetrics::default();
+        trace.start();
+        let mut samples = VecDeque::with_capacity(TRACE_CAPACITY);
+        trace.sample_requests(&scheduler, |_| None);
+        let detail = trace.drain(&mut samples).0;
+        let Some(RequestDetail::Diffusion(request)) = detail.requests[handle.slot as usize] else {
+            panic!("missing live request");
+        };
+        assert_eq!(request.handle, handle);
+        assert_eq!(request.phase, DiffusionPhase::Encode);
+        assert_eq!((request.completed_steps, request.total_steps), (0, 8));
+        assert!(scheduler.cancel_diffusion(handle));
+        trace.sample_requests(&scheduler, |_| None);
+        assert!(trace.drain(&mut samples).0.requests.iter().all(Option::is_none));
     }
 
     #[test]

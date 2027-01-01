@@ -30,28 +30,38 @@ def _timestamp(timestamps, frame, write_next, STRIDE: tl.constexpr, SLOT: tl.con
 
 
 def record_timestamp(timestamps, frame, slot, *, write_next=0):
-    _timestamp[(1,)](timestamps, frame, write_next, timestamps.shape[1], slot, num_warps=1)
+    with torch.cuda.device(timestamps.device):
+        _timestamp[(1,)](timestamps, frame, write_next, timestamps.shape[1], slot, num_warps=1)
+
+
+def wait_external_event(device, event, *, label: str) -> None:
+    """Wait ``device``'s current stream on ``event`` using ``device``'s own capture state."""
+    from cuda.bindings import driver
+
+    with torch.cuda.device(device):
+        stream = torch.cuda.current_stream(device)
+        flags = int(torch.cuda.is_current_stream_capturing())
+        status, = driver.cuStreamWaitEvent(
+            driver.CUstream(stream.cuda_stream), driver.CUevent(event), flags
+        )
+    if int(status):
+        raise RuntimeError(f"{label} failed: {status}")
 
 
 def wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier_handle):
-    from cuda.bindings import driver
-
     emit_timestamps = timings.numel() > 0
-    if emit_timestamps:
-        record_timestamp(timings, frame, 3 * interval)
-    stream = torch.cuda.current_stream(source.device)
-    flags = int(torch.cuda.is_current_stream_capturing())
-    status, = driver.cuStreamWaitEvent(driver.CUstream(stream.cuda_stream), driver.CUevent(event), flags)
-    if int(status):
-        raise RuntimeError(f"embedding readiness wait failed: {status}")
-    if barrier_handle > 0:
+    with torch.cuda.device(source.device):
         if emit_timestamps:
-            record_timestamp(timings, frame, 3 * interval + 1)
-        _BARRIERS[barrier_handle - 1](barrier_input, barrier_output)
-        if emit_timestamps:
-            record_timestamp(timings, frame, 3 * interval + 2)
-    elif emit_timestamps:
-        record_timestamp(timings, frame, 3 * interval + 1, write_next=1)
+            record_timestamp(timings, frame, 3 * interval)
+        wait_external_event(source.device, event, label="embedding readiness wait")
+        if barrier_handle > 0:
+            if emit_timestamps:
+                record_timestamp(timings, frame, 3 * interval + 1)
+            _BARRIERS[barrier_handle - 1](barrier_input, barrier_output)
+            if emit_timestamps:
+                record_timestamp(timings, frame, 3 * interval + 2)
+        elif emit_timestamps:
+            record_timestamp(timings, frame, 3 * interval + 1, write_next=1)
 
 
 class ReadinessTimings:

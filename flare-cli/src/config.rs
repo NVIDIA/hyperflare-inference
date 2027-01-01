@@ -6,9 +6,7 @@
 
 //! Host configuration defaults for native serving and prepared-model acquisition.
 
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{ArgMatches, parser::ValueSource};
 use flare_helios::{
@@ -84,6 +82,17 @@ impl Configuration {
                         .audio_voices_dir(home)
                         .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home)),
                 });
+                let mut merged_adapter_dirs: Vec<PathBuf> = run
+                    .adapter_dirs
+                    .drain(..)
+                    .map(|dir| expand(home, &dir))
+                    .collect();
+                for dir in self.adapter_dirs(home)? {
+                    if !merged_adapter_dirs.contains(&dir) {
+                        merged_adapter_dirs.push(dir);
+                    }
+                }
+                run.adapter_dirs = merged_adapter_dirs;
                 run.serving.roce = self.roce_selection();
                 Some((&mut run.server, &mut run.serving.load))
             }
@@ -734,6 +743,52 @@ namespace = "publisher"
         assert_eq!(
             default_run.video_dir.as_deref(),
             Some(Path::new("/home/test/.cache/flare/videos"))
+        );
+        assert!(default_run.adapter_dirs.is_empty());
+
+        // CLI `--adapter-dir` entries precede configured `[paths].adapter_dirs`, expand `~`,
+        // deduplicate, and leave managed `<core_cache>/adapters` additive.
+        let adapter_cfg = "[paths]\nadapter_dirs = ['~/cfg-adapters', '/shared/loras']\n";
+        let (_, adapter_run) = configured(
+            adapter_cfg,
+            &[
+                "flare",
+                "run",
+                "model",
+                "--adapter-dir",
+                "~/cli-adapters",
+                "--adapter-dir",
+                "/shared/loras",
+            ],
+            &["org/model"],
+        );
+        assert_eq!(
+            adapter_run.adapter_dirs,
+            vec![
+                PathBuf::from("/home/test/cli-adapters"),
+                PathBuf::from("/shared/loras"),
+                PathBuf::from("/home/test/cfg-adapters"),
+            ]
+        );
+
+        let (_, explicit_cache_run) = configured(
+            adapter_cfg,
+            &["flare", "run", "model", "--core-cache", "/custom/cache"],
+            &["org/model"],
+        );
+        assert_eq!(
+            explicit_cache_run.adapter_dirs,
+            vec![
+                PathBuf::from("/home/test/cfg-adapters"),
+                PathBuf::from("/shared/loras"),
+            ]
+        );
+
+        assert!(
+            Configuration::parse("[paths]\nadapter_dirs = ['   ']\n")
+                .unwrap()
+                .adapter_dirs(Path::new("/home/test"))
+                .is_err()
         );
         let options = run.load_options();
         assert_eq!(options.max_concurrency, Some(4));

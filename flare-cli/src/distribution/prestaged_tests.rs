@@ -583,6 +583,7 @@ fn distribution_negotiates_cluster_wide_deployment_across_heterogeneous_peers() 
                 free: free_gib * GIB,
                 total: total_gib * GIB,
             },
+            installed_ram_bytes: None,
             multi_processor_count: Some(188),
         }),
         host_ram: Some(runtime_core::MemorySnapshot {

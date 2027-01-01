@@ -37,8 +37,8 @@ _SECTIONS = {
                      "pool": str, "pool_ca": str, "pool_cert": str, "pool_key": str,
                      "pool_token_file": str},
     "paths": {"hub_cache": str, "kernel_cache": str, "core_cache": str, "export_staging": str,
-              "prefix_cache": str, "video_dir": str, "audio_voices_dir": str, "cuda": str,
-              "embedding_table_share": str},
+              "prefix_cache": str, "video_dir": str, "audio_voices_dir": str, "adapter_dirs": list,
+              "cuda": str, "embedding_table_share": str},
     "roce": {"devices": list, "traffic_class": int},
     "updates": {"auto": bool},
 }
@@ -82,6 +82,7 @@ _BUILT_IN = {
     "paths.prefix_cache": "",
     "paths.video_dir": "~/.cache/flare/videos",
     "paths.audio_voices_dir": "~/.cache/flare/voices",
+    "paths.adapter_dirs": (),
     "paths.cuda": "",
     "paths.embedding_table_share": "",
     "roce.devices": (),
@@ -515,6 +516,12 @@ class Configuration:
                 raise UsageError(
                     f"{path}: prefill_handoff_policy in [{section}] must be fallback or strict"
                 )
+            if key == "adapter_dirs":
+                for entry in value:
+                    if type(entry) is not str:
+                        raise UsageError(f"{path}: adapter_dirs in [{section}] must contain strings")
+                    if not entry.strip():
+                        raise UsageError(f"{path}: adapter_dirs entries in [{section}] must not be empty")
             if key == "devices":
                 if len(value) > _MAX_ROCE_DEVICES:
                     raise UsageError(f"{path}: devices in [{section}] names {len(value)} devices; "

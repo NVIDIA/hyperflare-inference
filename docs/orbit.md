@@ -196,7 +196,8 @@ validates that exactly one target is present and that `timeout_seconds` lies in
 `1..=3600`, and forwards the request to rank zero's local
 [`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
 with an HTTP deadline 60 seconds longer than the drain timeout. The runtime
-requires a single host with discrete GPUs for live resizing.
+requires discrete GPUs (single-host or multi-host) for live resizing;
+integrated GPUs remain unsupported.
 
 If any node in the cluster cannot report its status, `orbit sleep`, `orbit wake`,
 and `orbit resize` fail, naming every failed node, and send no `SLEEP`, `WAKE`, or
@@ -237,8 +238,12 @@ reports non-shareable GPU holders (`gpu.group`: awake running groups and multi-h
 including sleeping multi-host groups), sleeping groups (`gpu.sleeping_groups`), and per-group
 `sleeping` / `sleep_level` in `STATUS` and `METRICS` (with `orbit status`, `orbit ls`, and
 `orbit dashboard` applying rank zero's sleep state across every rank of a multi-host group).
-`orbit dashboard` polls `METRICS` every 500 ms and displays estimated weight bandwidth
-(verification steps/s times declared decode weight bytes), not a hardware counter.
+`orbit dashboard` polls `METRICS` every 500 ms. When rank zero provides
+[media metrics](api.md#health-and-metrics), the dashboard shows aggregate input,
+queue, and result counts for the selected group. Per-output progress and the
+request timeline are available on the serving terminal. Groups without media
+metrics retain the text plots. Estimated weight bandwidth equals verification
+steps per second times declared decode weight bytes.
 
 ## Core caching
 

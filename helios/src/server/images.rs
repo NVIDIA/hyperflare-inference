@@ -55,7 +55,7 @@ const UNSUPPORTED_STANDARD_IMAGE_FIELDS: [&str; 5] = [
     "input_fidelity",
 ];
 
-const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 16] = [
+const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 17] = [
     "model",
     "prompt",
     "size",
@@ -69,6 +69,7 @@ const RESERVED_IMAGE_REQUEST_FIELDS: [&str; 16] = [
     "seed",
     "num_inference_steps",
     "core_parameters",
+    "adapters",
     "image",
     "images",
     "mask",
@@ -116,6 +117,7 @@ struct DecodedImageRequest {
     seed: Option<u64>,
     total_steps: u32,
     core_parameters: CoreParameters,
+    adapters: Vec<crate::execution::AdapterSpec>,
 }
 
 pub(super) struct RawImagePayload {
@@ -573,6 +575,7 @@ fn decode_request(
     };
 
     let core_parameters = resolve_diffusion_core_parameters(contract, object)?;
+    let adapters = super::models::parse_request_adapters(object)?;
 
     Ok(DecodedImageRequest {
         prompt,
@@ -587,6 +590,7 @@ fn decode_request(
         seed,
         total_steps,
         core_parameters,
+        adapters,
     })
 }
 
@@ -793,6 +797,16 @@ pub(super) async fn generate(
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
     };
+    let adapter_controller = state.runtime.adapter_controller();
+    let cohort = match super::models::resolve_request_cohort(
+        adapter_controller.as_ref(),
+        &decoded.adapters,
+    )
+    .await
+    {
+        Ok(cohort) => cohort,
+        Err(failure) => return rejection(&state, &id, "decode", failure),
+    };
 
     let extra_ingress = if decoded.n > 1 {
         match state
@@ -900,6 +914,7 @@ pub(super) async fn generate(
             seed,
             core_parameters: decoded.core_parameters.clone(),
             partial_images: decoded.partial_images,
+            cohort: cohort.clone(),
         });
     }
 
@@ -1336,6 +1351,24 @@ async fn parse_multipart_edit_payload(
                     fields.insert("core_parameters".into(), parsed);
                 }
             }
+            "adapters" => {
+                let text = field.text().await.map_err(|error| {
+                    Error::admission(
+                        AdmissionError::Invalid,
+                        format!("invalid UTF-8 in field 'adapters': {error}"),
+                    )
+                })?;
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    let parsed: Value = serde_json::from_str(trimmed).map_err(|_| {
+                        Error::admission(
+                            AdmissionError::Invalid,
+                            "adapters must be a JSON array",
+                        )
+                    })?;
+                    fields.insert("adapters".into(), parsed);
+                }
+            }
             other if UNSUPPORTED_STANDARD_IMAGE_FIELDS.contains(&other) => {
                 let text = field.text().await.map_err(|error| {
                     Error::admission(
@@ -1703,6 +1736,16 @@ pub(super) async fn edit(
         Ok(decoded) => decoded,
         Err(failure) => return rejection(&state, &id, "decode", failure),
     };
+    let adapter_controller = state.runtime.adapter_controller();
+    let cohort = match super::models::resolve_request_cohort(
+        adapter_controller.as_ref(),
+        &decoded.adapters,
+    )
+    .await
+    {
+        Ok(cohort) => cohort,
+        Err(failure) => return rejection(&state, &id, "decode", failure),
+    };
 
     let extra_ingress = if decoded.n > 1 {
         match state
@@ -1894,6 +1937,7 @@ pub(super) async fn edit(
             seed,
             core_parameters: decoded.core_parameters.clone(),
             partial_images: decoded.partial_images,
+            cohort: cohort.clone(),
         });
     }
 
@@ -1941,6 +1985,8 @@ async fn json_response(
     _extra_ingress: Option<OwnedSemaphorePermit>,
 ) -> Response {
     let count = generations.len();
+    // A buffered response publishes the whole batch together, after every encoder succeeds.
+    let jobs: Vec<_> = generations.iter().map(|generation| generation.job.clone()).collect();
     let mut active: Vec<Option<DiffusionGeneration>> =
         generations.into_iter().map(Some).collect();
     let mut encoded: Vec<Option<String>> = vec![None; count];
@@ -2029,6 +2075,9 @@ async fn json_response(
             );
         };
         data.push(json!({ "b64_json": b64 }));
+    }
+    for job in jobs {
+        job.finish();
     }
     let body = json!({
         "created": unix_timestamp_secs(),
@@ -2149,7 +2198,7 @@ fn stream_response(
                     }
                 }
                 Some(DiffusionEvent::Completed(image)) => {
-                    active[idx] = None;
+                    let job = active[idx].take().unwrap().job.clone();
                     remaining -= 1;
                     let encoded = tokio::task::spawn_blocking(move || {
                         encode_image_b64(&image, output_format, output_compression)
@@ -2157,6 +2206,7 @@ fn stream_response(
                     .await;
                     match encoded {
                         Ok(Ok(b64)) => {
+                            job.finish();
                             let event_name = format!("{event_prefix}.completed");
                             let payload = json!({
                                 "type": event_name,
@@ -2822,6 +2872,7 @@ pub(crate) mod tests {
             .map(|s| i64::from_le_bytes(s.uploads["sampling_seed"][0..8].try_into().unwrap()) as u64)
             .collect();
         assert_eq!(encode_seeds, vec![1000, 1001]);
+        assert_eq!(runtime.metrics().media.snapshot().images_ready, 2);
 
         serving.abort();
         runtime.close();
@@ -4096,6 +4147,7 @@ pub(crate) mod tests {
                     seed: 11,
                     core_parameters: Default::default(),
                     partial_images: 0,
+                    cohort: crate::execution::AdapterCohort::base(),
                 },
                 DiffusionRequest {
                     prompt_tokens: vec![b'd' as u32, b'o' as u32, b'g' as u32],
@@ -4107,6 +4159,7 @@ pub(crate) mod tests {
                     seed: 22,
                     core_parameters: Default::default(),
                     partial_images: 0,
+                    cohort: crate::execution::AdapterCohort::base(),
                 },
             ])
             .unwrap();
@@ -4310,7 +4363,7 @@ pub(crate) mod tests {
                 "model": "omni-test-core",
                 "prompt": "sunset",
                 "size": "16x16",
-                "steps": 3,
+                "num_inference_steps": 3,
                 "seed": 77,
                 "output_format": "png"
             })),
@@ -4344,6 +4397,14 @@ pub(crate) mod tests {
         let info = reader.next_frame(&mut decoded_png).unwrap();
         assert_eq!((info.width, info.height), (16, 16));
         assert_eq!(&decoded_png[..info.buffer_size()], pattern_rgb(16, 16, 77).as_slice());
+
+        let (status, _, bytes) = send_json(addr, "GET", "/metrics?format=json", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let metrics: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(metrics["media"]["layout"], "omni");
+        assert_eq!(metrics["media"]["images_ready"], 1);
+        assert_eq!(metrics["media"]["denoise_steps"], 3);
+        assert!(metrics["media"].get("jobs").is_none());
 
         serving.abort();
         let shutdown = runtime.close();
@@ -7454,6 +7515,7 @@ pub(crate) mod tests {
             seed: 19,
             core_parameters: std::collections::BTreeMap::new(),
             partial_images: 0,
+            cohort: crate::execution::AdapterCohort::base(),
         };
         let mut direct_gens = runtime.generate(vec![direct_req]).unwrap();
         let direct_deadline = Instant::now() + Duration::from_secs(3);
@@ -8431,6 +8493,7 @@ pub(crate) mod tests {
         assert_eq!(st, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
         let ok_json: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(ok_json["data"].as_array().unwrap().len(), 1);
+        assert_eq!(runtime.metrics().media.snapshot().images_ready, 1);
 
         // 3. Streaming SSE with n=2 and partial_images=2 emits per-index partial_image events (8x8) before completed (16x16).
         let (st, _, raw_sse) = send_json(
@@ -8497,6 +8560,7 @@ pub(crate) mod tests {
         let p1 = partial_events.iter().find(|ev| ev["index"] == 1 && ev["partial_image_index"] == 0).unwrap();
         assert_ne!(p0["b64_json"], p1["b64_json"], "batched n=2 previews must carry distinct per-row bytes");
         assert!(completed_events.iter().all(|ev| ev["size"] == "16x16"));
+        assert_eq!(runtime.metrics().media.snapshot().images_ready, 3);
 
         serving.abort();
         let shutdown = runtime.close();
@@ -8760,6 +8824,180 @@ pub(crate) mod tests {
         assert_eq!(partial_events[1]["partial_image_index"], 1);
         assert_eq!(partial_events[1]["size"], "8x8");
         assert_eq!(completed_events[0]["size"], "16x16");
+
+        serving.abort();
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn adapter_http_discovery_validation_and_cohort_routing() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+            ResolvedAdapter,
+        };
+
+        struct FakeHttpAdapterController {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+        }
+
+        impl AdapterController for FakeHttpAdapterController {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                let active = self.active.lock().unwrap().clone();
+                let active_scale = active
+                    .entries()
+                    .iter()
+                    .find(|a| a.id == "watercolor")
+                    .map(|a| a.scale);
+                Ok(vec![AdapterDescriptor {
+                    id: "watercolor".into(),
+                    adapter_name: "watercolor".into(),
+                    core_id: "42".repeat(32),
+                    base_model_identity: "org/test-diffusion".into(),
+                    default_scale: 0.85,
+                    phases: vec!["patch_accumulate".into()],
+                    touched_bytes: 1024,
+                    weight_bytes: 256,
+                    loaded: true,
+                    active: active_scale.is_some(),
+                    active_scale,
+                }])
+            }
+
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+
+            fn resolve_cohort(&self, specs: &[AdapterSpec]) -> Result<AdapterCohort> {
+                let mut entries = Vec::with_capacity(specs.len());
+                for spec in specs {
+                    if spec.id != "watercolor" {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            format!("adapter '{}' not found", spec.id),
+                        ));
+                    }
+                    entries.push(ResolvedAdapter {
+                        id: "watercolor".into(),
+                        adapter_name: "watercolor".into(),
+                        core_id: [0x42; 32],
+                        scale: spec.scale.unwrap_or(0.85),
+                    });
+                }
+                AdapterCohort::from_resolved(entries)
+            }
+
+            fn apply_cohort(&self, cohort: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                let mut active = self.active.lock().unwrap();
+                let switched = *active != *cohort;
+                if switched {
+                    self.switches.lock().unwrap().push(cohort.clone());
+                    *active = cohort.clone();
+                }
+                Ok(AdapterSwitchOutcome {
+                    switched,
+                    restored_base: switched,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(switched && !cohort.is_base()),
+                    elapsed_ms: 0.5,
+                })
+            }
+
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        let (addr, serving, runtime, _) = diffusion_http_app(Vec::new()).await;
+
+        // Without an attached adapter controller, GET /v1/adapters returns empty and adapter requests fail cleanly.
+        let (status, _, bytes) = send_json(addr, "GET", "/v1/adapters", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let empty: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(empty["data"], json!([]));
+        assert_eq!(empty["active_cohort"], json!([]));
+
+        let (status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cabin",
+                "size": "16x16",
+                "adapters": [{"id": "watercolor"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Attach controller and verify discovery, invalid rejections, and cohort transitions.
+        let controller = Arc::new(FakeHttpAdapterController {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+        });
+        runtime.attach_adapter_controller(controller.clone());
+
+        let (status, _, bytes) = send_json(addr, "GET", "/v1/adapters", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["data"][0]["id"], "watercolor");
+        assert_eq!(listed["data"][0]["active"], false);
+
+        // Unknown adapter and duplicate adapter both return HTTP 400.
+        for bad in [
+            json!({"prompt": "cabin", "size": "16x16", "adapters": [{"id": "missing"}]}),
+            json!({"prompt": "cabin", "size": "16x16", "adapters": [{"id": "watercolor"}, {"id": "watercolor"}]}),
+        ] {
+            let (status, _, _) =
+                send_json(addr, "POST", "/v1/images/generations", Some(bad)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+
+        // Valid adapter request switches cohort to watercolor@0.85 (default_scale).
+        let (status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cabin",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "adapters": [{"id": "watercolor"}]
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _, bytes) = send_json(addr, "GET", "/v1/adapters", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let after: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after["data"][0]["active"], true);
+        assert_eq!(after["active_cohort"][0]["id"], "watercolor");
+        assert!((after["active_cohort"][0]["scale"].as_f64().unwrap() - 0.85).abs() < 1e-5);
+
+        // Base request (empty adapters) switches cohort back to Base.
+        let (status, _, _) = send_json(
+            addr,
+            "POST",
+            "/v1/images/generations",
+            Some(json!({
+                "prompt": "cabin",
+                "size": "16x16",
+                "num_inference_steps": 2,
+                "adapters": []
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let switches = controller.switches.lock().unwrap();
+        assert_eq!(switches.len(), 2);
+        assert_eq!(switches[0].entries().len(), 1);
+        assert!(switches[1].is_base());
+        drop(switches);
 
         serving.abort();
         let shutdown = runtime.close();

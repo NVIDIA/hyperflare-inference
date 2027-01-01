@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Extension, Json,
@@ -1182,6 +1182,10 @@ async fn create_speech_with_timeout(
     request: Request,
     body_read_timeout: std::time::Duration,
 ) -> Response {
+    let admitted_at = request
+        .extensions()
+        .get::<super::AdmittedAt>()
+        .map_or_else(Instant::now, |at| at.0);
     let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
     let body = match super::read_bounded_body(
         request.into_body(),
@@ -1203,7 +1207,16 @@ async fn create_speech_with_timeout(
             );
         }
     };
-    match handle_speech(state, &model_catalog, ingress, req, cache_write_policy).await {
+    match handle_speech(
+        state,
+        &model_catalog,
+        ingress,
+        req,
+        cache_write_policy,
+        admitted_at,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => error_response(&error),
     }
@@ -1232,6 +1245,7 @@ async fn handle_speech(
     ingress: Arc<tokio::sync::OwnedSemaphorePermit>,
     req: SpeechRequest,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    admitted_at: Instant,
 ) -> Result<Response> {
     require_audio_speech(&state)?;
     if let Some(model) = req.model.as_deref()
@@ -1269,6 +1283,7 @@ async fn handle_speech(
             stream_format,
             streaming,
             cache_write_policy,
+            admitted_at,
         )
         .await;
     }
@@ -1442,8 +1457,10 @@ async fn handle_diffusion_speech(
         seed,
         core_parameters,
         partial_images: 0,
+        cohort: crate::execution::AdapterCohort::base(),
     })?;
 
+    let job = generation.job.clone();
     let expected_sr = audio_variant.sample_rate;
     let expected_ch = audio_variant.channels;
     let mut headers = HeaderMap::new();
@@ -1490,6 +1507,7 @@ async fn handle_diffusion_speech(
                 "diffusion audio geometry does not match declared variant",
             ));
         }
+        let frames = audio.planar.len() / usize::from(expected_ch);
         let encoded = tokio::task::spawn_blocking(move || {
             encode_buffered_audio(format, expected_sr, expected_ch, &audio.planar)
         })
@@ -1500,6 +1518,8 @@ async fn handle_diffusion_speech(
             header::CONTENT_LENGTH,
             encoded.len().to_string().parse().unwrap(),
         );
+        job.audio(frames);
+        job.finish();
         state.touch_activity();
         return Ok((StatusCode::OK, headers, encoded).into_response());
     }
@@ -1528,6 +1548,7 @@ async fn handle_diffusion_speech(
                             yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
                             break;
                         }
+                        let frames = audio.planar.len() / usize::from(expected_ch);
                         let encoded = tokio::task::spawn_blocking(move || {
                             encode_buffered_audio(format, expected_sr, expected_ch, &audio.planar)
                         })
@@ -1540,6 +1561,7 @@ async fn handle_diffusion_speech(
                                         "type": "speech.audio.delta",
                                         "audio": b64,
                                     });
+                                    job.audio(frames);
                                     yield Ok::<_, std::io::Error>(format!("event: speech.audio.delta\ndata: {delta}\n\n"));
                                 }
                                 let done = json!({
@@ -1550,6 +1572,7 @@ async fn handle_diffusion_speech(
                                         "total_tokens": prompt_token_count,
                                     }
                                 });
+                                job.finish();
                                 yield Ok::<_, std::io::Error>(format!("event: speech.audio.done\ndata: {done}\n\n"));
                             }
                             Ok(Err(err)) => {
@@ -1622,12 +1645,15 @@ async fn handle_diffusion_speech(
                         yield Err(std::io::Error::other("diffusion audio geometry does not match declared variant"));
                         break;
                     }
+                    let frames = audio.planar.len() / usize::from(expected_ch);
                     let encoded = tokio::task::spawn_blocking(move || {
                         encode_buffered_audio(format, expected_sr, expected_ch, &audio.planar)
                     })
                     .await;
                     match encoded {
                         Ok(Ok(bytes)) => {
+                            job.audio(frames);
+                            job.finish();
                             if !bytes.is_empty() {
                                 yield Ok::<_, std::io::Error>(bytes);
                             }
@@ -1676,6 +1702,7 @@ async fn handle_ar_speech(
     stream_format: StreamFormat,
     streaming: bool,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
+    admitted_at: Instant,
 ) -> Result<Response> {
     let speech = state.capabilities.speech.as_ref();
 
@@ -1902,6 +1929,12 @@ async fn handle_ar_speech(
     };
 
     let mut generation = runtime.generate(prompt)?;
+    let job = state.runtime.metrics().media.speech(
+        admitted_at,
+        audio_variant.sample_rate,
+        audio_variant.channels,
+        format.content_type(),
+    );
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1964,6 +1997,8 @@ async fn handle_ar_speech(
             combined.extend_from_slice(ch);
         }
         let encoded = encode_buffered_audio(format, expected_sr, expected_ch, &combined)?;
+        job.audio(channels_planar.first().map_or(0, Vec::len));
+        job.finish();
         headers.insert(header::CONTENT_TYPE, format.content_type().parse().unwrap());
         headers.insert(
             header::CONTENT_LENGTH,
@@ -2022,6 +2057,7 @@ async fn handle_ar_speech(
                             terminal = true;
                             break;
                         }
+                        let frames = planar.len() / usize::from(channels);
                         let mut bytes = pending_header.take().unwrap_or_default();
                         let encoded = match format {
                             AudioResponseFormat::Wav | AudioResponseFormat::Pcm => {
@@ -2043,6 +2079,7 @@ async fn handle_ar_speech(
                                         "type": "speech.audio.delta",
                                         "audio": b64,
                                     });
+                                    job.audio(frames);
                                     yield Ok::<_, std::io::Error>(format!("event: speech.audio.delta\ndata: {payload}\n\n"));
                                 }
                             }
@@ -2060,6 +2097,7 @@ async fn handle_ar_speech(
                     GenerationEvent::Finished { prompt_tokens, generated_tokens, .. } => {
                         terminal = true;
                         generation.complete_output();
+                        job.finish();
                         let payload = json!({
                             "type": "speech.audio.done",
                             "usage": {
@@ -2130,6 +2168,7 @@ async fn handle_ar_speech(
                     match encoded {
                         Ok(bytes) => {
                             if !bytes.is_empty() {
+                                job.audio(planar.len() / usize::from(channels));
                                 yield Ok::<_, std::io::Error>(bytes);
                             }
                         }
@@ -2143,6 +2182,7 @@ async fn handle_ar_speech(
                 GenerationEvent::Finished { .. } => {
                     finished = true;
                     generation.complete_output();
+                    job.finish();
                     break;
                 }
                 GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
@@ -2244,13 +2284,19 @@ fn prepare_transcription_audio(
     audio_input: &AudioInputCapabilities,
     wav_bytes: axum::body::Bytes,
 ) -> Result<PreparedAudioInput> {
-    let decoded = tinymp4::decode_wav(&wav_bytes).map_err(|e| {
+    prepare_audio_wav_slice(audio_input, &wav_bytes)
+}
+
+pub(super) fn prepare_audio_wav_slice(
+    audio_input: &AudioInputCapabilities,
+    wav_bytes: &[u8],
+) -> Result<PreparedAudioInput> {
+    let decoded = tinymp4::decode_wav(wav_bytes).map_err(|e| {
         Error::admission(
             AdmissionError::Invalid,
             format!("invalid WAV audio: {e}"),
         )
     })?;
-    drop(wav_bytes);
     let ch_usize = usize::from(decoded.channels);
     if ch_usize == 0 || decoded.sample_rate == 0 || !decoded.planar.len().is_multiple_of(ch_usize) {
         return Err(Error::admission(
@@ -2729,6 +2775,10 @@ async fn handle_audio_text_with_timeout(
     let runtime = runtime_ref.clone();
     let tf = tf_ref.clone();
     let audio_input = runtime.config().contract.audio_input.clone();
+    let admitted_at = request
+        .extensions()
+        .get::<super::AdmittedAt>()
+        .map_or_else(Instant::now, |at| at.0);
     let cache_write_policy = super::http::parse_cache_control_write_policy(request.headers());
 
     let mut multipart = Multipart::from_request(request, &state).await.map_err(|e| {
@@ -3007,12 +3057,14 @@ async fn handle_audio_text_with_timeout(
     .await
     .map_err(|e| Error::from(format!("audio decode failed: {e}")))??;
 
+    // Enqueue before returning HTTP 200 so admission errors retain their HTTP status.
+    let mut generation = runtime.generate_for_output(vec![prompt], None)?.remove(0);
+    let job = state
+        .runtime
+        .metrics()
+        .media
+        .transcription(duration_s, admitted_at);
     if stream {
-        // Enqueue before returning HTTP 200 so capacity/admission errors map to proper HTTP status
-        // codes (matching `/v1/audio/speech` and `docs/api.md`), deferring completion accounting
-        // until incremental decoding finishes cleanly.
-        let mut generation = runtime.generate_for_output(vec![prompt], None)?.remove(0);
-
         let stream_state = state.clone();
         let stream_runtime = runtime.clone();
         let stream_ingress = ingress;
@@ -3052,6 +3104,7 @@ async fn handle_audio_text_with_timeout(
                                 format!("event: transcript.text.delta\ndata: {ev}\n\n")
                             });
                             if let Some(frame) = frame {
+                                job.first_text();
                                 yield Ok(frame);
                             }
                         }
@@ -3089,6 +3142,7 @@ async fn handle_audio_text_with_timeout(
                         format!("event: transcript.text.delta\ndata: {ev}\n\n")
                     });
                     if let Some(frame) = frame {
+                        job.first_text();
                         yield Ok(frame);
                     }
                 }
@@ -3102,6 +3156,7 @@ async fn handle_audio_text_with_timeout(
             }
             stream_state.touch_activity();
             let done = json!({ "type": "transcript.text.done", "text": formatter.full_text() });
+            job.finish();
             yield Ok(format!("event: transcript.text.done\ndata: {done}\n\n"));
         };
         let mut headers = HeaderMap::new();
@@ -3115,7 +3170,6 @@ async fn handle_audio_text_with_timeout(
 
     let _ingress = ingress;
     let eos_ids = &runtime.config().eos_token_ids;
-    let mut generation = runtime.generate_for_output(vec![prompt], None)?.remove(0);
     let mut generated_ids: Vec<u32> = Vec::new();
     let mut finished = false;
     while let Some(event) = generation.events.recv().await {
@@ -3157,6 +3211,10 @@ async fn handle_audio_text_with_timeout(
             return Err(e);
         }
     };
+    if !text.is_empty() {
+        job.first_text();
+    }
+    job.finish();
     state.touch_activity();
 
     let response_language = resolved_language.unwrap_or_else(|| "auto".to_owned());
@@ -4706,6 +4764,8 @@ mod tests {
             }
         }
 
+        assert_eq!(srv.state.runtime.metrics().media.snapshot().speech_ready, 3);
+
         // Chunked binary streaming for wav and flac, verifying ingress permit retention while held.
         let gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
         srv.mock_cfg.lock().unwrap().hold_poll = Some(gate.clone());
@@ -4775,6 +4835,7 @@ mod tests {
         let sse_text = String::from_utf8(sse_bytes).unwrap();
         assert!(sse_text.contains("event: speech.audio.delta"));
         assert!(sse_text.contains("event: speech.audio.done"));
+        assert_eq!(srv.state.runtime.metrics().media.snapshot().speech_ready, 5);
 
         srv.shutdown();
     }
@@ -5250,6 +5311,8 @@ mod tests {
             !raw_aborted.is_empty() && decode_chunked_body(&raw_aborted).is_err(),
             "raw audio stream error must abort chunked transfer instead of ending cleanly"
         );
+
+        assert_eq!(minimal.state.runtime.metrics().media.snapshot().speech_ready, 1);
 
         // Registered voice combined with inline ref_audio must be rejected with 400.
         let store = minimal.state.voice_store.as_ref().unwrap();
@@ -5934,6 +5997,7 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
         assert_eq!(parsed["task"], "transcribe");
         assert_eq!(parsed["language"], "en");
+        assert_eq!(srv.state.runtime.metrics().media.snapshot().audio_in_ns, 15_000_000);
         assert!(parsed.get("segments").is_none(), "verbose_json must not fabricate synthetic segments");
 
         // 1b. Clip exceeding audio_input.max_samples (320) returns HTTP 400 cleanly.
@@ -6008,6 +6072,7 @@ mod tests {
         assert_eq!(st, 200, "translation body: {}", String::from_utf8_lossy(&resp_body));
         let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
         assert_eq!(parsed["task"], "translate");
+        assert_eq!(srv.state.runtime.metrics().media.snapshot().transcripts_ready, 3);
 
         // 3b. Translation template does not consume `prompt`, so passing `prompt` returns 400.
         let mut tr_prompt_body = Vec::new();
@@ -6787,6 +6852,7 @@ mod tests {
             "SSE abort must not emit transcript.text.done: {sse_text}"
         );
 
+        assert_eq!(srv_sse.state.runtime.metrics().media.snapshot().transcripts_ready, 0);
         srv_sse.shutdown();
     }
 
@@ -7402,6 +7468,10 @@ mod tests {
             ),
             Err(Error::Admission(AdmissionError::Invalid(_)))
         ));
+
+        let media = state.runtime.metrics().media.snapshot();
+        assert_eq!(media.audio_ready, 5);
+        assert_eq!(media.speech_ready, 0);
 
         // 5. Client disconnect while DiffusionDenoise is held cancels generation and releases ingress permit.
         denoise_gate.store(false, Ordering::Release);

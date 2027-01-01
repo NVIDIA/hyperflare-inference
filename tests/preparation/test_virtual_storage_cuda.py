@@ -19,6 +19,11 @@ import torch
 from ignition.preparation.virtual_storage import VirtualStorage
 
 torch.empty(1, device="cuda:0")
+default_storage = VirtualStorage("cuda")
+assert default_storage.device == torch.cuda.current_device()
+default_storage.close()
+assert default_storage.closed
+
 storage = VirtualStorage("cuda:0")
 unit = storage.granularity // 2
 pages = storage.device_allocate("kv", (1024, unit), torch.uint8, group="KV_PAGES", maximum=1024, units=4)

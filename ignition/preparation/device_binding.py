@@ -18,12 +18,12 @@ _DEVICE = ContextVar("flare_compiled_device", default=None)
 _FREEZE_TUNING = ContextVar("flare_compiled_tuning_winners", default=False)
 
 # Non-backtracking marker scan for generated Inductor modules: matches only triple-quoted
-# string openers (so string bodies are skipped without regex backtracking) and the five
+# string openers (so string bodies are skipped without regex backtracking) and the six
 # call prefixes that carry CUDA device ordinals or nested Triton kernel sources.
 _DEVICE_MARKERS = re.compile(
     r"(?P<tstr>'''|\"\"\")"
     r"|(?P<triton>\basync_compile\s*\.\s*triton\s*\()"
-    r"|(?P<call>\b(?:torch\.cuda\.(?:set_device|_DeviceGuard)|get_raw_stream|DeviceProperties)\s*\()"
+    r"|(?P<call>\b(?:torch\.cuda\.(?:set_device|_DeviceGuard)|get_raw_stream|DeviceProperties|device)\s*\()"
 )
 _TRITON_ASSIGN_MARKERS = re.compile(
     r"(?P<tstr>'''|\"\"\")"
@@ -203,6 +203,7 @@ def _device_source(source, original, target, kernel_keys=None):
         and "_DeviceGuard" not in source
         and "get_raw_stream" not in source
         and "DeviceProperties" not in source
+        and "device" not in source
     ):
         return source
     parts, pos, n = [], 0, len(source)
@@ -235,8 +236,9 @@ def _device_source(source, original, target, kernel_keys=None):
             pos = match.end()
             continue
         open_paren = match.end() - 1
-        # Fast path for single-integer device calls such as `get_raw_stream(0)`.
-        if kind == "call" and not source.startswith("DeviceProperties", call_start):
+        # Fast path for single-integer device calls such as `get_raw_stream(0)`; a bare
+        # `device(0)` is not one of them and takes the AST path unchanged.
+        if kind == "call" and not source.startswith(("DeviceProperties", "device"), call_start):
             close = source.find(")", open_paren + 1)
             if close > open_paren:
                 inner = source[open_paren + 1:close].strip()
@@ -313,6 +315,19 @@ def _device_source(source, original, target, kernel_keys=None):
                         replacements.append((
                             offsets[val.lineno - 1] + val.col_offset,
                             offsets[val.end_lineno - 1] + val.end_col_offset,
+                            target_str.encode(),
+                        ))
+            elif name == "device":
+                keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+                if (keywords.get("type") is not None and isinstance(keywords["type"], ast.Constant)
+                        and keywords["type"].value == "cuda" and "index" in keywords):
+                    index = keywords["index"]
+                    if not (isinstance(index, ast.Constant) and index.value is None):
+                        if not isinstance(index, ast.Constant) or index.value != original:
+                            raise ValueError("compiled forward must use one CUDA device")
+                        replacements.append((
+                            offsets[index.lineno - 1] + index.col_offset,
+                            offsets[index.end_lineno - 1] + index.end_col_offset,
                             target_str.encode(),
                         ))
             data = call_src.encode()

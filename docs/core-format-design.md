@@ -356,8 +356,14 @@ consolidation when no linker is found.
 For NVRTC-compiled `sm_120a` plain and shared-memory CAPMERC test kernels,
 `libnvJitLink` 13.2 through 13.4 dropped `.nv.shared.<fn>` sizes while 13.5
 preserved shared-memory sizes, driver attributes, and SM120 device execution
-output. Full-model export and serving with CAPMERC validation and graph-set
-bucketing, along with non-SM120 architectures, are not yet qualified.
+output. Full-model SM121 TP1 export and `flare run` serving with CAPMERC
+validation and graph-set bucketing is qualified on GB10
+(`Muse-Glimmer-1.5-30B-NVFP4` with `libnvJitLink` 13.4 linked `336` of `480`
+eligible stateless modules into `43` fat cubins; `71` unpaired modules and `73`
+modules across `23` `sm_121a` Triton buckets stayed standalone via fallback).
+Not qualified: full-model SM120 TP1 export under CAPMERC validation and
+graph-set bucketing, SM121 linking with `libnvJitLink` 13.5+, multi-rank
+exports, SM103 exports, and Windows `libnvJitLink` discovery.
 
 Every executable resource (cubin or graph) is one zstd level-3 frame addressed
 by `ExecutableResource.stored` with signed `decoded_nbytes`, `chunk_nbytes` equal

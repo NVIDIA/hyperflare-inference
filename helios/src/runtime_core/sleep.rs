@@ -21,8 +21,8 @@ use super::{
     NativeResources,
     cache_memory::{ChunkTier, SharedCachePlan, subtract_zero_range},
     driver::{
-        Access, AllocationProperties, CU_STREAM_NON_BLOCKING, CUDA_ERROR_NOT_READY, Driver, Handle,
-        Location, TensorMap,
+        Access, AllocationProperties, CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_STREAM_NON_BLOCKING,
+        CUDA_ERROR_NOT_READY, Driver, Handle, Location, TensorMap,
     },
     format::{Memory, RelocationKind, invalid},
     memory::MemorySnapshot,
@@ -105,11 +105,52 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 drained: true,
             });
         }
+        let mut d2h_tail_fence = 0u64;
+        if crate::cuda::detect_pcie_relaxed_ordering_d2h_fence() {
+            let mut device_ordinal = 0;
+            if let Err(error) = driver.check(
+                "cuCtxGetDevice(tuning)",
+                (driver.context_device)(&mut device_ordinal),
+            ) {
+                return Err(TuningLaunchError {
+                    error,
+                    drained: true,
+                });
+            }
+            let mut integrated = 0;
+            if let Err(error) = driver.check(
+                "cuDeviceGetAttribute(INTEGRATED, tuning)",
+                (driver.device_attribute)(
+                    &mut integrated,
+                    CU_DEVICE_ATTRIBUTE_INTEGRATED,
+                    device_ordinal,
+                ),
+            ) {
+                return Err(TuningLaunchError {
+                    error,
+                    drained: true,
+                });
+            }
+            if integrated == 0
+                && let Err(error) = driver.check(
+                    "cuMemAlloc_v2(tuning_d2h_fence)",
+                    (driver.allocate)(&mut d2h_tail_fence, crate::cuda::D2H_TAIL_FENCE_BYTES),
+                )
+            {
+                return Err(TuningLaunchError {
+                    error,
+                    drained: true,
+                });
+            }
+        }
         let mut stream = null_mut();
         if let Err(error) = driver.check(
             "cuStreamCreate(tuning)",
             (driver.stream_create)(&mut stream, CU_STREAM_NON_BLOCKING),
         ) {
+            if d2h_tail_fence != 0 {
+                let _ = (driver.free)(d2h_tail_fence);
+            }
             return Err(TuningLaunchError {
                 error,
                 drained: true,
@@ -121,6 +162,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
             (driver.event_create)(&mut completed, 0x2),
         ) {
             let _ = (driver.stream_destroy)(stream);
+            if d2h_tail_fence != 0 {
+                let _ = (driver.free)(d2h_tail_fence);
+            }
             return Err(TuningLaunchError {
                 error,
                 drained: true,
@@ -136,6 +180,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
         ) {
             let _ = (driver.event_destroy)(completed);
             let _ = (driver.stream_destroy)(stream);
+            if d2h_tail_fence != 0 {
+                let _ = (driver.free)(d2h_tail_fence);
+            }
             return Err(TuningLaunchError {
                 error,
                 drained: true,
@@ -158,6 +205,15 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 "cuMemcpyDtoHAsync_v2(tuning_status)",
                 (driver.download_async)(readback_ptr.cast(), status_address, 4, stream),
             )?;
+            // Under discrete-Linux PCIe Relaxed Ordering, drain the 4-byte posted
+            // D2H write with a same-stream non-posted H2D read before recording
+            // `completed` so `cuEventQuery` cannot overtake the status word.
+            if d2h_tail_fence != 0 {
+                driver.check(
+                    "cuMemcpyHtoDAsync_v2(tuning_d2h_fence)",
+                    (driver.upload_async)(d2h_tail_fence, readback_ptr.cast(), 4, stream),
+                )?;
+            }
             driver.check(
                 "cuEventRecord(tuning)",
                 (driver.event_record)(completed, stream),
@@ -189,6 +245,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                 let _ = (driver.host_free)(status_host);
                 let _ = (driver.event_destroy)(completed);
                 let _ = (driver.stream_destroy)(stream);
+                if d2h_tail_fence != 0 {
+                    let _ = (driver.free)(d2h_tail_fence);
+                }
                 if status != 0 {
                     return Err(TuningLaunchError {
                         error: Error::execution(
@@ -222,6 +281,9 @@ pub(super) unsafe fn launch_and_drain_tuning_work(
                     let _ = (driver.host_free)(status_host);
                     let _ = (driver.event_destroy)(completed);
                     let _ = (driver.stream_destroy)(stream);
+                    if d2h_tail_fence != 0 {
+                        let _ = (driver.free)(d2h_tail_fence);
+                    }
                 }
                 Err(TuningLaunchError { error, drained })
             }
@@ -1050,6 +1112,19 @@ impl BalloonPlan {
     }
 }
 
+/// Compact borrowed view of one rank's VMM state exposed to the adapter runtime.
+pub(super) struct AdapterRankView<'a> {
+    pub(super) driver: &'a Arc<Driver>,
+    pub(super) context: Handle,
+    pub(super) execution_context: Handle,
+    pub(super) device: i32,
+    pub(super) rank: usize,
+    pub(super) integrated: bool,
+    pub(super) sleeping: bool,
+    pub(super) poisoned: bool,
+    pub(super) fixed_allocations: &'a [FixedVmmAllocation],
+}
+
 /// Per-rank CUDA VMM backing state shared between `NativeResources` teardown and `SleepController`.
 pub(super) struct RankVmmState {
     driver: Arc<Driver>,
@@ -1403,6 +1478,16 @@ impl RankVmmState {
 
     fn release_created_host_vmm_handles(&self, chunks: &mut Vec<HostVmmBackupChunk>) {
         self.release_physical_handles(chunks.drain(..).map(|c| c.host_handle));
+    }
+
+    /// Release raw `cuMemCreate` Host-VMM handles directly without switching the caller thread's
+    /// CUDA context, used as a spawn-failure fallback so unconsumed handles never leak until exit.
+    fn release_raw_host_vmm_handles(&self, chunks: &mut Vec<HostVmmBackupChunk>) {
+        for chunk in chunks.drain(..) {
+            unsafe {
+                let _ = (self.driver.physical_release)(chunk.host_handle);
+            }
+        }
     }
 
     /// Preflight free VRAM for the first pending chunk before pausing background workers so
@@ -1778,6 +1863,230 @@ impl RankVmmState {
             self.driver
                 .check("cuCtxSynchronize", (self.driver.context_sync)())
         }
+    }
+
+    pub(super) fn adapter_view(&self) -> AdapterRankView<'_> {
+        AdapterRankView {
+            driver: &self.driver,
+            context: self.context,
+            execution_context: self.execution_context,
+            device: self.device,
+            rank: self.rank,
+            integrated: self.integrated,
+            sleeping: self.sleeping_level.is_some(),
+            poisoned: self.poisoned,
+            fixed_allocations: &self.fixed_allocations,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_for_adapter(
+        driver: Arc<Driver>,
+        context: Handle,
+        execution_context: Handle,
+        rank: usize,
+        fixed_allocations: Vec<FixedVmmAllocation>,
+        reload_plan: Option<DeviceReloadPlan>,
+    ) -> Self {
+        Self {
+            driver,
+            context,
+            execution_context,
+            device: 0,
+            rank,
+            integrated: false,
+            multi_host: false,
+            peer_readers: HashMap::new(),
+            persistent_worker: None,
+            async_transfers: Vec::new(),
+            wake_tuning_graphs: Vec::new(),
+            surviving_modules: HashMap::new(),
+            has_non_vmm_device_allocations: false,
+            fixed_allocations,
+            shared_cache: None,
+            allocation_bases: HashMap::new(),
+            reload_plan,
+            active_mappings: HashMap::new(),
+            balloon_plan: None,
+            unmapped_balloon_chunks: HashSet::new(),
+            sleeping_level: None,
+            sleeping_level1_backing: None,
+            poisoned: false,
+            undrained_wake_work: false,
+            reclaimed_bytes: 0,
+            kept_mapped_bytes: 0,
+            host_backup_bytes: 0,
+            host_backups: Vec::new(),
+            host_vmm_backups: Vec::new(),
+            host_vmm_location: None,
+            host_vmm_alignment: 0,
+            progressive_chunks: ProgressiveChunkTracker::default(),
+            promotion_staging: None,
+            tuning_backups: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_sleeping(&mut self, level: Option<SleepLevel>) {
+        self.sleeping_level = level;
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_poisoned(&mut self, poisoned: bool) {
+        self.poisoned = poisoned;
+    }
+
+    /// Reload clean base-core weights directly into mapped fixed-VA device allocations without
+    /// unmapping or remapping VMM ranges. Callers must quiesce all serving work first.
+    ///
+    /// When `dirty_ranges` is `Some(ranges)`, validates that every byte lies inside mapped
+    /// non-pinned fixed allocations, zeros any sparse zero-initialized gaps or unwritten strided
+    /// holes within `ranges`, and reloads only the overlapping payload slices and relocations
+    /// (returning `Ok(0)` immediately when `ranges` is empty). When `None`, zeros uncovered sparse
+    /// weight gaps in payload-backed (`!pinned && preserve_in_level1`) allocations while preserving
+    /// runtime-published `capacity_target` and `tuning_output_spans`, then reloads every device
+    /// payload chunk and relocation. Returns the total base bytes restored (payload plus zeroed).
+    pub(super) fn reload_base_weights_in_place(
+        &mut self,
+        dirty_ranges: Option<&[(u64, u64)]>,
+    ) -> Result<u64> {
+        if self.poisoned {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot reload base weights on a poisoned rank",
+            ));
+        }
+        if self.sleeping_level.is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot reload base weights while the rank is sleeping",
+            ));
+        }
+        let reload = self
+            .reload_plan
+            .as_ref()
+            .ok_or_else(|| invalid("base core lacks retained payload reload plan"))?;
+        let merged_dirty =
+            dirty_ranges.map(|ranges| crate::execution::merge_va_ranges(ranges.to_vec()));
+        let (selective_plan, zero_ranges) = match merged_dirty.as_deref() {
+            Some([]) => return Ok(0),
+            Some(ranges) => {
+                let mapped_fixed_ranges = crate::execution::merge_va_ranges(
+                    self.fixed_allocations
+                        .iter()
+                        .filter(|alloc| !alloc.pinned && alloc.nbytes > 0)
+                        .filter_map(|alloc| {
+                            alloc
+                                .address
+                                .checked_add(alloc.nbytes as u64)
+                                .map(|end| (alloc.address, end))
+                        })
+                        .collect(),
+                );
+                if !payload::subtract_va_ranges(ranges, &mapped_fixed_ranges).is_empty() {
+                    return Err(invalid(
+                        "dirty adapter base VA ranges extend outside mapped fixed allocations",
+                    ));
+                }
+                let (plan, zeros) = reload.device_plan.subset_for_va_ranges(ranges)?;
+                (Some(plan), zeros)
+            }
+            None => {
+                let weight_alloc_ranges = crate::execution::merge_va_ranges(
+                    self.fixed_allocations
+                        .iter()
+                        .filter(|alloc| !alloc.pinned && alloc.preserve_in_level1 && alloc.nbytes > 0)
+                        .filter_map(|alloc| {
+                            alloc
+                                .address
+                                .checked_add(alloc.nbytes as u64)
+                                .map(|end| (alloc.address, end))
+                        })
+                        .collect(),
+                );
+                let mut preserved_runtime_spans =
+                    Vec::with_capacity(reload.tuning_output_spans.len() + 1);
+                if let Some((addr, _)) = reload.capacity_target {
+                    preserved_runtime_spans.push((addr, addr.saturating_add(16)));
+                }
+                for span in &reload.tuning_output_spans {
+                    if span.nbytes > 0 {
+                        preserved_runtime_spans.push((
+                            span.address,
+                            span.address.saturating_add(span.nbytes as u64),
+                        ));
+                    }
+                }
+                let preserved_runtime_spans =
+                    crate::execution::merge_va_ranges(preserved_runtime_spans);
+                let raw_zeros = reload
+                    .device_plan
+                    .uncovered_va_ranges(&weight_alloc_ranges)?;
+                let zeros = payload::subtract_va_ranges(&raw_zeros, &preserved_runtime_spans);
+                (None, zeros)
+            }
+        };
+        let active_plan = selective_plan.as_ref().unwrap_or(&reload.device_plan);
+        let zero_bytes: u64 = zero_ranges
+            .iter()
+            .fold(0u64, |acc, &(s, e)| acc.saturating_add(e.saturating_sub(s)));
+        let bytes_reloaded = active_plan.planned_bytes().saturating_add(zero_bytes);
+        if bytes_reloaded == 0 && selective_plan.is_some() {
+            return Ok(0);
+        }
+        // SAFETY: Serving work has drained and all base fixed-VA allocations remain backed.
+        unsafe {
+            self.driver.check(
+                "cuCtxSetCurrent(adapter_base_reload)",
+                (self.driver.context_set)(self.context),
+            )?;
+            self.driver.check(
+                "cuCtxSynchronize(pre_adapter_base_reload)",
+                (self.driver.context_sync)(),
+            )?;
+            for &(z_start, z_end) in &zero_ranges {
+                let z_len = usize::try_from(z_end - z_start)
+                    .map_err(|_| invalid("dirty zero-fill range exceeds address space"))?;
+                self.driver.check(
+                    "cuMemsetD8_v2(adapter_base_zero_gap)",
+                    (self.driver.zero)(z_start, 0, z_len),
+                )?;
+            }
+            if !zero_ranges.is_empty() {
+                // `cuMemsetD8_v2` runs on the legacy default stream while
+                // `load_device_plan_direct` copies on `CU_STREAM_NON_BLOCKING` streams.
+                self.driver.check(
+                    "cuCtxSynchronize(post_adapter_base_zero_gap)",
+                    (self.driver.context_sync)(),
+                )?;
+            }
+            payload::load_device_plan_direct(&self.driver, &reload.source_path, active_plan)?;
+            for reloc in &reload.relocations {
+                let apply = match merged_dirty.as_deref() {
+                    None => true,
+                    Some(ranges) => {
+                        let reloc_len = match reloc.kind {
+                            super::format::RelocationKind::Pointer => 8u64,
+                            super::format::RelocationKind::TensorMap => 128u64,
+                        };
+                        let reloc_end = reloc.destination_address.saturating_add(reloc_len);
+                        crate::execution::va_range_overlaps(
+                            ranges,
+                            reloc.destination_address,
+                            reloc_end,
+                        )
+                    }
+                };
+                if apply {
+                    apply_resolved_relocation(&self.driver, *reloc)?;
+                }
+            }
+            self.driver.check(
+                "cuCtxSynchronize(post_adapter_base_reload)",
+                (self.driver.context_sync)(),
+            )?;
+        }
+        Ok(bytes_reloaded)
     }
 
     fn backup_before_unmap(&mut self, level: SleepLevel, prefault_workers: usize) -> Result<()> {
@@ -4153,7 +4462,7 @@ fn classify_failed_wake_error(rank: usize, primary: Error, rollback: Result<()>)
     primary
 }
 
-unsafe fn apply_resolved_relocation(
+pub(super) unsafe fn apply_resolved_relocation(
     driver: &Driver,
     reloc: ResolvedDeviceRelocation,
 ) -> Result<()> {
@@ -4501,45 +4810,30 @@ impl ModelSleepController {
                 ));
             }
             let prepared = prep_res?;
-            let commit_results: Vec<Result<SleepOutcome>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = states
-                    .iter_mut()
-                    .zip(prepared)
-                    .map(|(guard, extracted)| {
-                        let state: &mut RankVmmState = &mut *guard;
-                        scope.spawn(move || state.commit_downgrade_to_level2(extracted))
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().map_err(|_| {
-                            Error::execution(
-                                ExecutionError::Worker,
-                                "VMM level-1 -> level-2 downgrade commit thread panicked",
-                            )
-                        })
-                    })
-                    .collect()
-            });
-            let mut outcomes = Vec::with_capacity(commit_results.len());
-            let mut first_panic = None;
-            for res in commit_results {
-                match res {
-                    Ok(outcome) => outcomes.push(outcome),
-                    Err(err) => {
-                        if first_panic.is_none() {
-                            first_panic = Some(err);
-                        }
+            let outcomes = {
+                let mut rank_refs: Vec<&mut RankVmmState> =
+                    states.iter_mut().map(|guard| &mut **guard).collect();
+                let mut payloads: Vec<Option<Vec<TuningBackupEntry>>> =
+                    prepared.into_iter().map(Some).collect();
+                run_payloads_across_ranks_with(
+                    &mut rank_refs,
+                    &mut payloads,
+                    "flare-vmm-l2-commit",
+                    |state, extracted| Ok(state.commit_downgrade_to_level2(extracted)),
+                    |_rank_idx, name, scope, f| {
+                        std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                    },
+                )
+            };
+            let outcomes = match outcomes {
+                Ok(outcomes) => outcomes,
+                Err(err) => {
+                    for state in &mut states {
+                        state.poisoned = true;
                     }
+                    return Err(err);
                 }
-            }
-            if let Some(err) = first_panic {
-                for state in &mut states {
-                    state.poisoned = true;
-                }
-                return Err(err);
-            }
+            };
             let mut reclaimed_bytes = self.codec_reclaimed_bytes.load(Ordering::Acquire);
             let mut kept_mapped_bytes = 0u64;
             for outcome in outcomes {
@@ -4984,16 +5278,25 @@ impl ModelSleepController {
             let rollback_result = {
                 let mut rank_refs: Vec<&mut RankVmmState> =
                     states.iter_mut().map(|guard| &mut **guard).collect();
-                rollback_staged_ranks_with(
+                let res = rollback_staged_ranks_with(
                     &mut rank_refs,
-                    staged_per_rank,
+                    &mut staged_per_rank,
+                    "flare-vmm-wake-rollback",
                     |state, staged| {
                         staged.rollback(&state.driver, state.context, &mut state.active_mappings)
                     },
                     |_rank_idx, name, scope, f| {
                         std::thread::Builder::new().name(name).spawn_scoped(scope, f)
                     },
-                )
+                );
+                // If thread spawning failed for any rank, release its unconsumed Host-VMM
+                // physical handles directly so they never leak until process exit.
+                for (state, remaining) in rank_refs.iter().zip(staged_per_rank.iter_mut()) {
+                    if let Some(staged) = remaining.as_mut() {
+                        state.release_raw_host_vmm_handles(&mut staged.created_host_vmm);
+                    }
+                }
+                res
             };
             let codec_rollback_result = match &self.codecs {
                 Some(codecs) => run_on_scoped_thread(|| codecs.release_device_buffers().map(|_| ())),
@@ -5029,56 +5332,70 @@ impl ModelSleepController {
         if let Err(err) = run_across_ranks(&mut states, |state| state.wake_workers_and_tuning()) {
             // Release any newly created temporary host-VMM creation handles on scoped rank threads
             // without unmapping live VAs that workers/tuning graphs may still be touching.
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = states
-                    .iter_mut()
-                    .zip(staged_per_rank.iter_mut())
-                    .filter_map(|(guard, staged)| {
-                        let staged = staged.as_mut()?;
-                        if staged.created_host_vmm.is_empty() {
-                            return None;
-                        }
-                        let state: &mut RankVmmState = &mut *guard;
-                        Some(scope.spawn(move || {
-                            state.release_created_host_vmm_handles(&mut staged.created_host_vmm);
-                        }))
+            let mut host_vmm_per_rank: Vec<Option<Vec<HostVmmBackupChunk>>> = staged_per_rank
+                .into_iter()
+                .map(|staged| {
+                    staged.and_then(|st| {
+                        (!st.created_host_vmm.is_empty()).then_some(st.created_host_vmm)
                     })
-                    .collect();
-                for h in handles {
-                    let _ = h.join();
+                })
+                .collect();
+            {
+                let mut rank_refs: Vec<&mut RankVmmState> =
+                    states.iter_mut().map(|guard| &mut **guard).collect();
+                let _ = rollback_staged_ranks_with(
+                    &mut rank_refs,
+                    &mut host_vmm_per_rank,
+                    "flare-vmm-wake-cleanup",
+                    |state, mut created_host_vmm| {
+                        state.release_created_host_vmm_handles(&mut created_host_vmm);
+                        Ok(())
+                    },
+                    |_rank_idx, name, scope, f| {
+                        std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                    },
+                );
+                // Fall back to releasing raw physical handles directly for any rank whose
+                // cleanup thread failed to spawn.
+                for (state, remaining) in rank_refs.iter().zip(host_vmm_per_rank.iter_mut()) {
+                    if let Some(chunks) = remaining.as_mut() {
+                        state.release_raw_host_vmm_handles(chunks);
+                    }
                 }
-            });
+            }
             self.poison_failed_transition(&mut states);
             return Err(err);
         }
         // Phase 3: commit wake across all ranks on scoped threads so caller-thread CUDA context
         // is never clobbered when releasing blocking-wake Host-VMM handles or staging VA.
-        let commit_ok = std::thread::scope(|scope| {
-            let handles: Vec<_> = states
-                .iter_mut()
-                .zip(staged_per_rank)
-                .map(|(guard, staged)| {
-                    let state: &mut RankVmmState = &mut *guard;
-                    let staged = staged.unwrap_or_else(StagedWake::empty);
-                    scope.spawn(move || state.commit_wake_with_staged(staged))
-                })
-                .collect();
-            let mut all_ok = true;
-            for handle in handles {
-                if handle.join().is_err() {
-                    all_ok = false;
+        let mut commit_payloads: Vec<Option<StagedWake>> = staged_per_rank
+            .into_iter()
+            .map(|staged| Some(staged.unwrap_or_else(StagedWake::empty)))
+            .collect();
+        let commit_res = {
+            let mut rank_refs: Vec<&mut RankVmmState> =
+                states.iter_mut().map(|guard| &mut **guard).collect();
+            run_payloads_across_ranks_with(
+                &mut rank_refs,
+                &mut commit_payloads,
+                "flare-vmm-wake-commit",
+                |state, staged| {
+                    state.commit_wake_with_staged(staged);
+                    Ok(())
+                },
+                |_rank_idx, name, scope, f| {
+                    std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                },
+            )
+        };
+        if let Err(err) = commit_res {
+            for (state, remaining) in states.iter_mut().zip(commit_payloads.iter_mut()) {
+                if let Some(staged) = remaining.as_mut() {
+                    state.release_raw_host_vmm_handles(&mut staged.created_host_vmm);
                 }
-            }
-            all_ok
-        });
-        if !commit_ok {
-            for state in &mut states {
                 state.poisoned = true;
             }
-            return Err(Error::execution(
-                ExecutionError::Worker,
-                "VMM wake commit rank worker thread panicked",
-            ));
+            return Err(err);
         }
         self.codec_reclaimed_bytes.store(0, Ordering::Release);
         Ok(WakeOutcome {
@@ -5244,7 +5561,7 @@ impl SleepController for ModelSleepController {
         let mut total_active_bytes = 0u64;
         for rank in &ranks {
             let state = rank.lock().unwrap_or_else(|e| e.into_inner());
-            if state.poisoned || state.integrated || state.multi_host {
+            if state.poisoned || state.integrated {
                 return None;
             }
             let plan = state.balloon_plan.as_ref()?;
@@ -5287,6 +5604,20 @@ impl SleepController for ModelSleepController {
         Ok(balloon_target_bytes(&states, target_device_bytes)?.aligned)
     }
 
+    fn cache_capacity_bytes_at_pages(&self, target_device_pages: u32) -> Result<u64> {
+        let ranks = self.upgrade_ranks()?;
+        let states: Vec<_> = ranks
+            .iter()
+            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()))
+            .collect();
+        let resolved = balloon_target(&states, target_device_pages)?;
+        Ok(mapped_bytes_at_hole(
+            states.iter().filter_map(|s| s.balloon_plan.as_ref()),
+            resolved.aligned_hole,
+            resolved.balloonable_end,
+        ))
+    }
+
     fn resize_device_kv(&self, target_device_pages: u32) -> Result<CacheResizeVmmOutcome> {
         let _guard = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         let ranks = self.upgrade_ranks()?;
@@ -5320,42 +5651,20 @@ impl SleepController for ModelSleepController {
         if aligned < current_pages {
             // Shrink across all local ranks on scoped threads so the serving thread's CUDA
             // context is never clobbered.
-            let results: Vec<Result<u64>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = states
-                    .iter_mut()
-                    .map(|guard| {
-                        let state: &mut RankVmmState = &mut **guard;
-                        scope.spawn(move || {
-                            state.balloon_shrink_rank(aligned, aligned_hole, balloonable_end)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            Err(Error::execution(
-                                ExecutionError::Worker,
-                                "KV cache shrink thread panicked",
-                            ))
-                        })
-                    })
-                    .collect()
-            });
-            let mut first_err: Option<Error> = None;
-            for res in results {
-                match res {
-                    Ok(bytes) => reclaimed_bytes = reclaimed_bytes.saturating_add(bytes),
-                    Err(err) => {
-                        first_err.get_or_insert(err);
+            match run_across_ranks_collect(&mut states, |state| {
+                state.balloon_shrink_rank(aligned, aligned_hole, balloonable_end)
+            }) {
+                Ok(bytes_per_rank) => {
+                    for bytes in bytes_per_rank {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
                     }
                 }
-            }
-            if let Some(err) = first_err {
-                for state in &mut states {
-                    state.poisoned = true;
+                Err(err) => {
+                    for state in &mut states {
+                        state.poisoned = true;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
             if let Err(err) = run_across_ranks(&mut states, |state| state.resume_workers()) {
                 for state in &mut states {
@@ -5364,84 +5673,41 @@ impl SleepController for ModelSleepController {
                 return Err(err);
             }
         } else if aligned > current_pages {
-            // Grow across all local ranks on scoped threads with atomic OOM rollback.
-            let results: Vec<Result<(u64, Vec<(usize, String, u64, usize)>)>> =
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = states
-                        .iter_mut()
-                        .map(|guard| {
-                            let state: &mut RankVmmState = &mut **guard;
-                            scope.spawn(move || state.balloon_grow_rank_staged(aligned_hole))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .map(|h| {
-                            h.join().unwrap_or_else(|_| {
-                                Err(Error::execution(
-                                    ExecutionError::Worker,
-                                    "KV cache growth thread panicked",
-                                ))
-                            })
-                        })
-                        .collect()
-                });
-            let mut first_non_retryable_err: Option<Error> = None;
-            let mut first_admission_err: Option<Error> = None;
-            let mut staged_per_rank: Vec<Option<Vec<(usize, String, u64, usize)>>> =
-                Vec::with_capacity(states.len());
-            for res in results {
-                match res {
-                    Ok((bytes, staged)) => {
-                        restored_bytes = restored_bytes.saturating_add(bytes);
-                        staged_per_rank.push(Some(staged));
-                    }
-                    Err(err) => {
-                        staged_per_rank.push(None);
-                        if matches!(err, Error::Admission(_)) {
-                            first_admission_err.get_or_insert(err);
-                        } else {
-                            first_non_retryable_err.get_or_insert(err);
-                        }
-                    }
-                }
-            }
-            let first_err = first_non_retryable_err.or(first_admission_err);
-            if let Some(err) = first_err {
-                let rollback_ok = std::thread::scope(|scope| {
-                    let handles: Vec<_> = states
-                        .iter_mut()
-                        .zip(staged_per_rank.iter())
-                        .filter_map(|(guard, staged)| {
-                            let staged = staged.as_deref()?;
-                            let state: &mut RankVmmState = &mut **guard;
-                            Some(scope.spawn(move || state.rollback_balloon_grow(staged)))
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .all(|h| h.join().ok().is_some_and(|r| r.is_ok()))
-                });
-                let any_poisoned = states.iter().any(|s| s.poisoned);
-                if !rollback_ok || any_poisoned || !matches!(err, Error::Admission(_)) {
-                    self.poison_failed_transition(&mut states);
-                    if matches!(err, Error::Admission(_)) {
-                        return Err(invalid(format!(
-                            "KV cache growth failed ({err}) and partial rollback could not restore consistent VMM state across all ranks"
-                        )));
-                    }
-                    return Err(err);
-                }
-                if let Err(resume_err) =
-                    run_across_ranks(&mut states, |state| state.resume_workers())
-                {
-                    for state in &mut states {
-                        state.poisoned = true;
-                    }
-                    return Err(resume_err);
-                }
-                return Err(err);
-            }
+            // Grow across all local ranks on fallible scoped threads with atomic OOM rollback.
+            let results: Vec<Result<(u64, Vec<(usize, String, u64, usize)>)>> = {
+                let mut rank_refs: Vec<&mut RankVmmState> =
+                    states.iter_mut().map(|guard| &mut **guard).collect();
+                run_indexed_across_ranks(
+                    &mut rank_refs,
+                    "flare-vmm-balloon-grow",
+                    |state| state.balloon_grow_rank_staged(aligned_hole),
+                    |_rank_idx, name, scope, f| {
+                        std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                    },
+                )
+            };
+            let (grown_bytes, staged_per_rank) = finalize_balloon_grow_results(
+                &mut states,
+                results,
+                |state| state.undrained_wake_work,
+                |state| state.poisoned,
+                |states| self.poison_failed_transition(states),
+                |states, mut staged_per_rank| {
+                    let mut rank_refs: Vec<&mut RankVmmState> =
+                        states.iter_mut().map(|guard| &mut **guard).collect();
+                    rollback_staged_ranks_with(
+                        &mut rank_refs,
+                        &mut staged_per_rank,
+                        "flare-vmm-balloon-rollback",
+                        |state, staged| state.rollback_balloon_grow(&staged),
+                        |_rank_idx, name, scope, f| {
+                            std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+                        },
+                    )
+                },
+                |states| run_across_ranks(states, |state| state.resume_workers()),
+            )?;
+            restored_bytes = restored_bytes.saturating_add(grown_bytes);
             for (state, staged) in states.iter_mut().zip(staged_per_rank.iter()) {
                 if let Some(staged) = staged.as_deref() {
                     state.commit_balloon_grow_staged(aligned, staged);
@@ -5493,10 +5759,10 @@ fn validate_balloon_states<S: std::ops::Deref<Target = RankVmmState>>(states: &[
         if state.poisoned {
             return Err(invalid("VMM controller is poisoned"));
         }
-        if state.integrated || state.multi_host {
+        if state.integrated {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "live KV cache resizing requires single-host discrete GPUs",
+                "live KV cache resizing requires discrete GPUs",
             ));
         }
         if state.sleeping_level.is_some() {
@@ -5655,21 +5921,9 @@ fn resolve_balloon_target_bytes<'a>(
     }
     boundaries.sort_unstable();
     boundaries.dedup();
-    let mapped_bytes_at = |hole_start: u32| -> u64 {
-        plans
-            .clone()
-            .map(|plan| {
-                let unmapped_bytes: u64 = plan
-                    .chunks
-                    .iter()
-                    .filter(|c| c.first_page >= hole_start && c.end_page <= band.balloonable_end)
-                    .map(|c| c.bytes)
-                    .sum();
-                plan.max_device_bytes.saturating_sub(unmapped_bytes)
-            })
-            .fold(0u64, u64::saturating_add)
-    };
-    let idx = boundaries.partition_point(|&h| mapped_bytes_at(h) < target_device_bytes);
+    let idx = boundaries.partition_point(|&h| {
+        mapped_bytes_at_hole(plans.clone(), h, band.balloonable_end) < target_device_bytes
+    });
     let aligned_hole = boundaries.get(idx).copied().unwrap_or(band.balloonable_end);
     let permanently_mapped_top = band.max_pages - band.balloonable_end;
     Some(ResolvedBalloonTarget {
@@ -5679,6 +5933,24 @@ fn resolve_balloon_target_bytes<'a>(
         aligned_hole,
         aligned: aligned_hole + permanently_mapped_top,
     })
+}
+
+fn mapped_bytes_at_hole<'a>(
+    plans: impl Iterator<Item = &'a BalloonPlan>,
+    hole_start: u32,
+    balloonable_end: u32,
+) -> u64 {
+    plans
+        .map(|plan| {
+            let unmapped_bytes: u64 = plan
+                .chunks
+                .iter()
+                .filter(|c| c.first_page >= hole_start && c.end_page <= balloonable_end)
+                .map(|c| c.bytes)
+                .sum();
+            plan.max_device_bytes.saturating_sub(unmapped_bytes)
+        })
+        .fold(0u64, u64::saturating_add)
 }
 
 /// Resolve both hole boundaries from the same rank plans for status, scheduling, and VMM.
@@ -5791,14 +6063,188 @@ where
     })
 }
 
-/// Roll back staged mappings across every rank with `Some(staged)` on fallible scoped threads,
-/// joining all already-started rollback threads and returning the first spawn, panic, or unmap
-/// error if any rank could not be rolled back cleanly.
-fn rollback_staged_ranks_with<S, Staged, Op, Spawn>(
+/// Classify staged balloon-grow results across ranks, guarding peer-accessible mappings whenever
+/// any rank left GPU zeroing writes undrained before attempting any rollback.
+fn finalize_balloon_grow_results<S, Staged>(
     states: &mut [S],
-    staged_per_rank: Vec<Option<Staged>>,
+    results: Vec<Result<(u64, Staged)>>,
+    is_undrained: impl Fn(&S) -> bool,
+    is_poisoned: impl Fn(&S) -> bool,
+    mut poison_all: impl FnMut(&mut [S]),
+    mut rollback: impl FnMut(&mut [S], Vec<Option<Staged>>) -> Result<()>,
+    mut resume: impl FnMut(&mut [S]) -> Result<()>,
+) -> Result<(u64, Vec<Option<Staged>>)> {
+    let mut restored_bytes = 0u64;
+    let mut first_undrained_rank_err: Option<Error> = None;
+    let mut first_poisoned_rank_err: Option<Error> = None;
+    let mut first_non_retryable_err: Option<Error> = None;
+    let mut first_admission_err: Option<Error> = None;
+    let mut staged_per_rank: Vec<Option<Staged>> = Vec::with_capacity(states.len());
+    for (rank_idx, res) in results.into_iter().enumerate() {
+        match res {
+            Ok((bytes, staged)) => {
+                restored_bytes = restored_bytes.saturating_add(bytes);
+                staged_per_rank.push(Some(staged));
+            }
+            Err(err) => {
+                staged_per_rank.push(None);
+                if is_undrained(&states[rank_idx]) {
+                    first_undrained_rank_err.get_or_insert(err);
+                } else if is_poisoned(&states[rank_idx]) {
+                    first_poisoned_rank_err.get_or_insert(err);
+                } else if matches!(err, Error::Admission(_)) {
+                    first_admission_err.get_or_insert(err);
+                } else {
+                    first_non_retryable_err.get_or_insert(err);
+                }
+            }
+        }
+    }
+    let first_err = first_undrained_rank_err
+        .or(first_poisoned_rank_err)
+        .or(first_non_retryable_err)
+        .or(first_admission_err);
+    if let Some(err) = first_err {
+        // A rank that failed after DMA zeroing started may still have GPU writes in flight;
+        // retain every peer's staged mappings instead of unmapping them.
+        if states.iter().any(&is_undrained) {
+            poison_all(states);
+            return Err(err);
+        }
+        let rollback_ok = rollback(states, staged_per_rank).is_ok();
+        let any_poisoned = states.iter().any(&is_poisoned);
+        if !rollback_ok || any_poisoned || !matches!(err, Error::Admission(_)) {
+            poison_all(states);
+            if matches!(err, Error::Admission(_)) {
+                return Err(invalid(format!(
+                    "KV cache growth failed ({err}) and partial rollback could not restore consistent VMM state across all ranks"
+                )));
+            }
+            return Err(err);
+        }
+        if let Err(resume_err) = resume(states) {
+            poison_all(states);
+            return Err(resume_err);
+        }
+        return Err(err);
+    }
+    Ok((restored_bytes, staged_per_rank))
+}
+
+/// Run `op` across every rank whose payload slot is `Some(...)` on fallible scoped threads.
+/// Each slot is taken inside the closure only after `spawn_rank` succeeds, so any rank that
+/// fails to spawn (or is skipped when `stop_on_spawn_error` is true) retains `Some(payload)`
+/// for direct caller cleanup. Joins all started threads before returning.
+fn run_optional_payloads_across_ranks_with<S, P, T, Op, Spawn>(
+    states: &mut [S],
+    payloads: &mut [Option<P>],
+    thread_prefix: &str,
+    stop_on_spawn_error: bool,
     op: Op,
     mut spawn_rank: Spawn,
+) -> Result<Vec<T>>
+where
+    S: Send,
+    P: Send,
+    T: Send,
+    Op: Fn(&mut S, P) -> Result<T> + Sync,
+    Spawn: for<'scope, 'env> FnMut(
+        usize,
+        String,
+        &'scope std::thread::Scope<'scope, 'env>,
+        Box<dyn FnOnce() -> Result<T> + Send + 'scope>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<T>>>,
+{
+    debug_assert_eq!(states.len(), payloads.len());
+    std::thread::scope(|scope| {
+        let op = &op;
+        let mut handles = Vec::with_capacity(states.len());
+        let mut first_err: Option<Error> = None;
+        for (rank_idx, (state, slot)) in states.iter_mut().zip(payloads.iter_mut()).enumerate() {
+            if slot.is_none() {
+                continue;
+            }
+            let name = format!("{thread_prefix}-{rank_idx}");
+            match spawn_rank(
+                rank_idx,
+                name,
+                scope,
+                Box::new(move || {
+                    let payload = slot.take().expect("payload slot checked Some before spawn");
+                    op(state, payload)
+                }),
+            ) {
+                Ok(handle) => handles.push(handle),
+                Err(err) => {
+                    first_err.get_or_insert_with(|| {
+                        Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "failed to spawn {thread_prefix} worker thread for rank {rank_idx}: {err}"
+                            ),
+                        )
+                    });
+                    if stop_on_spawn_error {
+                        break;
+                    }
+                }
+            }
+        }
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let outcome = handle.join().unwrap_or_else(|_| {
+                Err(Error::execution(
+                    ExecutionError::Worker,
+                    format!("{thread_prefix} rank worker thread panicked"),
+                ))
+            });
+            match outcome {
+                Ok(value) => results.push(value),
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(results),
+        }
+    })
+}
+
+/// Spawn one fallible scoped thread per `(state, payload)` pair, stopping on the first spawn
+/// error and leaving unspawned slots as `Some(payload)` for direct caller cleanup.
+fn run_payloads_across_ranks_with<S, P, T, Op, Spawn>(
+    states: &mut [S],
+    payloads: &mut [Option<P>],
+    thread_prefix: &str,
+    op: Op,
+    spawn_rank: Spawn,
+) -> Result<Vec<T>>
+where
+    S: Send,
+    P: Send,
+    T: Send,
+    Op: Fn(&mut S, P) -> Result<T> + Sync,
+    Spawn: for<'scope, 'env> FnMut(
+        usize,
+        String,
+        &'scope std::thread::Scope<'scope, 'env>,
+        Box<dyn FnOnce() -> Result<T> + Send + 'scope>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<T>>>,
+{
+    run_optional_payloads_across_ranks_with(states, payloads, thread_prefix, true, op, spawn_rank)
+}
+
+/// Roll back staged mappings across every rank with `Some(staged)` on fallible scoped threads,
+/// attempting every remaining rank even if one fails to spawn, joining all started threads, and
+/// leaving unspawned slots as `Some(staged)` for direct caller cleanup.
+fn rollback_staged_ranks_with<S, Staged, Op, Spawn>(
+    states: &mut [S],
+    staged_per_rank: &mut [Option<Staged>],
+    thread_prefix: &str,
+    op: Op,
+    spawn_rank: Spawn,
 ) -> Result<()>
 where
     S: Send,
@@ -5811,45 +6257,15 @@ where
         Box<dyn FnOnce() -> Result<()> + Send + 'scope>,
     ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<()>>>,
 {
-    std::thread::scope(|scope| {
-        let op = &op;
-        let mut handles = Vec::new();
-        let mut first_err: Option<Error> = None;
-        for (rank_idx, (state, staged)) in states.iter_mut().zip(staged_per_rank).enumerate() {
-            let Some(staged) = staged else {
-                continue;
-            };
-            let name = format!("flare-vmm-wake-rollback-{rank_idx}");
-            match spawn_rank(rank_idx, name, scope, Box::new(move || op(state, staged))) {
-                Ok(handle) => handles.push(handle),
-                Err(err) => {
-                    first_err.get_or_insert_with(|| {
-                        Error::execution(
-                            ExecutionError::Worker,
-                            format!(
-                                "failed to spawn VMM wake rollback worker thread for rank {rank_idx}: {err}"
-                            ),
-                        )
-                    });
-                }
-            }
-        }
-        for handle in handles {
-            let outcome = handle.join().unwrap_or_else(|_| {
-                Err(Error::execution(
-                    ExecutionError::Worker,
-                    "VMM wake rollback rank worker thread panicked",
-                ))
-            });
-            if let Err(err) = outcome {
-                first_err.get_or_insert(err);
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
-    })
+    let _ = run_optional_payloads_across_ranks_with(
+        states,
+        staged_per_rank,
+        thread_prefix,
+        false,
+        op,
+        spawn_rank,
+    )?;
+    Ok(())
 }
 
 fn run_across_ranks(
@@ -6475,7 +6891,8 @@ mod tests {
         // Phase 1b rollback must clean up rank 0's staged state cleanly.
         rollback_staged_ranks_with(
             &mut ranks,
-            staged_per_rank,
+            &mut staged_per_rank,
+            "flare-vmm-wake-rollback",
             |r, staged| {
                 assert_eq!(staged, vec![0]);
                 r.rolled_back = true;
@@ -6487,17 +6904,20 @@ mod tests {
         )
         .unwrap();
         assert!(ranks[0].rolled_back);
+        assert!(staged_per_rank.iter().all(Option::is_none));
 
-        // If rollback thread spawning itself fails, rollback returns an explicit error
-        // while still rolling back any rank whose rollback thread started.
+        // If rollback thread spawning itself fails, rollback returns an explicit error,
+        // still rolls back any rank whose rollback thread started, and preserves the unspawned
+        // rank's payload slot so the caller can release raw VMM handles directly.
         let mut rb_ranks = vec![
             FakeRank { id: 0, staged: true, rolled_back: false },
             FakeRank { id: 1, staged: true, rolled_back: false },
         ];
-        let rb_staged = vec![Some(vec![0usize]), Some(vec![1usize])];
+        let mut rb_staged = vec![Some(vec![0usize]), Some(vec![1usize])];
         let rb_err = rollback_staged_ranks_with(
             &mut rb_ranks,
-            rb_staged,
+            &mut rb_staged,
+            "flare-vmm-wake-rollback",
             |r, _| {
                 r.rolled_back = true;
                 Ok(())
@@ -6512,7 +6932,219 @@ mod tests {
         .unwrap_err();
         assert!(rb_ranks[0].rolled_back);
         assert!(!rb_ranks[1].rolled_back);
+        assert_eq!(rb_staged, vec![None, Some(vec![1usize])]);
         assert!(rb_err.to_string().contains("injected rollback EAGAIN on rank 1"));
+    }
+
+    #[test]
+    fn balloon_grow_retains_peer_mappings_when_any_rank_has_undrained_zeroing() {
+        #[derive(Default)]
+        struct FakeGrowRank {
+            poisoned: bool,
+            undrained: bool,
+            unmapped: usize,
+        }
+
+        // Case 1: rank 0 stages cleanly and rank 1 fails after DMA zeroing started;
+        // rollback must NOT unmap rank 0's peer-accessible mappings, and all ranks must be
+        // poisoned with undrained_wake_work propagated.
+        let mut ranks = vec![
+            FakeGrowRank::default(),
+            FakeGrowRank {
+                poisoned: true,
+                undrained: true,
+                unmapped: 0,
+            },
+        ];
+        let mut rollback_calls = 0usize;
+        let mut resume_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Ok((2 << 20, vec![0usize])),
+                Err(invalid("cuCtxSynchronize(KV cache growth) failed")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                let any_undrained = rs.iter().any(|r| r.undrained);
+                for r in rs {
+                    r.poisoned = true;
+                    r.undrained = any_undrained;
+                }
+            },
+            |rs, staged| {
+                rollback_calls += 1;
+                for (r, s) in rs.iter_mut().zip(staged) {
+                    if s.is_some() {
+                        r.unmapped += 1;
+                    }
+                }
+                Ok(())
+            },
+            |_| {
+                resume_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cuCtxSynchronize"), "{err}");
+        assert_eq!(rollback_calls, 0, "undrained DMA failure must not unmap peers");
+        assert_eq!(resume_calls, 0, "undrained DMA failure must not resume workers");
+        assert_eq!(ranks[0].unmapped, 0);
+        assert!(ranks.iter().all(|r| r.poisoned && r.undrained));
+
+        // Case 2: rank 0 hits retryable OOM and rank 2 hits undrained zeroing failure;
+        // the undrained failure outranks the admission error and blocks rollback of rank 1.
+        let mut ranks = vec![
+            FakeGrowRank::default(),
+            FakeGrowRank::default(),
+            FakeGrowRank {
+                poisoned: true,
+                undrained: true,
+                unmapped: 0,
+            },
+        ];
+        let mut rollback_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Err(Error::admission(AdmissionError::Capacity, "rank 0 OOM")),
+                Ok((2 << 20, vec![1usize])),
+                Err(invalid("rank 2 cuMemsetD8_v2 failed")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                let any_undrained = rs.iter().any(|r| r.undrained);
+                for r in rs {
+                    r.poisoned = true;
+                    r.undrained = any_undrained;
+                }
+            },
+            |_, _| {
+                rollback_calls += 1;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("cuMemsetD8_v2"), "{err}");
+        assert_eq!(rollback_calls, 0);
+        assert!(ranks.iter().all(|r| r.poisoned && r.undrained));
+
+        // Case 3: clean OOM before DMA zeroing rolls back peer mappings and resumes workers
+        // without poisoning any rank.
+        let mut ranks = vec![FakeGrowRank::default(), FakeGrowRank::default()];
+        let mut resume_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Ok((2 << 20, vec![0usize])),
+                Err(Error::admission(AdmissionError::Capacity, "rank 1 OOM")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                for r in rs {
+                    r.poisoned = true;
+                }
+            },
+            |rs, staged| {
+                for (r, s) in rs.iter_mut().zip(staged) {
+                    if s.is_some() {
+                        r.unmapped += 1;
+                    }
+                }
+                Ok(())
+            },
+            |_| {
+                resume_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))));
+        assert_eq!(ranks[0].unmapped, 1);
+        assert_eq!(resume_calls, 1);
+        assert!(ranks.iter().all(|r| !r.poisoned && !r.undrained));
+
+        // Case 4: rollback failure on OOM poisons all ranks and skips worker resume.
+        let mut ranks = vec![FakeGrowRank::default(), FakeGrowRank::default()];
+        let mut resume_calls = 0usize;
+        let err = finalize_balloon_grow_results(
+            &mut ranks,
+            vec![
+                Ok((2 << 20, vec![0usize])),
+                Err(Error::admission(AdmissionError::Capacity, "rank 1 OOM")),
+            ],
+            |r| r.undrained,
+            |r| r.poisoned,
+            |rs| {
+                for r in rs {
+                    r.poisoned = true;
+                }
+            },
+            |_, _| Err(Error::execution(ExecutionError::Worker, "rollback spawn EAGAIN")),
+            |_| {
+                resume_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("partial rollback"), "{err}");
+        assert_eq!(resume_calls, 0);
+        assert!(ranks.iter().all(|r| r.poisoned && !r.undrained));
+    }
+
+    #[test]
+    fn payload_rank_fanout_returns_spawn_error_without_panicking() {
+        let mut ranks = vec![0usize, 0usize, 0usize];
+        let mut payloads = vec![Some(10usize), Some(20usize), Some(30usize)];
+        let outputs = run_payloads_across_ranks_with(
+            &mut ranks,
+            &mut payloads,
+            "flare-vmm-commit",
+            |state, payload| {
+                *state = payload;
+                Ok(payload + 1)
+            },
+            |_rank_idx, name, scope, f| {
+                std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+            },
+        )
+        .unwrap();
+        assert_eq!(ranks, vec![10, 20, 30]);
+        assert_eq!(outputs, vec![11, 21, 31]);
+        assert!(payloads.iter().all(Option::is_none));
+
+        // Inject a spawn failure on rank 1: rank 0 joins cleanly and consumes its payload,
+        // rank 1 & 2 do not run and retain Some(payload) so the caller can release raw VMM
+        // handles directly without leaking, and an ExecutionError::Worker is returned.
+        let mut ranks = vec![0usize, 0usize, 0usize];
+        let mut payloads = vec![Some(10usize), Some(20usize), Some(30usize)];
+        let err = run_payloads_across_ranks_with(
+            &mut ranks,
+            &mut payloads,
+            "flare-vmm-commit",
+            |state, payload| {
+                *state = payload;
+                Ok(payload)
+            },
+            |rank_idx, name, scope, f| {
+                if rank_idx == 1 {
+                    return Err(std::io::Error::other("injected EAGAIN on rank 1"));
+                }
+                std::thread::Builder::new().name(name).spawn_scoped(scope, f)
+            },
+        )
+        .unwrap_err();
+        assert_eq!(ranks, vec![10, 0, 0]);
+        assert_eq!(payloads, vec![None, Some(20), Some(30)]);
+        assert!(
+            err.to_string().contains("injected EAGAIN on rank 1"),
+            "{err}"
+        );
     }
 
     fn base_validation_input(level: SleepLevel) -> SleepValidationInput {
@@ -10732,6 +11364,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                     seed,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: crate::execution::AdapterCohort::base(),
                 }])
                 .unwrap();
             rt.block_on(async {
@@ -12612,5 +13245,190 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
             let _ = (driver.release_address)(row_va, row_bytes as usize);
             let _ = (driver.context_destroy)(context);
         }
+    }
+
+    #[test]
+    fn reload_base_weights_in_place_guards_poisoned_sleeping_and_empty_dirty() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        static CONTEXT_SYNC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn count_sync() -> std::ffi::c_int {
+            CONTEXT_SYNC_CALLS.fetch_add(1, AtomicOrdering::SeqCst);
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.context_sync = count_sync;
+        let driver = Arc::new(stub);
+
+        // 1. Poisoned rank fails closed with ExecutionError::Drain before touching driver.
+        let mut rank = RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            null_mut(),
+            null_mut(),
+            0,
+            Vec::new(),
+            None,
+        );
+        rank.test_set_poisoned(true);
+        let before = CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst);
+        let err = rank.reload_base_weights_in_place(None).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
+        assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
+
+        // 2. Sleeping rank fails with AdmissionError::Conflict without mutating state.
+        rank.test_set_poisoned(false);
+        rank.test_set_sleeping(Some(SleepLevel::Level1));
+        let err = rank.reload_base_weights_in_place(None).unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Conflict(_))));
+        assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
+
+        // 3. Missing reload plan rejects cleanly.
+        rank.test_set_sleeping(None);
+        let err = rank.reload_base_weights_in_place(None).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Manifest(_))));
+
+        // 4. Attached reload plan: empty dirty slice is a zero-byte no-op; uncovered dirty VA fails
+        //    closed; full reload (`None`) invokes pre/post context sync and returns planned bytes.
+        let mut rank_with_plan = RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            null_mut(),
+            null_mut(),
+            0,
+            Vec::new(),
+            Some(DeviceReloadPlan {
+                source_path: PathBuf::from("/nonexistent"),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                capacity_target: None,
+                tuning_output_spans: Vec::new(),
+                cold_wake: None,
+            }),
+        );
+        let before = CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst);
+        assert_eq!(rank_with_plan.reload_base_weights_in_place(Some(&[])).unwrap(), 0);
+        assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
+
+        // Uncovered dirty range fails closed before touching CUDA driver.
+        assert!(
+            rank_with_plan
+                .reload_base_weights_in_place(Some(&[(0x1000, 0x2000)]))
+                .is_err()
+        );
+        assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before);
+
+        // Full reload (`None`) succeeds with 0 planned bytes and runs pre + post context sync.
+        assert_eq!(rank_with_plan.reload_base_weights_in_place(None).unwrap(), 0);
+        assert_eq!(CONTEXT_SYNC_CALLS.load(AtomicOrdering::SeqCst), before + 2);
+    }
+
+    #[test]
+    fn reload_base_weights_in_place_zeros_sparse_gaps_and_preserves_runtime_spans() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        static SYNC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ZERO_CALLS: Mutex<Vec<(u64, u8, usize)>> = Mutex::new(Vec::new());
+
+        unsafe extern "C" fn record_sync() -> std::ffi::c_int {
+            SYNC_CALLS.fetch_add(1, AtomicOrdering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn record_zero(dst: u64, val: u8, nbytes: usize) -> std::ffi::c_int {
+            ZERO_CALLS.lock().unwrap().push((dst, val, nbytes));
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.context_sync = record_sync;
+        stub.zero = record_zero;
+        let driver = Arc::new(stub);
+
+        // Allocation layout:
+        //   - "weights" [0x10000..0x14000): preserve_in_level1=true, zero_on_level2_wake=true
+        //       payload covers nothing in this empty-plan test; capacity_target at [0x11000..0x11010)
+        //       and tuning_output_spans at [0x12000..0x12100) must be excluded on full reload.
+        //   - "scratch" [0x20000..0x22000): preserve_in_level1=false (never zeroed on full reload).
+        //   - "roce"    [0x30000..0x31000): pinned=true (rejected on selective, skipped on full).
+        let mut rank = RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            null_mut(),
+            null_mut(),
+            0,
+            vec![
+                FixedVmmAllocation {
+                    name: "weights".into(),
+                    address: 0x10000,
+                    nbytes: 0x4000,
+                    pinned: false,
+                    preserve_in_level1: true,
+                    zero_on_level2_wake: true,
+                },
+                FixedVmmAllocation {
+                    name: "scratch".into(),
+                    address: 0x20000,
+                    nbytes: 0x2000,
+                    pinned: false,
+                    preserve_in_level1: false,
+                    zero_on_level2_wake: true,
+                },
+                FixedVmmAllocation {
+                    name: "roce".into(),
+                    address: 0x30000,
+                    nbytes: 0x1000,
+                    pinned: true,
+                    preserve_in_level1: false,
+                    zero_on_level2_wake: false,
+                },
+            ],
+            Some(DeviceReloadPlan {
+                source_path: PathBuf::from("/nonexistent"),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                capacity_target: Some((0x11000, [1, 2])),
+                tuning_output_spans: vec![TuningOutputSpan {
+                    address: 0x12000,
+                    nbytes: 0x100,
+                    replayed_on_cold_wake: false,
+                }],
+                cold_wake: None,
+            }),
+        );
+
+        // 1. Selective reload rejects pinned and out-of-bounds ranges before touching CUDA.
+        ZERO_CALLS.lock().unwrap().clear();
+        let sync_before = SYNC_CALLS.load(AtomicOrdering::SeqCst);
+        assert!(rank.reload_base_weights_in_place(Some(&[(0x30000, 0x30100)])).is_err());
+        assert!(rank.reload_base_weights_in_place(Some(&[(0x13800, 0x14800)])).is_err());
+        assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before);
+        assert!(ZERO_CALLS.lock().unwrap().is_empty());
+
+        // 2. Selective reload inside mapped fixed allocation zeros the exact sparse zero gap and
+        //    executes pre-reload, post-zero, and post-reload context syncs (3 total).
+        let restored = rank
+            .reload_base_weights_in_place(Some(&[(0x10200, 0x10600)]))
+            .unwrap();
+        assert_eq!(restored, 0x400);
+        assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before + 3);
+        assert_eq!(
+            *ZERO_CALLS.lock().unwrap(),
+            vec![(0x10200, 0, 0x400)]
+        );
+
+        // 3. Full reload (`None`) zeros only uncovered gaps inside `!pinned && preserve_in_level1`
+        //    allocations, skips scratch and pinned allocations, and excludes `capacity_target` and
+        //    `tuning_output_spans`.
+        ZERO_CALLS.lock().unwrap().clear();
+        let sync_before = SYNC_CALLS.load(AtomicOrdering::SeqCst);
+        let full_restored = rank.reload_base_weights_in_place(None).unwrap();
+        assert_eq!(full_restored, 0x4000 - 0x10 - 0x100);
+        assert_eq!(SYNC_CALLS.load(AtomicOrdering::SeqCst), sync_before + 3);
+        assert_eq!(
+            *ZERO_CALLS.lock().unwrap(),
+            vec![
+                (0x10000, 0, 0x1000),
+                (0x11010, 0, 0x0ff0),
+                (0x12100, 0, 0x1f00),
+            ]
+        );
     }
 }

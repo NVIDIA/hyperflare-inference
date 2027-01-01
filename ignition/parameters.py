@@ -1767,7 +1767,10 @@ class RecipeParameters(ParameterGroup):
         flag="--lock-gpu-clocks",
         group="advanced options",
         scope=ParameterScope.DEPLOYMENT,
-        help="lock each tuning GPU to its maximum supported graphics clock during autotuning",
+        help=(
+            "lock each tuning GPU to its maximum supported graphics clock (or the common "
+            "minimum across distributed ranks) during autotuning"
+        ),
     )
     compiled_forwards: bool = param(
         True,

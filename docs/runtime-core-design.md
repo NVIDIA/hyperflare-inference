@@ -190,9 +190,17 @@ after model closure uses the full file-transfer budget.
 Rank transfers borrow established control and fabric sockets exclusively,
 retaining their Python owners until all native workers join (including error
 and cancellation paths) and returning authenticated sequence counters for
-Python to restore. Linux bulk I/O uses `O_DIRECT` + `io_uring` (Windows uses
-unbuffered overlapped I/O) to bypass the page cache; unaligned ranges use
-aligned scratch reads, and direct-I/O errors fail the export.
+Python to restore. Before transmitting its rank manifest, `send_rank` hashes
+independent non-cached external source files concurrently largest-first through
+`run_payload_workers`, bounded by `min(MAX_PAYLOAD_INSTALL_WORKERS, max(1,
+budget.depth / 2))` so concurrent `IoBudget::scan` readers retain shared
+read-ahead buffer headroom while `FileTransaction` preserves file-descriptor
+limits. Linux export workers issue batches with `io_uring` on
+`O_DIRECT` descriptors. If ring creation returns `EPERM`, `EACCES`, or `ENOSYS`,
+the worker uses synchronous `pread` and `pwrite` on the same direct descriptors.
+Other setup errors and transfer errors fail the export. Workers never resubmit
+an in-flight batch through a different interface. Windows uses unbuffered
+overlapped I/O. Unaligned ranges use aligned scratch reads.
 
 Publication verifies source bytes and cached objects before reuse. Engram
 weight and scale planes resolve across up to eight workers largest-first,
@@ -205,8 +213,9 @@ creation; object installation, staging links, and location records serialize.
 `--no-weights` requires exact cached weight and tuned-weight payloads while
 allowing updated executable and initial-state payloads. Temporary uncompressed
 cubin/graph spans during rank assembly skip standalone digests and per-file
-`fsync` because executable sealing compresses, hashes, and syncs each rank
-archive before publication. Native stderr progress reports capture,
+`fsync` because executable sealing compresses each rank archive in bounded
+parallel zstd waves and streams, hashes, and syncs it in a single pass before
+publication. Native stderr progress reports capture,
 publication, and combination phases independently of Python; byte totals count
 plaintext executable or source-occurrence bytes rather than physical disk I/O.
 
@@ -355,9 +364,10 @@ addresses under three NVIDIA driver behaviors (characterized on driver
   `PROT_NONE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE`)
   immediately below and above each merged recorded fixed interval (device
   reservations page-aligned outward, and fixed `Memory::MappedHost` ranges
-  aligned outward to at least 2 MiB for standard Linux CUDA VMM granules, since
-  `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`) before
-  loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
+  aligned outward to at least 32 MiB—covering both standard 2 MiB native Linux
+  CUDA VMM granules and WSL2's 32 MiB internal host-VMM reservation blocks,
+  since `cuMemGetAllocationGranularity` cannot be queried before `cuInit(0)`)
+  before loading the CUDA driver or calling `cuInit(0)`. On tested Linux drivers
   (observed on CUDA 13.2 / driver 620.85.02), OS VMAs already mapped during
   `cuInit(0)` are excluded from subsequent `cuMemAddressReserve` calls even
   after `munmap`; bracketing only the exterior edges avoids mapping the
@@ -600,9 +610,18 @@ Automatic and greedy sizing retain the 64 MiB driver margin, the core reserve,
 and any unified-memory host reserves across three probed device memory classes
 (`discrete`, `unified_dedicated`, and `unified_shared`). On `unified_shared`
 hosts ([Windows RTX Spark](windows.md)), automatic sizing without
-`--memory-limit` caps combined host and device usage at half of CUDA-visible
-memory across the host's integrated ranks, caps automatic concurrency at 4
-(versus 8 on `unified_dedicated` and `max_active` on `discrete`), and bounds
+`--memory-limit` starts the combined host and device budget at half of
+installed RAM, capped at 80% of initially free unified memory. When Windows
+cannot report installed RAM, the budget starts at half of free memory.
+
+When single-host selection would offload weights, Helios retries resident
+deployments at higher fractions of free unified memory up to 80%. If no
+deployment fits initially, the retries also consider offload deployments.
+Placement, embedding tiering, and cache sizing use the same policy. The
+loader computes the budget before context creation and charges observed
+allocations against it. Both the default and raised budgets cap automatic
+concurrency at 4
+(versus 8 on `unified_dedicated` and `max_active` on `discrete`) and bound
 `--kv-cache-limit auto` to `max_sequence_tokens + (active - 1) *
 min(max_sequence_tokens, 32,768)` tokens plus draft pages. Automatic concurrency
 sheds down to 2 slots to preserve full sequence length (or 131,072 KV tokens on
@@ -743,24 +762,25 @@ runtime eviction, retention, and host-tier restores, see
 [GPU prefix cache](gpu-prefix-cache.md) and
 [prefix-cache offload](prefix-cache-offload.md).
 
-**Live VMM KV cache resizing.** On single-host discrete-GPU loads, cache placement
-subdivides every device KV chunk that has no `STATE_ROWS` alias into
-alignment-sized VMM segments, at most 64 per KV plane, so a shrink can unmap
-upper pages without unmapping the pages below them. Only each plane's bytes
-below `device_pages` are subdivided: host-tier pages and the upper range of
-`Sizing.pin_in_device` planes are never unmapped, so they stay whole and do
-not count toward the segment size. Segment boundaries fall on multiples of
-one page stride shared by every KV plane: the smallest page count that spans
-a whole number of alignment granules on every plane and covers the device
-page range in at most 64 strides. A resize at a stride boundary therefore
+**Live VMM KV cache resizing.** On discrete-GPU loads (single-host and
+multi-host), cache placement subdivides every device KV chunk that has no
+`STATE_ROWS` alias into alignment-sized VMM segments, at most 64 per KV plane,
+so a shrink can unmap upper pages without unmapping the pages below them. Only
+each plane's bytes below `device_pages` are subdivided: host-tier pages and the
+upper range of `Sizing.pin_in_device` planes are never unmapped, so they stay
+whole and do not count toward the segment size. Segment boundaries fall on
+multiples of one page stride shared by every KV plane: the smallest page count
+that spans a whole number of alignment granules on every plane and covers the
+device page range in at most 64 strides. A resize at a stride boundary therefore
 cuts no segment on any plane. When no stride shorter than the device
 page range exists, each chunk is cut independently into at most 64
 alignment-rounded segments. Every segment costs its own VMM handle;
 when the estimated handle total, fixed allocations included, reaches the Linux
-handle limit, placement halves the segment count until it fits and otherwise
-keeps the layout unsplit. Multi-host clusters and integrated GPUs keep the
-unsplit layout. Each local rank's VMM controller derives a resize plan from
-its cache layout (`BalloonPlan` in `helios/src/runtime_core/sleep.rs`) so
+handle limit (including the per-host limit on clustered loads), placement halves
+the segment count until it fits and otherwise keeps the layout unsplit.
+Integrated GPUs keep the unsplit layout. Each host's VMM controller derives a
+resize plan from its cache layout (`BalloonPlan` in
+`helios/src/runtime_core/sleep.rs`) so
 [`POST /v1/cache/capacity`](api.md#administration-vmm-sleep-wake-kv-cache-capacity-and-cache-reset)
 can unmap and remap device KV backing while generation continues. A device
 KV chunk wholly below `device_pages` can be unmapped when its physical
@@ -776,32 +796,46 @@ device page above it mapped.
 `Sizing.pin_in_device` chunks in the host page range and chunks straddling
 `device_pages` also stay mapped. The hole always starts at or above the chunk
 holding page `0`, which captured graphs use as the padded page-table target,
-and at or above one full chunk granule, and every local rank rounds the hole
-start up to a boundary that splits no chunk on any rank. Shrinking pauses
+and at or above one full chunk granule, and every rank rounds the hole start up
+to a boundary that splits no chunk on any rank. On multi-host clusters
+(`RankExecutor::Parallel`), rank zero queries every peer's resize geometry over
+the tensor-parallel control channel (`RESIZE_KV` / `RESIZED_KV`), verifies that
+every host agrees on `max_device_pages`, `resizable_device_end`, and
+`active_device_pages` (and on `snapshot_pages`, verified during `HELLO`),
+resolves cross-host page and byte targets to a fixed-point common boundary
+across all hosts, drains the withheld hole on the shared scheduler, and
+coordinates peer and rank-zero VMM unmap or remap with peer rollback on
+recoverable admission/OOM failures and fail-closed poisoning on split-state or
+transport failures. Shrinking pauses
 persistent workers and async-transfer channels, synchronizes every rank's
 context, and unmaps every alias of each chunk in the hole so the driver frees
 its physical allocation. Growing creates one physical allocation per chunk,
 maps it behind every alias at offset zero, grants device and peer access, and
 zeroes it through the KV mapping; a grow that runs out of device memory
 unmaps every staged alias and leaves the pool unchanged, and any other CUDA
-failure poisons the controller. When the minimum capacity equals the startup
+failure poisons the controller (retaining staged peer mappings on an
+unconfirmed drain). When the minimum capacity equals the startup
 page count, no chunk can be unmapped. Such layouts, integrated GPUs, and
-multi-host clusters report `supported: false` for `GET /v1/cache/capacity`
-and reject live resizing. The scheduler withholds the hole's pages and every
+multi-host clusters where any host lacks a compatible resizable chunk band
+report `supported: false` for `GET /v1/cache/capacity` and reject live
+resizing. The scheduler withholds the hole's pages and every
 snapshot whose page range intersects the hole
 ([scheduling runtime](scheduling-runtime-design.md#live-vmm-kv-cache-resizing)),
 so no captured graph addresses unmapped backing. Resizing preserves captured
 graphs, virtual reservations, the core, and the manifest. Sleep and wake leave
 chunks released by a shrink unmapped.
 
-CPU unit and integration tests cover VMM planning, shrink, grow, and rollback.
-The [Layer 3 lifecycle checks](../verification/helios-lifecycle/README.md#page-partition-during-live-kv-cache-resizing)
-include 11 Rust mutations for resize guards. The TLA+ page-partition models
-assume a fully mapped pool and do not cover the hole left by a shrink.
+CPU unit and loopback control-socket integration tests cover single-host and
+multi-host VMM planning, cross-host alignment, shrink, grow, rollback, and
+fail-closed poisoning. See the
+[Layer 3 lifecycle checks](../verification/helios-lifecycle/README.md#page-partition-during-live-kv-cache-resizing)
+for the resize guard mutations and `ParallelProtocol.tla` multi-host resize
+conformance checks; the TLA+ page-partition models assume a fully mapped pool
+and do not cover the hole left by a shrink.
 [Open hardware qualification](TODO.txt) includes resizing exported cores under
-continuous decode and checking post-grow output parity on one GPU and on a
-single host with two or more tensor-parallel ranks. Multi-host resizing
-remains unsupported and requires end-to-end qualification on a RoCE cluster.
+continuous decode and checking post-grow output parity on one GPU, on a
+single host with two or more tensor-parallel ranks, and on a discrete-GPU
+multi-host RoCE cluster.
 
 **Loader I/O and cooperative grid clamping.** Loaded physical row and page
 counts write to `memory_capacity`, and the runtime sequence limit is the
@@ -848,7 +882,15 @@ context (201) or invalid handle (400) permits one null-stream retry with the
 compute context still current. Missing or failed required queries reject the
 load. If setting a kernel-node attribute or instantiating a partitioned graph returns
 `CUDA_ERROR_INVALID_CLUSTER_SIZE` (912), the diagnostic includes the graph and
-partition geometry. This status does not trigger an occupancy retry.
+partition geometry. This status does not trigger an occupancy retry. On physical
+GB10 (SM121, 48 SMs, driver `580.196.07` / CUDA 13.0 driver API),
+`cuDeviceGetDevResource` reports `minSmPartitionSize = 8` and
+`smCoscheduledAlignment = 8`; count-split two-way (`40 + 8`) and three-way
+(`32 + 8 + 8`) partitions retain `compute_coscheduled_alignment = 8`, pass all
+eight `persistent_worker` Green Context CUDA tests, report full cluster-4
+occupancy (`20` and `16` active clusters respectively) with live cluster-4
+launches, and raise 40-SM cluster-8 occupancy from `8` to `9` under
+`CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`.
 
 Cooperative grid capacity in CTAs is `blocks_per_sm * usable_sms`, where
 `usable_sms = available_sms - kernel.reserve_sms` (`reserve_sms > 0` is valid
@@ -922,9 +964,14 @@ alignment-mismatched spans, and strided initializers read through per-worker
 4 KiB-aligned host bounce buffers. On Unix hosts using `mmap` plus
 `cuMemHostRegister_v2` (non-VMM host mapping), cores with both device and
 mapped-host payloads overlap coalesced fixed `MappedHost` VMA mapping with
-device weight uploads; Linux `MADV_HUGEPAGE` advice and ordered 2 MiB-strided
-pre-faulting run only when Linux transparent huge page policy is non-blocking
-(matching `eos::map_host`). Host registration runs in `512 MiB`-aligned chunks
+device weight uploads. Fixed `MappedHost` spans round outward to the serving
+kernel's page size before coalescing so a core exported on a smaller-page host
+maps on a larger-page kernel; same-flag spans that then overlap or touch share
+one VMA and a single registration plan, and overlapping spans with different
+registration flags are rejected. Linux `MADV_HUGEPAGE` advice and ordered
+2 MiB-strided pre-faulting run only when Linux transparent huge page policy is
+non-blocking (matching `eos::map_host`). Host registration runs in `512 MiB`-aligned
+chunks
 (extending any cut that splits a `MappedHost` allocation to that allocation's
 page-aligned end before resynchronizing to the next `512 MiB` boundary, because
 CUDA graph memcpy nodes reject copies spanning adjacent host registrations)

@@ -47,8 +47,10 @@ return HTTP 500 with `prepared model reported device error N` and
 `flare_speculative_rounds_total{batch,width}` plus `flare_direct_*` counters,
 and retired requests log one summary line on stderr. `/v1/models` exposes
 `flare.core_parameters`; chat requests resolve `core_parameters` against
-defaults and ranges before prefix lookup (verified by CPU tests and SM120 GPU
-fixture tests in `tests/direct/test_core_parameters_cuda.py`).
+defaults and ranges before prefix lookup (qualified by CPU tests, SM120 GPU
+fixture tests in `tests/direct/test_core_parameters_cuda.py`, and full-recipe
+SM121 `--direct` serving with concurrent mixed-parameter requests and
+prefix-cache isolation; SM103 is not yet qualified).
 
 ## Design
 
@@ -65,7 +67,7 @@ fixture tests in `tests/direct/test_core_parameters_cuda.py`).
   [scheduling-runtime-design.md](scheduling-runtime-design.md)) and service
   accounting (`helios/src/scheduler/service.rs`), verified by
   `tests/direct/test_helios_decode_rounds.py`. Unlike Helios—which retains
-  stale costs and uses median replay observations with funded refresh
+  stale costs and uses trimmed-mean replay observations with funded refresh
   ([duration estimates](scheduling-runtime-design.md#duration-estimates))—direct
   policy uses a 7/8 moving average expiring back to unmeasured after 30 s
   (`ESTIMATE_TTL_NS`), exploring unmeasured shapes first. The scheduling clock
@@ -101,7 +103,7 @@ fixture tests in `tests/direct/test_core_parameters_cuda.py`).
 - Exact full-prompt prefix hits only (no partial prefixes, message boundaries,
   or terminal checkpoints); upfront full-output page reservation and 7/8 moving
   average with 30 s expiration rather than Helios's growable reservation,
-  retained medians, and funded refresh.
+  retained trimmed means, and funded refresh.
 - Single-step loop (no two-frame pipelining or mixed prefill/decode graphs)
   with fixed step-kind priority outside decode-round selection.
 - No streaming, grammar masks, tool-call parsing, raw completions, Responses or

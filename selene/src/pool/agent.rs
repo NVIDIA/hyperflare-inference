@@ -168,6 +168,7 @@ pub struct RankAgent {
     stop: Arc<AtomicBool>,
     wake: Arc<Notify>,
     status: Arc<Mutex<PoolStatus>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
     thread: Option<JoinHandle<Result<()>>>,
     registered: Vec<RegisteredRegion>,
 }
@@ -247,14 +248,25 @@ impl RankAgent {
             worker: None,
             query_worker: None,
         };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("selene-rank-agent".into())
-            .spawn(move || run(agent))
+            .spawn(move || {
+                struct SignalOnDrop(std::sync::mpsc::Sender<()>);
+                impl Drop for SignalOnDrop {
+                    fn drop(&mut self) {
+                        let _ = self.0.send(());
+                    }
+                }
+                let _signal = SignalOnDrop(done_tx);
+                run(agent)
+            })
             .map_err(|e| Error::caused_by("cannot start the rank agent thread", e))?;
         let mut agent = RankAgent {
             stop,
             wake,
             status,
+            done: Some(done_rx),
             thread: Some(thread),
             registered: Vec::new(),
         };
@@ -279,9 +291,19 @@ impl RankAgent {
         &self.registered
     }
 
+    /// Wait up to `timeout` for rank 0 to close the agent cleanly (via `Msg::Close`
+    /// or rank-link EOF) before falling back to forcing `close()`.
+    pub fn wait_close(&mut self, timeout: Duration) -> Result<()> {
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(timeout);
+        }
+        self.close()
+    }
+
     /// Stop, drain every transfer, attest it to the manager and end. `Err` means copies
     /// may still be running: the caller must keep the memory they touch.
     pub fn close(&mut self) -> Result<()> {
+        self.done = None;
         self.stop.store(true, Ordering::SeqCst);
         self.wake.notify_one();
         match self.thread.take() {
@@ -627,10 +649,17 @@ impl Agent {
         if !self.greet().await {
             return Ok(());
         }
+        self.serve_loop().await
+    }
+
+    async fn serve_loop(&mut self) -> Result<()> {
         let mut backoff = FIRST_BACKOFF;
         let mut warned = false;
         loop {
-            if self.stopping() {
+            if self.quarantined {
+                return Err(Error::new("the rank agent could not drain its transfers"));
+            }
+            if self.stopping() || self.closing {
                 return Ok(());
             }
             if self.end.failed() {
@@ -666,15 +695,15 @@ impl Agent {
             }
             // Whatever the attachment was doing is cancelled and drained before the next one.
             self.cancel_all();
-            if !self.drain().await {
+            if !self.drain().await || self.quarantined {
                 return Err(Error::new("the rank agent could not drain its transfers"));
             }
-            if self.att.take().is_some() {
+            if self.att.take().is_some() && !self.closing {
                 self.send_rank_or_fail(Msg::Detached {
                     reason: "the manager attachment ended".into(),
                 });
             }
-            if self.stopping() {
+            if self.stopping() || self.closing {
                 return Ok(());
             }
             if self.end.failed() {
@@ -684,7 +713,8 @@ impl Agent {
             }
             self.set_status(PoolStatus::Local);
             let until = Instant::now() + backoff;
-            while Instant::now() < until && !self.stopping() && !self.end.failed() {
+            while Instant::now() < until && !self.stopping() && !self.closing && !self.end.failed()
+            {
                 self.events();
                 let _ = tokio::time::timeout(IDLE_TICK, self.wake.notified()).await;
             }
@@ -1050,7 +1080,7 @@ impl Agent {
     async fn attached_loop(&mut self, stream: &mut tonic::Streaming<wire::RankServerMessage>) {
         loop {
             self.events();
-            if self.stopping() || self.end.failed() {
+            if self.stopping() || self.closing || self.end.failed() {
                 self.wind_down(true).await;
                 return;
             }
@@ -1179,6 +1209,8 @@ impl Agent {
             }
         } else if expected.is_empty() || total != open.pages.len() as u64 {
             return self.reject(xfer, "the transfer's pages do not match its records");
+        } else if expected.iter().any(|r| r.row) && !open.has_slot {
+            return self.reject(xfer, "the transfer's row names no state slot");
         }
         if open.page_bytes != self.layout.page_record_bytes()
             || open.row_bytes != self.layout.row_record_bytes()
@@ -2182,14 +2214,14 @@ impl Agent {
         self.owed = kept;
     }
 
-    /// Wait for every transfer to end. `false` when stop was requested or the time ran
-    /// out; in the latter case the agent cannot show its copies stopped.
+    /// Wait for every transfer to end. `false` when the agent could not prove its
+    /// copies stopped (including if an earlier `wind_down` already quarantined it).
     async fn drain(&mut self) -> bool {
         let started = Instant::now();
         loop {
             self.events();
             if self.xfers.is_empty() && self.jobs.is_empty() && self.pending.is_empty() {
-                return true;
+                return !self.quarantined;
             }
             if started.elapsed() > CLOSE_TIMEOUT {
                 self.quarantine();
@@ -4594,5 +4626,79 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("abandoned agent3 read should finish once released")
         );
+    }
+
+    #[test]
+    fn on_open_rejects_gpu_row_transfer_without_state_slot() {
+        let (mut zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+        let (att_tx, _att_rx) = mpsc::channel(4);
+        agent.att = Some(Att {
+            incarnation: 1,
+            generation: 1,
+            mode: wire::RankMode::RankShared,
+            regions: None,
+            tx: att_tx,
+        });
+        let k = PrefixKey {
+            consumed_tokens: 64,
+            digest: [0x2a; 16],
+        };
+        agent.on_open(rank::Open {
+            xfer: 1,
+            manager_incarnation: 1,
+            generation: 1,
+            out: true,
+            kind: wire::rank_fence::Kind::Put as i32,
+            fence_id: 1,
+            records: vec![wire::Record {
+                packed: None,
+                key: Some(codec::key_to(k)),
+                first_page: 0,
+                pages: 1,
+                row: true,
+            }],
+            pages: vec![7],
+            has_slot: false,
+            slot: 0,
+            channel: None,
+            page_bytes: 8192,
+            row_bytes: 8192,
+            host: false,
+            chain_first: 0,
+        });
+        assert!(agent.xfers.is_empty());
+        assert!(matches!(
+            wait_incoming(&mut zero),
+            Incoming::Message(Msg::Done {
+                xfer: 1,
+                ok: false,
+                ref error,
+                quarantined: false,
+                ..
+            }) if error.contains("no state slot")
+        ));
+    }
+
+    #[test]
+    fn quarantined_drain_stays_false_and_serve_loop_returns_err_on_close() {
+        let (_zero, end) = memory_links();
+        let mut agent = minimal_test_agent(end);
+        agent.quarantine();
+        assert!(agent.quarantined);
+        assert!(agent.xfers.is_empty() && agent.jobs.is_empty() && agent.pending.is_empty());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Even though `quarantine()` emptied `xfers`/`jobs`/`pending`, `drain()` must still
+        // report `false` and `serve_loop()` must return `Err` on both `self.closing` and `stop`.
+        assert!(!rt.block_on(agent.drain()));
+        agent.closing = true;
+        assert!(!rt.block_on(agent.drain()));
+        assert!(rt.block_on(agent.serve_loop()).is_err());
+        agent.closing = false;
+        agent.stop.store(true, Ordering::SeqCst);
+        assert!(rt.block_on(agent.serve_loop()).is_err());
     }
 }

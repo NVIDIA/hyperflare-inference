@@ -132,6 +132,9 @@ def _public_profiles(args, configuration):
     return profiles
 
 
+public_profiles = _public_profiles
+
+
 def _source_profile(args, configuration):
     """Load the single public profile that authenticates a payload source."""
     import json

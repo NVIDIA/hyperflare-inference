@@ -1222,6 +1222,7 @@ pub struct Controller {
     step_hints: Mutex<HashMap<u64, usize>>,
     slot_generations: Mutex<[u64; REQUEST_LANES]>,
     active_slots: AtomicU64,
+    device_reset_epoch: AtomicU64,
     cancelled: Arc<AtomicBool>,
     has_replication: Arc<AtomicBool>,
     replication: Arc<Mutex<Option<ReplicationSink>>>,
@@ -1367,6 +1368,7 @@ impl Controller {
             step_hints: Mutex::new(HashMap::new()),
             slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
+            device_reset_epoch: AtomicU64::new(0),
             cancelled,
             has_replication,
             replication,
@@ -1462,6 +1464,18 @@ impl Controller {
 
     pub fn descriptor(&self) -> &Descriptor {
         &self.descriptor
+    }
+
+    /// Current device-cache reset epoch observed by per-rank [`Transfers`].
+    pub fn device_reset_epoch(&self) -> u64 {
+        self.device_reset_epoch.load(Ordering::Acquire)
+    }
+
+    /// Mark device-resident grammar mask indices stale after VMM sleep/wake so every rank's
+    /// [`Transfers::enqueue`] re-uploads `unconstrained_index` before trusting
+    /// `device_row_mask_index`.
+    pub fn invalidate_device_caches(&self) {
+        self.device_reset_epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn request_capacity(&self) -> usize {
@@ -2302,7 +2316,8 @@ pub(crate) struct Transfers {
     mailbox_words: usize,
     device_row_mask_index: usize,
     device_masks: usize,
-    device_index_unconstrained: bool,
+    /// Controller `device_reset_epoch` for which `device_row_mask_index` is known to hold `-1`s.
+    unconstrained_epoch: Option<u64>,
 }
 
 impl Transfers {
@@ -2380,7 +2395,7 @@ impl Transfers {
             mailbox_words: required_words,
             device_row_mask_index: rmi_buf.address,
             device_masks: masks_buf.address,
-            device_index_unconstrained: false,
+            unconstrained_epoch: None,
         })
     }
 
@@ -2408,7 +2423,8 @@ impl Transfers {
         if dma_rows == 0 {
             let result = (|| -> Result<()> {
                 self.stream.wait(inputs_ready)?;
-                if !self.device_index_unconstrained {
+                let reset_epoch = self.binding.controller.device_reset_epoch();
+                if self.unconstrained_epoch != Some(reset_epoch) {
                     unsafe {
                         match compute {
                             Some(kernel) => kernel.copy(
@@ -2429,7 +2445,7 @@ impl Transfers {
                             )?,
                         }
                     }
-                    self.device_index_unconstrained = true;
+                    self.unconstrained_epoch = Some(reset_epoch);
                 }
                 unsafe {
                     self.stream.record_borrowed(self.binding.event)?;
@@ -2445,7 +2461,7 @@ impl Transfers {
             return Ok(());
         }
 
-        self.device_index_unconstrained = false;
+        self.unconstrained_epoch = None;
         let mask_bytes = dma_rows * desc.mask_row_bytes().unwrap();
         let staging = &self
             .binding
@@ -5321,5 +5337,131 @@ mod cuda_tests {
         assert!(table_c.validate_start_for_rank(5, 1).is_err());
         assert!(table_c.begin_frame_for_rank(5, 1, || 2).is_err());
         assert!(table_c.validate_start_for_rank(5, 0).is_err());
+    }
+
+    #[test]
+    fn controller_invalidate_device_caches_advances_reset_epoch() {
+        let desc = Descriptor {
+            mailbox_buffer: "gd_mailbox".into(),
+            row_mask_index_buffer: "gd_row_mask_index".into(),
+            masks_buffer: "gd_masks".into(),
+            ready_event: "gd_ready".into(),
+            max_packed_rows: 4,
+            mask_words: 2,
+            commit_token_capacity: 4,
+            readiness_interval: None,
+        };
+        let controller = Controller::new_for_test_with_world(desc, 4, 4, 2).unwrap();
+        assert_eq!(controller.device_reset_epoch(), 0);
+        controller.invalidate_device_caches();
+        assert_eq!(controller.device_reset_epoch(), 1);
+        controller.invalidate_device_caches();
+        assert_eq!(controller.device_reset_epoch(), 2);
+    }
+
+    #[test]
+    #[cfg(feature = "runtime-core")]
+    fn live_cuda_unconstrained_grammar_index_reuploads_after_wake_invalidation() {
+        if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(OsStr::new("1")) {
+            return;
+        }
+        let req_cap = 2usize;
+        let max_packed_rows = 8usize;
+        let mask_words = 9usize;
+        let commit_cap = 8usize;
+        let mut rank0 = MultiGpuGrammarRank::new(0, req_cap, max_packed_rows, mask_words, commit_cap);
+        let desc = Descriptor {
+            mailbox_buffer: "grammar_mailbox".into(),
+            row_mask_index_buffer: "grammar_row_mask_index".into(),
+            masks_buffer: "grammar_masks".into(),
+            ready_event: "grammar_ready".into(),
+            max_packed_rows,
+            mask_words,
+            commit_token_capacity: commit_cap,
+            readiness_interval: None,
+        };
+        let controller = Controller::new(
+            desc,
+            req_cap,
+            commit_cap,
+            rank0.context as usize,
+            rank0.device,
+        )
+        .unwrap();
+        rank0.manifest.grammar_delivery = Some(Binding {
+            controller: Arc::clone(&controller),
+            rank: 0,
+            event: rank0.ready_event as usize,
+        });
+        let dev_rmi_addr = rank0
+            .manifest
+            .buffer("grammar_row_mask_index")
+            .unwrap()
+            .address as u64;
+        let rmi_bytes = max_packed_rows * size_of::<i32>();
+
+        let mut executor = unsafe { crate::execution::RankExecutor::new(rank0.manifest.clone(), None).unwrap() };
+        let poll_until = |exec: &mut crate::execution::RankExecutor, expected: crate::cache::Fence| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for frame {expected:?}"
+                );
+                if let Some(frame) = exec.poll().unwrap() {
+                    if frame.fence == expected {
+                        return;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        };
+
+        // Frame 1 (pre-sleep): unconstrained fast path populates device_row_mask_index with -1
+        // and caches unconstrained_epoch = Some(0).
+        controller.stage_step_hint(1, 0);
+        assert_eq!(executor.submit(0, &[], false).unwrap(), Some(crate::cache::Fence(1)));
+        poll_until(&mut executor, crate::cache::Fence(1));
+        let (rmi1, _) = rank0.read_snapshots(max_packed_rows, mask_words);
+        assert_eq!(rmi1, vec![-1; max_packed_rows]);
+
+        // Simulate VMM Level-2 wake zeroing device_row_mask_index to 0, then invalidating caches.
+        executor.synchronize_idle().unwrap();
+        unsafe {
+            rank0
+                .driver
+                .check("cuCtxSetCurrent", (rank0.driver.context_set)(rank0.context))
+                .unwrap();
+            rank0
+                .driver
+                .check(
+                    "cuMemsetD8_v2(zero_rmi)",
+                    (rank0.driver.zero)(dev_rmi_addr, 0, rmi_bytes),
+                )
+                .unwrap();
+            rank0
+                .driver
+                .check("cuCtxSynchronize", (rank0.driver.context_sync)())
+                .unwrap();
+        }
+        controller.invalidate_device_caches();
+
+        // Frame 2 (post-wake): invalidation forces re-upload of unconstrained_index (-1) instead
+        // of leaving zeroed index 0 (which would select zeroed CompactMasks[0] -> device error 1).
+        controller.stage_step_hint(2, 0);
+        assert_eq!(executor.submit(0, &[], false).unwrap(), Some(crate::cache::Fence(2)));
+        poll_until(&mut executor, crate::cache::Fence(2));
+        let (rmi2, _) = rank0.read_snapshots(max_packed_rows, mask_words);
+        assert_eq!(
+            rmi2,
+            vec![-1; max_packed_rows],
+            "post-wake unconstrained frame must re-upload -1 into zeroed grammar_row_mask_index"
+        );
+
+        let shutdown = executor.close();
+        assert!(shutdown.drained && shutdown.error.is_none(), "{shutdown:?}");
+        drop(controller);
+        drop(rank0);
     }
 }

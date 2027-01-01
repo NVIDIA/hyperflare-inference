@@ -5034,3 +5034,483 @@ fn quarantined_engine_drop_exits_while_host_fill_is_still_gated() {
         "abandoned fill must still observe retained mapping"
     );
 }
+
+#[test]
+fn multi_host_direct_gpu_put_opens_sliced_peers_and_handles_both_completion_orders() {
+    use super::super::{
+        rank::{Incoming, Msg, memory_links},
+        shared::{PutOutcome, PutRequest, PutSource},
+        slice::SliceLayout,
+    };
+    use super::ranks::{Identity as RankIdentity, Ranks};
+
+    let single_geo = vec![geometry(64, &[("k", 4096), ("v", 4096)], 4096)];
+    let world_geo = vec![single_geo[0].clone(), single_geo[0].clone()];
+    let world_scope = Scope::new(
+        [1; 32],
+        crate::geometry::fingerprint(&world_geo),
+        &world_geo,
+    )
+    .unwrap();
+    let world_page = world_scope.geometry.page_record_bytes;
+    let world_row = world_scope.geometry.row_record_bytes;
+    assert_eq!((world_page, world_row), (2 * PAGE, 2 * ROW));
+
+    let (link0, mut link1) = memory_links();
+    let slice_layout = Arc::new(SliceLayout::new(&world_scope.geometry).unwrap());
+    let mut ranks = Ranks::new(
+        vec![link0],
+        slice_layout.clone(),
+        RankIdentity {
+            secret: [9; 32],
+            nonce: [2; 16],
+            fingerprint: world_scope.layout_fingerprint,
+            gpus: vec![[5; 16], [6; 16]],
+        },
+    )
+    .unwrap();
+    ranks.bind([7; 16]);
+
+    let mut copier = FakeCopier::new();
+    let r0_p11 = vec![0x11u8; PAGE as usize];
+    let r0_p12 = vec![0x22u8; PAGE as usize];
+    let r0_row = vec![0x33u8; ROW as usize];
+    copier.gpu_pages.insert(11, r0_p11.clone());
+    copier.gpu_pages.insert(12, r0_p12.clone());
+    copier.gpu_rows.insert(5, r0_row.clone());
+    let copier = Arc::new(Mutex::new(copier));
+
+    let wake = Arc::new(Notify::new());
+    let shared = Shared::new(wake.clone());
+    let announce = Announcer::new(wake);
+    let st = Arc::new(Settings {
+        pool_name: Some("mp-gpu-put-test".into()),
+        instance_id: [7; 16],
+        nonce: [2; 16],
+        gpu_uuids: vec![[5; 16], [6; 16]],
+        scope: world_scope.clone(),
+        scope_id: [3; 32],
+        export_slots: 2,
+        claim_slots: 2,
+        context: 0,
+        rank_secret: Some([9; 32]),
+    });
+    let mut engine = Engine::new(
+        st,
+        shared.clone(),
+        announce,
+        copier.clone(),
+        Arc::new(NoRegistrar),
+    );
+    engine.set_ranks(ranks);
+    let regions = Arc::new(Regions {
+        arena: Region::heap(1 << 20),
+        staging: Region::heap(1 << 20),
+    });
+    let now = Instant::now();
+
+    let wait_msg = |end: &mut super::super::rank::RankLink| -> Msg {
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            end.poll_rank(&mut got);
+            if let Some(Incoming::Message(m)) = got.into_iter().next() {
+                return m;
+            }
+            got = Vec::new();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for rank message");
+    };
+    assert!(matches!(wait_msg(&mut link1), Msg::Hello { .. }));
+    assert!(link1.send_rank(Msg::AgentHello {
+        rank: 1,
+        world: 2,
+        agent_nonce: vec![8; 16],
+        layout: world_scope.layout_fingerprint.to_vec(),
+        gpu_uuid: vec![6; 16],
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        let mut got = Vec::new();
+        link1.poll_rank(&mut got);
+        if got
+            .iter()
+            .any(|m| matches!(m, Incoming::Message(Msg::Bind { .. })))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(link1.send_rank(Msg::Attached {
+        manager_incarnation: MANAGER,
+        generation: 1,
+        mode: wire::RankMode::RankShared as i32,
+    }));
+    for _ in 0..50 {
+        engine.pump(now);
+        if engine.ranks.as_ref().unwrap().attached(MANAGER) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(engine.ranks.as_ref().unwrap().attached(MANAGER));
+
+    let opened = wire::SessionOpened {
+        codec: None,
+        status: wire::OpenStatus::OpenOk as i32,
+        session_incarnation: SESSION,
+        scope_id: vec![3; 32],
+        export_slots: 2,
+        readiness: Some(wire::ReadinessInfo {
+            state: wire::ReadinessState::Ready as i32,
+        }),
+    };
+    engine.session_opened(
+        MANAGER,
+        &opened,
+        super::super::limits::wire_defaults(),
+        Some(regions.clone()),
+    );
+    for _ in 0..8 {
+        engine.pump(now);
+    }
+    let _ = engine.take_out();
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::ResyncAck(wire::ResyncAck {})),
+        },
+    );
+    let _ = engine.take_out();
+    let mut init_events = Vec::new();
+    shared.drain_events(&mut init_events);
+
+    // 1. Packed direct GPU puts are still rejected on multi-host engines.
+    let k_bad = key(192, 1);
+    engine.command(
+        now,
+        Command::Put {
+            id: 1,
+            request: PutRequest {
+                ancestor_keys: Vec::new(),
+                key: k_bad,
+                parent: None,
+                bucket: [0; 16],
+                chain_pages: 3,
+                tail_pages: 3,
+                capture_role: Default::default(),
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: Some(wire::PackedOffer {
+                    first_page: 0,
+                    units: Vec::new(),
+                }),
+                source: PutSource::Gpu {
+                    pages: vec![PageId(10), PageId(11), PageId(12)],
+                    slot: StateSlotId(5),
+                },
+                handoff_lease_ms: 0,
+                ephemeral: false,
+            },
+        },
+    );
+    let mut bad_events = Vec::new();
+    shared.drain_events(&mut bad_events);
+    assert!(
+        matches!(
+            bad_events.as_slice(),
+            [PoolEvent::Put {
+                id: 1,
+                outcome: PutOutcome::Failed(err),
+            }] if err.to_string().contains("packed offers")
+        ),
+        "unexpected bad_events: {bad_events:?}, status={:?}",
+        shared.status(),
+    );
+
+    // 2. Uncompressed multi-host direct GPU put with suffix (first_page = 1, 2 pages + row).
+    let k_parent = key(64, 1);
+    let k_child = key(192, 2);
+    engine.command(
+        now,
+        Command::Put {
+            id: 2,
+            request: PutRequest {
+                ancestor_keys: vec![k_parent],
+                key: k_child,
+                parent: Some(k_parent),
+                bucket: [0xaa; 16],
+                chain_pages: 3,
+                tail_pages: 2,
+                capture_role: Default::default(),
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: None,
+                source: PutSource::Gpu {
+                    pages: vec![PageId(10), PageId(11), PageId(12)],
+                    slot: StateSlotId(5),
+                },
+                handoff_lease_ms: 0,
+                ephemeral: false,
+            },
+        },
+    );
+    let out = engine.take_out();
+    assert!(out.iter().any(|m| matches!(m.m, Some(Out::PutBegin(_)))));
+
+    let header = crate::record::Header::new(
+        &world_scope.record_geometry(),
+        world_scope.model_identity,
+        world_scope.layout_fingerprint,
+        k_child,
+        Some(k_parent),
+        [0xaa; 16],
+        2,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    let rec_bytes = header.length(true);
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutAccept(wire::PutAccept {
+                put_id: 2,
+                first_page: 1,
+                has_parent: true,
+                parent: Some(super::super::codec::key_to(k_parent)),
+                record_bytes: rec_bytes,
+                channel: None,
+                ..Default::default()
+            })),
+        },
+    );
+
+    // Peer rank 1 receives Msg::Open with host=false, sliced pages [11, 12], slot 5, chain_first 0.
+    let peer_xfer = match wait_msg(&mut link1) {
+        Msg::Open(open) => {
+            assert!(open.out);
+            assert!(!open.host);
+            assert_eq!(open.kind, wire::rank_fence::Kind::Put as i32);
+            assert_eq!(open.fence_id, 2);
+            assert_eq!(open.pages, vec![11, 12]);
+            assert!(open.has_slot);
+            assert_eq!(open.slot, 5);
+            assert_eq!(open.chain_first, 0);
+            assert_eq!(open.records.len(), 1);
+            assert_eq!(open.records[0].first_page, 0);
+            assert_eq!(open.records[0].pages, 2);
+            assert!(open.records[0].row);
+            open.xfer
+        }
+        other => panic!("expected Msg::Open for peer rank 1, got {other:?}"),
+    };
+
+    // Window 0 (page 0): rank 0 finishes GPU job FIRST, peer finishes WindowDone SECOND.
+    let w0_off = 0u64;
+    let w0_len = world_page;
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutGrant(wire::PutGrant {
+                put_id: 2,
+                window: Some(wire::WindowSpec {
+                    packed: None,
+                    index: 0,
+                    region: wire::Region::Staging as i32,
+                    offset: w0_off,
+                    length: w0_len,
+                    record: 0,
+                    first_page: 0,
+                    page_count: 1,
+                    row: false,
+                }),
+            })),
+        },
+    );
+    assert!(matches!(wait_msg(&mut link1), Msg::Window(w) if w.xfer == peer_xfer));
+    engine.pump(now);
+    copier.lock().unwrap().complete_all();
+    engine.pump(now);
+    // Peer has not reported WindowDone yet -> no PutFilled must be emitted yet.
+    assert!(
+        !engine
+            .take_out()
+            .iter()
+            .any(|m| matches!(m.m, Some(Out::PutFilled(_))))
+    );
+
+    let r1_p11_sum = 0x1111_2222_3333_4444u64;
+    assert!(link1.send_rank(Msg::WindowDone {
+        xfer: peer_xfer,
+        index: 0,
+        ok: true,
+        error: String::new(),
+        sums: Some(crate::shared::SliceSums {
+            pages: vec![r1_p11_sum],
+            row: None,
+        }),
+        excluded_wait: Duration::ZERO,
+    }));
+    let mut filled0 = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        for msg in engine.take_out() {
+            if let Some(Out::PutFilled(f)) = msg.m {
+                filled0 = Some(f);
+            }
+        }
+        if filled0.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let filled0 = filled0.expect("PutFilled for window 0 after peer WindowDone");
+    assert_eq!(filled0.index, 0);
+    assert_eq!(filled0.rank_sums.len(), 2);
+    let r0_w0 = filled0.rank_sums.iter().find(|s| s.rank == 0).unwrap();
+    assert_eq!(r0_w0.page_xxh3, vec![checksum(&r0_p11)]);
+    assert!(!r0_w0.has_row);
+    let r1_w0 = filled0.rank_sums.iter().find(|s| s.rank == 1).unwrap();
+    assert_eq!(r1_w0.page_xxh3, vec![r1_p11_sum]);
+    assert!(!r1_w0.has_row);
+
+    // Window 1 (page 1 + row): peer finishes WindowDone FIRST, rank 0 finishes GPU job SECOND.
+    let w1_off = world_page;
+    let w1_len = world_page + world_row;
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::PutGrant(wire::PutGrant {
+                put_id: 2,
+                window: Some(wire::WindowSpec {
+                    packed: None,
+                    index: 1,
+                    region: wire::Region::Staging as i32,
+                    offset: w1_off,
+                    length: w1_len,
+                    record: 0,
+                    first_page: 1,
+                    page_count: 1,
+                    row: true,
+                }),
+            })),
+        },
+    );
+    assert!(matches!(wait_msg(&mut link1), Msg::Window(w) if w.xfer == peer_xfer));
+    engine.pump(now); // Submits rank 0's GPU job into FakeCopier without completing it yet.
+    assert_eq!(copier.lock().unwrap().queued(), 1);
+
+    let r1_p12_sum = 0x5555_6666_7777_8888u64;
+    let r1_row_sum = 0x9999_aaaa_bbbb_ccccu64;
+    assert!(link1.send_rank(Msg::WindowDone {
+        xfer: peer_xfer,
+        index: 1,
+        ok: true,
+        error: String::new(),
+        sums: Some(crate::shared::SliceSums {
+            pages: vec![r1_p12_sum],
+            row: Some(r1_row_sum),
+        }),
+        excluded_wait: Duration::ZERO,
+    }));
+    for _ in 0..10 {
+        engine.pump(now);
+        assert!(
+            !engine
+                .take_out()
+                .iter()
+                .any(|m| matches!(m.m, Some(Out::PutFilled(_)))),
+            "PutFilled for window 1 must not be emitted while rank 0 GPU job is still in flight"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    copier.lock().unwrap().complete_all();
+    engine.pump(now);
+    let out1 = engine.take_out();
+    let filled1 = out1
+        .iter()
+        .find_map(|m| match &m.m {
+            Some(Out::PutFilled(f)) if f.index == 1 => Some(f.clone()),
+            _ => None,
+        })
+        .expect("PutFilled for window 1 after rank 0 GPU job completes");
+    assert_eq!(filled1.rank_sums.len(), 2);
+    let r0_w1 = filled1.rank_sums.iter().find(|s| s.rank == 0).unwrap();
+    assert_eq!(r0_w1.page_xxh3, vec![checksum(&r0_p12)]);
+    assert!(r0_w1.has_row);
+    assert_eq!(r0_w1.row_xxh3, checksum(&r0_row));
+    let r1_w1 = filled1.rank_sums.iter().find(|s| s.rank == 1).unwrap();
+    assert_eq!(r1_w1.page_xxh3, vec![r1_p12_sum]);
+    assert!(r1_w1.has_row);
+    assert_eq!(r1_w1.row_xxh3, r1_row_sum);
+    assert!(out1.iter().any(|m| matches!(m.m, Some(Out::PutCommit(_)))));
+
+    // Stored arrives: rank 0 must wait for peer Msg::Done before emitting PoolEvent::Put.
+    let _ = engine.handle(
+        now,
+        wire::ServerMessage {
+            header: Some(wire::Header {
+                manager_incarnation: MANAGER,
+                session_incarnation: SESSION,
+            }),
+            m: Some(In::Stored(wire::Stored {
+                put_id: 2,
+                bytes: rec_bytes,
+            })),
+        },
+    );
+    let mut premature = Vec::new();
+    shared.drain_events(&mut premature);
+    assert!(premature.is_empty());
+    assert!(link1.send_rank(Msg::Done {
+        xfer: peer_xfer,
+        ok: true,
+        error: String::new(),
+        quarantined: false,
+        excluded_wait: Duration::ZERO,
+    }));
+    let mut stored_ev = None;
+    for _ in 0..50 {
+        engine.pump(now);
+        let mut drained = Vec::new();
+        shared.drain_events(&mut drained);
+        for ev in drained {
+            if let PoolEvent::Put { id: 2, outcome } = ev {
+                stored_ev = Some(outcome);
+            }
+        }
+        if stored_ev.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(
+        stored_ev,
+        Some(PutOutcome::Stored {
+            bytes,
+            pages: 2,
+            linked: Some(parent),
+        }) if bytes == rec_bytes && parent == k_parent
+    ));
+}

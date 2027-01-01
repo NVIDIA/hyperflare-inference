@@ -122,6 +122,16 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "image_url" => Ok(Part::Image(field(&part["image_url"], "url")?.into())),
             "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
             "video_url" => Ok(Part::Video(field(&part["video_url"], "url")?.into())),
+            "input_audio" => {
+                let ia = &part["input_audio"];
+                let data = field(ia, "data")?;
+                let fmt = field(ia, "format")?.trim().to_ascii_lowercase();
+                if !matches!(fmt.as_str(), "wav" | "x-wav" | "wave" | "audio/wav") {
+                    return Err(unsupported("input_audio format must be wav"));
+                }
+                Ok(Part::Audio(format!("data:audio/wav;base64,{data}")))
+            }
+            "audio_url" => Ok(Part::Audio(field(&part["audio_url"], "url")?.into())),
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {
@@ -453,15 +463,34 @@ fn responses_messages(
                     arguments_source: None,
                 }],
             ),
-            "function_call_output" | "custom_tool_call_output" => (
-                Role::Tool,
-                vec![Part::ToolResult {
-                    id: Some(field(&item, "call_id")?.into()),
-                    name: None,
-                    content: plain_parts(&item["output"], Protocol::Responses)?,
-                    is_error: flag(&item, "is_error", false)?,
-                }],
-            ),
+            "function_call_output" | "custom_tool_call_output" => {
+                let standalone = kind == "function_call_output" && item.get("call_id").is_none();
+                let (id, name) = if standalone {
+                    let name = field(&item, "name")?;
+                    if name.trim().is_empty() {
+                        return Err("standalone function output requires a nonempty name".into());
+                    }
+                    if !present(&item, "output") {
+                        return Err("standalone function output is missing the output field".into());
+                    }
+                    let namespace = optional_id(&item, "namespace")?;
+                    if namespace.as_deref().is_some_and(|ns| ns.trim().is_empty()) {
+                        return Err("standalone function output requires a nonempty namespace when supplied".into());
+                    }
+                    (None, Some(qualified(name, namespace.as_deref())))
+                } else {
+                    (Some(field(&item, "call_id")?.into()), None)
+                };
+                (
+                    Role::Tool,
+                    vec![Part::ToolResult {
+                        id,
+                        name,
+                        content: plain_parts(&item["output"], Protocol::Responses)?,
+                        is_error: flag(&item, "is_error", false)?,
+                    }],
+                )
+            }
             "agent_message" => {
                 if present(&item, "author") {
                     field(&item, "author")?;
@@ -2856,6 +2885,118 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn responses_standalone_function_output_keeps_its_tool_role_without_a_call_id() {
+        let item = json!({
+            "type": "function_call_output", "namespace": "inbox", "name": "receive",
+            "output": [{"type": "input_text", "text": "delivery 831"}]
+        });
+        let decoded = decode(
+            Protocol::Responses,
+            json!({"input": [item, {"role": "user", "content": "Read it."}]}),
+            false,
+        )
+        .unwrap();
+        let template = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% mark %}{% endfor %}";
+        let deepseek = "<tool_result>delivery 831</tool_result>";
+        for (frontend, frame) in [
+            (
+                renderer(PromptEncoder::Jinja, Some(template), TemplateEncoding::Text).0,
+                "<tool>delivery 831",
+            ),
+            (native(PromptEncoder::DeepseekV4).0, deepseek),
+            (native(PromptEncoder::DeepseekV41).0, deepseek),
+            (
+                tml_frontend(true),
+                "<|message_tool|>inbox__receive<|content_text|>delivery 831",
+            ),
+        ] {
+            let (messages, _, options) =
+                crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+            assert_eq!(messages[0]["role"], "tool");
+            assert_eq!(messages[0]["name"], "inbox__receive");
+            assert!(messages[0].get("tool_call_id").is_none());
+            let prompt = frontend.render_chat(&messages, &options).unwrap();
+            assert!(prompt.text.contains(frame), "{}", prompt.text);
+            assert_eq!(
+                prompt.text.matches("delivery 831").count(),
+                1,
+                "{}",
+                prompt.text
+            );
+        }
+    }
+
+    #[test]
+    fn kimi_mixed_results_keep_the_name_of_each_matched_call() {
+        let input = json!([
+            {"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","name":"receive","output":"delivery"},
+            {"type":"function_call_output","call_id":"a","output":"answer"}
+        ]);
+        let decoded = decode(Protocol::Responses, json!({"input":input}), false).unwrap();
+        for template in [
+            include_str!("../../../tests/fixtures/templates/kimi3/chat_template.jinja"),
+            include_str!("../../../tests/fixtures/templates/kimi31/chat_template.jinja"),
+        ] {
+            let frontend = renderer(
+                PromptEncoder::Jinja,
+                Some(template),
+                TemplateEncoding::TokenSegments,
+            )
+            .0;
+            let (messages, _, options) =
+                crate::server::request::template_inputs(&frontend, &decoded.request, 0).unwrap();
+            let prompt = frontend.render_chat(&messages, &options).unwrap();
+            assert!(
+                prompt
+                    .text
+                    .contains(r#"tool="receive" index="1"<|sep|>delivery"#),
+                "{}",
+                prompt.text
+            );
+            assert!(
+                prompt
+                    .text
+                    .contains(r#"tool="lookup" index="2"<|sep|>answer"#),
+                "{}",
+                prompt.text
+            );
+        }
+    }
+
+    #[test]
+    fn deepseek_rejects_anonymous_tool_results_without_a_call_id() {
+        let (frontend, _, _) = native(PromptEncoder::DeepseekV41);
+        let messages = [json!({"role": "tool", "content": "data"})];
+        assert!(
+            frontend
+                .render_chat(&messages, &Default::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn responses_standalone_output_requires_a_name_and_an_absent_id() {
+        for item in [
+            json!({"type":"function_call_output","output":"data"}),
+            json!({"type":"function_call_output","name":"  ","output":"data"}),
+            json!({"type":"function_call_output","name":7,"output":"data"}),
+            json!({"type":"function_call_output","name":"receive"}),
+            json!({"type":"function_call_output","name":"receive","namespace":7,"output":"data"}),
+            json!({"type":"function_call_output","name":"receive","namespace":"","output":"data"}),
+            json!({"type":"function_call_output","name":"receive","namespace":"  ","output":"data"}),
+            json!({"type":"function_call_output","name":"receive","call_id":null,"output":"data"}),
+            json!({"type":"function_call_output","name":"receive","call_id":7,"output":"data"}),
+            json!({"type":"custom_tool_call_output","name":"receive","output":"data"}),
+        ] {
+            assert!(
+                decode(Protocol::Responses, json!({"input":[item]}), false).is_err(),
+                "{item}"
+            );
+        }
+    }
+
+    #[test]
     fn responses_tool_result_is_error_matches_chat_and_messages_across_prompt_encoders() {
         let tml_frontend = tml_frontend(true);
         let jinja_template = concat!(
@@ -4880,6 +5021,7 @@ SOURCE: /[\s\S]+/
         for (kind, call) in [
             (ToolParserKind::QwenCoder, "<tool_call><function=get_weather></function></tool_call>"),
             (ToolParserKind::GlmArgumentTags, "<tool_call>get_weather</tool_call>"),
+            (ToolParserKind::XmlFunctionElements, "<function name=\"get_weather\"></function>"),
             (ToolParserKind::GemmaCall, ""),
         ] {
             config.contract.frontend.tools.as_mut().unwrap().kind = kind;

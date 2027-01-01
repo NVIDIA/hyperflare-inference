@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import flare_heliopause
 
 BLOB_STRUCT_ERR = "roce proxy blob size mismatch"
-ABI_VERSION = 15
+SUPPORTED_ABI_VERSIONS = (15, 16)
+ABI_VERSION = 16
 MAX_LANES = 4
 
 
@@ -33,15 +34,34 @@ def _validate_traffic_class(traffic_class: int) -> int:
     return traffic_class
 
 
-def load():
+def _supported_native_abis() -> tuple[int, ...]:
+    fn = getattr(flare_heliopause, "roce_supported_abi_versions", None)
+    if fn is not None:
+        return tuple(int(v) for v in fn())
+    return (int(flare_heliopause.roce_abi_version()),)
+
+
+def _validate_abi(abi: int | None) -> int:
+    target = ABI_VERSION if abi is None else abi
+    if isinstance(target, bool) or not isinstance(target, int):
+        raise ValueError(f"RoCE proxy ABI must be an integer, got {target!r}")
+    if target not in SUPPORTED_ABI_VERSIONS:
+        raise ValueError(
+            f"unsupported RoCE proxy ABI {target}; expected one of {SUPPORTED_ABI_VERSIONS}"
+        )
+    return target
+
+
+def load(abi: int | None = None):
     """Return a thin namespace over ``flare_heliopause``'s native Rust RoCE ABI helpers."""
-    abi = int(flare_heliopause.roce_abi_version())
-    if abi != ABI_VERSION:
+    target = _validate_abi(abi)
+    supported = _supported_native_abis()
+    if target not in supported:
         raise RuntimeError(
-            f"unexpected native RoCE proxy ABI version {abi}; expected {ABI_VERSION}"
+            f"native RoCE proxy ABI {target} is not supported by flare_heliopause (supported: {supported})"
         )
     return SimpleNamespace(
-        roce_abi_version=lambda: int(flare_heliopause.roce_abi_version()),
+        roce_abi_version=lambda: target,
         roce_blob_bytes=lambda: int(flare_heliopause.roce_blob_bytes()),
     )
 
@@ -75,13 +95,26 @@ class Layout:
         slot_bytes: int,
         pipe_bytes: int = 0,
         varlen_bytes: int = 0,
+        *,
+        abi: int | None = None,
     ) -> None:
+        target = _validate_abi(abi)
         try:
-            out = flare_heliopause.roce_layout(
-                int(world_size),
-                int(slot_bytes),
-                int(pipe_bytes),
-                int(varlen_bytes),
+            out = (
+                flare_heliopause.roce_layout(
+                    int(world_size),
+                    int(slot_bytes),
+                    int(pipe_bytes),
+                    int(varlen_bytes),
+                )
+                if abi is None
+                else flare_heliopause.roce_layout(
+                    int(world_size),
+                    int(slot_bytes),
+                    int(pipe_bytes),
+                    int(varlen_bytes),
+                    target,
+                )
             )
         except ValueError as exc:
             raise ValueError(
@@ -129,7 +162,9 @@ class Proxy:
         ring_open: bool = False,
         lanes: int = 1,
         traffic_class: int = 0,
+        abi: int | None = None,
     ) -> None:
+        target = _validate_abi(abi)
         if not 1 <= int(lanes) <= MAX_LANES:
             raise ValueError(f"lanes must be 1..{MAX_LANES}, got {lanes}")
         if isinstance(gid_index, int) and not isinstance(gid_index, bool):
@@ -146,12 +181,13 @@ class Proxy:
             raise TypeError(
                 "gid_index must be an int or a sequence of ints aligned with hca_names"
             )
-        load()
+        load(target)
         roce_proxy_cls = getattr(flare_heliopause, "RoceProxy", None)
         if roce_proxy_cls is None:
             raise RuntimeError(
                 "flare_heliopause.RoceProxy is unavailable (requires a Linux build with helios-core/roce)"
             )
+        self.abi = target
         self.world_size = int(world_size)
         self.rank = int(rank)
         self.hca_names = tuple(hca_names)
@@ -159,18 +195,35 @@ class Proxy:
         self.ring_open = bool(ring_open)
         self.lanes = int(lanes)
         self.traffic_class = _validate_traffic_class(traffic_class)
-        self._proxy = roce_proxy_cls(
-            self.world_size,
-            self.rank,
-            list(self.hca_names),
-            list(gid_indices),
-            int(self.traffic_class),
-            self.lanes,
-            int(region_ptr),
-            int(region_bytes),
-            int(slot_bytes),
-            int(pipe_bytes),
-            int(varlen_bytes),
+        self._proxy = (
+            roce_proxy_cls(
+                self.world_size,
+                self.rank,
+                list(self.hca_names),
+                list(gid_indices),
+                int(self.traffic_class),
+                self.lanes,
+                int(region_ptr),
+                int(region_bytes),
+                int(slot_bytes),
+                int(pipe_bytes),
+                int(varlen_bytes),
+            )
+            if abi is None
+            else roce_proxy_cls(
+                self.world_size,
+                self.rank,
+                list(self.hca_names),
+                list(gid_indices),
+                int(self.traffic_class),
+                self.lanes,
+                int(region_ptr),
+                int(region_bytes),
+                int(slot_bytes),
+                int(pipe_bytes),
+                int(varlen_bytes),
+                target,
+            )
         )
         try:
             if self.ring_open:
@@ -271,4 +324,45 @@ class Proxy:
             self.close()
 
 
-__all__ = ["ABI_VERSION", "BLOB_STRUCT_ERR", "MAX_LANES", "Layout", "Proxy", "load"]
+def for_abi(abi: int) -> SimpleNamespace:
+    """Return a proxy backend namespace bound to a specific supported RoCE ABI (15 or 16)."""
+    target = _validate_abi(abi)
+
+    def _layout(
+        world_size: int,
+        slot_bytes: int,
+        pipe_bytes: int = 0,
+        varlen_bytes: int = 0,
+    ) -> Layout:
+        return Layout(
+            world_size,
+            slot_bytes,
+            pipe_bytes,
+            varlen_bytes,
+            abi=target,
+        )
+
+    def _proxy_ctor(**kwargs) -> Proxy:
+        return Proxy(**kwargs, abi=target)
+
+    return SimpleNamespace(
+        ABI_VERSION=target,
+        SUPPORTED_ABI_VERSIONS=SUPPORTED_ABI_VERSIONS,
+        BLOB_STRUCT_ERR=BLOB_STRUCT_ERR,
+        MAX_LANES=MAX_LANES,
+        load=lambda: load(target),
+        Layout=_layout,
+        Proxy=_proxy_ctor,
+    )
+
+
+__all__ = [
+    "ABI_VERSION",
+    "BLOB_STRUCT_ERR",
+    "MAX_LANES",
+    "SUPPORTED_ABI_VERSIONS",
+    "Layout",
+    "Proxy",
+    "for_abi",
+    "load",
+]

@@ -580,8 +580,8 @@ def test_release_workflow_is_valid_and_hardened():
     # requires explicit FLARE_APT_BRANCH, clears APT_GPG_PASSPHRASE, drops redundant post-build verify,
     # and keeps GH_TOKEN out of git argv (uses GIT_CONFIG_COUNT env vars instead of git -c).
     publish_run = "\n".join(step.get("run", "") for step in jobs["publish"]["steps"])
-    assert "flare-inference_${VERSION}-1_amd64.deb" in publish_run
-    assert "flare-inference_${VERSION}-1_arm64.deb" in publish_run
+    assert "flare-linux-amd64.deb" in publish_run
+    assert "flare-linux-arm64.deb" in publish_run
     assert jobs["publish-apt"]["concurrency"]["cancel-in-progress"] is False
     assert set(jobs["publish-apt"]["concurrency"]) == {"group", "cancel-in-progress"}
     assert jobs["publish-apt"]["permissions"] == {"contents": "write"}
@@ -642,7 +642,7 @@ def test_package_sh_end_to_end_when_dpkg_deb_available(tmp_path):
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    debs = list(out_dir.glob("flare-inference_0.0.1-1_*.deb"))
+    debs = list(out_dir.glob("flare-linux-*.deb"))
     assert len(debs) == 1
     deb_path = debs[0]
     listing = subprocess.check_output(["dpkg-deb", "-c", str(deb_path)], text=True)

@@ -197,3 +197,302 @@ def test_two_device_graphs_restore_each_ranks_mutable_state():
         assert not errors
         for model in models:
             model.graphs["round"].reset()
+
+
+def test_close_notifies_surviving_peers_and_skips_local_sync_when_peer_send_fails(monkeypatch):
+    monkeypatch.setattr(executor, "_RankBenchmark", lambda model: model)
+    ranks = [Rank(1, 3), Rank(2, 5), Rank(3, 7)]
+    root1, peer1 = socket.socketpair()
+    root2, peer2 = socket.socketpair()
+    peer2_errors = []
+
+    def serve2():
+        try:
+            executor.serve_peer(ranks[2], peer2)
+        except BaseException as error:
+            peer2_errors.append(error)
+
+    thread2 = threading.Thread(target=serve2, daemon=True)
+    thread2.start()
+    prepared = SimpleNamespace(model=ranks[0], start_benchmark=lambda: (root1, root2))
+    steps = executor.BenchmarkExecutor(prepared)
+    try:
+        # Rank 1 dies before teardown; close() must still notify rank 2 and skip rank 0's local
+        # CUDA sync so teardown never deadlocks on a stranded collective.
+        root1.close()
+        peer1.close()
+        with pytest.raises(RuntimeError, match=r"operation 'close' failed: \[\(1, 'OSError:"):
+            steps.close()
+        # Repeated close() is an idempotent no-op.
+        steps.close()
+        thread2.join(timeout=5)
+        assert not thread2.is_alive()
+        assert not peer2_errors
+        assert ranks[2].commands == ["close"]
+        assert "close" not in ranks[0].commands
+    finally:
+        for sock in (root1, peer1, root2, peer2):
+            sock.close()
+
+
+def test_exchange_send_failure_aborts_before_remaining_peers_or_local_and_latches(monkeypatch):
+    monkeypatch.setattr(executor, "_RankBenchmark", lambda model: model)
+    ranks = [Rank(1, 3), Rank(2, 5), Rank(3, 7)]
+    root1, peer1 = socket.socketpair()
+    root2, peer2 = socket.socketpair()
+    peer2_errors = []
+
+    def serve2():
+        try:
+            executor.serve_peer(ranks[2], peer2)
+        except BaseException as error:
+            peer2_errors.append(error)
+
+    thread2 = threading.Thread(target=serve2, daemon=True)
+    thread2.start()
+    prepared = SimpleNamespace(model=ranks[0], start_benchmark=lambda: (root1, root2))
+    steps = executor.BenchmarkExecutor(prepared)
+    try:
+        root1.close()
+        peer1.close()
+        with pytest.raises(RuntimeError, match=r"operation 'run' failed: \[\(1, 'OSError:"):
+            steps.run(dict(graph="round", sequence=1))
+        assert ranks[0].commands == []
+        assert ranks[2].commands == []
+
+        # Subsequent non-close exchanges fail fast without sending to surviving peers.
+        with pytest.raises(RuntimeError, match="aborted after prior peer transport failure"):
+            steps.run(dict(graph="round", sequence=2))
+        assert ranks[0].commands == []
+        assert ranks[2].commands == []
+
+        # close() still sends 'close' to surviving rank 2 and skips local CUDA sync.
+        with pytest.raises(RuntimeError, match=r"operation 'close' failed: \[\(1, 'OSError:"):
+            steps.close()
+        thread2.join(timeout=5)
+        assert not thread2.is_alive()
+        assert not peer2_errors
+        assert ranks[2].commands == ["close"]
+        assert "close" not in ranks[0].commands
+    finally:
+        for sock in (root1, peer1, root2, peer2):
+            sock.close()
+
+
+def test_exchange_receive_transport_failure_latches_and_close_skips_local_sync(monkeypatch):
+    from ignition.preparation.host_ranks import receive_structured
+
+    monkeypatch.setattr(executor, "_RankBenchmark", lambda model: model)
+    ranks = [Rank(1, 3), Rank(2, 5), Rank(3, 7)]
+    root1, peer1 = socket.socketpair()
+    root2, peer2 = socket.socketpair()
+    peer2_errors = []
+
+    def serve1_crash_after_recv():
+        # Receive 'run' and close socket without replying to simulate mid-step peer crash.
+        command = receive_structured(peer1)
+        assert command["operation"] == "run"
+        peer1.close()
+
+    def serve2():
+        try:
+            executor.serve_peer(ranks[2], peer2)
+        except BaseException as error:
+            peer2_errors.append(error)
+
+    thread1 = threading.Thread(target=serve1_crash_after_recv, daemon=True)
+    thread2 = threading.Thread(target=serve2, daemon=True)
+    thread1.start()
+    thread2.start()
+    prepared = SimpleNamespace(model=ranks[0], start_benchmark=lambda: (root1, root2))
+    steps = executor.BenchmarkExecutor(prepared)
+    try:
+        with pytest.raises(RuntimeError, match=r"operation 'run' failed: \[\(1, 'ConnectionError:"):
+            steps.run(dict(graph="round", sequence=1))
+        thread1.join(timeout=5)
+        assert not thread1.is_alive()
+        assert ranks[2].commands == ["run"]
+
+        # close() still sends 'close' to surviving rank 2 and skips local CUDA sync even if
+        # send_structured(root1, close) buffers locally before raising.
+        with pytest.raises(RuntimeError, match=r"operation 'close' (failed|aborted after prior peer transport failure)"):
+            steps.close()
+        thread2.join(timeout=5)
+        assert not thread2.is_alive()
+        assert not peer2_errors
+        assert ranks[2].commands == ["run", "close"]
+        assert "close" not in ranks[0].commands
+    finally:
+        for sock in (root1, peer1, root2, peer2):
+            sock.close()
+
+
+def test_close_consumes_all_peer_replies_when_local_close_fails_on_healthy_transport(monkeypatch):
+    monkeypatch.setattr(executor, "_RankBenchmark", lambda model: model)
+    ranks = [Rank(1, 3), Rank(2, 5), Rank(3, 7)]
+    original_execute = ranks[0].execute
+
+    def failing_local_close(command):
+        if command["operation"] == "close":
+            raise RuntimeError("injected local close failure")
+        return original_execute(command)
+
+    ranks[0].execute = failing_local_close
+    root1, peer1 = socket.socketpair()
+    root2, peer2 = socket.socketpair()
+    peer_errors = []
+
+    def serve(rank, sock):
+        try:
+            executor.serve_peer(rank, sock)
+        except BaseException as error:
+            peer_errors.append(error)
+
+    t1 = threading.Thread(target=serve, args=(ranks[1], peer1), daemon=True)
+    t2 = threading.Thread(target=serve, args=(ranks[2], peer2), daemon=True)
+    t1.start()
+    t2.start()
+    prepared = SimpleNamespace(model=ranks[0], start_benchmark=lambda: (root1, root2))
+    steps = executor.BenchmarkExecutor(prepared)
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match=r"operation 'close' failed: \[\(0, 'RuntimeError: injected local close failure'\)\]",
+        ):
+            steps.close()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert not peer_errors
+        assert ranks[1].commands == ["close"]
+        assert ranks[2].commands == ["close"]
+    finally:
+        for sock in (root1, peer1, root2, peer2):
+            sock.close()
+
+
+def test_close_preserves_keyboard_interrupt_and_notifies_remaining_peers(monkeypatch):
+    monkeypatch.setattr(executor, "_RankBenchmark", lambda model: model)
+    ranks = [Rank(1, 3), Rank(2, 5), Rank(3, 7)]
+    root1, peer1 = socket.socketpair()
+    root2, peer2 = socket.socketpair()
+    peer2_errors = []
+
+    def serve2():
+        try:
+            executor.serve_peer(ranks[2], peer2)
+        except BaseException as error:
+            peer2_errors.append(error)
+
+    thread2 = threading.Thread(target=serve2, daemon=True)
+    thread2.start()
+    real_send = executor.send_structured
+    injected = [0]
+
+    def interrupting_send(peer, command):
+        if peer is root1 and command["operation"] == "close":
+            injected[0] += 1
+            raise KeyboardInterrupt("injected ctrl-c")
+        real_send(peer, command)
+
+    monkeypatch.setattr(executor, "send_structured", interrupting_send)
+    prepared = SimpleNamespace(model=ranks[0], start_benchmark=lambda: (root1, root2))
+    steps = executor.BenchmarkExecutor(prepared)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="injected ctrl-c"):
+            steps.close()
+        assert injected == [1]
+        thread2.join(timeout=5)
+        assert not thread2.is_alive()
+        assert not peer2_errors
+        assert ranks[2].commands == ["close"]
+        assert "close" not in ranks[0].commands
+    finally:
+        for sock in (root1, peer1, root2, peer2):
+            sock.close()
+
+
+def test_exchange_keyboard_interrupt_during_local_latches_transport_failed(monkeypatch):
+    monkeypatch.setattr(executor, "_RankBenchmark", lambda model: model)
+    ranks = [Rank(1, 3), Rank(2, 5)]
+    root1, peer1 = socket.socketpair()
+    peer1_errors = []
+
+    def serve1():
+        try:
+            executor.serve_peer(ranks[1], peer1)
+        except BaseException as error:
+            peer1_errors.append(error)
+
+    thread1 = threading.Thread(target=serve1, daemon=True)
+    thread1.start()
+
+    def interrupting_local(command):
+        if command["operation"] == "run":
+            raise KeyboardInterrupt("injected mid-exchange interrupt")
+        return {}
+
+    ranks[0].execute = interrupting_local
+    prepared = SimpleNamespace(model=ranks[0], start_benchmark=lambda: (root1,))
+    steps = executor.BenchmarkExecutor(prepared)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="injected mid-exchange interrupt"):
+            steps.run(dict(graph="round", sequence=1))
+        assert steps._transport_failed is True
+        # close() still notifies peer 1 to exit without blocking on misaligned replies or local sync.
+        with pytest.raises(RuntimeError, match="aborted after prior peer transport failure"):
+            steps.close()
+        thread1.join(timeout=5)
+        assert not thread1.is_alive()
+        assert not peer1_errors
+        assert ranks[1].commands == ["run", "close"]
+        assert "close" not in ranks[0].commands
+    finally:
+        for sock in (root1, peer1):
+            sock.close()
+
+
+def test_exchange_keyboard_interrupt_during_rank1_send_latches_transport_failed(monkeypatch):
+    monkeypatch.setattr(executor, "_RankBenchmark", lambda model: model)
+    ranks = [Rank(1, 3), Rank(2, 5)]
+    root1, peer1 = socket.socketpair()
+    peer1_errors = []
+
+    def serve1():
+        try:
+            executor.serve_peer(ranks[1], peer1)
+        except BaseException as error:
+            peer1_errors.append(error)
+
+    thread1 = threading.Thread(target=serve1, daemon=True)
+    thread1.start()
+    real_send = executor.send_structured
+    injected = [0]
+
+    def interrupting_rank1_send(peer, command):
+        real_send(peer, command)
+        if peer is root1 and command["operation"] == "run":
+            injected[0] += 1
+            raise KeyboardInterrupt("injected mid-send interrupt on rank 1")
+
+    monkeypatch.setattr(executor, "send_structured", interrupting_rank1_send)
+    prepared = SimpleNamespace(model=ranks[0], start_benchmark=lambda: (root1,))
+    steps = executor.BenchmarkExecutor(prepared)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="injected mid-send interrupt on rank 1"):
+            steps.run(dict(graph="round", sequence=1))
+        assert injected == [1]
+        assert steps._transport_failed is True
+        assert ranks[0].commands == []
+        # close() sends 'close' to peer 1 and unwinds immediately without blocking in receive_json
+        # or calling local CUDA sync.
+        with pytest.raises(RuntimeError, match="aborted after prior peer transport failure"):
+            steps.close()
+        thread1.join(timeout=5)
+        assert not thread1.is_alive()
+        assert not peer1_errors
+        assert ranks[1].commands == ["run", "close"]
+        assert "close" not in ranks[0].commands
+    finally:
+        for sock in (root1, peer1):
+            sock.close()

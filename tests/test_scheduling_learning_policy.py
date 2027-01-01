@@ -1986,3 +1986,169 @@ def test_interpolated_discovery_guards_packed_prefill_and_exploratory_policies()
     d2 = exp.choose(views_next, 140.0)
     assert d2.action.graph.name == "decode-2"
     assert d2.category == "ordinary"
+
+
+def test_retained_refresh_median9_resists_post_ttl_spikes_and_recovers_in_two_samples():
+    graphs = (
+        GraphSpec("large", prefill_capacity=8192),
+        GraphSpec("small", prefill_capacity=4096),
+        GraphSpec("peer", prefill_capacity=2048),
+    )
+    s = scheduler("retained-refresh", catalog=graphs, retained_estimator="median9", ttl_ms=30_000.0)
+    for t in (10.0, 20.0, 30.0):
+        seed(s, "large", 500.0, end=t)
+        seed(s, "small", 320.0, end=t)
+        seed(s, "peer", 200.0, end=t)
+
+    # 1. Post-TTL isolated 10x upward spike holds 500ms, stays stale, advances _attempted (no
+    #    refresh-queue priority inversion), and resolves back to 500ms on the normal follow-up.
+    seed(s, "large", 5000.0, end=45_000.0)
+    assert s._means(45_000.0)["large"] == 500.0
+    assert s._observed_at["large"] == 30.0
+    assert s._attempted["large"] == 45_000.0
+    # Refresh queue picks stale peer (oldest observed=30.0) ahead of held large (attempted=45000.0).
+    s.credit_ms = s.config.credit_cap_ms
+    probe = s.choose([view("req", 8192)], 45_001.0)
+    assert probe.category == "probe"
+    assert probe.action.graph.name in ("small", "peer")
+    s._planned = None
+    # Follow-up normal sample discards the rejected 5000ms spike and preserves the full rolling
+    # ring (no breakdown loss), refreshing back to 500ms.
+    seed(s, "large", 500.0, end=45_600.0)
+    assert s._means(45_600.0)["large"] == 500.0
+    assert s._observed_at["large"] == 45_600.0
+    assert len(s._ring9["large"].ring) == 4
+    # A subsequent in-TTL spike still leaves the median at 500ms.
+    seed(s, "large", 5000.0, end=46_000.0)
+    assert s._means(46_000.0)["large"] == 500.0
+
+    # 1b. In-band post-TTL jitter within max(4*MAD, 5% floor) refreshes in one step via the
+    #     real choose -> commit -> complete path (no extra probe).
+    s.credit_ms = 0.0
+    dec = s.choose([view("req", 8192)], 80_000.0)
+    assert dec.action.graph.name == "large"
+    assert dec.category == "ordinary"
+    finish(s, dec, 515.0, "jitter-in-band")  # +3% within 5% MAD floor
+    assert s._observed_at["large"] == 80_515.0
+    assert s._means(80_515.0)["large"] == 500.0
+
+    # 2. Symmetric downward spike protection (10x drop held at 500, normal follow-up restores 500ms).
+    seed(s, "large", 50.0, end=120_050.0)
+    assert s._means(120_050.0)["large"] == 500.0
+    seed(s, "large", 500.0, end=120_600.0)
+    assert s._means(120_600.0)["large"] == 500.0
+    assert s._observed_at["large"] == 120_600.0
+
+    # 3. Genuine post-TTL regime shift (both slowdown and speedup) confirms in two samples.
+    seed(s, "large", 1000.0, end=161_000.0)
+    assert s._means(161_000.0)["large"] == 500.0
+    seed(s, "large", 1000.0, end=162_100.0)
+    assert s._means(162_100.0)["large"] == 1000.0
+    assert s._observed_at["large"] == 162_100.0
+
+    seed(s, "large", 250.0, end=200_250.0)
+    assert s._means(200_250.0)["large"] == 1000.0
+    seed(s, "large", 250.0, end=200_550.0)
+    assert s._means(200_550.0)["large"] == 250.0
+    assert s._observed_at["large"] == 200_550.0
+
+    # 4. Unconfirmed 2-sample poisoned pair ([2, 1000], len < 3) replaces immediately after TTL.
+    poisoned = scheduler("retained-refresh", catalog=graphs, retained_estimator="median9", ttl_ms=30_000.0)
+    seed(poisoned, "large", 2.0, end=3.0)
+    seed(poisoned, "large", 1000.0, end=1004.0)
+    assert poisoned._means(1004.0)["large"] == 501.0
+    seed(poisoned, "large", 2.0, end=40_002.0)
+    assert poisoned._means(40_002.0)["large"] == 2.0
+    assert poisoned._observed_at["large"] == 40_002.0
+
+    # 5. Non-retained-refresh policies reject ring9 retained estimators.
+    with pytest.raises(ValueError, match="retained-refresh"):
+        PolicyConfig(policy="ttl", funded=False, retained_estimator="median9")
+    with pytest.raises(ValueError, match="retained-refresh"):
+        PolicyConfig(policy="ttl", funded=False, retained_estimator="trim9")
+
+
+def test_retained_refresh_trim9_averages_middle_five_and_holds_on_post_ttl_spike():
+    graphs = (GraphSpec("large", prefill_capacity=8192),)
+    s = scheduler("retained-refresh", catalog=graphs, retained_estimator="trim9", ttl_ms=30_000.0)
+    # 2 low glitches + 5 skewed normal samples + 2 high 10x spikes -> middle 5 mean = 110.0
+    for idx, sample in enumerate((1.0, 2.0, 80.0, 90.0, 100.0, 130.0, 150.0, 1000.0, 2000.0), start=1):
+        seed(s, "large", sample, end=float(idx * 10))
+    assert s._means(100.0)["large"] == pytest.approx(110.0)
+    # Post-TTL 10x spike holds exact trimmed mean (110.0, not 100.0 median) and stays stale.
+    seed(s, "large", 2000.0, end=45_000.0)
+    assert s._means(45_000.0)["large"] == pytest.approx(110.0)
+    assert s._observed_at["large"] == 90.0
+    # Follow-up in-band sample discards outlier and preserves 9-sample ring.
+    seed(s, "large", 110.0, end=45_200.0)
+    assert s._observed_at["large"] == 45_200.0
+    assert len(s._ring9["large"].ring) == 9
+
+    # Tight skewed ring (`med = 100`, `MAD = 1`, `band = 5`, `trimmed = 110`): opposing
+    # out-of-band spikes [2000.0, 5.0] must enter `[110, 2000, 5]` resolution (`len == 3`)
+    # and preserve trimmed anchor 110.0 (not 100.0 median).
+    opp = scheduler("retained-refresh", catalog=graphs, retained_estimator="trim9", ttl_ms=30_000.0)
+    for idx, sample in enumerate((98.0, 99.0, 100.0, 100.0, 100.0, 100.0, 150.0, 160.0, 200.0), start=1):
+        seed(opp, "large", sample, end=float(idx * 10))
+    assert opp._means(100.0)["large"] == pytest.approx(110.0)
+    seed(opp, "large", 2000.0, end=45_000.0)
+    seed(opp, "large", 5.0, end=45_200.0)
+    assert opp._means(45_200.0)["large"] == pytest.approx(110.0)
+    assert opp._observed_at["large"] == 45_200.0
+    assert len(opp._ring9["large"].ring) == 3
+
+    # Genuine two-sample post-TTL regime shift (slowdown and speedup) confirms in two samples.
+    shift = scheduler("retained-refresh", catalog=graphs, retained_estimator="trim9", ttl_ms=30_000.0)
+    for t in (10.0, 20.0, 30.0):
+        seed(shift, "large", 110.0, end=t)
+    seed(shift, "large", 220.0, end=45_000.0)
+    assert shift._means(45_000.0)["large"] == pytest.approx(110.0)
+    seed(shift, "large", 240.0, end=45_300.0)
+    assert shift._means(45_300.0)["large"] == pytest.approx(220.0)
+    assert shift._observed_at["large"] == 45_300.0
+
+    seed(shift, "large", 60.0, end=90_000.0)
+    assert shift._means(90_000.0)["large"] == pytest.approx(220.0)
+    seed(shift, "large", 50.0, end=90_200.0)
+    assert shift._means(90_200.0)["large"] == pytest.approx(60.0)
+    assert shift._observed_at["large"] == 90_200.0
+
+
+def test_run_learning_median9_retains_large_prefill_through_post_ttl_spike():
+    from scripts.scheduling_sim.learning_run import ExecutionConfig, run_learning
+    from scripts.scheduling_sim.model import Graph, Request
+    from scripts.scheduling_sim.utility import UtilityConfig
+
+    graphs = (
+        Graph("prefill-4096", 320.0, prefill_capacity=4096),
+        Graph("prefill-8192", 500.0, prefill_capacity=8192),
+    )
+    utility = UtilityConfig(0, 0, 100, 0, "service")
+    exec_cfg = ExecutionConfig(
+        cv=0.0,
+        drift_at_busy_ms=9_900.0,
+        drift_end_busy_ms=10_500.0,
+        drift_multipliers=(("prefill-8192", 10.0),),
+    )
+    idle = (0.0,) * 9 + (31_000.0,) + (0.0,) * 15
+    run = lambda cfg: run_learning(
+        [Request("prompt", 16384, 1)],
+        graphs,
+        cfg,
+        seed=10000,
+        utility_config=utility,
+        execution_config=exec_cfg,
+        warmup_ms=0.0,
+        measurement_ms=60_000.0,
+        replenish=False,
+        idle_gaps_ms=idle,
+        retain_trace=False,
+    ).summary["busy_useful_work_per_ms"]
+    med9 = run(PolicyConfig("retained-refresh", retained_estimator="median9"))
+    trim9 = run(PolicyConfig("retained-refresh", retained_estimator="trim9"))
+    ema = run(PolicyConfig("retained-refresh", retained_estimator="ema"))
+    ttl = run(PolicyConfig("ttl", funded=False))
+    assert med9 > ema * 1.10
+    assert med9 > ttl * 1.10
+    assert trim9 > ema * 1.10
+    assert trim9 > ttl * 1.10

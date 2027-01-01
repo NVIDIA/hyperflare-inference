@@ -23,6 +23,7 @@ pub struct ServingProfile<'a> {
     pub contract: &'a wire::ServingContract,
     /// Automatic selection records each decision in preference order. Pinned cores skip it.
     pub candidates: &'a [DeploymentDecision],
+    pub shared_ceiling: policy::SharedMemoryCeiling,
     pub ranks: Vec<RankNeeds>,
     pub deployment: Option<DeploymentCapabilities>,
     pub(in crate::runtime_core) cores: &'a [Core],
@@ -156,6 +157,10 @@ impl ServingProfile<'_> {
             ));
         }
         cap.check_requested_capabilities(options).map_err(invalid)?;
+        let options = &LoadOptions {
+            shared_ceiling: self.shared_ceiling.for_devices(devices),
+            ..options.clone()
+        };
         let (active, mut budgets) = cap.estimate_budgets(devices, host, options)?;
         let speculation = self
             .cores
@@ -258,6 +263,7 @@ impl ServingProfile<'_> {
                 memory_class: shared.memory_class,
                 memory: shared.memory,
                 memory_limit: options.memory_limit,
+                shared_ceiling: options.shared_ceiling,
                 default_headroom: cap.serving_headroom_bytes(),
                 fixed_model_bytes: shared.fixed,
                 min_device_pool_bytes: shared.pools,

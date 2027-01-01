@@ -38,6 +38,7 @@ def test_payload_cache_convert_combine_and_promote(tmp_path):
 
     from ignition.preparation.core_snapshot import (
         payload_combine, payload_convert_cache, payload_form, payload_promote)
+    from ignition.preparation.module_images import cupti_library
 
     root = Path(__file__).resolve().parents[2]
     original = tmp_path / "original"
@@ -62,7 +63,7 @@ def test_payload_cache_convert_combine_and_promote(tmp_path):
             if fixture_file.is_file():
                 shutil.copyfile(fixture_file, run / fixture_file.name)
         result = subprocess.run(
-            [str(root / "helios/target/debug/test_runtime_core"), str(run)],
+            [str(root / "helios/target/debug/test_runtime_core"), str(run), "--cupti", str(cupti_library())],
             cwd=root, text=True, capture_output=True, timeout=60)
         assert result.returncode == 0, result.stdout + result.stderr
         assert "192 graph launches" in result.stdout

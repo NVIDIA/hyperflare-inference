@@ -814,6 +814,7 @@ pub(crate) fn map_device_host_parts(requests: &[(usize, i32, usize)]) -> Result<
 pub(crate) struct Stream {
     driver: Arc<Driver>,
     context: usize,
+    device: i32,
     handle: usize,
     is_green_ctx: bool,
 }
@@ -898,6 +899,7 @@ impl Stream {
         Ok(Self {
             driver,
             context,
+            device: expected_device,
             handle: handle as usize,
             is_green_ctx,
         })
@@ -912,6 +914,27 @@ impl Stream {
             (self.driver.device_attribute)(&mut integrated, ATTRIBUTE_INTEGRATED, device)
         })?;
         Ok(integrated != 0)
+    }
+
+    /// Report whether pinned D2H copies on this stream require a trailing
+    /// non-posted H2D readback to drain posted PCIe Relaxed Ordering writes
+    /// before stream completion becomes visible to the CPU or peer devices.
+    /// Integrated GPUs, non-Linux hosts, and Linux hosts without PCIe Relaxed
+    /// Ordering active return `Ok(false)`.
+    pub(crate) fn needs_d2h_tail_fence(&self) -> Result<bool> {
+        Ok(detect_pcie_relaxed_ordering_d2h_fence() && !self.is_integrated(self.device)?)
+    }
+
+    /// Allocate the 64-byte device-side PCIe Relaxed Ordering D2H tail-fence
+    /// scratch buffer when running on a discrete Linux GPU with PCIe Relaxed
+    /// Ordering enabled. Returns `Ok(None)` on integrated GPUs, non-Linux
+    /// platforms, or Linux hosts without PCIe Relaxed Ordering active.
+    pub(crate) fn alloc_d2h_tail_fence(&self) -> Result<Option<DeviceBuffer>> {
+        if self.needs_d2h_tail_fence()? {
+            Ok(Some(self.alloc_device(D2H_TAIL_FENCE_BYTES)?))
+        } else {
+            Ok(None)
+        }
     }
 
     #[cfg(windows)]
@@ -953,6 +976,7 @@ impl Stream {
         Ok(Self {
             driver,
             context,
+            device: expected_device,
             handle: handle as usize,
             is_green_ctx,
         })
@@ -960,10 +984,12 @@ impl Stream {
 
     /// Issue one batched copy of `destinations[i] <- sources[i]` for `sizes[i]`
     /// bytes each, in stream order on both sides. Every address is a device
-    /// address, including the device alias of registered host memory. CPU
-    /// addresses of registrations are not necessarily GPU-accessible. The batch
-    /// carries at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`]; larger batches and
-    /// empty entries are rejected. An empty batch issues nothing.
+    /// address, including the device alias of registered host memory
+    /// (`cuMemHostGetDevicePointer`) and CUDA VMM `HOST_NUMA`/`HOST` virtual
+    /// addresses granted device access via `cuMemSetAccess`. Raw CPU addresses
+    /// of registrations are not necessarily GPU-accessible. The batch carries
+    /// at most [`BATCH_BYTES`] and [`BATCH_ENTRIES`]; larger batches and empty
+    /// entries are rejected. An empty batch issues nothing.
     ///
     /// # Safety
     /// Every range stays valid and, for host sources, unchanged until the
@@ -1690,6 +1716,297 @@ impl Drop for Stream {
     }
 }
 
+/// Maximum trailing byte count read back from a staged pinned D2H destination
+/// to drain prior posted PCIe Relaxed Ordering (`RO=1`) writes before stream
+/// completion becomes visible to the CPU.
+pub(crate) const D2H_TAIL_FENCE_BYTES: usize = 64;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_u64_nvidia_param(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn strip_matching_quotes(raw: &str) -> &str {
+    let s = raw.trim();
+    s.strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+/// Report whether `/proc/driver/nvidia/params` enables PCIe Relaxed Ordering
+/// globally (`EnablePCIERelaxedOrderingMode != 0`) or through `RegistryDwords`
+/// / `RegistryDwordsPerDevice` (`RmSetPCIERelaxedOrdering != 0`, matched
+/// case-insensitively). Unparseable values on a matching key fail safe to `true`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn pcie_relaxed_ordering_requires_d2h_fence(params: &str) -> bool {
+    let mut global_ro = 0u64;
+    let mut rm_ro = 0u64;
+    let mut per_device_ro = false;
+    for line in params.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let unquoted = strip_matching_quotes(value);
+        match key.trim() {
+            "EnablePCIERelaxedOrderingMode" => match parse_u64_nvidia_param(unquoted) {
+                Some(parsed) => global_ro = parsed,
+                None => return true,
+            },
+            "RegistryDwords" => {
+                for entry in unquoted.split(';') {
+                    if let Some((k, v)) = entry.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("RmSetPCIERelaxedOrdering")
+                    {
+                        match parse_u64_nvidia_param(v) {
+                            Some(parsed) => rm_ro = parsed,
+                            None => return true,
+                        }
+                    }
+                }
+            }
+            "RegistryDwordsPerDevice" => {
+                let mut device_ro = 0u64;
+                for mut segment in unquoted.split(';') {
+                    while let Some((raw_k, raw_v)) = segment.split_once('=') {
+                        let k = raw_k.split_whitespace().last().unwrap_or("");
+                        let v_trimmed = raw_v.trim_start();
+                        let (val, rest) = match v_trimmed.find(char::is_whitespace) {
+                            Some(idx) => (&v_trimmed[..idx], v_trimmed[idx..].trim_start()),
+                            None => (v_trimmed, ""),
+                        };
+                        if k.eq_ignore_ascii_case("pci") {
+                            per_device_ro |= device_ro != 0;
+                            device_ro = 0;
+                        } else if k.eq_ignore_ascii_case("RmSetPCIERelaxedOrdering") {
+                            match parse_u64_nvidia_param(val) {
+                                Some(parsed) => device_ro = parsed,
+                                None => return true,
+                            }
+                        }
+                        segment = rest;
+                    }
+                }
+                per_device_ro |= device_ro != 0;
+            }
+            _ => {}
+        }
+    }
+    global_ro != 0 || rm_ro != 0 || per_device_ro
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    static REQUIRES_D2H_FENCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUIRES_D2H_FENCE.get_or_init(|| {
+        match std::fs::read_to_string("/proc/driver/nvidia/params") {
+            Ok(params) => pcie_relaxed_ordering_requires_d2h_fence(&params),
+            // Fail-safe on Linux when driver parameters cannot be read (for example,
+            // inside a restricted container where /proc/driver/nvidia is masked).
+            Err(_) => true,
+        }
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn detect_pcie_relaxed_ordering_d2h_fence() -> bool {
+    false
+}
+
+/// Compute the trailing non-posted H2D readback span `(host_tail_addr, count)`
+/// for a staged pinned D2H destination of `len` bytes.
+pub(crate) fn d2h_tail_fence_span(
+    host_base: u64,
+    len: usize,
+    fence_device_ptr: u64,
+) -> Result<Option<(u64, usize)>> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let count = len.min(D2H_TAIL_FENCE_BYTES);
+    let offset = (len - count) as u64;
+    let tail = host_base.checked_add(offset).filter(|&tail| {
+        host_base != 0
+            && fence_device_ptr != 0
+            && host_base.checked_add(len as u64).is_some()
+            && usize::try_from(tail).is_ok()
+    });
+    match tail {
+        Some(tail) => Ok(Some((tail, count))),
+        None => Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "invalid D2H tail fence span ({len} bytes at {host_base:#x}, fence {fence_device_ptr:#x})"
+            ),
+        )),
+    }
+}
+
+/// Scratch allocation and reusable batch arrays for same-stream trailing H2D
+/// reads after `copy_batch` calls while PCIe Relaxed Ordering is active on a
+/// discrete Linux GPU. Because `cuMemcpyBatchAsync_v2` can execute entries in
+/// arbitrary order, every destination receives its own trailing read into a
+/// disjoint 64-byte device slot.
+pub(crate) struct D2hTailFenceBatch {
+    scratch: DeviceBuffer,
+    slots: Vec<u64>,
+    tails: Vec<u64>,
+    counts: Vec<usize>,
+}
+
+fn plan_d2h_tail_fence_batch(
+    scratch_base: u64,
+    destinations: &[u64],
+    sizes: &[usize],
+    slots: &mut Vec<u64>,
+    tails: &mut Vec<u64>,
+    counts: &mut Vec<usize>,
+) -> Result<()> {
+    if destinations.len() != sizes.len() {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "D2H tail fence arrays disagree: {} destinations, {} sizes",
+                destinations.len(),
+                sizes.len()
+            ),
+        ));
+    }
+    if sizes.len() > BATCH_ENTRIES {
+        return Err(Error::execution(
+            ExecutionError::State,
+            format!(
+                "D2H tail fence batch has {} entries; at most {BATCH_ENTRIES} are allowed",
+                sizes.len()
+            ),
+        ));
+    }
+    slots.clear();
+    tails.clear();
+    counts.clear();
+    for (&destination, &bytes) in destinations.iter().zip(sizes) {
+        if bytes == 0 {
+            continue;
+        }
+        let offset = (slots.len() * D2H_TAIL_FENCE_BYTES) as u64;
+        let slot = scratch_base
+            .checked_add(offset)
+            .filter(|slot| slot.checked_add(D2H_TAIL_FENCE_BYTES as u64).is_some())
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "D2H tail fence scratch address overflowed",
+                )
+            })?;
+        if let Some((tail, count)) = d2h_tail_fence_span(destination, bytes, slot)? {
+            slots.push(slot);
+            tails.push(tail);
+            counts.push(count);
+        }
+    }
+    Ok(())
+}
+
+impl D2hTailFenceBatch {
+    /// Allocate the 256 KiB device scratch buffer and reusable batch arrays
+    /// unconditionally (for example, in live CUDA tests that exercise tail
+    /// fencing regardless of the host's relaxed-ordering setting).
+    pub(crate) fn allocate(stream: &Stream) -> Result<Self> {
+        Ok(Self {
+            scratch: stream.alloc_device(BATCH_ENTRIES * D2H_TAIL_FENCE_BYTES)?,
+            slots: Vec::with_capacity(BATCH_ENTRIES),
+            tails: Vec::with_capacity(BATCH_ENTRIES),
+            counts: Vec::with_capacity(BATCH_ENTRIES),
+        })
+    }
+
+    /// Allocate a batched tail fence when `stream.needs_d2h_tail_fence()?` is
+    /// true; returns `Ok(None)` on integrated GPUs, non-Linux hosts, or Linux
+    /// hosts without PCIe Relaxed Ordering active.
+    pub(crate) fn open(stream: &Stream) -> Result<Option<Self>> {
+        if !stream.needs_d2h_tail_fence()? {
+            return Ok(None);
+        }
+        Ok(Some(Self::allocate(stream)?))
+    }
+
+    /// Queue one batched non-posted read of up to 64 trailing bytes per
+    /// destination of the copy batch just issued on `stream`.
+    ///
+    /// # Safety
+    /// `destinations` and `sizes` describe that batch, and every destination
+    /// range stays mapped until `stream` passes these reads.
+    pub(crate) unsafe fn after_batch(
+        &mut self,
+        stream: &Stream,
+        destinations: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        plan_d2h_tail_fence_batch(
+            self.scratch.ptr(),
+            destinations,
+            sizes,
+            &mut self.slots,
+            &mut self.tails,
+            &mut self.counts,
+        )?;
+        if !self.counts.is_empty() {
+            // SAFETY: Every destination slot is disjoint inside `scratch`,
+            // which outlives `stream`'s work; the caller keeps every
+            // destination host range mapped until stream completion.
+            unsafe { stream.copy_batch(&self.slots, &self.tails, &self.counts)? };
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scratch_ptr(&self) -> u64 {
+        self.scratch.ptr()
+    }
+}
+
+/// Drain posted PCIe device-to-host writes into coherent host memory before
+/// stream event or wake-word completion.
+///
+/// Under PCIe Relaxed Ordering, posted `RO=1` D2H writes can be overtaken by a
+/// subsequent event or wake-word completion write in the Root Complex. Queueing
+/// a same-stream non-posted H2D read (`cuMemcpyHtoDAsync_v2`) of up to 64
+/// trailing bytes from each distinct staged pinned destination into a dedicated
+/// device scratch buffer enforces both PCIe link ordering (non-posted read
+/// behind prior posted writes) and per-buffer Root Complex address-hazard drain
+/// before completion becomes visible to the CPU.
+pub(crate) unsafe fn flush_d2h_tail(
+    stream: &Stream,
+    fence: &DeviceBuffer,
+    host_base: u64,
+    len: usize,
+) -> Result<()> {
+    let Some((tail, count)) = d2h_tail_fence_span(host_base, len, fence.ptr())? else {
+        return Ok(());
+    };
+    // SAFETY: Caller guarantees `[host_base, host_base + len)` is a live pinned
+    // host range and `fence` is a live `>= D2H_TAIL_FENCE_BYTES`-byte device
+    // buffer retained until `stream` drains.
+    unsafe {
+        stream.copy_htod_async(fence.ptr(), tail as usize as *const c_void, count)
+    }
+    .map_err(|error| {
+        Error::Execution(ExecutionError::State(Failure::caused_by(
+            format!(
+                "flushing {count}-byte D2H tail from {tail:#x} (span {len} bytes at {host_base:#x}) into fence {:#x}: {error}",
+                fence.ptr()
+            ),
+            error,
+        )))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2218,6 +2535,233 @@ mod tests {
         assert!(!is_single_engine_wddm_attributes(1, 1));
         assert!(!is_single_engine_wddm_attributes(0, 0));
         assert!(!is_single_engine_wddm_attributes(0, 2));
+    }
+
+    #[test]
+    fn d2h_tail_fence_batch_plan_builds_disjoint_slots_and_validates_bounds() {
+        let scratch = 0x4000_0000u64;
+        let mut slots = Vec::new();
+        let mut tails = Vec::new();
+        let mut counts = Vec::new();
+
+        // Adjacent descriptors stay distinct with disjoint 64-byte scratch slots because
+        // `cuMemcpyBatchAsync_v2` can execute batch entries out of order.
+        plan_d2h_tail_fence_batch(
+            scratch,
+            &[0x1000_0000, 0x1000_1000, 0x2000_0000, 0x3000_0000],
+            &[4096, 4096, 0, 24],
+            &mut slots,
+            &mut tails,
+            &mut counts,
+        )
+        .unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                scratch,
+                scratch + D2H_TAIL_FENCE_BYTES as u64,
+                scratch + 2 * D2H_TAIL_FENCE_BYTES as u64,
+            ]
+        );
+        assert_eq!(
+            tails,
+            vec![
+                0x1000_0000 + 4096 - D2H_TAIL_FENCE_BYTES as u64,
+                0x1000_1000 + 4096 - D2H_TAIL_FENCE_BYTES as u64,
+                0x3000_0000,
+            ]
+        );
+        assert_eq!(counts, vec![D2H_TAIL_FENCE_BYTES, D2H_TAIL_FENCE_BYTES, 24]);
+
+        // Reusing scratch vectors clears prior entries rather than appending.
+        plan_d2h_tail_fence_batch(
+            scratch,
+            &[0x5000_0000],
+            &[128],
+            &mut slots,
+            &mut tails,
+            &mut counts,
+        )
+        .unwrap();
+        assert_eq!(slots, vec![scratch]);
+        assert_eq!(tails, vec![0x5000_0000 + 128 - D2H_TAIL_FENCE_BYTES as u64]);
+        assert_eq!(counts, vec![D2H_TAIL_FENCE_BYTES]);
+
+        // Mismatched lengths, excess entries, null base, null scratch, and overflow fail closed.
+        assert!(
+            plan_d2h_tail_fence_batch(
+                scratch,
+                &[0x1000],
+                &[64, 64],
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+        let over_dst = vec![0x1000u64; BATCH_ENTRIES + 1];
+        let over_len = vec![64usize; BATCH_ENTRIES + 1];
+        assert!(
+            plan_d2h_tail_fence_batch(
+                scratch,
+                &over_dst,
+                &over_len,
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(scratch, &[0], &[64], &mut slots, &mut tails, &mut counts)
+                .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(0, &[0x1000], &[64], &mut slots, &mut tails, &mut counts)
+                .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(
+                scratch,
+                &[u64::MAX - 16],
+                &[32],
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+        assert!(
+            plan_d2h_tail_fence_batch(
+                u64::MAX - 32,
+                &[0x1000, 0x2000],
+                &[64, 64],
+                &mut slots,
+                &mut tails,
+                &mut counts,
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(feature = "runtime-core")]
+    #[test]
+    #[ignore = "requires CUDA device 0"]
+    fn d2h_tail_fences_round_trip_batched_and_pinned_host_on_gpu() {
+        use crate::runtime_core::driver::Driver as Loader;
+        let loader = Loader::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        // SAFETY: Driver signatures match cuda.h and pointers are valid.
+        unsafe {
+            loader.check("cuInit", (loader.init)(0)).unwrap();
+            let mut device = 0;
+            loader
+                .check("cuDeviceGet", (loader.device)(&mut device, 0))
+                .unwrap();
+            loader
+                .check(
+                    "cuCtxCreate_v2",
+                    (loader.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+        }
+        let mut queried_device = -1;
+        unsafe {
+            loader
+                .check("cuCtxGetDevice", (loader.context_device)(&mut queried_device))
+                .unwrap();
+        }
+        assert_eq!(queried_device, 0);
+
+        let stream = Stream::open(context as usize, 0).unwrap();
+        let event = stream.event().unwrap();
+        let mut batch_fence = D2hTailFenceBatch::allocate(&stream).unwrap();
+        let single_fence = stream.alloc_device(D2H_TAIL_FENCE_BYTES).unwrap();
+        let src_dev = stream.alloc_device(256).unwrap();
+        let mut host_a = stream.mapped_host_buffer(128).unwrap();
+        let mut host_b = stream.mapped_host_buffer(128).unwrap();
+        let host_a_uva = stream.mapped_address(&host_a).unwrap() as u64;
+        let host_b_uva = stream.mapped_address(&host_b).unwrap() as u64;
+        let src_bytes: Vec<u8> = (0u8..=255).collect();
+        host_a.bytes_mut().copy_from_slice(&src_bytes[..128]);
+        host_b.bytes_mut().copy_from_slice(&src_bytes[128..]);
+        // Upload pattern into src_dev, zero both host buffers, then copy back via
+        // copy_batch and issue both batched and pinned-host H2D tail fences.
+        unsafe {
+            stream
+                .copy_htod_async(src_dev.ptr(), host_a.address() as *const c_void, 128)
+                .unwrap();
+            stream
+                .copy_htod_async(src_dev.ptr() + 128, host_b.address() as *const c_void, 128)
+                .unwrap();
+            stream.synchronize().unwrap();
+            host_a.bytes_mut().fill(0);
+            host_b.bytes_mut().fill(0);
+
+            let dsts = [host_a_uva, host_b_uva];
+            let srcs = [src_dev.ptr(), src_dev.ptr() + 128];
+            let sizes = [128usize, 128usize];
+            stream.copy_batch(&dsts, &srcs, &sizes).unwrap();
+            batch_fence.after_batch(&stream, &dsts, &sizes).unwrap();
+            // Exercise cuMemcpyHtoDAsync_v2 tail fence as well.
+            flush_d2h_tail(&stream, &single_fence, host_a.address() as u64, sizes[0]).unwrap();
+            stream.record(&event).unwrap();
+            event.synchronize().unwrap();
+        }
+        assert_eq!(host_a.bytes(), &src_bytes[..128]);
+        assert_eq!(host_b.bytes(), &src_bytes[128..]);
+
+        // Confirm the batched tail reads landed each trailing 64 bytes into disjoint slots.
+        let mut batch_readback = stream.host_buffer(2 * D2H_TAIL_FENCE_BYTES).unwrap();
+        batch_readback.bytes_mut().fill(0);
+        let mut single_readback = stream.host_buffer(D2H_TAIL_FENCE_BYTES).unwrap();
+        single_readback.bytes_mut().fill(0);
+        unsafe {
+            stream
+                .copy_dtoh_async(
+                    batch_readback.address() as *mut c_void,
+                    batch_fence.scratch_ptr(),
+                    2 * D2H_TAIL_FENCE_BYTES,
+                )
+                .unwrap();
+            stream
+                .copy_dtoh_async(
+                    single_readback.address() as *mut c_void,
+                    single_fence.ptr(),
+                    D2H_TAIL_FENCE_BYTES,
+                )
+                .unwrap();
+            stream.synchronize().unwrap();
+        }
+        assert_eq!(
+            &batch_readback.bytes()[..D2H_TAIL_FENCE_BYTES],
+            &src_bytes[64..128]
+        );
+        assert_eq!(
+            &batch_readback.bytes()[D2H_TAIL_FENCE_BYTES..2 * D2H_TAIL_FENCE_BYTES],
+            &src_bytes[192..256]
+        );
+        assert_eq!(single_readback.bytes(), &src_bytes[64..128]);
+
+        // Confirm `open` and `alloc_d2h_tail_fence` agree with `needs_d2h_tail_fence`.
+        let expected = stream.needs_d2h_tail_fence().unwrap();
+        assert_eq!(D2hTailFenceBatch::open(&stream).unwrap().is_some(), expected);
+        assert_eq!(stream.alloc_d2h_tail_fence().unwrap().is_some(), expected);
+
+        drop(single_readback);
+        drop(batch_readback);
+        drop(host_b);
+        drop(host_a);
+        drop(src_dev);
+        drop(single_fence);
+        drop(batch_fence);
+        drop(event);
+        drop(stream);
+        unsafe {
+            loader
+                .check("cuCtxDestroy_v2", (loader.context_destroy)(context))
+                .unwrap();
+        }
     }
 }
 

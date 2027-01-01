@@ -191,8 +191,9 @@ pub struct PooledStore<S: crate::store::TierStore, P: PoolPort = PoolClient> {
     puts: Vec<(u64, PutOutcome)>,
     /// Moves of the last local tier's records to the manager.
     cascade: Cascade,
-    /// When true (uncompressed single-host pool-only mode), checkpoints copy directly
-    /// from GPU VRAM into pool windows via `PutSource::Gpu` with no private capture slab.
+    /// When true (uncompressed pool-only mode on single-process or multi-host
+    /// rank-0 sessions), checkpoints copy directly from GPU VRAM into pool
+    /// windows via `PutSource::Gpu` with no private capture slab.
     direct_gpu_put: bool,
     /// True when lossless KV compression (`cpu` or `gpu`) is active on this store.
     compression_enabled: bool,
@@ -369,9 +370,9 @@ impl<S: crate::store::TierStore, P: PoolPort> PooledStore<S, P> {
     // ---- publication -----------------------------------------------------------
 
     /// Queue a copy into the first host tier, bounded by the copy queue.
-    /// In uncompressed single-host pool-only mode (`direct_gpu_put`), submit a
-    /// direct `PutSource::Gpu` straight to the manager so `PutBegin(ancestors)`
-    /// runs before any D2H DMA and no private capture slab pool is needed.
+    /// In uncompressed pool-only mode (`direct_gpu_put`), submit a direct
+    /// `PutSource::Gpu` straight to the manager so `PutBegin(ancestors)` runs
+    /// before any D2H DMA and no private capture slab pool is needed.
     fn copy_out(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
         if self.direct_gpu_put {
             return self.enqueue_direct_gpu_put(checkpoint, 0, false, false);

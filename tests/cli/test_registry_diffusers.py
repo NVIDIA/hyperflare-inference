@@ -695,3 +695,112 @@ def test_hub_cold_diffusers_batches_missing_shard_sizes_across_components(tmp_pa
         "text_encoder/model-00001-of-00002.safetensors",
         "text_encoder/model-00002-of-00002.safetensors",
     }
+
+
+def test_checkpoint_allow_patterns_validation():
+    valid = Checkpoint(
+        alias="filtered",
+        repository="example/Filtered",
+        revision="4" * 40,
+        architecture="ZImagePipeline",
+        stored_bytes=1024,
+        device_bytes=1024,
+        allow_patterns=("model_index.json", "transformer/*"),
+    )
+    assert valid.allow_patterns == ("model_index.json", "transformer/*")
+
+    for bad in (["transformer/*"], ("",), ("   ",), (123,)):
+        with pytest.raises(ValueError, match="allow_patterns"):
+            Checkpoint(
+                alias="bad",
+                repository="example/Bad",
+                revision="4" * 40,
+                architecture="ZImagePipeline",
+                stored_bytes=1024,
+                device_bytes=1024,
+                allow_patterns=bad,
+            )
+
+
+def test_modular_pipeline_model_index_and_allow_patterns_filtering(tmp_path, monkeypatch):
+    from ignition.cli.preparation import fetch
+    from ignition.registry import snapshot_directory
+
+    checkpoint_spec = Checkpoint(
+        alias="modular-toy",
+        repository="example/Modular-Toy",
+        revision=COMMIT,
+        architecture="ModularPipeline",
+        stored_bytes=1024,
+        device_bytes=1024,
+        allow_patterns=(
+            "model_index.json",
+            "transformer/diffusion_pytorch_model*",
+            "tokenizer/tokenizer.json",
+            "vae/",
+        ),
+    )
+    recipe = _recipe(overlays=(checkpoint_spec,))
+
+    # Build a hub-cache snapshot declaring 3-element ModularPipeline entries including an excluded
+    # duplicate partition (`transformer_bf16`) and an optional `[None, None, {...}]` entry.
+    hub_cache = tmp_path / "hub"
+    snapshot = hub_cache / "models--example--Modular-Toy" / "snapshots" / COMMIT
+    snapshot.mkdir(parents=True)
+    (snapshot / "model_index.json").write_text(json.dumps({
+        "_class_name": "ModularPipeline",
+        "transformer": ["diffusers", "ModularTransformer", {"subfolder": "transformer"}],
+        "transformer_bf16": ["diffusers", "ModularTransformer", {"subfolder": "transformer_bf16"}],
+        "vae": ["diffusers", "AutoencoderKL", {}],
+        "tokenizer": ["transformers", "AutoTokenizer", {}],
+        "optional_part": [None, None, {"type_hint": ["diffusers", "Optional"]}],
+    }))
+    t_bytes = _write_index(
+        snapshot / "transformer",
+        "diffusion_pytorch_model",
+        {"diffusion_pytorch_model-00001-of-00001.safetensors": 120},
+    )
+    (snapshot / "transformer/config.json").write_text("{}")
+    vae = snapshot / "vae"
+    vae.mkdir()
+    (vae / "config.json").write_text("{}")
+    (vae / "diffusion_pytorch_model.safetensors").write_bytes(b"\x02" * 80)
+    (snapshot / "tokenizer").mkdir()
+    (snapshot / "tokenizer/tokenizer.json").write_text("{}")
+    # Intentionally omit `transformer_bf16`: excluded by `allow_patterns`.
+
+    # Local directory resolution respects `allow_patterns` and 3-element ModularPipeline entries.
+    local_model = resolve(str(snapshot), hub_cache, recipes=(recipe,))
+    assert local_model.checkpoint.alias == "modular-toy"
+    assert local_model.checkpoint.stored_bytes == t_bytes + 80
+    assert local_model.cached(hub_cache)
+    local_model.verify(hub_cache, complete=True)
+
+    # Alias resolution and `snapshot_directory` also respect `allow_patterns` on cached snapshots.
+    hub_model = resolve("modular-toy", hub_cache, recipes=(recipe,))
+    assert snapshot_directory(hub_cache, hub_model.checkpoint) == snapshot
+    assert hub_model.cached(hub_cache)
+    hub_model.verify(hub_cache, complete=True)
+
+    # Missing an allowed component still fails completeness.
+    (snapshot / "vae/diffusion_pytorch_model.safetensors").unlink()
+    assert not hub_model.cached(hub_cache)
+    with pytest.raises(UsageError, match="lacks safetensors for component vae"):
+        hub_model.verify(hub_cache, complete=True)
+
+    # `fetch()` forwards `allow_patterns` to `snapshot_download` when set and omits it when empty.
+    import huggingface_hub
+
+    calls: list[dict] = []
+
+    def fake_snapshot_download(repo_id, **kwargs):
+        calls.append({"repo_id": repo_id, **kwargs})
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_snapshot_download)
+    fetch(hub_model, hub_cache, progress_bars=False)
+    assert calls[-1]["allow_patterns"] == list(checkpoint_spec.allow_patterns)
+
+    unfiltered = resolve("diffusers-toy", hub_cache, recipes=(recipe,))
+    fetch(unfiltered, hub_cache, progress_bars=False)
+    assert "allow_patterns" not in calls[-1]

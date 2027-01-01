@@ -2287,3 +2287,445 @@ fn unattributed_peer_delay_is_not_masked_by_rank_zero_copier_wait() {
     requester.close();
     let _ = src.client.close();
 }
+
+/// Seed every rank's simulated GPU with its disjoint slice of `bytes_of(world, pages)`
+/// under `page_ids` (0..pages) and `row_slot`.
+fn seed_gpu_slices(instance: &Instance, world: usize, page_ids: &[u32], row_slot: u32) {
+    let pages = page_ids.len();
+    let data = bytes_of(world, pages);
+    let (page, _row) = whole(world);
+    for (rank, memory) in instance.memory.iter().enumerate() {
+        let mut gpu_pages = memory.pages.lock().unwrap();
+        for (i, &id) in page_ids.iter().enumerate() {
+            let from = i * page + rank * 8192;
+            gpu_pages.insert(id, data[from..from + 8192].to_vec());
+        }
+        drop(gpu_pages);
+        let from = pages * page + rank * 4096;
+        memory
+            .rows
+            .lock()
+            .unwrap()
+            .insert(row_slot, data[from..from + 4096].to_vec());
+    }
+}
+
+fn run_multi_host_direct_gpu_put(manager: &Manager, world: usize, reach: &[Reach]) {
+    let mut writer = instance_with(manager, world, reach, 2, &Faults::default());
+    writer.ready();
+    let history = history_of(4000);
+
+    // 1. Root multi-page + row direct GPU put (4 pages + row, no local disk tier).
+    let root_pages = 4usize;
+    let root_ids = [10u32, 11, 12, 13];
+    let root_slot = 5u32;
+    seed_gpu_slices(&writer, world, &root_ids, root_slot);
+    let root_key = history.key_at(root_pages as u64 * PT).unwrap();
+    writer
+        .rank0
+        .put(flare_selene::pool::PutRequest {
+            ancestor_keys: Vec::new(),
+            key: root_key,
+            parent: None,
+            bucket: history.bucket_at(root_key.consumed_tokens).unwrap(),
+            chain_pages: root_pages as u64,
+            tail_pages: root_pages as u64,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: flare_selene::pool::PutSource::Gpu {
+                pages: root_ids.iter().map(|&p| PageId(p)).collect(),
+                slot: StateSlotId(root_slot),
+            },
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        })
+        .unwrap();
+    let outcome = writer.event("root gpu put", |e| match e {
+        PoolEvent::Put { outcome, .. } => Some(format!("{outcome:?}")),
+        _ => None,
+    });
+    assert!(
+        outcome.contains("Stored {") && outcome.contains("pages: 4") && outcome.contains("linked: None"),
+        "unexpected root gpu put outcome: {outcome}"
+    );
+
+    // 2. Suffix direct GPU put (6 total pages, parent already stored -> manager accepts suffix
+    //    first_page = 4, pages = 2) verifies peer page-list slicing (`pages[first..end]`).
+    let child_pages = 6usize;
+    let child_ids = [10u32, 11, 12, 13, 14, 15];
+    let child_slot = 6u32;
+    seed_gpu_slices(&writer, world, &child_ids, child_slot);
+    let child_key = history.key_at(child_pages as u64 * PT).unwrap();
+    writer
+        .rank0
+        .put(flare_selene::pool::PutRequest {
+            ancestor_keys: vec![root_key],
+            key: child_key,
+            parent: Some(root_key),
+            bucket: history.bucket_at(child_key.consumed_tokens).unwrap(),
+            chain_pages: child_pages as u64,
+            tail_pages: 2,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: flare_selene::pool::PutSource::Gpu {
+                pages: child_ids.iter().map(|&p| PageId(p)).collect(),
+                slot: StateSlotId(child_slot),
+            },
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        })
+        .unwrap();
+    let child_outcome = writer.event("suffix gpu put", |e| match e {
+        PoolEvent::Put { outcome, .. } => Some(match outcome {
+            flare_selene::pool::PutOutcome::Stored { pages, linked, .. } => {
+                Ok((*pages, *linked))
+            }
+            other => Err(format!("{other:?}")),
+        }),
+        _ => None,
+    });
+    assert_eq!(
+        child_outcome,
+        Ok((2, Some(root_key))),
+        "unexpected suffix gpu put outcome"
+    );
+
+    // Restore the full 6-page + row chain on a fresh plain reader and verify byte-exact parity.
+    let (page, row) = whole(world);
+    let mut reader = plain(manager, world, Reach::Local);
+    wait("the reader", || reader.client.status() == PoolStatus::Ready);
+    wait_offered(&reader.client, &history);
+    let scratch = [300, 301, 302, 303, 304, 305];
+    let fetch = fetch_for(&reader.client, world, &history, child_pages, &scratch);
+    reader.client.fetch(fetch).unwrap();
+    expect_fetched(
+        &mut reader.client,
+        "child restore",
+        (child_pages * page + row) as u64,
+    );
+    let data_root = bytes_of(world, root_pages);
+    let data_child = bytes_of(world, child_pages);
+    let landed = reader.memory.pages.lock().unwrap();
+    for (i, id) in scratch.iter().enumerate() {
+        let expected = if i < root_pages {
+            &data_root[i * page..(i + 1) * page]
+        } else {
+            &data_child[i * page..(i + 1) * page]
+        };
+        assert_eq!(
+            landed.get(id).map(Vec::as_slice),
+            Some(expected),
+            "page {i}"
+        );
+    }
+    assert_eq!(
+        reader.memory.rows.lock().unwrap().get(&9).map(Vec::as_slice),
+        Some(&data_child[child_pages * page..])
+    );
+    drop(landed);
+
+    // 3. Row-only direct GPU put (0 pages + row, < page_tokens tokens).
+    let short_slot = 7u32;
+    seed_gpu_slices(&writer, world, &[], short_slot);
+    let short_key = history.key_at(PT / 2).unwrap();
+    writer
+        .rank0
+        .put(flare_selene::pool::PutRequest {
+            ancestor_keys: Vec::new(),
+            key: short_key,
+            parent: None,
+            bucket: history.bucket_at(short_key.consumed_tokens).unwrap(),
+            chain_pages: 0,
+            tail_pages: 0,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: flare_selene::pool::PutSource::Gpu {
+                pages: Vec::new(),
+                slot: StateSlotId(short_slot),
+            },
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        })
+        .unwrap();
+    let short_outcome = writer.event("row-only gpu put", |e| match e {
+        PoolEvent::Put { outcome, .. } => Some(match outcome {
+            flare_selene::pool::PutOutcome::Stored { pages, .. } => Ok(*pages),
+            other => Err(format!("{other:?}")),
+        }),
+        _ => None,
+    });
+    assert_eq!(short_outcome, Ok(0), "unexpected row-only gpu put outcome");
+
+    let _ = reader.client.close();
+    writer.close();
+}
+
+#[test]
+fn multi_host_direct_gpu_put_stores_and_restores_across_shared_channel_and_mixed_ranks() {
+    run_multi_host_direct_gpu_put(&Manager::start(), 2, &[Reach::Local, Reach::Local]);
+    run_multi_host_direct_gpu_put(
+        &network_manager(false),
+        2,
+        &[Reach::Network, Reach::Network],
+    );
+    run_multi_host_direct_gpu_put(
+        &network_manager(false),
+        3,
+        &[Reach::Local, Reach::Network, Reach::Local],
+    );
+    run_multi_host_direct_gpu_put(
+        &network_manager(false),
+        3,
+        &[Reach::Network, Reach::Local, Reach::Network],
+    );
+}
+
+#[test]
+fn multi_host_direct_gpu_put_shared_handles_both_rank_completion_orders() {
+    for gated_rank in [0usize, 1] {
+        let manager = Manager::start();
+        let gate = Gate::shut();
+        let faults = Faults {
+            gates: vec![(gated_rank, gate.clone())],
+            ..Default::default()
+        };
+        let mut writer =
+            instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+        writer.ready();
+
+        let pages = 2usize;
+        let ids = [20u32, 21];
+        let slot = 4u32;
+        seed_gpu_slices(&writer, 2, &ids, slot);
+        let history = history_of(4000);
+        let key = history.key_at(pages as u64 * PT).unwrap();
+        writer
+            .rank0
+            .put(flare_selene::pool::PutRequest {
+                ancestor_keys: Vec::new(),
+                key,
+                parent: None,
+                bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+                chain_pages: pages as u64,
+                tail_pages: pages as u64,
+                capture_role: Default::default(),
+                child_paths: 0,
+                descendant_row: false,
+                next_child: None,
+                row: true,
+                packed: None,
+                source: flare_selene::pool::PutSource::Gpu {
+                    pages: ids.iter().map(|&p| PageId(p)).collect(),
+                    slot: StateSlotId(slot),
+                },
+                handoff_lease_ms: 0,
+                ephemeral: false,
+            })
+            .unwrap();
+
+        // Wait until the gated rank holds its GPU D2H job while the ungated rank finishes.
+        wait("gated rank to hold D2H job", || {
+            writer.poll();
+            gate.held.load(Ordering::SeqCst) > 0
+        });
+        thread::sleep(Duration::from_millis(50));
+        writer.poll();
+        assert!(
+            !writer
+                .events
+                .iter()
+                .any(|e| matches!(e, PoolEvent::Put { .. })),
+            "put completed before gated rank {gated_rank} drained"
+        );
+        gate.open.store(true, Ordering::SeqCst);
+
+        let outcome = writer.event("gated gpu put", |e| match e {
+            PoolEvent::Put { outcome, .. } => Some(match outcome {
+                flare_selene::pool::PutOutcome::Stored { pages, .. } => Ok(*pages),
+                other => Err(format!("{other:?}")),
+            }),
+            _ => None,
+        });
+        assert_eq!(outcome, Ok(2), "gated_rank={gated_rank}");
+
+        let (page, row) = whole(2);
+        let mut reader = plain(&manager, 2, Reach::Local);
+        wait("the reader", || reader.client.status() == PoolStatus::Ready);
+        wait_offered(&reader.client, &history);
+        let scratch = [400, 401];
+        let fetch = fetch_for(&reader.client, 2, &history, pages, &scratch);
+        reader.client.fetch(fetch).unwrap();
+        expect_fetched(&mut reader.client, "restore", (pages * page + row) as u64);
+        let data = bytes_of(2, pages);
+        let landed = reader.memory.pages.lock().unwrap();
+        for (i, id) in scratch.iter().enumerate() {
+            assert_eq!(
+                landed.get(id).map(Vec::as_slice),
+                Some(&data[i * page..(i + 1) * page]),
+                "gated_rank={gated_rank} page {i}"
+            );
+        }
+        assert_eq!(
+            reader.memory.rows.lock().unwrap().get(&9).map(Vec::as_slice),
+            Some(&data[pages * page..])
+        );
+        drop(landed);
+        let _ = reader.client.close();
+        writer.close();
+    }
+}
+
+#[test]
+fn multi_host_direct_gpu_put_drains_all_ranks_on_peer_failure_and_cancel() {
+    let manager = Manager::start();
+    let gate0 = Gate::shut();
+    let gate1 = Gate::shut();
+    let faults = Faults {
+        gates: vec![(0, gate0.clone()), (1, gate1.clone())],
+        ..Default::default()
+    };
+    let mut writer = instance_with(&manager, 2, &[Reach::Local, Reach::Local], 2, &faults);
+    writer.ready();
+
+    let pages = 2usize;
+    let ids = [30u32, 31];
+    let slot = 3u32;
+    seed_gpu_slices(&writer, 2, &ids, slot);
+    let history = history_of(4000);
+
+    // 1. Peer copier failure while rank 0's GPU D2H is still in flight: rank 0 must wait
+    //    for its own GPU job to drain before emitting Failed, keeping the pool Ready.
+    let k1 = history.key_at(pages as u64 * PT).unwrap();
+    writer
+        .rank0
+        .put(flare_selene::pool::PutRequest {
+            ancestor_keys: Vec::new(),
+            key: k1,
+            parent: None,
+            bucket: history.bucket_at(k1.consumed_tokens).unwrap(),
+            chain_pages: pages as u64,
+            tail_pages: pages as u64,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: flare_selene::pool::PutSource::Gpu {
+                pages: ids.iter().map(|&p| PageId(p)).collect(),
+                slot: StateSlotId(slot),
+            },
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        })
+        .unwrap();
+
+    wait("both ranks to hold GPU D2H jobs", || {
+        writer.poll();
+        gate0.held.load(Ordering::SeqCst) > 0 && gate1.held.load(Ordering::SeqCst) > 0
+    });
+    gate1.fail.store(true, Ordering::SeqCst);
+    gate1.open.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(60));
+    writer.poll();
+    assert!(
+        !writer
+            .events
+            .iter()
+            .any(|e| matches!(e, PoolEvent::Put { .. })),
+        "put must not complete before rank 0's in-flight GPU D2H job drains"
+    );
+
+    gate0.open.store(true, Ordering::SeqCst);
+    let outcome = writer.event("failed gpu put after drain", |e| match e {
+        PoolEvent::Put { outcome, .. } => Some(match outcome {
+            flare_selene::pool::PutOutcome::Failed(_) => Ok(()),
+            other => Err(format!("{other:?}")),
+        }),
+        _ => None,
+    });
+    assert!(
+        outcome.is_ok(),
+        "expected Failed after peer copier failure, got {outcome:?}"
+    );
+    assert_eq!(writer.rank0.status(), PoolStatus::Ready);
+
+    // 2. Mid-put cancel_put while both ranks hold GPU D2H jobs: waits for both ranks to
+    //    drain before emitting Cancelled and keeps the pool Ready.
+    gate0.open.store(false, Ordering::SeqCst);
+    gate1.fail.store(false, Ordering::SeqCst);
+    gate1.open.store(false, Ordering::SeqCst);
+    let put_id = writer
+        .rank0
+        .put(flare_selene::pool::PutRequest {
+            ancestor_keys: Vec::new(),
+            key: k1,
+            parent: None,
+            bucket: history.bucket_at(k1.consumed_tokens).unwrap(),
+            chain_pages: pages as u64,
+            tail_pages: pages as u64,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: flare_selene::pool::PutSource::Gpu {
+                pages: ids.iter().map(|&p| PageId(p)).collect(),
+                slot: StateSlotId(slot),
+            },
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        })
+        .unwrap();
+    wait("both ranks to hold GPU D2H jobs for cancel", || {
+        writer.poll();
+        gate0.held.load(Ordering::SeqCst) > 0 && gate1.held.load(Ordering::SeqCst) > 0
+    });
+    writer.rank0.cancel_put(put_id);
+    thread::sleep(Duration::from_millis(50));
+    writer.poll();
+    assert!(
+        !writer
+            .events
+            .iter()
+            .any(|e| matches!(e, PoolEvent::Put { .. })),
+        "cancelled put must not complete before both ranks' GPU D2H jobs drain"
+    );
+    gate0.open.store(true, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(50));
+    writer.poll();
+    assert!(
+        !writer
+            .events
+            .iter()
+            .any(|e| matches!(e, PoolEvent::Put { .. })),
+        "cancelled put must not complete before peer rank 1 drains"
+    );
+    gate1.open.store(true, Ordering::SeqCst);
+    let cancelled = writer.event("cancelled gpu put after drain", |e| match e {
+        PoolEvent::Put { id, outcome } if *id == put_id => Some(match outcome {
+            flare_selene::pool::PutOutcome::Cancelled => Ok(()),
+            other => Err(format!("{other:?}")),
+        }),
+        _ => None,
+    });
+    assert!(
+        cancelled.is_ok(),
+        "expected Cancelled after both ranks drain, got {cancelled:?}"
+    );
+    assert_eq!(writer.rank0.status(), PoolStatus::Ready);
+    writer.close();
+}

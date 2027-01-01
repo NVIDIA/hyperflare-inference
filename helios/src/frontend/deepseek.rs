@@ -344,12 +344,16 @@ fn conversation(
             "tool" => InputMessage::Tool {
                 content: prompt,
                 image_sources,
-                tool_call_id: Some(
-                    message["tool_call_id"]
+                tool_call_id: match message.get("tool_call_id") {
+                    Some(Json::String(id)) => Some(id.clone()),
+                    None if message["name"]
                         .as_str()
-                        .ok_or_else(|| invalid("tool message requires tool_call_id"))?
-                        .to_owned(),
-                ),
+                        .is_some_and(|name| !name.trim().is_empty()) =>
+                    {
+                        None
+                    }
+                    _ => return Err(invalid("tool message requires tool_call_id or a name")),
+                },
             },
             "assistant" => {
                 assistant_hints.push((

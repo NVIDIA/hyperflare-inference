@@ -200,7 +200,7 @@ def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, comma
         )
 
 
-def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> argparse.ArgumentParser:
+def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None, extra_commands=()) -> argparse.ArgumentParser:
     from . import bench, publishing, rebuild, serve
     from .help import catalog_epilog
 
@@ -363,6 +363,8 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                             help="trusted public publisher profiles; repeatable")
     converting.add_argument("--form", choices=("directory", "packed"), default="directory",
                             help="payload container form: a directory of companions or one packed .safetensors file (default: directory)")
+    for register in extra_commands:
+        register(command)
     return parser
 
 
@@ -623,17 +625,18 @@ def _parse_rebuild_args(tokens: list[str], *, recipes: Sequence, prog: str):
     return args
 
 
-def parse_args(argv=None, *, recipes=(), prog="ignition"):
+def parse_args(argv=None, *, recipes=(), prog="ignition", extra_commands=()):
     """Parse `ignition` CLI arguments with dynamic recipe-parameter registration and help."""
     from ignition.registry import resolve
     from .config import Configuration
 
     tokens = list(sys.argv[1:] if argv is None else argv)
     recipes = tuple(recipes)
+    extra_commands = tuple(extra_commands)
     if tokens and tokens[0] == _REBUILD_COMMAND:
         return _parse_rebuild_args(tokens, recipes=recipes, prog=prog)
     if not tokens or tokens[0] not in _PREPARATION_COMMANDS:
-        return _parser(recipes=recipes, prog=prog).parse_args(tokens)
+        return _parser(recipes=recipes, prog=prog, extra_commands=extra_commands).parse_args(tokens)
 
     command = tokens[0]
     rest = tokens[1:]
@@ -683,14 +686,15 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
     return args
 
 
-def main(argv=None, *, recipes=(), prog="ignition", source_roots=()) -> int:
+def main(argv=None, *, recipes=(), prog="ignition", source_roots=(), extra_commands=()) -> int:
     from ignition.preparation.source_identity import source_roots as bind_source_roots
     from ignition.registry import active_prog, active_recipes
 
     recipes = tuple(recipes)
+    extra_commands = tuple(extra_commands)
     try:
         with active_recipes(recipes), active_prog(prog), bind_source_roots(source_roots):
-            args = parse_args(argv, recipes=recipes, prog=prog)
+            args = parse_args(argv, recipes=recipes, prog=prog, extra_commands=extra_commands)
             return args.handler(args) or 0
     except FlareError as error:
         from . import display

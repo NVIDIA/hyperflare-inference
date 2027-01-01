@@ -6,6 +6,8 @@
 
 //! Native ownership and reconstruction of prepared CUDA graph cores.
 
+mod adapter;
+pub use adapter::{AdapterTrustPolicy, NativeAdapterController};
 mod archive;
 pub(crate) use archive::legacy_envelope_digest;
 mod cache_memory;
@@ -26,7 +28,8 @@ pub use deployment_select::{
 };
 mod device_memory;
 pub use device_memory::{
-    DeviceCapability, NvmlDeviceIdentity, nvml_indices_match_cuda_order, probe_device_memory_class,
+    DeviceCapability, NvmlDeviceIdentity, has_tegra_igpu_device, is_disabled_cuda_visible_devices,
+    nvml_indices_match_cuda_order, probe_device_memory_class,
 };
 pub mod driver;
 mod engram;
@@ -431,6 +434,28 @@ pub struct NativeResources {
     shared_cache_plan: Option<cache_memory::SharedCachePlan>,
     vmm_sleep: Option<Arc<std::sync::Mutex<sleep::RankVmmState>>>,
     kernel_stack: stack_limit::StackNeed,
+    /// Set by `NativeModel` before `prepare_graphs` strictly for legacy ABI <= 15 RoCE ranks so
+    /// ABI 16 and non-RoCE ranks perform zero probe scanning or argument binding, and matched
+    /// candidates are validated against the rank's RoCE layout before latching.
+    legacy_roce_probe_target: Option<LegacyRoceProbeTarget>,
+    /// Highest-priority captured engine-owned two-slot RoCE collective kernel node retained during
+    /// `prepare_graphs` so legacy ABI <= 15 multi-host cores can auto-detect their baked rail
+    /// count before connect.
+    legacy_roce_probe: Option<LegacyRoceProbe>,
+}
+
+struct LegacyRoceProbeTarget {
+    region_address: u64,
+    counters_address: u64,
+    layout: crate::execution::roce_proxy::RoceLayout,
+}
+
+struct LegacyRoceProbe {
+    priority: u8,
+    function_handle: Handle,
+    block: [u32; 3],
+    shared: u32,
+    arguments: Vec<Vec<u8>>,
 }
 
 // SAFETY: CUDA contexts may move between threads. Resource operations bind the
@@ -1491,7 +1516,7 @@ impl NativeResources {
     pub unsafe fn load(authorized: AuthorizedCore, ordinal: i32) -> Result<Self> {
         authorized.require_loadable()?;
         let (archive, mut index) = match authorized.kind {
-            protection::AuthorizedKind::Legacy { archive, index } => (archive, index),
+            protection::AuthorizedKind::Legacy { archive, index, .. } => (archive, index),
             protection::AuthorizedKind::Payload(payload) => {
                 if payload.rank_count() != 1 {
                     return Err(invalid(
@@ -1784,6 +1809,8 @@ impl NativeResources {
                 shared_cache_plan: None,
                 vmm_sleep: None,
                 kernel_stack: stack_limit::StackNeed::Empty,
+                legacy_roce_probe_target: None,
+                legacy_roce_probe: None,
             };
             if !primary_context {
                 let configured = (|| -> Result<()> {
@@ -2809,6 +2836,259 @@ impl NativeResources {
         Ok(())
     }
 
+    /// Arm legacy ABI <= 15 two-slot RoCE probe capture for this rank when `spec` describes a
+    /// valid legacy RoCE transport layout. ABI 16 and non-RoCE ranks remain `None`.
+    pub(super) fn arm_legacy_roce_probe(&mut self, spec: Option<&model::RoceSpec>) {
+        self.legacy_roce_probe_target = spec.and_then(|spec| {
+            if spec.proxy_abi > 15 {
+                return None;
+            }
+            let seq_abi =
+                crate::execution::roce_proxy::RoceSeqAbi::from_core_abi(spec.proxy_abi)?;
+            if seq_abi == crate::execution::roce_proxy::RoceSeqAbi::V16U64 {
+                return None;
+            }
+            let layout = crate::execution::roce_proxy::roce_layout_for_abi(
+                seq_abi,
+                spec.world,
+                spec.slot_bytes,
+                spec.pipe_bytes,
+                spec.varlen_bytes,
+            )?;
+            if layout.ctrl_off != spec.ctrl_offset
+                || layout.total_bytes != spec.region_bytes
+                || spec.region_address == 0
+                || spec.counters_address == 0
+                || spec.counters_bytes < 64
+            {
+                return None;
+            }
+            Some(LegacyRoceProbeTarget {
+                region_address: spec.region_address,
+                counters_address: spec.counters_address,
+                layout,
+            })
+        });
+    }
+
+    /// Detect the baked `hca_count` (`1` or `2`) for a legacy ABI <= 15 RoCE core via a
+    /// single-CTA parity-timeout probe (`spin_limit = 1`) before clearing loaded function handles.
+    ///
+    /// Returns:
+    /// - `LegacyRoceRailProbe::Detected(rails)` when a matched engine-owned two-slot kernel timed
+    ///   out deterministically and reported its baked rail count (`1` or `2`).
+    /// - `LegacyRoceRailProbe::NoCandidateKernel` for ABI 16 cores or when no compatible
+    ///   engine-owned two-slot kernel node was captured.
+    /// - `LegacyRoceRailProbe::Failed(reason)` carrying the concrete CUDA driver error or raw
+    ///   control-page diagnostic words when a matched kernel failed to execute, decode, or clean
+    ///   up.
+    ///
+    /// Always restores `self.context` and zeroes `spec.region_address` and `spec.counters_address`.
+    unsafe fn probe_legacy_roce_rails(
+        &mut self,
+        spec: &model::RoceSpec,
+    ) -> policy::LegacyRoceRailProbe {
+        use crate::execution::roce_proxy::abi::{
+            decode_legacy_rail_probe_result, probe_arguments_match_roce_layout,
+            write_legacy_rail_probe_flags,
+        };
+        use crate::execution::roce_proxy::{RoceSeqAbi, roce_layout_for_abi};
+        use policy::LegacyRoceRailProbe;
+
+        struct RestoreCtxGuard<'a> {
+            driver: &'a Driver,
+            saved_ctx: Handle,
+            switched: bool,
+        }
+        impl Drop for RestoreCtxGuard<'_> {
+            fn drop(&mut self) {
+                if self.switched {
+                    let _ = unsafe { (self.driver.context_set)(self.saved_ctx) };
+                }
+            }
+        }
+
+        let Some(mut probe) = self.legacy_roce_probe.take() else {
+            return LegacyRoceRailProbe::NoCandidateKernel;
+        };
+        let Some(seq_abi) = RoceSeqAbi::from_core_abi(spec.proxy_abi) else {
+            return LegacyRoceRailProbe::Failed(format!(
+                "unsupported RoCE proxy ABI {}",
+                spec.proxy_abi
+            ));
+        };
+        if seq_abi == RoceSeqAbi::V16U64 {
+            return LegacyRoceRailProbe::NoCandidateKernel;
+        }
+        let Some(layout) = roce_layout_for_abi(
+            seq_abi,
+            spec.world,
+            spec.slot_bytes,
+            spec.pipe_bytes,
+            spec.varlen_bytes,
+        ) else {
+            return LegacyRoceRailProbe::Failed(format!(
+                "invalid RoCE layout geometry for world={} slot={} pipe={} varlen={}",
+                spec.world, spec.slot_bytes, spec.pipe_bytes, spec.varlen_bytes
+            ));
+        };
+        if layout.ctrl_off != spec.ctrl_offset
+            || layout.total_bytes != spec.region_bytes
+            || spec.region_address == 0
+            || spec.counters_address == 0
+            || spec.counters_bytes < 64
+        {
+            return LegacyRoceRailProbe::Failed(format!(
+                "RoCE region/counters geometry mismatch (ctrl_off={} vs {}, region_bytes={} vs {}, counters_bytes={})",
+                layout.ctrl_off,
+                spec.ctrl_offset,
+                layout.total_bytes,
+                spec.region_bytes,
+                spec.counters_bytes
+            ));
+        }
+        if !probe_arguments_match_roce_layout(
+            &probe.arguments,
+            spec.region_address,
+            spec.counters_address,
+            &layout,
+        ) {
+            return LegacyRoceRailProbe::Failed(
+                "captured legacy probe kernel arguments do not match RoCE region/counters layout"
+                    .into(),
+            );
+        }
+
+        let driver = self.driver.clone();
+        let (probe_ctx, probe_stream) = self
+            .green_partition
+            .as_ref()
+            .map_or((self.context, null_mut()), |p| {
+                (p.compute_context, p.compute_stream)
+            });
+
+        unsafe {
+            let _ctx_guard = RestoreCtxGuard {
+                driver: &driver,
+                saved_ctx: self.context,
+                switched: probe_ctx != self.context,
+            };
+            if let Err(err) =
+                driver.check("cuCtxSetCurrent(roce_probe)", (driver.context_set)(probe_ctx))
+            {
+                return LegacyRoceRailProbe::Failed(format!("{err}"));
+            }
+            if let Err(err) = driver
+                .check(
+                    "cuMemsetD8Async(roce_probe_counters_init)",
+                    (driver.memset_d8_async)(
+                        spec.counters_address,
+                        0,
+                        spec.counters_bytes as usize,
+                        probe_stream,
+                    ),
+                )
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_probe_init)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                })
+            {
+                return LegacyRoceRailProbe::Failed(format!("{err}"));
+            }
+
+            let region_slice = std::slice::from_raw_parts_mut(
+                spec.region_address as *mut u8,
+                spec.region_bytes as usize,
+            );
+            write_legacy_rail_probe_flags(region_slice, seq_abi, &layout, spec.world, spec.rank);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+            // Override `spin_limit` (final u32 parameter) to 1 poll so the probe times out in ~us.
+            probe
+                .arguments
+                .last_mut()
+                .expect("validated spin_limit argument")
+                .copy_from_slice(&1u32.to_ne_bytes());
+            let mut pointers: Vec<*mut std::ffi::c_void> = probe
+                .arguments
+                .iter_mut()
+                .map(|bytes| bytes.as_mut_ptr().cast())
+                .collect();
+            let config = driver::LaunchConfig {
+                grid: [1, 1, 1],
+                block: probe.block,
+                shared_mem_bytes: probe.shared,
+                stream: probe_stream,
+                attrs: null_mut(),
+                num_attrs: 0,
+            };
+            let launch_res = driver
+                .check(
+                    "cuLaunchKernelEx(roce_rail_probe)",
+                    (driver.launch_kernel_ex)(
+                        &config,
+                        probe.function_handle,
+                        pointers.as_mut_ptr(),
+                        null_mut(),
+                    ),
+                )
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_rail_probe)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                });
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+
+            let mut outcome = match launch_res {
+                Ok(()) => {
+                    let ctrl_slice = std::slice::from_raw_parts(
+                        (spec.region_address + spec.ctrl_offset) as *const u8,
+                        seq_abi.ctrl_bytes() as usize,
+                    );
+                    match decode_legacy_rail_probe_result(ctrl_slice, seq_abi) {
+                        Ok(rails) => LegacyRoceRailProbe::Detected(rails),
+                        Err(reason) => LegacyRoceRailProbe::Failed(reason),
+                    }
+                }
+                Err(err) => LegacyRoceRailProbe::Failed(format!("{err}")),
+            };
+
+            // Always reset both GPU counters and pinned host region before returning.
+            let cleanup_res = driver
+                .check(
+                    "cuMemsetD8Async(roce_probe_counters_cleanup)",
+                    (driver.memset_d8_async)(
+                        spec.counters_address,
+                        0,
+                        spec.counters_bytes as usize,
+                        probe_stream,
+                    ),
+                )
+                .and_then(|()| {
+                    driver.check(
+                        "cuStreamSynchronize(roce_probe_cleanup)",
+                        (driver.stream_sync)(probe_stream),
+                    )
+                });
+            std::ptr::write_bytes(
+                spec.region_address as *mut u8,
+                0,
+                spec.region_bytes as usize,
+            );
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            if let Err(err) = cleanup_res
+                && matches!(outcome, LegacyRoceRailProbe::Detected(_))
+            {
+                outcome = LegacyRoceRailProbe::Failed(format!("{err}"));
+            }
+
+            outcome
+        }
+    }
+
     unsafe fn prepare_graphs<F: payload::Files>(
         &mut self,
         files: &F,
@@ -2971,11 +3251,64 @@ impl NativeResources {
                     phase.check_cancelled()?;
                     let node = protobuf::node(records.read()?)?;
                     core.validate_node(&node)?;
-                    if let Node::Kernel { function, .. } = &node {
+                    if let Node::Kernel {
+                        function,
+                        block,
+                        shared,
+                        arguments,
+                        ..
+                    } = &node
+                    {
                         if !graph.functions.contains(function) {
                             return Err(invalid(
                                 "graph kernel is absent from its dependency index",
                             ));
+                        }
+                        if let Some(target) = self.legacy_roce_probe_target.as_ref() {
+                            let symbol = function_symbols.get(function).copied().unwrap_or("");
+                            let priority =
+                                crate::execution::roce_proxy::abi::legacy_roce_2slot_probe_priority(
+                                    symbol,
+                                );
+                            if priority > 0
+                                && self
+                                    .legacy_roce_probe
+                                    .as_ref()
+                                    .is_none_or(|cur| priority > cur.priority)
+                                && arguments
+                                    .last()
+                                    .is_some_and(|a| a.data.len() == 4 && a.relocations.is_empty())
+                                && let Some(&function_handle) = self.functions.get(function)
+                            {
+                                let bound = arguments
+                                    .iter()
+                                    .map(|a| {
+                                        bind_blob_with_resolver(
+                                            &driver,
+                                            a,
+                                            &|reference: &Reference| Ok(self.address(reference)),
+                                        )
+                                    })
+                                    .collect::<Result<Vec<_>>>()?;
+                                let layout_matches = crate::execution::roce_proxy::abi::probe_arguments_match_roce_layout(
+                                    &bound,
+                                    target.region_address,
+                                    target.counters_address,
+                                    &target.layout,
+                                );
+                                let accept = layout_matches
+                                    && (priority >= 2
+                                        || crate::execution::roce_proxy::abi::is_ungated_allgather_probe_args(&bound));
+                                if accept {
+                                    self.legacy_roce_probe = Some(LegacyRoceProbe {
+                                        priority,
+                                        function_handle,
+                                        block: *block,
+                                        shared: *shared,
+                                        arguments: bound,
+                                    });
+                                }
+                            }
                         }
                     }
                     let (node_copy_peer, node_access_peer) = node_peer_usage(
@@ -5357,6 +5690,291 @@ struct TuningReplayContext<'a> {
     phase_label: &'a str,
     drain_timeout: std::time::Duration,
     load_exclusive_modules: bool,
+}
+
+/// Apply one resolved relocation into mapped GPU device memory.
+unsafe fn apply_adapter_relocation(
+    driver: &Driver,
+    target_address: u64,
+    destination_address: u64,
+    kind: format::RelocationKind,
+) -> Result<()> {
+    let reloc = sleep::ResolvedDeviceRelocation {
+        destination_address,
+        target_address,
+        kind,
+    };
+    unsafe { sleep::apply_resolved_relocation(driver, reloc) }
+}
+
+/// Load cubins, initialized globals, and function handles for one adapter rank into `context`.
+unsafe fn load_adapter_rank_modules<F: payload::Files>(
+    driver: &Driver,
+    context: Handle,
+    files: &F,
+    core: &Core,
+    reference_allocations: &HashMap<String, ResolvedAllocation>,
+) -> Result<(Vec<(String, Handle)>, HashMap<usize, Handle>, HashMap<usize, String>)> {
+    unsafe {
+        driver.check(
+            "cuCtxSetCurrent(adapter_modules)",
+            (driver.context_set)(context),
+        )?;
+        let mut modules_vec: Vec<(String, Handle)> = Vec::with_capacity(core.modules.len());
+        let mut modules_map: HashMap<String, Handle> = HashMap::with_capacity(core.modules.len());
+        let load_res = (|| -> Result<(HashMap<usize, Handle>, HashMap<usize, String>)> {
+            for module in &core.modules {
+                let image = files.read(core, &module.file)?;
+                if !image.starts_with(b"\x7fELF") {
+                    return Err(invalid("adapter module image is not a compiled cubin"));
+                }
+                let mut handle = null_mut();
+                driver.check(
+                    "cuModuleLoadData(adapter)",
+                    (driver.module_load)(&mut handle, image.as_ptr().cast()),
+                )?;
+                modules_vec.push((module.name.clone(), handle));
+                modules_map.insert(module.name.clone(), handle);
+                for global in &module.globals {
+                    let symbol = CString::new(global.symbol.as_str())
+                        .map_err(|_| invalid("adapter module global contains NUL"))?;
+                    let (mut address, mut size) = (0u64, 0usize);
+                    driver.check(
+                        "cuModuleGetGlobal_v2(adapter)",
+                        (driver.module_global)(&mut address, &mut size, handle, symbol.as_ptr()),
+                    )?;
+                    let mut contents = files.read(core, &global.file)?;
+                    if size != global.nbytes || contents.len() != size {
+                        return Err(invalid(format!(
+                            "adapter module global size mismatch for {}",
+                            global.symbol
+                        )));
+                    }
+                    for rel in &global.relocations {
+                        let target = reference_allocations.get(&rel.target.allocation).ok_or_else(
+                            || {
+                                invalid(format!(
+                                    "adapter global relocation references unknown allocation {:?}",
+                                    rel.target.allocation
+                                ))
+                            },
+                        )?;
+                        let resolved = target
+                            .address
+                            .checked_add(rel.target.offset as u64)
+                            .ok_or_else(|| invalid("adapter global relocation overflow"))?;
+                        match rel.kind {
+                            RelocationKind::Pointer => {
+                                let end = rel
+                                    .offset
+                                    .checked_add(8)
+                                    .filter(|&e| e <= contents.len())
+                                    .ok_or_else(|| invalid("adapter global pointer relocation out of range"))?;
+                                contents[rel.offset..end].copy_from_slice(&resolved.to_le_bytes());
+                            }
+                            RelocationKind::TensorMap => {
+                                let end = rel
+                                    .offset
+                                    .checked_add(128)
+                                    .filter(|&e| e <= contents.len())
+                                    .ok_or_else(|| invalid("adapter global tensormap relocation out of range"))?;
+                                let mut map =
+                                    driver::TensorMap(contents[rel.offset..end].try_into().unwrap());
+                                driver.check(
+                                    "cuTensorMapReplaceAddress(adapter_global)",
+                                    (driver.tensor_map_replace)(&mut map, resolved as Handle),
+                                )?;
+                                contents[rel.offset..end].copy_from_slice(&map.0);
+                            }
+                        }
+                    }
+                    driver.check(
+                        "cuMemcpyHtoD_v2(adapter_global)",
+                        (driver.upload)(address, contents.as_ptr().cast(), size),
+                    )?;
+                }
+            }
+            let mut functions = HashMap::with_capacity(core.functions.len());
+            let mut symbols = HashMap::with_capacity(core.functions.len());
+            for func in &core.functions {
+                let &module_handle = modules_map.get(&func.module).ok_or_else(|| {
+                    invalid(format!(
+                        "adapter function {:?} references missing module {:?}",
+                        func.symbol, func.module
+                    ))
+                })?;
+                let symbol = CString::new(func.symbol.as_str())
+                    .map_err(|_| invalid("adapter function symbol contains NUL"))?;
+                let mut fn_handle = null_mut();
+                driver.check(
+                    "cuModuleGetFunction(adapter)",
+                    (driver.function)(&mut fn_handle, module_handle, symbol.as_ptr()),
+                )?;
+                for &[attr, value] in &func.attributes {
+                    driver.check(
+                        "cuFuncSetAttribute(adapter)",
+                        (driver.function_attribute)(fn_handle, attr, value),
+                    )?;
+                }
+                functions.insert(func.id, fn_handle);
+                symbols.insert(func.id, func.symbol.clone());
+            }
+            Ok((functions, symbols))
+        })();
+        match load_res {
+            Ok((functions, symbols)) => Ok((modules_vec, functions, symbols)),
+            Err(err) => {
+                for (_, handle) in modules_vec {
+                    let _ = (driver.module_unload)(handle);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Build, instantiate, and upload one adapter patch graph into an executable `CUgraphExec`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn instantiate_adapter_graph(
+    driver: &Driver,
+    context: Handle,
+    device: i32,
+    rank: usize,
+    graph_header: &format::Graph,
+    graph_bytes: &[u8],
+    functions: &HashMap<usize, Handle>,
+    function_symbols: &HashMap<usize, String>,
+    reference_allocations: &HashMap<String, ResolvedAllocation>,
+    host_vmm: bool,
+) -> Result<Handle> {
+    let device_sms = unsafe { device_sm_count(driver, device)? };
+    validate_graph_sm_bounds(
+        &graph_header.name,
+        graph_header.min_compute_sms,
+        graph_header.max_cluster_size,
+        device_sms,
+        false,
+        "",
+    )?;
+    let mut records = payload::RecordReader::Borrowed {
+        bytes: graph_bytes,
+        position: 0,
+    };
+    let mut decoded_nodes = Vec::with_capacity(graph_header.node_count);
+    for _ in 0..graph_header.node_count {
+        let raw = records.read()?;
+        decoded_nodes.push(protobuf::node(raw)?);
+    }
+    let mut decoded_edges = Vec::with_capacity(graph_header.edge_count);
+    for _ in 0..graph_header.edge_count {
+        let raw = records.read()?;
+        decoded_edges.push(protobuf::edge(raw)?);
+    }
+    records.finish()?;
+
+    unsafe {
+        driver.check(
+            "cuCtxSetCurrent(adapter_graph)",
+            (driver.context_set)(context),
+        )?;
+        let mut template = null_mut();
+        let mut executable = null_mut();
+        let mut dynamic_shared: HashMap<usize, u32> = HashMap::new();
+        for &fn_handle in functions.values() {
+            let mut allowance = 0i32;
+            driver.check(
+                "cuFuncGetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                (driver.function_get_attribute)(&mut allowance, 8, fn_handle),
+            )?;
+            dynamic_shared.insert(fn_handle as usize, allowance.max(0) as u32);
+        }
+        let function_symbol_refs: HashMap<usize, &str> = function_symbols
+            .iter()
+            .map(|(&id, name)| (id, name.as_str()))
+            .collect();
+        let build_result = (|| -> Result<Handle> {
+            driver.check(
+                "cuGraphCreate(adapter)",
+                (driver.graph_create)(&mut template, 0),
+            )?;
+            let node_build_ctx = GraphNodeBuildContext {
+                driver,
+                rank,
+                graph_index: 0,
+                graph_name: &graph_header.name,
+                graph_context: context,
+                upload_stream: null_mut(),
+                avail_sms: device_sms,
+                partition_sms: None,
+                partition_cluster: None,
+                scope: "device",
+                effective_hint: "",
+                functions,
+                function_symbols: &function_symbol_refs,
+                events: None,
+                host_vmm,
+            };
+            let resolve_allocation = |name: &str| -> Result<ResolvedAllocation> {
+                reference_allocations.get(name).copied().ok_or_else(|| {
+                    invalid(format!(
+                        "adapter patch graph {:?} references unknown allocation {:?}",
+                        graph_header.name, name
+                    ))
+                })
+            };
+            let mut nodes = Vec::with_capacity(decoded_nodes.len());
+            let mut confirmed_max_cluster = 0u32;
+            let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> = HashMap::new();
+            for node in &decoded_nodes {
+                let result = add_graph_node(
+                    &node_build_ctx,
+                    template,
+                    nodes.len(),
+                    node,
+                    &mut dynamic_shared,
+                    &mut confirmed_max_cluster,
+                    &mut required_cluster_cache,
+                    &resolve_allocation,
+                )?;
+                nodes.push(result);
+            }
+            let mut edges_iter = decoded_edges.iter().copied();
+            let _ = add_graph_edges_from(
+                driver,
+                template,
+                decoded_nodes.len(),
+                decoded_edges.len(),
+                &nodes,
+                || {
+                    edges_iter
+                        .next()
+                        .ok_or_else(|| invalid("adapter graph edge count mismatch"))
+                },
+            )?;
+            driver.check(
+                "cuGraphInstantiateWithFlags(adapter)",
+                (driver.graph_instantiate)(&mut executable, template, graph_header.flags),
+            )?;
+            driver.check(
+                "cuGraphUpload(adapter)",
+                (driver.graph_upload)(executable, null_mut()),
+            )?;
+            driver.check("cuCtxSynchronize(adapter_upload)", (driver.context_sync)())?;
+            driver.check("cuGraphDestroy(adapter)", (driver.graph_destroy)(template))?;
+            template = null_mut();
+            Ok(executable)
+        })();
+        if let Err(err) = build_result {
+            if !executable.is_null() {
+                let _ = (driver.executable_destroy)(executable);
+            }
+            if !template.is_null() {
+                let _ = (driver.graph_destroy)(template);
+            }
+            return Err(err);
+        }
+        build_result
+    }
 }
 
 /// Execute one early-startup or level-2 cold-wake tuning graph and tear down all temporary CUDA
@@ -11844,8 +12462,69 @@ pub(super) struct ReservedMappedHostVmas {
     mapped_spans: Vec<(u64, usize, u32)>,
 }
 
-/// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`
-/// and apply non-blocking THP advice without pre-faulting physical pages.
+/// Round recorded fixed `Memory::MappedHost` spans outward to the serving kernel's page size and
+/// merge spans that then overlap or touch, so fixed `mmap(MAP_FIXED_NOREPLACE)` calls receive
+/// page-aligned ranges even when the core was exported on a smaller-page host.
+///
+/// A core exported on a `4 KiB`-page host records `4 KiB`-rounded extents and guard gaps. On a
+/// `64 KiB`-page kernel, `mmap` rejects the unaligned start address with `EINVAL`; outward
+/// rounding keeps every recorded allocation address inside the resulting VMA. Same-flag spans
+/// that overlap or touch merge into one mapping and a single registration plan; spans that
+/// overlap after rounding with different registration flags cannot share a mapping and are
+/// rejected.
+#[cfg(any(unix, test))]
+fn page_rounded_mapped_host_spans(
+    mut spans: Vec<(u64, usize, u32)>,
+    page_size: u64,
+) -> Result<Vec<(u64, usize, u32)>> {
+    if !page_size.is_power_of_two() {
+        return Err(invalid(format!(
+            "mapped host page size {page_size:#x} is not a power of two"
+        )));
+    }
+    let mask = page_size - 1;
+    for (address, nbytes, _) in &mut spans {
+        let end = address
+            .checked_add(*nbytes as u64)
+            .ok_or_else(|| invalid("mapped host span exceeds address space"))?;
+        let start = *address & !mask;
+        let aligned_end = end
+            .checked_add(mask)
+            .ok_or_else(|| invalid("mapped host span exceeds address space"))?
+            & !mask;
+        *address = start;
+        *nbytes = usize::try_from(aligned_end - start)
+            .map_err(|_| invalid("mapped host span exceeds host address space"))?;
+    }
+    spans.sort_unstable_by_key(|&(address, _, _)| address);
+    let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
+    for (address, nbytes, flags) in spans {
+        let end = address
+            .checked_add(nbytes as u64)
+            .ok_or_else(|| invalid("mapped host span exceeds address space"))?;
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.0 + last.1 as u64;
+            if last.2 == flags && address <= last_end {
+                let merged_end = end.max(last_end);
+                last.1 = usize::try_from(merged_end - last.0)
+                    .map_err(|_| invalid("coalesced mapped host size overflow"))?;
+                continue;
+            }
+            if address < last_end {
+                return Err(invalid(format!(
+                    "page-rounded mapped host spans {:#x}..{last_end:#x} and {address:#x}..{end:#x} overlap with different registration flags",
+                    last.0
+                )));
+            }
+        }
+        merged.push((address, nbytes, flags));
+    }
+    Ok(merged)
+}
+
+/// Claim all fixed `Memory::MappedHost` virtual address ranges via `MAP_FIXED_NOREPLACE`,
+/// rounding them outward to the running kernel's page size, and apply non-blocking THP advice
+/// without pre-faulting physical pages.
 #[cfg(unix)]
 unsafe fn reserve_mapped_host_vmas(
     peer_readers: &HashMap<u64, Vec<(usize, i32)>>,
@@ -11858,7 +12537,7 @@ unsafe fn reserve_mapped_host_vmas(
     unsafe {
         // Coalesce contiguous fixed MappedHost allocations into shared VMAs before pinning so
         // transparent huge pages can span layer boundaries without losing alignment edges.
-        let mut spans: Vec<(u64, usize, u32)> = core
+        let spans: Vec<(u64, usize, u32)> = core
             .allocations
             .iter()
             .filter(|a| {
@@ -11882,21 +12561,7 @@ unsafe fn reserve_mapped_host_vmas(
         if spans.is_empty() {
             return Ok(ReservedMappedHostVmas::default());
         }
-        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
-        let mut merged: Vec<(u64, usize, u32)> = Vec::with_capacity(spans.len());
-        for (addr, nbytes, flags) in spans {
-            if let Some(last) = merged.last_mut()
-                && last.2 == flags
-                && last.0.checked_add(last.1 as u64) == Some(addr)
-            {
-                last.1 = last
-                    .1
-                    .checked_add(nbytes)
-                    .ok_or_else(|| invalid("coalesced mapped host size overflow"))?;
-            } else {
-                merged.push((addr, nbytes, flags));
-            }
-        }
+        let merged = page_rounded_mapped_host_spans(spans, crate::os::page_size() as u64)?;
         let mut guard = MappedHostGuard::new();
         let mut mapped_spans: Vec<(u64, usize, u32)> = Vec::with_capacity(merged.len());
         for (span_addr, span_bytes, flags) in merged {
@@ -11913,8 +12578,13 @@ unsafe fn reserve_mapped_host_vmas(
             );
             if mapped != span_addr as Handle {
                 let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EEXIST) {
+                    return Err(invalid(format!(
+                        "host address collision at {span_addr:#x}: {error}"
+                    )));
+                }
                 return Err(invalid(format!(
-                    "host address collision at {span_addr:#x}: {error}"
+                    "cannot reserve mapped host range {span_addr:#x}+{span_bytes:#x}: {error}"
                 )));
             }
             guard.outcome.mappings.push((span_addr, span_bytes));
@@ -12466,6 +13136,67 @@ mod startup_overlap_tests {
             registration_chunks_preserving_allocations(top_band, 4096, &[], page),
             vec![(top_band, 4096)]
         );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_merge_4k_layout_on_64k_kernel() {
+        let page = 65536u64;
+        // Single unaligned 4 KiB-page span rounds outward to a 64 KiB-page range.
+        assert_eq!(
+            page_rounded_mapped_host_spans(vec![(0x1000, 0x1000, 2)], page).unwrap(),
+            vec![(0x0, 0x10000, 2)]
+        );
+
+        // Geometry of a core exported on a 4 KiB-page host: 4 KiB-rounded regions separated by
+        // one 4 KiB guard page. On a 64 KiB-page kernel all regions round outward into one
+        // 64 KiB-aligned VMA containing every recorded allocation address.
+        let spans = vec![
+            (0x0, 0x91000, 2),
+            (0x92000, 0x91000, 2),
+            (0x124000, 0x91000, 2),
+            (0x1b6000, 0x91000, 2),
+            (0x248000, 0x17173000, 2),
+            (0x173bc000, 0x1000, 2),
+        ];
+        assert_eq!(
+            page_rounded_mapped_host_spans(spans, page).unwrap(),
+            vec![(0x0, 0x173c0000, 2)]
+        );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_preserve_aligned_and_contiguous_spans() {
+        let page = 4096u64;
+        assert_eq!(
+            page_rounded_mapped_host_spans(
+                vec![
+                    (0x2000, 0x1000, 2),
+                    (0x1000, 0x1000, 2),
+                    (0x3000, 0x1000, 3)
+                ],
+                page,
+            )
+            .unwrap(),
+            vec![(0x1000, 0x2000, 2), (0x3000, 0x1000, 3)]
+        );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_reject_overlapping_different_flags() {
+        let error =
+            page_rounded_mapped_host_spans(vec![(0x0, 0x1000, 2), (0x2000, 0x1000, 3)], 65536)
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("different registration flags"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn page_rounded_mapped_host_spans_reject_invalid_page_size_and_overflow() {
+        assert!(page_rounded_mapped_host_spans(vec![(0x1000, 0x1000, 2)], 0).is_err());
+        assert!(page_rounded_mapped_host_spans(vec![(0x1000, 0x1000, 2)], 3).is_err());
+        assert!(page_rounded_mapped_host_spans(vec![(u64::MAX - 0x10, 0x1000, 2)], 65536).is_err());
     }
 
     #[test]

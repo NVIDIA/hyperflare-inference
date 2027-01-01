@@ -571,7 +571,7 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
         (summary, peer_handle.join().unwrap())
     });
 
-    assert_eq!(join_summary.as_deref(), Some("pool only, restores only"));
+    assert_eq!(join_summary.as_deref(), Some("pool only, direct GPU puts"));
     assert_eq!(peer_service.summary, "pool rank agent");
     assert!(!zero_binding.sharded());
     assert!(zero_binding.supports_rank_processes(1));
@@ -590,12 +590,20 @@ fn multi_host_pool_only_joins_and_restores_across_rank_processes() {
             .is_some_and(|c| c.status() == PoolStatus::Ready)
     });
 
-    // 3. Open rank zero's restore-only PooledStore and restore the TP2 checkpoint.
+    // 3. Open rank zero's direct-GPU-put PooledStore and verify both deduped store and restore.
     let mut reader_store = offload::open(zero_binding.take().unwrap(), &zero_factory).unwrap();
     assert!(!zero_binding.supports_rank_processes(1));
 
-    // Restore-only: store() announces GPU state and returns Present without local copy-out.
-    assert_eq!(reader_store.store(&cp).unwrap(), StoreOutcome::Present);
+    // Uncompressed multi-host pool-only queues direct GPU puts; since `cp` is already in
+    // the manager, the manager answers Present and completes with `Ok(0)` bytes transferred.
+    assert_eq!(reader_store.store(&cp).unwrap(), StoreOutcome::Queued);
+    let mut put_events = Vec::new();
+    wait("pool-only multi-host deduped store", || {
+        reader_store.poll(&mut put_events).unwrap();
+        put_events
+            .iter()
+            .any(|event| matches!(event, StoreEvent::Stored { key, result: Ok(0), .. } if *key == cp_key))
+    });
 
     let hit = {
         let mut found = None;
@@ -824,4 +832,318 @@ fn multi_host_pool_only_join_rejects_mismatched_and_single_process_bindings() {
     assert!(!unattached_binding.supports_rank_processes(1));
 
     peer_thread.join().unwrap();
+}
+
+#[test]
+fn multi_host_pool_only_peer_join_waits_for_rank_zero_close_and_shutdown_drain() {
+    use flare_selene::{
+        InboundTicket, PageId, StateSlotId, StoreEvent, StoreOutcome,
+        offload::{
+            self, PrefixCacheOffload, PrepareInputs, Startup,
+            sharded::{join_peer, join_rank_zero},
+        },
+        pool::LookupState,
+        testing::{GpuMemory, IdentityRegistrar, Ids, checkpoint, geometry, pattern},
+    };
+
+    for (case_idx, drain_on_shutdown) in [
+        (0u8, Duration::from_secs(5)),
+        (1u8, Duration::ZERO),
+    ] {
+        let mut manager = Manager::new();
+        manager.run();
+        let identity = [80 + case_idx; 32];
+        let rank_geo = geometry(64, &[("kv", 4096)], 4096);
+        let tp2_geo = vec![rank_geo.clone(), rank_geo.clone()];
+        let tp2_layout = flare_selene::Layout::new(&tp2_geo).unwrap();
+        let rank_layout = flare_selene::Layout::new(std::slice::from_ref(&rank_geo)).unwrap();
+        let r_page = rank_layout.page_record_bytes as usize;
+        let r_row = rank_layout.row_record_bytes as usize;
+
+        let mut p0_r0 = vec![0u8; r_page];
+        let mut p0_r1 = vec![0u8; r_page];
+        let mut p1_r0 = vec![0u8; r_page];
+        let mut p1_r1 = vec![0u8; r_page];
+        let mut row_r0 = vec![0u8; r_row];
+        let mut row_r1 = vec![0u8; r_row];
+        pattern(&mut p0_r0, 10 + u64::from(case_idx));
+        pattern(&mut p0_r1, 20 + u64::from(case_idx));
+        pattern(&mut p1_r0, 30 + u64::from(case_idx));
+        pattern(&mut p1_r1, 40 + u64::from(case_idx));
+        pattern(&mut row_r0, 50 + u64::from(case_idx));
+        pattern(&mut row_r1, 60 + u64::from(case_idx));
+
+        let zero_memory = GpuMemory::default();
+        zero_memory.pages.lock().unwrap().insert(0, p0_r0.clone());
+        zero_memory.pages.lock().unwrap().insert(1, p1_r0.clone());
+        zero_memory.rows.lock().unwrap().insert(0, row_r0.clone());
+        let zero_factory = SimulatedCopierFactory {
+            memory: zero_memory,
+        };
+
+        let peer_memory = GpuMemory::default();
+        peer_memory.pages.lock().unwrap().insert(0, p0_r1.clone());
+        peer_memory.pages.lock().unwrap().insert(1, p1_r1.clone());
+        peer_memory.rows.lock().unwrap().insert(0, row_r1.clone());
+        let peer_factory = SimulatedCopierFactory {
+            memory: peer_memory,
+        };
+
+        let pool_opts = PoolOptions::new(manager.address());
+        let mut ids = Ids::new();
+        let mut history = TestHistory::new(identity);
+        history.append(&[77; 128], &[]).unwrap();
+        let cp = checkpoint(
+            &mut ids,
+            &history,
+            128,
+            None,
+            vec![PageId(0), PageId(1)],
+            2,
+            StateSlotId(0),
+        );
+        let cp_key = cp.key;
+
+        let (zero_peers, peer_peers) = two_rank_pool_peers(identity, &rank_geo);
+        let zero_opts = PrefixCacheOffload {
+            memory_bytes: Some(0),
+            pool: Some(pool_opts.clone()),
+            drain_on_shutdown,
+            ..Default::default()
+        };
+        let peer_opts = PrefixCacheOffload {
+            memory_bytes: Some(0),
+            pool: Some(pool_opts.clone()),
+            drain_on_shutdown,
+            ..Default::default()
+        };
+        let peer_pool_opts = pool_opts.clone();
+        let peer_geo = rank_geo.clone();
+        let peer_startup_thread = thread::spawn(move || {
+            let mut startup = Startup::default();
+            startup
+                .start_pool(
+                    PoolBuilder {
+                        options: &peer_pool_opts,
+                        identity,
+                        geometry: std::slice::from_ref(&peer_geo),
+                        gpu_uuids: vec![[22; 16]],
+                        registration_context: 1,
+                        budget: unlimited(),
+                        peers: Some(peer_peers),
+                        disk: false,
+                    },
+                    Arc::new(IdentityRegistrar),
+                    Ok,
+                )
+                .unwrap();
+            let prep = offload::prepare_with_inputs(
+                &peer_opts,
+                identity,
+                vec![peer_geo],
+                vec![(1, 1)],
+                PrepareInputs {
+                    max_active: 1,
+                    input_staging: 0,
+                    shard: Some((1, 2)),
+                    integrated: None,
+                    max_sequence_pages: None,
+                },
+                &IdentityRegistrar,
+            )
+            .unwrap();
+            startup.attach(prep, &peer_factory).unwrap();
+            (startup, peer_factory)
+        });
+
+        let mut zero_startup = Startup::default();
+        zero_startup
+            .start_pool(
+                PoolBuilder {
+                    options: &pool_opts,
+                    identity,
+                    geometry: std::slice::from_ref(&rank_geo),
+                    gpu_uuids: vec![[11; 16]],
+                    registration_context: 0,
+                    budget: unlimited(),
+                    peers: Some(zero_peers),
+                    disk: false,
+                },
+                Arc::new(IdentityRegistrar),
+                Ok,
+            )
+            .unwrap();
+        let zero_prep = offload::prepare_with_inputs(
+            &zero_opts,
+            identity,
+            vec![rank_geo.clone()],
+            vec![(0, 0)],
+            PrepareInputs {
+                max_active: 1,
+                input_staging: 0,
+                shard: Some((0, 2)),
+                integrated: None,
+                max_sequence_pages: None,
+            },
+            &IdentityRegistrar,
+        )
+        .unwrap();
+        zero_startup.attach(zero_prep, &zero_factory).unwrap();
+        let (peer_startup, peer_factory) = peer_startup_thread.join().unwrap();
+
+        let addr: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (p2z_tx, p2z_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (z2p_tx, z2p_rx) = std::sync::mpsc::channel::<Vec<Vec<u8>>>();
+        let (_, peer_service) = std::thread::scope(|scope| {
+            let peer_shared = peer_startup.shared();
+            let peer_factory_ref = &peer_factory;
+            let peer_handle = scope.spawn(move || {
+                join_peer(peer_shared, 1, peer_factory_ref, |record| {
+                    p2z_tx.send(record.to_vec()).unwrap();
+                    Ok(z2p_rx.recv().unwrap())
+                })
+                .unwrap()
+                .expect("pool-only peer must return a pool rank agent service")
+            });
+            let summary = join_rank_zero(zero_startup.shared(), &[(addr, addr)], |mut offers| {
+                let peer_record = p2z_rx.recv().unwrap();
+                let offer_for_peer = offers.remove(1);
+                z2p_tx
+                    .send(vec![offer_for_peer, peer_record.clone()])
+                    .unwrap();
+                Ok(vec![Vec::new(), peer_record])
+            })
+            .unwrap();
+            (summary, peer_handle.join().unwrap())
+        });
+
+        wait("writer pool ready", || {
+            zero_startup
+                .shared()
+                .unwrap()
+                .lock()
+                .as_ref()
+                .and_then(|p| p.pool.as_ref())
+                .and_then(|p| p.client.as_ref())
+                .is_some_and(|c| c.status() == PoolStatus::Ready)
+        });
+
+        let zero_binding = zero_startup.binding(0).unwrap();
+        let mut store = offload::open(zero_binding.take().unwrap(), &zero_factory).unwrap();
+        assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+
+        // Production shutdown order: peer receives RELEASE and enters `peer_service.join()`
+        // BEFORE rank zero calls `store.close()`.
+        let peer_join = thread::spawn(move || peer_service.join());
+        thread::sleep(Duration::from_millis(50));
+        store.close().unwrap();
+        peer_join.join().unwrap().unwrap();
+
+        if !drain_on_shutdown.is_zero() {
+            // Confirm the in-flight direct GPU put drained and committed during shutdown.
+            let verify_memory = GpuMemory::default();
+            let verify_factory = SimulatedCopierFactory {
+                memory: verify_memory.clone(),
+            };
+            let mut verify_startup = Startup::default();
+            verify_startup
+                .start_pool(
+                    PoolBuilder {
+                        options: &pool_opts,
+                        identity,
+                        geometry: &tp2_geo,
+                        gpu_uuids: vec![[31; 16], [32; 16]],
+                        registration_context: 0,
+                        budget: Budget {
+                            host: Ok(u64::MAX),
+                            devices: vec![(u64::MAX, false), (u64::MAX, false)],
+                        },
+                        peers: None,
+                        disk: false,
+                    },
+                    Arc::new(IdentityRegistrar),
+                    Ok,
+                )
+                .unwrap();
+            let verify_opts = PrefixCacheOffload {
+                memory_bytes: Some(tp2_layout.page_record_bytes * 8),
+                pool: Some(pool_opts.clone()),
+                ..Default::default()
+            };
+            let verify_prep = offload::prepare_with_inputs(
+                &verify_opts,
+                identity,
+                tp2_geo,
+                vec![(0, 0), (1, 1)],
+                PrepareInputs {
+                    max_active: 1,
+                    input_staging: 0,
+                    shard: None,
+                    integrated: None,
+                    max_sequence_pages: None,
+                },
+                &IdentityRegistrar,
+            )
+            .unwrap();
+            verify_startup.attach(verify_prep, &verify_factory).unwrap();
+            wait("verify pool ready", || {
+                verify_startup
+                    .shared()
+                    .unwrap()
+                    .lock()
+                    .as_ref()
+                    .and_then(|p| p.pool.as_ref())
+                    .and_then(|p| p.client.as_ref())
+                    .is_some_and(|c| c.status() == PoolStatus::Ready)
+            });
+            let verify_binding = verify_startup.binding(0).unwrap();
+            let mut verify_store =
+                offload::open(verify_binding.take().unwrap(), &verify_factory).unwrap();
+            let hit = {
+                let mut found = None;
+                wait("drained direct GPU put visible in manager", || {
+                    let mut events = Vec::new();
+                    verify_store.poll(&mut events).unwrap();
+                    let ticket = verify_store.begin_lookup(&history, 0).unwrap();
+                    wait("lookup reply", || {
+                        !matches!(ticket.state(), LookupState::Pending)
+                    });
+                    found = verify_store.lookup_for(Some(&ticket), &history, 0, u64::MAX);
+                    found.is_some()
+                });
+                found.unwrap()
+            };
+            assert_eq!(hit.key, cp_key);
+            verify_store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: cp_key,
+                        pages: vec![PageId(20), PageId(21)],
+                        slot: StateSlotId(9),
+                    },
+                )
+                .unwrap();
+            let mut events = Vec::new();
+            wait("fetch drained direct GPU put", || {
+                verify_store.poll(&mut events).unwrap();
+                events
+                    .iter()
+                    .any(|e| matches!(e, StoreEvent::Fetched { key, .. } if *key == cp_key))
+            });
+            assert_eq!(
+                verify_memory.pages.lock().unwrap()[&20],
+                [p0_r0.as_slice(), p0_r1.as_slice()].concat()
+            );
+            assert_eq!(
+                verify_memory.pages.lock().unwrap()[&21],
+                [p1_r0.as_slice(), p1_r1.as_slice()].concat()
+            );
+            assert_eq!(
+                verify_memory.rows.lock().unwrap()[&9],
+                [row_r0.as_slice(), row_r1.as_slice()].concat()
+            );
+            verify_store.close().unwrap();
+        }
+    }
 }

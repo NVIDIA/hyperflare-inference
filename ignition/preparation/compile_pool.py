@@ -64,6 +64,7 @@ def worker_device_bytes_override(nbytes: int | None):
     """Temporarily scope the default worker device-memory estimate for a forward-compile block.
 
     On integrated GPUs, an active override also lowers the >16 GiB headroom floor to 2 GiB
+    (unless overridden by `host_memory.integrated_headroom_bytes_override`)
     and lets a single-worker CompilePool reuse the parent CUDA context in-process.
     """
     if nbytes is not None and (type(nbytes) is not int or nbytes < 1):
@@ -144,18 +145,21 @@ def _worker_memory_budget(
             _SMALL_INTEGRATED_WORKER_DEVICE_BYTES,
             _SMALL_INTEGRATED_FORWARD_WORKER_BYTES,
             _SMALL_INTEGRATED_MIN_FORWARD_WORKER_BYTES,
-            max(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES, headroom_bytes),
+            max(host_memory._integrated_headroom_bytes(host_memory._SMALL_INTEGRATED_HEADROOM_BYTES), headroom_bytes),
         )
     device_bytes = _default_worker_device_bytes(shared=shared)
     staged_bytes = host_memory.STAGED_FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
     worker_bytes = staged_bytes if staged else host_memory.FORWARD_WORKER_BYTES + (device_bytes if shared else 0)
     min_worker_bytes = host_memory._WORKER_BYTES + (device_bytes if shared else 0)
-    base_headroom = (
-        _TIGHT_INTEGRATED_HEADROOM_BYTES
-        if shared and _WORKER_DEVICE_BYTES_OVERRIDE.get() is not None
-        else host_memory._HEADROOM_BYTES
-    )
-    headroom = max(base_headroom, headroom_bytes if shared else 0)
+    if shared:
+        default_headroom = (
+            _TIGHT_INTEGRATED_HEADROOM_BYTES
+            if _WORKER_DEVICE_BYTES_OVERRIDE.get() is not None
+            else host_memory._HEADROOM_BYTES
+        )
+        headroom = max(host_memory._integrated_headroom_bytes(default_headroom), headroom_bytes)
+    else:
+        headroom = host_memory._HEADROOM_BYTES
     return device_bytes, worker_bytes, min_worker_bytes, headroom
 
 
@@ -211,14 +215,18 @@ class _GpuHardwareProfile:
     is_integrated: bool | None
     cuda_cores: int | None = None
     uuid: str | None = None
+    shared_memory_per_multiprocessor: int | None = None
 
-    def worker_fingerprint(self) -> tuple[str, int, int, int | None, int | None, bool | None]:
+    def worker_fingerprint(
+        self,
+    ) -> tuple[str, int, int, int | None, int | None, int | None, bool | None]:
         return (
             self.name.strip(),
             self.major,
             self.minor,
             self.multi_processor_count,
             self.shared_memory_per_block_optin,
+            self.shared_memory_per_multiprocessor,
             self.is_integrated,
         )
 
@@ -253,6 +261,9 @@ def _hardware_from_torch_props(props, *, label: str) -> _GpuHardwareProfile:
     shared_optin = getattr(props, "shared_memory_per_block_optin", None)
     if shared_optin is not None and (type(shared_optin) is not int or shared_optin <= 0):
         raise ValueError(f"{label} device properties have invalid shared_memory_per_block_optin")
+    shared_mp = getattr(props, "shared_memory_per_multiprocessor", None)
+    if shared_mp is not None and (type(shared_mp) is not int or shared_mp <= 0):
+        raise ValueError(f"{label} device properties have invalid shared_memory_per_multiprocessor")
     is_integrated = bool(getattr(props, "is_integrated", False))
     uuid = _normalize_uuid(getattr(props, "uuid", None))
     return _GpuHardwareProfile(
@@ -263,6 +274,7 @@ def _hardware_from_torch_props(props, *, label: str) -> _GpuHardwareProfile:
         shared_memory_per_block_optin=shared_optin,
         is_integrated=is_integrated,
         uuid=uuid,
+        shared_memory_per_multiprocessor=shared_mp,
     )
 
 
@@ -530,6 +542,20 @@ def _validate_hardware_parity(
                 f"compile GPU {helper_label} shared_memory_per_block_optin={helper.shared_memory_per_block_optin} "
                 f"does not match target device shared_memory_per_block_optin={target.shared_memory_per_block_optin}"
             )
+    if target.shared_memory_per_multiprocessor is not None:
+        if helper.shared_memory_per_multiprocessor is None:
+            if require_optin_shared_mem:
+                raise ValueError(
+                    f"compile GPU {helper_label} is missing shared_memory_per_multiprocessor "
+                    f"(target requires {target.shared_memory_per_multiprocessor})"
+                )
+        elif helper.shared_memory_per_multiprocessor != target.shared_memory_per_multiprocessor:
+            raise ValueError(
+                f"compile GPU {helper_label} shared_memory_per_multiprocessor="
+                f"{helper.shared_memory_per_multiprocessor} "
+                f"does not match target device shared_memory_per_multiprocessor="
+                f"{target.shared_memory_per_multiprocessor}"
+            )
     if (
         target.cuda_cores is not None
         and helper.cuda_cores is not None
@@ -543,7 +569,7 @@ def _validate_hardware_parity(
 
 def _verify_worker_hardware(device, expected_hardware) -> None:
     """Fail closed inside a worker subprocess if the bound GPU differs from the target export GPU."""
-    exp_name, exp_major, exp_minor, exp_sms, exp_optin, exp_integrated = expected_hardware
+    exp_name, exp_major, exp_minor, exp_sms, exp_optin, exp_mp, exp_integrated = expected_hardware
     actual = _hardware_from_torch_props(
         torch.cuda.get_device_properties(device),
         label=f"worker device {device}",
@@ -555,6 +581,7 @@ def _verify_worker_hardware(device, expected_hardware) -> None:
         multi_processor_count=exp_sms,
         shared_memory_per_block_optin=exp_optin,
         is_integrated=exp_integrated,
+        shared_memory_per_multiprocessor=exp_mp,
     )
     _validate_hardware_parity(
         expected,
@@ -1170,7 +1197,7 @@ def compiler_resources(
     return resources
 
 
-def allocate_workers(resources, counts, hosts):
+def allocate_workers(resources, counts, hosts, *, allow_lending=True):
     """Admit forward compiler workers once per host, including zero-worker owners."""
     workers = [0] * len(resources)
     for host in dict.fromkeys(hosts):
@@ -1183,8 +1210,15 @@ def allocate_workers(resources, counts, hosts):
         limit = min(jobs, min(resources[rank].limit for rank in members))
         remaining = available - headroom
         for _ in range(limit):
-            able = [rank for rank in members if workers[rank] < resources[rank].capacity
-                    and resources[rank].worker_bytes <= remaining]
+            able = [
+                rank for rank in members
+                if workers[rank] < (
+                    resources[rank].capacity
+                    if allow_lending
+                    else min(counts[rank], resources[rank].capacity)
+                )
+                and resources[rank].worker_bytes <= remaining
+            ]
             if not able:
                 break
             rank = min(able, key=lambda rank: (workers[rank], rank))
@@ -1193,8 +1227,12 @@ def allocate_workers(resources, counts, hosts):
         if not any(workers[rank] for rank in members):
             # Small forwards can fit below the concurrency estimate. Preserve one worker per host
             # under the minimum allowance without multiplying that allowance by the rank count.
-            able = [rank for rank in members if resources[rank].capacity
-                    and resources[rank].min_worker_bytes <= remaining]
+            able = [
+                rank for rank in members
+                if resources[rank].capacity
+                and (allow_lending or counts[rank] > 0)
+                and resources[rank].min_worker_bytes <= remaining
+            ]
             if able:
                 workers[able[0]] = 1
             else:
@@ -1358,6 +1396,7 @@ def _compile_forward_body(
     extra_roots,
     sm_budget,
     expected_hardware=None,
+    in_process=False,
 ):
     runtime_patches.apply()
     from .aot import _StageCompilePayload, _save_compiled_function, aot_forward
@@ -1376,7 +1415,7 @@ def _compile_forward_body(
             _verify_worker_hardware(device, expected_hardware)
         # Propagate bound source roots and active SM budgets into compiler workers so
         # guard pickling and active-SM queries match the parent rank.
-        with bind_source_roots(extra_roots), bind_active_sm_budget(device, sm_budget):
+        with bind_source_roots(extra_roots), bind_active_sm_budget(device, sm_budget, replace=in_process):
             # A lent forward's metadata names its owner's GPU; it loads bound to this worker's.
             with bind_device(device):
                 loaded = loads(payload)
@@ -1421,7 +1460,7 @@ def _compile_forward(
     try:
         _compile_forward_body(
             payload, device, options, path, num_threads, grad_enabled, extra_roots, sm_budget,
-            expected_hardware,
+            expected_hardware, in_process=True,
         )
         compile_failed = False
     finally:
@@ -1600,6 +1639,7 @@ class CompilePool:
             raise ValueError("jobs must be a positive integer")
         self.device = torch.device(device)
         self.pool = None
+        self._budget_override_pool = None
         options = _compile_options(options)
         use_helpers, effective_gpus = _resolve_effective_compile_gpus(compile_gpus)
         self._helper_plan: tuple[tuple[_ResolvedCompileGpu, int], ...] | None = None
@@ -1781,18 +1821,23 @@ class CompilePool:
             isolate_outputs=isolate_outputs,
         )
 
-    def submit(self, forward, path, *, example_args=None, isolate_outputs=False):
+    def submit(self, forward, path, *, example_args=None, isolate_outputs=False, sm_budget=None):
         from .forward_metadata import dumps
 
         target = self.compile_payload(
             forward, example_args=example_args, isolate_outputs=isolate_outputs,
         )
-        return self.submit_payload(dumps(target), path)
+        return self.submit_payload(dumps(target), path, sm_budget=sm_budget)
 
-    def submit_payload(self, payload, path):
-        """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`."""
+    def submit_payload(self, payload, path, *, sm_budget=None):
+        """Compile a forward serialized by `forward_metadata.dumps`, possibly on another rank, into `path`.
+
+        When ``sm_budget`` is provided, workers bind that explicit ``(codec_budget, sm_cap)``
+        snapshot (for example, a shared variant's tightest consumer budget or a lending rank's
+        budget) instead of snapshotting this pool's own device budget.
+        """
         from torch._inductor.compile_worker.subproc_pool import SubprocKind, SubprocPool
-        from .kv_codec import snapshot_active_sm_budget
+        from .kv_codec import sm_budget_matches_b12x_limit, snapshot_active_sm_budget
         from .source_identity import current_source_roots
 
         if self.pool is None:
@@ -1821,7 +1866,8 @@ class CompilePool:
             else:
                 self.pool = SubprocPool(self.workers, kind=SubprocKind.SPAWN)
         extra_roots = tuple((label, str(root)) for label, root in current_source_roots())
-        sm_budget = snapshot_active_sm_budget(self.device)
+        if sm_budget is None:
+            sm_budget = snapshot_active_sm_budget(self.device)
         if isinstance(self.pool, _MultiGPUCompilePool):
             return self.pool.submit_compile(
                 payload, self.options, str(path),
@@ -1829,10 +1875,26 @@ class CompilePool:
                 sm_budget,
             )
         if isinstance(self.pool, _DaemonSerialExecutor):
-            return self.pool.submit(
+            if sm_budget_matches_b12x_limit(self.device, sm_budget):
+                return self.pool.submit(
+                    _compile_forward, payload, self.device, self.options, str(path),
+                    torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
+                    sm_budget, None, True,
+                )
+            # Jobs whose target b12x SM limit differs from the parent process's active limit
+            # (such as heterogeneous shared or lent variants) run in a spawned worker so
+            # process-global b12x state is never mutated or relaxed in-process.
+            override_pool = getattr(self, "_budget_override_pool", None)
+            if override_pool is None:
+                if os.name == "nt":
+                    override_pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+                else:
+                    override_pool = SubprocPool(1, kind=SubprocKind.SPAWN)
+                self._budget_override_pool = override_pool
+            return override_pool.submit(
                 _compile_forward, payload, self.device, self.options, str(path),
                 torch.get_num_threads(), torch.is_grad_enabled(), extra_roots,
-                sm_budget, None, True,
+                sm_budget,
             )
         return self.pool.submit(
             _compile_forward, payload, self.device, self.options, str(path),
@@ -1845,13 +1907,19 @@ class CompilePool:
 
     def __exit__(self, kind, value, traceback):
         pool = self.pool
-        if pool is not None:
-            self.pool = None
-            if isinstance(pool, _DaemonSerialExecutor):
-                # Cancel unstarted queued futures on every exit because ExitStack.close() in
-                # _CompilationHeartbeat.close_compiler passes kind=None on peer-abort teardown too.
-                # An active in-process compile thread cannot be preempted mid-forward, so normal
-                # exit joins it while a timed-out close_compiler can abandon the daemon thread.
-                pool.shutdown(wait=True, cancel_futures=True)
-            else:
-                pool.shutdown()
+        override_pool = getattr(self, "_budget_override_pool", None)
+        self.pool = None
+        self._budget_override_pool = None
+        try:
+            if pool is not None:
+                if isinstance(pool, _DaemonSerialExecutor):
+                    # Cancel unstarted queued futures on every exit because ExitStack.close() in
+                    # _CompilationHeartbeat.close_compiler passes kind=None on peer-abort teardown too.
+                    # An active in-process compile thread cannot be preempted mid-forward, so normal
+                    # exit joins it while a timed-out close_compiler can abandon the daemon thread.
+                    pool.shutdown(wait=True, cancel_futures=True)
+                else:
+                    pool.shutdown()
+        finally:
+            if override_pool is not None:
+                override_pool.shutdown()

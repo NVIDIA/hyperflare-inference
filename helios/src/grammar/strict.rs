@@ -41,7 +41,8 @@ pub(crate) fn compiles_custom_tool_grammar(kind: ToolParserKind, syntax: &str) -
     match kind {
         ToolParserKind::Dsml
         | ToolParserKind::QwenCoder
-        | ToolParserKind::GlmArgumentTags => matches!(syntax, "lark" | "regex"),
+        | ToolParserKind::GlmArgumentTags
+        | ToolParserKind::XmlFunctionElements => matches!(syntax, "lark" | "regex"),
         ToolParserKind::TmlJson | ToolParserKind::DelimitedArgsJson => syntax == "regex",
         _ => false,
     }
@@ -55,7 +56,9 @@ pub(crate) fn compiles_forced_tool_choice(
     use crate::output::tagged::OutputStart;
     match kind {
         ToolParserKind::DelimitedArgsJson => true,
-        ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => !has_lark_answer,
+        ToolParserKind::QwenCoder
+        | ToolParserKind::GlmArgumentTags
+        | ToolParserKind::XmlFunctionElements => !has_lark_answer,
         ToolParserKind::TmlJson | ToolParserKind::Atem => matches!(
             start,
             Some(
@@ -1691,178 +1694,340 @@ fn resolve_raw_ref<'a>(raw_root: &'a RawJson<'a>, target: &str) -> Option<&'a Ra
     }
 }
 
+const INLINE_FLAGS: [u8; 7] = *b"imsRUux";
+const FLAG_M: usize = 1;
+const FLAG_U: usize = 5;
+
+#[derive(Clone, Copy)]
+struct InlineFlags([bool; 7]);
+
+impl Default for InlineFlags {
+    fn default() -> Self {
+        let mut f = [false; 7];
+        f[FLAG_U] = true;
+        Self(f)
+    }
+}
+
+impl InlineFlags {
+    fn apply(&mut self, directive: &str) {
+        let mut negated = false;
+        for b in directive.bytes() {
+            if b == b'-' {
+                negated = true;
+            } else if let Some(idx) = INLINE_FLAGS.iter().position(|&f| f == b) {
+                self.0[idx] = !negated;
+            }
+        }
+    }
+
+    fn write_directive(self, out: &mut String) {
+        let any_on = self.0.iter().enumerate().any(|(i, &on)| i != FLAG_U && on);
+        if !any_on && self.0[FLAG_U] {
+            return;
+        }
+        out.push_str("(?");
+        for (i, &on) in self.0.iter().enumerate() {
+            if i != FLAG_U && on {
+                out.push(INLINE_FLAGS[i] as char);
+            }
+        }
+        if !self.0[FLAG_U] {
+            out.push_str("-u");
+        }
+        out.push(')');
+    }
+}
+
+fn standalone_inline_flags_len(pat: &str) -> Option<usize> {
+    let after_open = pat.strip_prefix("(?")?;
+    let end = after_open.find(')')?;
+    let flags = &after_open[..end];
+    if flags.is_empty() {
+        return None;
+    }
+    let mut seen = 0u8;
+    let mut seen_neg = false;
+    let mut after_neg = false;
+    for b in flags.bytes() {
+        if b == b'-' {
+            if seen_neg {
+                return None;
+            }
+            seen_neg = true;
+        } else {
+            let idx = INLINE_FLAGS.iter().position(|&f| f == b)?;
+            let bit = 1u8 << idx;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            if seen_neg {
+                after_neg = true;
+            }
+        }
+    }
+    if seen_neg && !after_neg {
+        return None;
+    }
+    Some(2 + end + 1)
+}
+
+fn hex_escape_len(pat: &str) -> Option<usize> {
+    let bytes = pat.as_bytes();
+    if bytes.first() != Some(&b'\\') {
+        return None;
+    }
+    let digits = match bytes.get(1) {
+        Some(b'x') => 2,
+        Some(b'u') => 4,
+        Some(b'U') => 8,
+        _ => return None,
+    };
+    if bytes.get(2) == Some(&b'{') {
+        let mut end = 3;
+        while bytes.get(end).is_some_and(u8::is_ascii_hexdigit) {
+            end += 1;
+        }
+        (end > 3 && bytes.get(end) == Some(&b'}')).then_some(end + 1)
+    } else {
+        let end = 2 + digits;
+        bytes
+            .get(2..end)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+            .then_some(end)
+    }
+}
+
+fn named_capture_header_len(pat: &str) -> Option<usize> {
+    let prefix_len = if pat.starts_with("(?P<") {
+        4
+    } else if pat.starts_with("(?<") {
+        3
+    } else {
+        return None;
+    };
+    let mut chars = pat[prefix_len..].char_indices();
+    let (_, first) = chars.next()?;
+    if !(first == '_' || first.is_alphabetic()) {
+        return None;
+    }
+    for (idx, ch) in chars {
+        if ch == '>' {
+            return Some(prefix_len + idx + 1);
+        }
+        if !(ch == '_' || ch == '.' || ch == '[' || ch == ']' || ch.is_alphanumeric()) {
+            return None;
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ClassState {
+    Open,
+    AfterCaret,
+    LeadingDash,
+    Ready,
+    Atom,
+    RangeDash,
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    None,
+    Flags(usize),
+    Anchor(usize),
+}
+
+impl Tail {
+    fn start_flags(&mut self, pos: usize) {
+        if matches!(self, Self::None) {
+            *self = Self::Flags(pos);
+        }
+    }
+
+    fn mark_anchor(&mut self, pos: usize) {
+        *self = match *self {
+            Self::None => Self::Anchor(pos),
+            Self::Flags(cut) | Self::Anchor(cut) => Self::Anchor(cut),
+        };
+    }
+}
+
 fn unanchored_regex(pat: &str) -> String {
     let decimal = schema::decimal_pattern(pat);
     let pat = decimal.as_deref().unwrap_or(pat);
     // The lexer matches complete strings. Extend each top-level alternative
-    // separately; a bar inside a group, class or escape is not a branch here.
-    let mut out = String::from("(?:");
-    let mut start = 0;
-    let (mut depth, mut class, mut escape) = (0usize, false, false);
-    let mut append = |branch: &str| {
-        let left = branch.starts_with('^');
-        let without_start = branch.strip_prefix('^').unwrap_or(branch);
-        let right = without_start.strip_suffix('$').is_some_and(|prefix| {
-            prefix.bytes().rev().take_while(|b| *b == b'\\').count() % 2 == 0
-        });
-        let body = if right {
-            &without_start[..without_start.len() - 1]
-        } else {
-            without_start
+    // separately while carrying depth-0 inline flags across `|`.
+    let mut out = String::with_capacity(pat.len() + 24);
+    out.push_str("(?:");
+    let header_len = out.len();
+    let mut flags = InlineFlags::default();
+    let mut start_flags = flags;
+    let (mut body_start, mut left, mut at_branch_start) = (0usize, false, true);
+    let (mut depth, mut escape) = (0usize, false);
+    // Per-frame class state tracks leading `^`/`-`/`]`, range `-` endpoints
+    // (`[A-[]`, `[\--[]`, `[A-\x5a-[a]]`), and nested set operators
+    // (`--`, `&&`, `~~`).
+    let mut class_stack: Vec<ClassState> = Vec::new();
+    let mut tail = Tail::None;
+
+    let mut flush =
+        |end: usize, body_start: usize, start_flags: InlineFlags, left: bool, tail: Tail| {
+            if out.len() > header_len {
+                out.push('|');
+            }
+            let (body_end, right) = match tail {
+                Tail::Anchor(cut) => (cut, true),
+                Tail::None | Tail::Flags(_) => (end, false),
+            };
+            if !left {
+                out.push_str("(?su:.*)");
+            }
+            out.push_str("(?:");
+            start_flags.write_directive(&mut out);
+            out.push_str(&pat[body_start..body_end]);
+            out.push(')');
+            if !right {
+                out.push_str("(?su:.*)");
+            }
         };
-        if out.len() > 3 {
-            out.push('|');
-        }
-        if !left {
-            out.push_str("(?s:.*)");
-        }
-        out.push_str("(?:");
-        out.push_str(body);
-        out.push(')');
-        if !right {
-            out.push_str("(?s:.*)");
-        }
-    };
-    for (i, c) in pat.char_indices() {
+
+    let mut i = 0usize;
+    while i < pat.len() {
+        let c = pat[i..].chars().next().unwrap();
         if escape {
             escape = false;
+            i += c.len_utf8();
             continue;
         }
+        if let Some(state) = class_stack.last_mut() {
+            if *state == ClassState::RangeDash {
+                if c == ']' {
+                    class_stack.pop();
+                } else {
+                    *state = ClassState::Ready;
+                    if c == '\\' {
+                        if let Some(len) = hex_escape_len(&pat[i..]) {
+                            i += len;
+                            continue;
+                        }
+                        escape = true;
+                    }
+                }
+                i += c.len_utf8();
+                continue;
+            }
+            match (*state, c) {
+                (ClassState::Open, '^') => *state = ClassState::AfterCaret,
+                (ClassState::Open | ClassState::AfterCaret | ClassState::LeadingDash, '-') => {
+                    *state = ClassState::LeadingDash;
+                }
+                (ClassState::Open | ClassState::AfterCaret, ']') => *state = ClassState::Ready,
+                (_, ']') => {
+                    class_stack.pop();
+                }
+                (_, '[') => {
+                    *state = ClassState::Ready;
+                    class_stack.push(ClassState::Open);
+                }
+                (_, '\\') => {
+                    *state = ClassState::Atom;
+                    if let Some(len) = hex_escape_len(&pat[i..]) {
+                        i += len;
+                        continue;
+                    }
+                    escape = true;
+                }
+                (_, '&' | '-' | '~') if pat.as_bytes().get(i + 1) == Some(&(c as u8)) => {
+                    *state = ClassState::Ready;
+                    i += 2;
+                    continue;
+                }
+                (ClassState::Atom, '-') => *state = ClassState::RangeDash,
+                (_, '-') => *state = ClassState::Ready,
+                _ => *state = ClassState::Atom,
+            }
+            i += c.len_utf8();
+            continue;
+        }
+        if depth == 0 {
+            if c == '|' {
+                flush(i, body_start, start_flags, left, tail);
+                i += 1;
+                body_start = i;
+                start_flags = flags;
+                left = false;
+                at_branch_start = true;
+                tail = Tail::None;
+                continue;
+            }
+            if c == '('
+                && let Some(len) = standalone_inline_flags_len(&pat[i..])
+            {
+                flags.apply(&pat[i..i + len]);
+                if at_branch_start {
+                    start_flags = flags;
+                    body_start = i + len;
+                } else {
+                    tail.start_flags(i);
+                }
+                i += len;
+                continue;
+            }
+            if at_branch_start {
+                if c == '^' && !flags.0[FLAG_M] {
+                    left = true;
+                    i += 1;
+                    body_start = i;
+                    continue;
+                }
+                if pat[i..].starts_with(r"\A") {
+                    left = true;
+                    i += 2;
+                    body_start = i;
+                    continue;
+                }
+                at_branch_start = false;
+            }
+            if pat[i..].starts_with(r"\z") {
+                tail.mark_anchor(i);
+                i += 2;
+                continue;
+            }
+            if c == '$' && !flags.0[FLAG_M] {
+                tail.mark_anchor(i);
+                i += 1;
+                continue;
+            }
+        }
+        tail = Tail::None;
         match c {
             '\\' => escape = true,
-            '[' => class = true,
-            ']' => class = false,
-            '(' if !class => depth += 1,
-            ')' if !class => depth = depth.saturating_sub(1),
-            '|' if !class && depth == 0 => {
-                append(&pat[start..i]);
-                start = i + 1;
+            '[' => class_stack.push(ClassState::Open),
+            '(' => {
+                depth += 1;
+                if let Some(len) = named_capture_header_len(&pat[i..]) {
+                    i += len;
+                    continue;
+                }
             }
+            ')' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        i += c.len_utf8();
     }
-    append(&pat[start..]);
+    flush(pat.len(), body_start, start_flags, left, tail);
     out.push(')');
     out
 }
 
-fn extract_leading_inline_flags(pat: &str) -> (&str, &str) {
-    let mut rest = pat;
-    let mut prefix_len = 0usize;
-    while let Some(after_open) = rest.strip_prefix("(?") {
-        let Some(end) = after_open.find(')') else {
-            break;
-        };
-        let flags = &after_open[..end];
-        if flags.is_empty()
-            || !flags
-                .bytes()
-                .all(|b| matches!(b, b'i' | b'm' | b's' | b'u' | b'U' | b'x' | b'R' | b'-'))
-        {
-            break;
-        }
-        prefix_len += 2 + end + 1;
-        rest = &after_open[end + 1..];
-    }
-    (&pat[..prefix_len], rest)
-}
-
 fn anchored_full_string_regex(pat: &str) -> String {
     // Wrap full-string custom tool regexes with \A...\z for JSON Schema
-    // SearchRegex, preserving leading inline flags across top-level
-    // alternatives and stripping redundant top-level ^/\A and $/\z per branch.
-    let (leading_flags, pat) = extract_leading_inline_flags(pat);
-    let mut out = if leading_flags.is_empty() {
-        String::from(r"\A(?:")
-    } else {
-        format!(r"\A(?:{leading_flags}(?:")
-    };
-    let header_len = out.len();
-    let mut start = 0;
-    let (mut depth, mut class, mut class_start, mut class_negated, mut escape) =
-        (0usize, false, false, false, false);
-    let mut append = |branch: &str| {
-        let mut body = branch;
-        loop {
-            if let Some(rest) = body.strip_prefix('^') {
-                body = rest;
-            } else if let Some(rest) = body.strip_prefix(r"\A") {
-                body = rest;
-            } else {
-                break;
-            }
-        }
-        loop {
-            if let Some(prefix) = body.strip_suffix('$')
-                && prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
-            {
-                body = prefix;
-            } else if let Some(prefix) = body.strip_suffix(r"\z")
-                && prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 0
-            {
-                body = prefix;
-            } else {
-                break;
-            }
-        }
-        if out.len() > header_len {
-            out.push('|');
-        }
-        out.push_str("(?:");
-        out.push_str(body);
-        out.push(')');
-    };
-    for (i, c) in pat.char_indices() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        if class {
-            match c {
-                '\\' => {
-                    escape = true;
-                    class_start = false;
-                }
-                '^' if class_start && !class_negated => {
-                    class_negated = true;
-                }
-                ']' if class_start => {
-                    class_start = false;
-                }
-                ']' => {
-                    class = false;
-                    class_start = false;
-                    class_negated = false;
-                }
-                _ => {
-                    class_start = false;
-                }
-            }
-            continue;
-        }
-        match c {
-            '\\' => escape = true,
-            '[' => {
-                class = true;
-                class_start = true;
-                class_negated = false;
-            }
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            '|' if depth == 0 => {
-                append(&pat[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    append(&pat[start..]);
-    if leading_flags.is_empty() {
-        out.push_str(r")\z");
-    } else {
-        out.push_str(r"))\z");
-    }
-    out
+    // SearchRegex; derivre natively propagates start/end anchors across
+    // top-level alternations and preserves inline flags inside (?:...).
+    format!(r"\A(?:{pat})\z")
 }
 
 fn value_matches_kind(v: &Value, kind: &str) -> bool {
@@ -2198,6 +2363,7 @@ fn split_top_property(root: &Value, prop_schema: &Value) -> SplitBranches {
 pub(super) enum ParameterClose<'a> {
     Text(&'a str),
     Dsml(u32, &'a str),
+    Token(u32),
 }
 
 pub(super) fn forbidden_text_expr(
@@ -2295,6 +2461,14 @@ fn build_custom_regex_with_close_subgrammar(
                 "RAW_BODY: ({body}) \"</\"\nstart: RAW_BODY <[{id}]> {tail_lit}\n"
             )
         }
+        ParameterClose::Token(id) => {
+            let can_be_empty = super::lark_close::regex_can_be_empty(&rx, "")?;
+            if can_be_empty {
+                format!("RAW_BODY: ({body}) & /(?s:.+)/\nstart: RAW_BODY? <[{id}]>\n")
+            } else {
+                format!("RAW_BODY: ({body}) & /(?s:.+)/\nstart: RAW_BODY <[{id}]>\n")
+            }
+        }
     };
     let mut g = GrammarWithLexer::from_lark(rules);
     g.name = Some(sub_name);
@@ -2330,6 +2504,7 @@ fn lower_raw_string_with_close_expr(
         ParameterClose::Dsml(id, tag) => {
             format!("\"</\" <[{id}]> {}", serde_json::to_string(tag).unwrap())
         }
+        ParameterClose::Token(id) => format!("<[{id}]>"),
     };
     let obj = s_schema.as_object().unwrap();
 
@@ -2380,7 +2555,10 @@ fn lower_raw_string_with_close_expr(
     let pat = obj.get("pattern").and_then(Value::as_str);
 
     let mut clauses = Vec::new();
-    if matches!(close_delimiter, ParameterClose::Text(_)) {
+    if matches!(
+        close_delimiter,
+        ParameterClose::Text(_) | ParameterClose::Token(_)
+    ) {
         if let Some(forbid_expr) = forbidden_text_expr(close_delimiter, forbidden_substrings) {
             clauses.push(format!(
                 "(/(?s:.*)/ & ~(/(?s:.*)/ ({forbid_expr}) /(?s:.*)/))"
@@ -2395,9 +2573,11 @@ fn lower_raw_string_with_close_expr(
         };
         clauses.push(format!("/(?s:.){q}/"));
     }
+    let mut pat_lark = None;
     if let Some(p) = pat {
         let unanch = llguidance::regex_to_lark(&unanchored_regex(p), "");
         clauses.push(format!("/{unanch}/"));
+        pat_lark = Some(unanch);
     }
 
     let term = format!("RAW_BODY_{id}");
@@ -2418,8 +2598,148 @@ fn lower_raw_string_with_close_expr(
             "{term}: ({body}) \"</\"\n{rname}: {term} <[{id}]> {}\n",
             serde_json::to_string(tag).unwrap()
         )),
+        ParameterClose::Token(id) => {
+            let can_be_empty = min_len.unwrap_or(0) == 0
+                && match pat_lark.as_deref() {
+                    Some(rx) => super::lark_close::regex_can_be_empty(rx, "")?,
+                    None => true,
+                };
+            if can_be_empty {
+                rules.push_str(&format!(
+                    "{term}: ({body}) & /(?s:.+)/\n{rname}: {term}? <[{id}]>\n"
+                ));
+            } else {
+                rules.push_str(&format!(
+                    "{term}: ({body}) & /(?s:.+)/\n{rname}: {term} <[{id}]>\n"
+                ));
+            }
+        }
     }
     Ok(rname)
+}
+
+fn xml_string_literal_expr(s: &str, param_close_id: Option<u32>) -> String {
+    let plain_close = match param_close_id {
+        Some(id) => format!("<[{id}]>"),
+        None => serde_json::to_string("</param>").unwrap(),
+    };
+    let cdata_close = match param_close_id {
+        Some(id) => format!("\"]]>\" <[{id}]>"),
+        None => serde_json::to_string("]]></param>").unwrap(),
+    };
+    let s_lit = serde_json::to_string(s).unwrap();
+    let plain_ok = !s.contains('<') && !s.contains('&');
+    let cdata_ok = !s.contains("]]>");
+    match (plain_ok, cdata_ok) {
+        (true, true) => format!("({s_lit} {plain_close} | \"<![CDATA[\" {s_lit} {cdata_close})"),
+        (false, true) => format!("\"<![CDATA[\" {s_lit} {cdata_close}"),
+        (true, false) => format!("{s_lit} {plain_close}"),
+        (false, false) => {
+            let escaped = s.replace('&', "&amp;").replace('<', "&lt;");
+            format!("{} {plain_close}", serde_json::to_string(&escaped).unwrap())
+        }
+    }
+}
+
+fn lower_xml_string_param_expr(
+    tool_name: &str,
+    s_schema: &Value,
+    param_close_id: Option<u32>,
+    rules: &mut String,
+    counter: &mut usize,
+) -> Result<String> {
+    let obj = s_schema.as_object().unwrap();
+    if let Some(any_of) = obj.get("anyOf").and_then(Value::as_array) {
+        let mut alts = Vec::with_capacity(any_of.len());
+        for b in any_of {
+            alts.push(lower_xml_string_param_expr(
+                tool_name,
+                b,
+                param_close_id,
+                rules,
+                counter,
+            )?);
+        }
+        let id = *counter;
+        *counter += 1;
+        let rname = format!("xstr_{id}");
+        rules.push_str(&format!("{rname}: {}\n", alts.join(" | ")));
+        return Ok(rname);
+    }
+    if let Some(s) = obj.get("const").and_then(Value::as_str) {
+        let id = *counter;
+        *counter += 1;
+        let rname = format!("xstr_{id}");
+        rules.push_str(&format!(
+            "{rname}: {}\n",
+            xml_string_literal_expr(s, param_close_id)
+        ));
+        return Ok(rname);
+    }
+    if let Some(en) = obj.get("enum").and_then(Value::as_array) {
+        let id = *counter;
+        *counter += 1;
+        let rname = format!("xstr_{id}");
+        let alts: Vec<String> = en
+            .iter()
+            .map(|v| xml_string_literal_expr(v.as_str().unwrap(), param_close_id))
+            .collect();
+        rules.push_str(&format!("{rname}: {}\n", alts.join(" | ")));
+        return Ok(rname);
+    }
+
+    let plain_close = match param_close_id {
+        Some(id) => ParameterClose::Token(id),
+        None => ParameterClose::Text("</param>"),
+    };
+    let (cdata_close, cdata_tail) = match param_close_id {
+        Some(id) => (ParameterClose::Text("]]>"), format!(" <[{id}]>")),
+        None => (ParameterClose::Text("]]></param>"), String::new()),
+    };
+    let plain_r = lower_raw_string_with_close_expr(
+        tool_name,
+        s_schema,
+        plain_close,
+        &["<", "&"],
+        rules,
+        counter,
+    )?;
+    let cdata_r = lower_raw_string_with_close_expr(
+        tool_name,
+        s_schema,
+        cdata_close,
+        &["]]>"],
+        rules,
+        counter,
+    )?;
+    let id = *counter;
+    *counter += 1;
+    let rname = format!("xstr_{id}");
+    rules.push_str(&format!(
+        "{rname}: {plain_r} | \"<![CDATA[\" {cdata_r}{cdata_tail}\n"
+    ));
+    Ok(rname)
+}
+
+fn build_xml_string_param_subgrammar(
+    tool_name: &str,
+    sub_name: String,
+    s_schema: &Value,
+    param_close_id: Option<u32>,
+) -> Result<GrammarWithLexer> {
+    let mut rules = String::new();
+    let mut counter = 0usize;
+    let start_expr = lower_xml_string_param_expr(
+        tool_name,
+        s_schema,
+        param_close_id,
+        &mut rules,
+        &mut counter,
+    )?;
+    rules.push_str(&format!("start: {start_expr}\n"));
+    let mut g = GrammarWithLexer::from_lark(rules);
+    g.name = Some(sub_name);
+    Ok(g)
 }
 
 fn push_json_param_subgrammar(
@@ -2626,6 +2946,13 @@ impl GrammarCompiler {
             ToolParserKind::GlmArgumentTags => {
                 self.compile_strict_glm(answer_constraint, envelope, plan, presentation)
             }
+            ToolParserKind::XmlFunctionElements => self.compile_strict_xml_function(
+                answer_constraint,
+                envelope,
+                plan,
+                presentation,
+                &mut budget,
+            ),
             ToolParserKind::Atem => self.compile_forced_atem(answer_constraint, envelope, plan),
             other => Err(grammar_err(format!(
                 "strict function tool schemas are not supported for {other:?} tool syntax"
@@ -4092,6 +4419,379 @@ impl GrammarCompiler {
                     "forced ATEM tool grammar cannot continue an already-opened tool body",
                 ));
             }
+        }
+        self.finish_composed(rules, subgrammars)
+    }
+
+    fn compile_strict_xml_function(
+        &self,
+        answer_constraint: Option<AnswerConstraint<'_>>,
+        envelope: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        mut presentation: Option<&mut crate::output::tagged::OutputConfig>,
+        budget: &mut ExpansionBudget,
+    ) -> Result<RequestGrammar> {
+        let mut rules = String::from("ws: /[ \\t\\r\\n]*/\n");
+        let mut subgrammars = Vec::new();
+        let has_structured_answer = self.prepare_answer_subgrammar(
+            answer_constraint,
+            true,
+            !plan.require_call,
+            &mut subgrammars,
+        )?;
+        if !has_structured_answer && !plan.require_call {
+            push_tagged_answer(&mut subgrammars, r"<function[ \t\r\n]*name[ \t\r\n]*=");
+        }
+
+        let fn_open_id = self.token_id("<function");
+        let fn_open_tok = self.marker("<function");
+        let fn_close_tok = self.marker("</function>");
+        let param_open_tok = self.marker("<param");
+        let param_close_id = self.token_id("</param>");
+        let param_close_tok = self.marker("</param>");
+        let plain_close = match param_close_id {
+            Some(id) => ParameterClose::Token(id),
+            None => ParameterClose::Text("</param>"),
+        };
+        let (cdata_close, cdata_tail) = match param_close_id {
+            Some(id) => (ParameterClose::Text("]]>"), format!(" <[{id}]>")),
+            None => (ParameterClose::Text("]]></param>"), String::new()),
+        };
+
+        let mut func_alts = Vec::new();
+        let mut constrained_names = Vec::new();
+
+        for (t_idx, tool) in plan.tools.iter().enumerate() {
+            if tool.name.is_empty()
+                || tool.name.contains(['"', '<', '>', '\r', '\n'])
+                || tool
+                    .bare_alias
+                    .as_ref()
+                    .is_some_and(|a| a.is_empty() || a.contains(['"', '<', '>', '\r', '\n']))
+            {
+                return Err(grammar_err(format!(
+                    "tool {:?} name contains characters unsupported by XML function attribute framing",
+                    tool.name
+                )));
+            }
+            let name_close = serde_json::to_string(&format!("{}\">", tool.name)).unwrap();
+            match tool.constraint {
+                ToolConstraint::StrictSchema(schema) => {
+                    constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
+                    let empty = Map::new();
+                    let props = schema
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .unwrap_or(&empty);
+                    let mut hints =
+                        wire_hints(presentation.as_deref_mut(), &tool.name, !props.is_empty())?;
+                    let mut param_seq = Vec::with_capacity(props.len());
+                    for (p_idx, (prop_name, prop_schema)) in props.iter().enumerate() {
+                        let split = split_top_property(schema, prop_schema);
+                        if let SplitBranches::Pure {
+                            string_branch,
+                            nonstring_branch,
+                        } = &split
+                        {
+                            for branch in [string_branch, nonstring_branch].into_iter().flatten() {
+                                if branch != prop_schema {
+                                    budget.value(branch)?;
+                                }
+                            }
+                        }
+                        let param_head = format!(
+                            "{param_open_tok} {}",
+                            serde_json::to_string(&format!(" name=\"{prop_name}\">")).unwrap()
+                        );
+                        let pname = format!("xml_param_{t_idx}_{p_idx}");
+                        match split {
+                            SplitBranches::Pure {
+                                string_branch: Some(sb),
+                                nonstring_branch: None,
+                            } => {
+                                set_wire_hint(&mut hints, prop_name, prop_schema, true);
+                                let s_sub = format!("xml_s_{t_idx}_{p_idx}");
+                                let g = build_xml_string_param_subgrammar(
+                                    &tool.name,
+                                    s_sub.clone(),
+                                    &sb,
+                                    param_close_id,
+                                )?;
+                                subgrammars.push(g);
+                                rules.push_str(&format!("{pname}: {param_head} @{s_sub}\n"));
+                            }
+                            SplitBranches::Pure {
+                                string_branch: None,
+                                nonstring_branch: Some(nb),
+                            } => {
+                                set_wire_hint(&mut hints, prop_name, prop_schema, false);
+                                let j_ref = push_json_param_subgrammar(
+                                    &mut subgrammars,
+                                    format!("xml_j_{t_idx}_{p_idx}"),
+                                    schema,
+                                    &nb,
+                                );
+                                rules.push_str(&format!(
+                                    "{pname}: {param_head} {j_ref} {param_close_tok}\n"
+                                ));
+                            }
+                            _ => {
+                                return Err(grammar_err(format!(
+                                    "strict tool {:?} property {prop_name:?} mixes string and non-string types, which is ambiguous in XML function-tag tool syntax",
+                                    tool.name
+                                )));
+                            }
+                        }
+                        param_seq.push(pname);
+                    }
+                    let fname = format!("xml_fn_{t_idx}");
+                    if param_seq.is_empty() {
+                        rules.push_str(&format!("{fname}: {name_close} ws {fn_close_tok}\n"));
+                    } else {
+                        rules.push_str(&format!(
+                            "{fname}: {name_close} ws {} ws {fn_close_tok}\n",
+                            param_seq.join(" ws ")
+                        ));
+                    }
+                    func_alts.push(fname);
+                }
+                ToolConstraint::CustomGrammar { syntax, source } => {
+                    constrained_names.push(tool.name.clone());
+                    if let Some(alias) = &tool.bare_alias {
+                        constrained_names.push(alias.clone());
+                    }
+                    let param_head = format!(
+                        "{param_open_tok} {}",
+                        serde_json::to_string(" name=\"input\">").unwrap()
+                    );
+                    let pname = format!("xml_param_{t_idx}_0");
+                    let cc_sub = format!("xml_cc_{t_idx}");
+                    let gc = if syntax == "lark" {
+                        build_custom_lark_with_close_subgrammar(
+                            cc_sub.clone(),
+                            source,
+                            cdata_close,
+                            &["]]>"],
+                        )?
+                    } else {
+                        build_custom_regex_with_close_subgrammar(
+                            cc_sub.clone(),
+                            source,
+                            cdata_close,
+                            &["]]>"],
+                        )?
+                    };
+                    subgrammars.push(gc);
+                    if source.len() <= MAX_GRAMMAR_BYTES / 4 {
+                        let cp_sub = format!("xml_cp_{t_idx}");
+                        let gp = if syntax == "lark" {
+                            build_custom_lark_with_close_subgrammar(
+                                cp_sub.clone(),
+                                source,
+                                plain_close,
+                                &["<", "&"],
+                            )?
+                        } else {
+                            build_custom_regex_with_close_subgrammar(
+                                cp_sub.clone(),
+                                source,
+                                plain_close,
+                                &["<", "&"],
+                            )?
+                        };
+                        subgrammars.push(gp);
+                        rules.push_str(&format!(
+                            "{pname}: {param_head} (@{cp_sub} | \"<![CDATA[\" @{cc_sub}{cdata_tail})\n"
+                        ));
+                    } else {
+                        rules.push_str(&format!(
+                            "{pname}: {param_head} \"<![CDATA[\" @{cc_sub}{cdata_tail}\n"
+                        ));
+                    }
+                    let fname = format!("xml_fn_{t_idx}");
+                    rules.push_str(&format!("{fname}: {name_close} ws {pname} ws {fn_close_tok}\n"));
+                    func_alts.push(fname);
+                }
+                ToolConstraint::Free => {
+                    func_alts.push(format!("({name_close} @xml_free_params {fn_close_tok})"));
+                }
+            }
+        }
+
+        if plan.tools.iter().any(|t| t.constraint.is_free()) || plan.allow_undeclared {
+            let plain_val = match param_close_id {
+                Some(id) => format!(
+                    "XML_FREE_PLAIN: /[^<]+/\nxml_free_plain: XML_FREE_PLAIN? <[{id}]>\n"
+                ),
+                None => "xml_free_plain[suffix=\"</param>\"]: /[^<]*/\n".to_owned(),
+            };
+            let cdata_val = match param_close_id {
+                Some(id) => format!(
+                    "XML_FREE_CDATA: (/(?s:.*)/ & ~(/(?s:.*)/ \"]]>\" /(?s:.*)/))\n\
+                     xml_free_cdata_inner[suffix=\"]]>\"]: XML_FREE_CDATA\n\
+                     xml_free_cdata: \"<![CDATA[\" xml_free_cdata_inner <[{id}]>\n"
+                ),
+                None => String::from(
+                    "XML_FREE_CDATA: (/(?s:.*)/ & ~(/(?s:.*)/ \"]]>\" /(?s:.*)/))\n\
+                     xml_free_cdata_inner[suffix=\"]]></param>\"]: XML_FREE_CDATA\n\
+                     xml_free_cdata: \"<![CDATA[\" xml_free_cdata_inner\n",
+                ),
+            };
+            let mut fg = GrammarWithLexer::from_lark(format!(
+                "ws: /[ \\t\\r\\n]*/\n\
+                 XML_FREE_KEY: /[^\"<>\\r\\n]+/\n\
+                 {plain_val}\
+                 {cdata_val}\
+                 xml_free_param: {param_open_tok} \" name=\\\"\" XML_FREE_KEY \"\\\">\" (xml_free_plain | xml_free_cdata)\n\
+                 start: (ws xml_free_param)* ws\n"
+            ));
+            fg.name = Some("xml_free_params".into());
+            subgrammars.push(fg);
+        }
+
+        if plan.allow_undeclared {
+            let excl = constrained_names
+                .iter()
+                .map(|n| serde_json::to_string(&format!("{n}\">")).unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let other = if excl.is_empty() {
+                "OTHER: /[^\"<>\\s\\r\\n]+\">/\n".to_owned()
+            } else {
+                format!("OTHER: (/[^\"<>\\s\\r\\n]+\">/ & ~({excl}))\n")
+            };
+            let mut og = GrammarWithLexer::from_lark(format!("{other}start: OTHER\n"));
+            og.name = Some("xml_other_name".into());
+            subgrammars.push(og);
+            func_alts.push(format!("(@xml_other_name @xml_free_params {fn_close_tok})"));
+        }
+
+        if func_alts.is_empty() {
+            return Err(grammar_err(
+                "strict tool grammar requires at least one active tool",
+            ));
+        }
+
+        rules.push_str(&format!(
+            "xml_fn_after_name: {}\n\
+             tool_after_open: \" name=\\\"\" xml_fn_after_name\n\
+             tool: {fn_open_tok} tool_after_open\n",
+            func_alts.join(" | ")
+        ));
+        let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
+        rules.push_str(&format!("tools: tool{tail_tools}\n"));
+
+        let body_branches = if has_structured_answer {
+            if plan.require_call {
+                "tools".to_owned()
+            } else {
+                "(@answer | tools)".to_owned()
+            }
+        } else if plan.require_call {
+            "tools".to_owned()
+        } else {
+            let pre_call = match fn_open_id {
+                Some(_) => {
+                    let mut pg = GrammarWithLexer::from_lark(
+                        "PRE: (/(?s:.+)/ & ~(/(?s:.*)/ /<function[ \\t\\r\\n]*name[ \\t\\r\\n]*=/ /(?s:.*)/))\n\
+                         start: PRE\n"
+                            .to_owned(),
+                    );
+                    pg.name = Some("xml_pre_call".into());
+                    subgrammars.push(pg);
+                    "@xml_pre_call tools | tools".to_owned()
+                }
+                None => {
+                    let mut pg = GrammarWithLexer::from_lark(
+                        "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ /<function[ \\t\\r\\n]*name[ \\t\\r\\n]*=/ /(?s:.*)/))\n\
+                         start[suffix=\"<function name=\\\"\"]: PRE\n"
+                            .to_owned(),
+                    );
+                    pg.name = Some("xml_pre_call".into());
+                    subgrammars.push(pg);
+                    format!("@xml_pre_call xml_fn_after_name{tail_tools} | tools")
+                }
+            };
+            rules.push_str(&format!("xml_tools_from_prose: {pre_call}\n"));
+            "(@plain_answer | xml_tools_from_prose)".to_owned()
+        };
+
+        if envelope.tool_body_start {
+            rules.push_str(&format!("start: tool_after_open{tail_tools} ws\n"));
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
+            if envelope.tool_ends_reasoning {
+                let xml_reasoning_region = |name: &str, close: &str| -> String {
+                    let mut forbidden = Vec::new();
+                    if self.token_id(end).is_none() {
+                        forbidden.push(serde_json::to_string(end).unwrap());
+                    }
+                    if fn_open_id.is_none() {
+                        forbidden.push(serde_json::to_string("<function").unwrap());
+                    } else {
+                        // `ThinkReasoning` and `TaggedOutput` match `<function` on decoded text
+                        // without token-ID gating, so ordinary-byte `<function name=...` inside
+                        // reasoning must stay forbidden even when `<function` is a special token.
+                        forbidden.push("/<function[ \\t\\r\\n]*name[ \\t\\r\\n]*=/".to_owned());
+                    }
+                    let text = format!(
+                        "(/(?s:.*)/ & ~(/(?s:.*)/ ({}) /(?s:.*)/))",
+                        forbidden.join(" | ")
+                    );
+                    let excluded: Vec<u32> = [end, "<function"]
+                        .into_iter()
+                        .filter_map(|e| self.token_id(e))
+                        .collect();
+                    let specials: Vec<String> = self
+                        .special_tokens
+                        .iter()
+                        .filter(|(id, _)| !excluded.contains(id) && !self.eos_ids.contains(id))
+                        .map(|(id, _)| id.to_string())
+                        .collect();
+                    let terminal = format!("{}_TEXT", name.to_uppercase());
+                    let ending = if let Some(id) = self.token_id(close) {
+                        format!("{name}_end: {terminal} <[{id}]>\n")
+                    } else {
+                        format!(
+                            "{name}_end[suffix={}]: {terminal}\n",
+                            serde_json::to_string(close).unwrap()
+                        )
+                    };
+                    let prefix = if specials.is_empty() {
+                        String::new()
+                    } else {
+                        format!("({terminal} <[{}]>)* ", specials.join(","))
+                    };
+                    format!("{terminal}: {text}\n{ending}{name}: {prefix}{name}_end\n")
+                };
+                let mut rd = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_done\n",
+                    xml_reasoning_region("reasoning_done", end)
+                ));
+                rd.name = Some("xml_rdone".into());
+                subgrammars.push(rd);
+                let mut rt = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning_tool\n",
+                    xml_reasoning_region("reasoning_tool", "<function")
+                ));
+                rt.name = Some("xml_rtool".into());
+                subgrammars.push(rt);
+                rules.push_str(&format!(
+                    "start: (@xml_rdone ws {body_branches} | @xml_rtool tool_after_open{tail_tools}) ws\n"
+                ));
+            } else {
+                let mut rg = GrammarWithLexer::from_lark(format!(
+                    "{}start: reasoning\n",
+                    self.region("reasoning", end)
+                ));
+                rg.name = Some("xml_reasoning".into());
+                subgrammars.push(rg);
+                rules.push_str(&format!("start: @xml_reasoning ws {body_branches} ws\n"));
+            }
+        } else {
+            rules.push_str(&format!("start: ws {body_branches} ws\n"));
         }
         self.finish_composed(rules, subgrammars)
     }
@@ -8152,7 +8852,7 @@ eof_line: \"*** End of File\" LF
     #[test]
     fn anchored_full_string_regex_preserves_leading_inline_flags_across_alternatives() {
         let anchored = anchored_full_string_regex("(?i)a|b");
-        assert_eq!(anchored, r"\A(?:(?i)(?:(?:a)|(?:b)))\z");
+        assert_eq!(anchored, r"\A(?:(?i)a|b)\z");
 
         let tokenizer = crate::grammar::tests::byte_tokenizer();
         let compiler = GrammarCompiler::new(&tokenizer, 288, &[256], &[]).unwrap();
@@ -8181,7 +8881,7 @@ eof_line: \"*** End of File\" LF
 
         // Scoped flag group (?i:a)|b must remain scoped to the first branch only.
         let scoped = anchored_full_string_regex("(?i:a)|b");
-        assert_eq!(scoped, r"\A(?:(?:(?i:a))|(?:b))\z");
+        assert_eq!(scoped, r"\A(?:(?i:a)|b)\z");
         let scoped_schema = json!({ "type": "string", "pattern": scoped });
         let mut rg = compiler.compile_json_schema(&scoped_schema).unwrap();
         rg.advance(u32::from(b'"')).unwrap();
@@ -8192,16 +8892,10 @@ eof_line: \"*** End of File\" LF
 
     #[test]
     fn anchored_full_string_regex_handles_leading_closing_bracket_in_char_class() {
-        assert_eq!(anchored_full_string_regex("[]|]"), r"\A(?:(?:[]|]))\z");
-        assert_eq!(anchored_full_string_regex("[^]|]"), r"\A(?:(?:[^]|]))\z");
-        assert_eq!(
-            anchored_full_string_regex("[^^]|b"),
-            r"\A(?:(?:[^^])|(?:b))\z"
-        );
-        assert_eq!(
-            anchored_full_string_regex(r"[\]]|b"),
-            r"\A(?:(?:[\]])|(?:b))\z"
-        );
+        assert_eq!(anchored_full_string_regex("[]|]"), r"\A(?:[]|])\z");
+        assert_eq!(anchored_full_string_regex("[^]|]"), r"\A(?:[^]|])\z");
+        assert_eq!(anchored_full_string_regex("[^^]|b"), r"\A(?:[^^]|b)\z");
+        assert_eq!(anchored_full_string_regex(r"[\]]|b"), r"\A(?:[\]]|b)\z");
 
         let tokenizer = crate::grammar::tests::byte_tokenizer();
         let compiler = GrammarCompiler::new(&tokenizer, 288, &[256], &[]).unwrap();
@@ -8224,6 +8918,429 @@ eof_line: \"*** End of File\" LF
         assert!(rg.allows(u32::from(b'a')));
         assert!(!rg.allows(u32::from(b']')));
         assert!(!rg.allows(u32::from(b'|')));
+    }
+
+    #[test]
+    fn unanchored_regex_preserves_inline_flags_and_respects_multiline() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let accepts = |pat: &str, input: &str| {
+            compiler
+                .compile_text("regex", &unanchored_regex(pat))
+                .unwrap_or_else(|e| panic!("pattern {pat:?} failed to compile: {e}"))
+                .validate(input)
+                .is_ok()
+        };
+
+        for (pat, yes, no) in [
+            ("(?i)^foo$", &["foo", "FOO"][..], &["xfoo", "fooy"][..]),
+            ("(?i)foo|bar", &["xFOOy", "xBARy"], &["baz"]),
+            ("(?i)(?s)a.b|c", &["xA\nBy", "xCy"], &["d"]),
+            ("(?i-s)^a.b$", &["AxB"], &["A\nB", "xAxB"]),
+            ("(?-s)a.b", &["p\naxb\nq"], &["a\nb"]),
+            ("(?i:foo)|bar", &["xFOOy", "xbary"], &["xBARy"]),
+            ("a|(?i)^b$", &["xay", "b", "B"], &["xb", "by"]),
+            ("(?i)a|(?-i)^b$", &["xAy", "b"], &["B", "xb"]),
+            ("a|(?i)b|c", &["a", "b", "B", "c", "C", "xCy"], &["A", "d"]),
+            ("(?i)a|(?-i)b|c", &["a", "A", "b", "c"], &["B", "C"]),
+            (
+                "^(?i)foo|bar",
+                &["foo", "FOO", "FOOx", "BAR", "xBAR"],
+                &["xFOO"],
+            ),
+            ("foo(?i)bar|baz", &["fooBAR", "BAZ", "xBAZy"], &["FOObar"]),
+            ("a|(?s)b|c.d", &["a", "b", "c\nd", "xc\ndy"], &["e"]),
+            ("^(?i)foo$", &["foo", "FOO"], &["xfoo", "fooy"]),
+            ("^(?i)^foo$", &["foo", "FOO"], &["xfoo", "fooy"]),
+            (r"(?m)\Afoo\z", &["foo"], &["xfoo", "fooy"]),
+            ("(?m:foo)$", &["xfoo"], &["fooy"]),
+            ("((?m)foo)$", &["xfoo"], &["fooy"]),
+            ("(?m)a|(?-m)^b$", &["xay", "b"], &["xb", "by"]),
+            ("(?m)a|(?-m)b|^c$", &["xay", "xby", "c"], &["xc", "cy"]),
+            ("(?m)(?-m)^foo$", &["foo"], &["xfoo"]),
+            (r"(?m)foo\$", &["xfoo$y"], &["xfooy"]),
+            // Trailing standalone inline flags after `$` preserve pre-flag multiline state
+            // while carrying the updated flag state into subsequent branches.
+            ("foo$(?i)", &["foo", "xfoo"], &["FOO", "fooy"]),
+            ("foo$(?i)|bar", &["xfoo", "BAR", "xBARy"], &["FOO", "fooy"]),
+            ("(?i)foo$(?-i)|bar", &["xFOO", "xbar"], &["FOOy", "BAR"]),
+            (
+                "(?i)^foo$(?-i)|bar",
+                &["FOO", "xbar"],
+                &["xFOO", "FOOy", "BAR"],
+            ),
+            ("^foo$(?m)|bar", &["foo", "bar", "xbary"], &["xfoo", "fooy"]),
+            (r"foo\(\?i\)|bar", &["xfoo(?i)y", "xbar"], &["BAR"]),
+            (r"foo\\(?i)|bar", &[r"xfoo\y", "xBARy"], &[r"FOO\"]),
+            (r"foo\$(?i)|bar", &["xfoo$y", "xBARy"], &["foo"]),
+            (r"foo\\$(?i)|bar", &[r"xfoo\", "xBARy"], &[r"foo\y"]),
+            // Non-unicode mode: injected `(?su:.*)` padding stays valid UTF-8.
+            ("(?-u)foo", &["foo", "xfooy", "\nfoo\n"], &["bar"]),
+            ("(?-u)[a-z]+", &["abc", "1abc2"], &["123"]),
+            ("(?-u)foo|bar", &["xfooy", "xbary"], &["baz"]),
+            ("(?-u)", &["", "abc", "\n"], &[]),
+            // Empty / flags-only and multi-byte UTF-8 patterns.
+            ("(?i)", &["", "abc"], &[]),
+            ("(?i)^$", &[""], &["a"]),
+            ("", &["", "abc", "\n"], &[]),
+            ("^日本語$", &["日本語"], &["a日本語", "日本語b"]),
+            ("[日本語|a]", &["日", "本", "語", "|", "a", "x語y"], &["b"]),
+            ("(?i)^café$", &["café", "CAFÉ"], &["xcafé", "caféy"]),
+        ] {
+            for s in yes {
+                assert!(accepts(pat, s), "{pat:?} should accept {s:?}");
+            }
+            for s in no {
+                assert!(!accepts(pat, s), "{pat:?} should reject {s:?}");
+            }
+        }
+
+        // Multiline `^`/`$` are line anchors (StartLF/EndLF), not string anchors.
+        // Do not strip them silently into string anchors; let derivre reject them.
+        for unsupported in [
+            "(?m)^foo$",
+            "foo(?m)$",
+            "foo(?m)$(?-m)",
+            "^foo$(?m)$",
+            "a|(?m)^b$",
+            "a|(?m)b|^c$",
+            "^foo$(?m)|^bar$",
+            "(?-)^foo$",
+            "(?--i)^foo$",
+            "(?i-)^foo$",
+            "(?ii)foo",
+            "(?m-m)^foo$",
+            "(?-ii)foo",
+            "foo(?ii)$",
+            "foo$(?ii)",
+            "a|(?ii)b",
+        ] {
+            assert!(
+                compiler
+                    .compile_text("regex", &unanchored_regex(unsupported))
+                    .is_err(),
+                "unanchored_regex({unsupported:?}) must be rejected by derivre"
+            );
+        }
+
+        // Verify anchored_full_string_regex through compile_json_schema (real caller path).
+        let accepts_anchored = |pat: &str, input: &str| {
+            let schema = json!({ "type": "string", "pattern": anchored_full_string_regex(pat) });
+            let mut rg = compiler
+                .compile_json_schema(&schema)
+                .unwrap_or_else(|e| panic!("anchored {pat:?} failed to compile: {e}"));
+            let quoted = serde_json::to_string(input).unwrap();
+            quoted
+                .bytes()
+                .map(u32::from)
+                .chain([256])
+                .all(|t| rg.advance(t).is_ok())
+        };
+        for unsupported in ["(?m)^foo$", "a|(?m)b|^c$", "foo(?m)$"] {
+            let schema =
+                json!({ "type": "string", "pattern": anchored_full_string_regex(unsupported) });
+            assert!(
+                compiler.compile_json_schema(&schema).is_err(),
+                "anchored_full_string_regex({unsupported:?}) must be rejected by derivre"
+            );
+        }
+        for (pat, yes, no) in [
+            (
+                "a|(?i)b|c",
+                &["a", "b", "B", "c", "C"][..],
+                &["A", "ab"][..],
+            ),
+            ("(?m)a|(?-m)b|^c$", &["a", "b", "c"], &["xc", "cy"]),
+            ("foo$(?i)", &["foo"], &["FOO", "xfoo", "fooy"]),
+            ("foo$(?i)|bar", &["foo", "bar", "BAR"], &["FOO", "xfoo"]),
+            ("^[A-[]|a$", &["A", "[", "a"], &["b", "Aa"]),
+            ("(?:^foo$)", &["foo"], &["xfoo", "fooy"]),
+            ("(?-u)foo", &["foo"], &["xfoo", "fooy"]),
+        ] {
+            for s in yes {
+                assert!(accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn regex_lowering_handles_char_classes_anchors_and_escapes() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let accepts_unanchored = |pat: &str, input: &str| {
+            compiler
+                .compile_text("regex", &unanchored_regex(pat))
+                .unwrap_or_else(|e| panic!("unanchored {pat:?} failed to compile: {e}"))
+                .validate(input)
+                .is_ok()
+        };
+        let accepts_anchored = |pat: &str, input: &str| {
+            let schema = json!({ "type": "string", "pattern": anchored_full_string_regex(pat) });
+            let mut rg = compiler
+                .compile_json_schema(&schema)
+                .unwrap_or_else(|e| panic!("anchored {pat:?} failed to compile: {e}"));
+            let quoted = serde_json::to_string(input).unwrap();
+            quoted
+                .bytes()
+                .map(u32::from)
+                .chain([256])
+                .all(|t| rg.advance(t).is_ok())
+        };
+
+        // Character classes: leading `]`, escapes, POSIX classes, range endpoints
+        // ending in `[`, and nested set ops (`&&`, `--`, `~~`).
+        for (pat, yes, no) in [
+            ("[]|a]", &["]", "|", "a"][..], &["b"][..]),
+            ("[^]|a]", &["b"], &["]", "|", "a"]),
+            ("[a|b]", &["a", "|", "b"], &["c"]),
+            (r"[\]|a]", &["]", "|", "a"], &["b"]),
+            (r"[\[]|a", &["[", "a"], &["b"]),
+            ("[[:alpha:]|]", &["A", "z", "|"], &["5"]),
+            ("[[:^alpha:]|]", &["5", "|"], &["a"]),
+            ("[a-z&&[^c|d]]", &["a", "b", "e"], &["c", "|", "d"]),
+            ("[A-[]", &["A", "Z", "["], &["a", "]"]),
+            ("[A-[|b]", &["A", "[", "|", "b"], &["a", "]"]),
+            ("[a--[|]]", &["a"], &["|", "b"]),
+            ("[a-z--[|]]", &["a", "z"], &["|", "0"]),
+            ("[a-z~~[|]]", &["a", "|"], &["0"]),
+            ("[a-z-[|]]", &["a", "-", "|"], &["0"]),
+            (r"[ -\--[|]]", &[" ", "-", "|"], &["a"]),
+            ("[-[|]]", &["-", "|"], &["a"]),
+            ("[--[|]]", &["-", "|"], &["a"]),
+            ("[]-[|]]", &["]", "-", "|"], &["a"]),
+            ("[a--[b]]|c", &["a", "c"], &["b", "d"]),
+            ("[[a-z]--[aeiou]]|b", &["b", "c", "z"], &["a", "e"]),
+            ("[A---]|b", &["A", "b"], &["-", "c"]),
+            (
+                r"[A-\x5a-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+            (
+                r"[A-\x{5a}-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+            (
+                r"[A-\u005a-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+            (
+                r"[A-\U0000005a-[a]|b]",
+                &["A", "Z", "-", "a", "|", "b"],
+                &["(", ")", "?", "s", "u", ":", ".", "*"],
+            ),
+        ] {
+            for s in yes {
+                assert!(accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+                assert!(accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+                assert!(!accepts_anchored(pat, s), "anchored {pat:?} on {s:?}");
+            }
+        }
+
+        // Unescaped `[` as a character-class range upper bound with anchors and `|`.
+        for (pat, yes, no) in [
+            (
+                "^[A-[]|a",
+                &["A", "[x", "a", "xa", "ax"][..],
+                &["xA", "x["][..],
+            ),
+            ("[A-[]$", &["A", "xA", "x["], &["Ax", "[x"]),
+            ("^[A-[]|a$", &["A", "[x", "a", "xa"], &["xA", "ax"]),
+            ("[^A-[]$", &["a", "xa", "Aa"], &["A", "aA", "a["]),
+            (r"[\--[]$", &["-", "x-", "xA", "x["], &["-x", "[x"]),
+            ("[-A-[]$", &["-", "x-", "xA", "x["], &["-x", "[x"]),
+            ("[]-A-[]$", &["]", "x]", "x-", "x["], &["]x", "[x"]),
+            ("[ -&&-[]$", &[" ", "x&", "x["], &["[x", "ax"]),
+            ("[a--[b]]|c$", &["a", "xay", "c", "xc"], &["b", "cx"]),
+            (
+                "[[a-z]--[aeiou]]|a$",
+                &["c", "xcy", "a", "ea"],
+                &["e", "ae", "ei"],
+            ),
+            (
+                r"^[A-\x5a-[a](]foo|bar",
+                &["Afoo", "Afoox", "afoo", "(foo", "bar", "xbar"],
+                &["xAfoo", "x(foo"],
+            ),
+            (
+                r"[A-\x5a-[a](]foo$",
+                &["Afoo", "xAfoo", "x(foo"],
+                &["Afoox", "(foox"],
+            ),
+            (r"[\x5a-[]$", &["Z", "xZ", "x["], &["Zx", "[x"]),
+            (r"[\x{5a}-[]$", &["Z", "xZ", "x["], &["Zx", "[x"]),
+            ("(?<a[>foo)$", &["foo", "xfoo"], &["foox"]),
+            ("(?P<a[>foo)$", &["foo", "xfoo"], &["foox"]),
+            ("((?<a[>foo))$", &["foo", "xfoo"], &["foox"]),
+            (
+                "^(?<a[>foo)|bar",
+                &["foo", "foox", "bar", "xbar"],
+                &["xfoo"],
+            ),
+        ] {
+            for s in yes {
+                assert!(accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+        }
+
+        // Invalid range (`a` > `[`) or unclosed nested class after leading `-`/`]`
+        // must be rejected by derivre in both unanchored and anchored lowering.
+        for invalid in ["[a-[]$", "[a-[|b]", "[-[]$", "[--[]$", "[^-[]$", "[]-[]$"] {
+            assert!(
+                compiler
+                    .compile_text("regex", &unanchored_regex(invalid))
+                    .is_err(),
+                "unanchored_regex({invalid:?}) must be rejected by derivre"
+            );
+            let schema =
+                json!({ "type": "string", "pattern": anchored_full_string_regex(invalid) });
+            assert!(
+                compiler.compile_json_schema(&schema).is_err(),
+                "anchored_full_string_regex({invalid:?}) must be rejected by derivre"
+            );
+        }
+
+        // Anchors, repeated/mixed anchors, empty branches, and escaped metacharacters.
+        for (pat, yes, no) in [
+            (r"\Afoo\z", &["foo"][..], &["xfoo", "fooy"][..]),
+            (r"\Afoo", &["foo", "fooy"], &["xfoo"]),
+            (r"foo\z", &["foo", "xfoo"], &["fooy"]),
+            ("^^foo$$", &["foo"], &["xfoo", "fooy"]),
+            (r"\A^foo$\z", &["foo"], &["xfoo", "fooy"]),
+            ("^$", &[""], &["a"]),
+            (r"\A\z", &[""], &["a"]),
+            ("|foo", &["", "x", "foo"], &[]),
+            ("foo|", &["", "x", "foo"], &[]),
+            ("^|foo$", &["", "x", "foo"], &[]),
+            ("^foo|bar$", &["foox", "xbar"], &["xfoox", "bary"]),
+            (r"\^", &["a^b"], &["ab"]),
+            (r"\$", &["a$b"], &["ab"]),
+            (r"\\$", &[r"a\"], &[r"\a"]),
+            (r"\\A", &[r"x\Ay"], &["xAy"]),
+            (r"\\z", &[r"x\zy"], &["xzy"]),
+            (r"\\\z", &[r"x\"], &[r"\x"]),
+            (r"foo\$$", &["xfoo$"], &["foo$y"]),
+            (r"foo\\$$", &[r"xfoo\"], &[r"foo\y"]),
+            (r"a\|b", &["xa|by"], &["xay"]),
+            (r"\[|a", &["x[y", "xay"], &["xyz"]),
+            (r"\]|a", &["x]y", "xay"], &["xyz"]),
+            (r"\(|a", &["x(y", "xay"], &["xyz"]),
+            (r"\)|a", &["x)y", "xay"], &["xyz"]),
+        ] {
+            for s in yes {
+                assert!(accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+            for s in no {
+                assert!(!accepts_unanchored(pat, s), "unanchored {pat:?} on {s:?}");
+            }
+        }
+
+        // Empty alternatives in anchored full-string mode match "" or the other branch.
+        for pat in ["|foo", "foo|"] {
+            assert!(accepts_anchored(pat, ""));
+            assert!(accepts_anchored(pat, "foo"));
+            assert!(!accepts_anchored(pat, "x"));
+        }
+        assert!(accepts_anchored(r"foo\\$$", r"foo\"));
+        assert!(!accepts_anchored(r"foo\\$$", r"foo\$"));
+        // Escaped backslash before `^` leaves an unescaped mid-pattern `^`, which derivre rejects.
+        assert!(
+            compiler
+                .compile_text("regex", &unanchored_regex(r"\\^"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lower_raw_string_with_close_expr_enforces_unanchored_regex_lowering() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+        let test_pattern = |pattern: &str, cases: &[(&str, bool)]| {
+            let schema = json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["v"],
+                "properties": { "v": { "type": "string", "pattern": pattern } }
+            });
+            validate_strict_tool_schema(&compiler, "weather", &schema).unwrap();
+            let env =
+                OutputPipeline::grammar_envelope(&qwen_special_config(&schema, 0, false)).unwrap();
+            let plan = qwen_special_plan(&schema, 0, false, true);
+            let grammar = compiler
+                .compile_with_strict_tools(None, Some(&env), &plan)
+                .unwrap();
+            for &(value, valid) in cases {
+                let text = format!(
+                    "<tool_call><function=weather><parameter=v>{value}</parameter></function></tool_call>"
+                );
+                let mut rg = grammar.clone();
+                let accepted = text
+                    .bytes()
+                    .map(u32::from)
+                    .chain([256])
+                    .all(|t| rg.advance(t).is_ok());
+                assert_eq!(accepted, valid, "pattern={pattern:?} value={value:?}");
+            }
+        };
+
+        test_pattern(
+            "(?i)^yes|no$",
+            &[
+                ("YESx", true),
+                ("xNO", true),
+                ("xYESx", false),
+                ("NOx", false),
+            ],
+        );
+        test_pattern("a|(?i)b|c", &[("C", true), ("xCy", true), ("A", false)]);
+        test_pattern("(?-u)foo", &[("xfooy", true), ("bar", false)]);
+        test_pattern(
+            r"\A[a-z]+\z",
+            &[("abc", true), ("1abc", false), ("abc1", false)],
+        );
+        test_pattern(
+            "[]|a]",
+            &[("]", true), ("|", true), ("a", true), ("z", false)],
+        );
+        test_pattern(
+            "^[A-[]|a",
+            &[
+                ("A", true),
+                ("[x", true),
+                ("a", true),
+                ("xa", true),
+                ("xA", false),
+                ("x[", false),
+            ],
+        );
+        test_pattern(
+            "[A-[]$",
+            &[("x[", true), ("xA", true), ("[x", false), ("Ax", false)],
+        );
+        test_pattern(
+            "^[A-[]|a$",
+            &[("[x", true), ("xa", true), ("xA", false), ("ax", false)],
+        );
+        test_pattern(
+            "[a--[|]]",
+            &[("a", true), ("xay", true), ("|", false), ("b", false)],
+        );
+
+        let multiline_schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["v"],
+            "properties": { "v": { "type": "string", "pattern": "(?m)^foo$" } }
+        });
+        assert!(validate_strict_tool_schema(&compiler, "weather", &multiline_schema).is_err());
     }
 
     #[test]
@@ -10569,5 +11686,365 @@ SOURCE: /[\s\S]+/
                 ("tool_31".into(), json!({"y": "b"})),
             ]
         );
+    }
+
+    #[test]
+    fn xml_function_elements_strict_custom_and_forced_grammars_round_trip() {
+        assert!(compiles_custom_tool_grammar(
+            ToolParserKind::XmlFunctionElements,
+            "lark"
+        ));
+        assert!(compiles_custom_tool_grammar(
+            ToolParserKind::XmlFunctionElements,
+            "regex"
+        ));
+        assert!(compiles_forced_tool_choice(
+            ToolParserKind::XmlFunctionElements,
+            false,
+            Some(OutputStart::Reasoning)
+        ));
+        assert!(!compiles_forced_tool_choice(
+            ToolParserKind::XmlFunctionElements,
+            true,
+            Some(OutputStart::Content)
+        ));
+
+        let strict_schema = json!({
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "minLength": 3, "maxLength": 32},
+                "mode": {"type": "string", "enum": ["plain", "a < b & c ]]> d"]},
+                "code": {"type": "string", "minLength": 4},
+                "lines": {"type": "integer", "minimum": 1, "maximum": 500},
+                "tags": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["path", "mode", "code", "lines", "tags"],
+            "additionalProperties": false
+        });
+
+        for use_special_tags in [false, true] {
+            let tok = if use_special_tags {
+                byte_tokenizer_with_special(&["<function", "</function>", "<param", "</param>"])
+            } else {
+                byte_tokenizer()
+            };
+            let compiler = GrammarCompiler::new(&tok, 320, &[256, 257], &[]).unwrap();
+            let validator =
+                validate_strict_tool_schema(&compiler, "db__write_snippet", &strict_schema)
+                    .unwrap();
+
+            let encode = |s: &str| -> Vec<u32> {
+                if !use_special_tags {
+                    return s.bytes().map(u32::from).collect();
+                }
+                let mut ids = Vec::new();
+                let mut rest = s;
+                let mut in_cdata = false;
+                let mut json_depth = 0usize;
+                let mut in_json_quote = false;
+                let mut json_escaped = false;
+                while !rest.is_empty() {
+                    if !in_cdata && json_depth == 0 && let Some(after) = rest.strip_prefix("<![CDATA[") {
+                        ids.extend("<![CDATA[".bytes().map(u32::from));
+                        rest = after;
+                        in_cdata = true;
+                        continue;
+                    }
+                    if in_cdata {
+                        if let Some(after) = rest.strip_prefix("]]>") {
+                            ids.extend("]]>".bytes().map(u32::from));
+                            rest = after;
+                            in_cdata = false;
+                        } else {
+                            ids.push(u32::from(rest.as_bytes()[0]));
+                            rest = &rest[1..];
+                        }
+                        continue;
+                    }
+                    if json_depth > 0 {
+                        let b = rest.as_bytes()[0];
+                        ids.push(u32::from(b));
+                        rest = &rest[1..];
+                        if in_json_quote {
+                            if json_escaped {
+                                json_escaped = false;
+                            } else if b == b'\\' {
+                                json_escaped = true;
+                            } else if b == b'"' {
+                                in_json_quote = false;
+                            }
+                        } else if b == b'"' {
+                            in_json_quote = true;
+                        } else if matches!(b, b'[' | b'{') {
+                            json_depth += 1;
+                        } else if matches!(b, b']' | b'}') {
+                            json_depth -= 1;
+                        }
+                        continue;
+                    }
+                    let mut matched = false;
+                    for marker in ["</function>", "</param>", "<function", "<param"] {
+                        if let Some(after) = rest.strip_prefix(marker) {
+                            ids.push(tok.token_to_id(marker).unwrap());
+                            rest = after;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if !matched {
+                        let b = rest.as_bytes()[0];
+                        if matches!(b, b'[' | b'{') {
+                            json_depth = 1;
+                        }
+                        ids.push(u32::from(b));
+                        rest = &rest[1..];
+                    }
+                }
+                ids
+            };
+
+            let mut syntax = crate::model::testing::metadata().frontend;
+            syntax.reasoning = Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<think>".into(),
+                close: "</think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["<function".into()],
+            });
+            syntax.tools = Some(ToolParser {
+                kind: ToolParserKind::XmlFunctionElements,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            let mut out_cfg = OutputConfig {
+                syntax,
+                control_tokens: vec![],
+                content: TaggedConfig {
+                    structured: false,
+                    start: OutputStart::Reasoning,
+                    tools: vec![
+                        json!({"type":"function","function":{"name":"db__write_snippet","namespace":"db","parameters":strict_schema}}),
+                        json!({"type":"function","function":{"name":"record_id","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}}),
+                        json!({"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"note":{"type":"string"}}}}}),
+                    ],
+                },
+                structured_allows_tools: false,
+            };
+            let env = OutputPipeline::grammar_envelope(&out_cfg).unwrap();
+            let auto_plan = ToolGrammarPlan {
+                tools: vec![
+                    StrictToolSpec {
+                        name: "db__write_snippet".into(),
+                        bare_alias: Some("write_snippet".into()),
+                        constraint: ToolConstraint::StrictSchema(&strict_schema),
+                    },
+                    StrictToolSpec {
+                        name: "record_id".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::CustomGrammar {
+                            syntax: "lark",
+                            source: "start: \"ID-\" /[0-9]+/",
+                        },
+                    },
+                    StrictToolSpec {
+                        name: "ping".into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::Free,
+                    },
+                ],
+                syntax: Some((ToolParserKind::XmlFunctionElements, 0, String::new())),
+                dsml_token: None,
+                allow_undeclared: true,
+                require_call: false,
+                single_call: false,
+            };
+            let grammar = compiler
+                .compile_presented_strict_tools(
+                    None,
+                    Some(&env),
+                    &auto_plan,
+                    Some(&mut out_cfg.content),
+                )
+                .unwrap();
+
+            let accepts = |g: &RequestGrammar, text: &str| -> bool {
+                let mut rg = g.clone();
+                encode(text)
+                    .into_iter()
+                    .chain([256])
+                    .all(|id| rg.advance(id).is_ok())
+            };
+
+            let cdata_call = concat!(
+                "Plan edit.</think>\n",
+                "<function name=\"db__write_snippet\">",
+                "<param name=\"path\">src/lib.rs</param>",
+                "<param name=\"mode\">a &lt; b &amp; c ]]> d</param>",
+                "<param name=\"code\"><![CDATA[if a < b && c {\n    println!(\"</param></function>\");\n}]]></param>",
+                "<param name=\"lines\">42</param>",
+                "<param name=\"tags\">[\"rust\",\"a]]>b</param></function><x>&y\"]</param>",
+                "</function>"
+            );
+            assert!(
+                accepts(&grammar, cdata_call),
+                "special={use_special_tags} rejected valid CDATA strict XML call"
+            );
+
+            // Round-trip through char-streamed OutputPipeline and strict JSON-schema validator.
+            let mut pipeline = OutputPipeline::new(out_cfg.clone());
+            let mut events = Vec::new();
+            for ch in cdata_call.chars() {
+                events.extend(pipeline.push(Input::Text(&ch.to_string())).unwrap());
+            }
+            events.extend(pipeline.finish(Termination::Eos).unwrap());
+            let calls = extracted_tool_calls(&events);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].0, "db__write_snippet");
+            assert_eq!(calls[0].1["mode"], "a < b & c ]]> d");
+            assert_eq!(calls[0].1["tags"][1], "a]]>b</param></function><x>&y");
+            validator.validate(&calls[0].1.to_string()).unwrap();
+
+            // Direct `<function` terminating `<think>` reasoning + custom Lark tool + free tool.
+            let direct_multi = concat!(
+                "Thinking directly<function name=\"record_id\"><param name=\"input\">ID-77</param></function>\n",
+                "<function name=\"ping\"><param name=\"note\"><![CDATA[a < b]]></param></function>"
+            );
+            assert!(
+                accepts(&grammar, direct_multi),
+                "special={use_special_tags} rejected direct reasoning-ending XML call"
+            );
+
+            // Non-call `<functional>` / `<functionnames>` prose remains valid under auto.
+            if !use_special_tags {
+                assert!(accepts(
+                    &grammar,
+                    "Done.</think>\nUse <functional>, <functionnames>, or <function id=\"1\"> in prose."
+                ));
+            }
+
+            // Rejections: out-of-range integer, raw `<`/`&` outside CDATA on open strict string,
+            // CDATA-wrapped strict non-string JSON container, invalid custom Lark value,
+            // and bare alias bypass under allow_undeclared=true.
+            for bad in [
+                "Plan.</think><function name=\"db__write_snippet\"><param name=\"path\">src/lib.rs</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">999</param><param name=\"tags\">[]</param></function>",
+                "Plan.</think><function name=\"db__write_snippet\"><param name=\"path\">a&lt;b</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">5</param><param name=\"tags\">[]</param></function>",
+                "Plan.</think><function name=\"db__write_snippet\"><param name=\"path\">src/lib.rs</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">5</param><param name=\"tags\"><![CDATA[[\"a]]>b\"]]]></param></function>",
+                "Plan.</think><function name=\"record_id\"><param name=\"input\">BAD</param></function>",
+                "Plan.</think><function name=\"write_snippet\"><param name=\"path\">src/lib.rs</param><param name=\"mode\">plain</param><param name=\"code\">abcd</param><param name=\"lines\">5</param><param name=\"tags\">[]</param></function>",
+            ] {
+                assert!(
+                    !accepts(&grammar, bad),
+                    "special={use_special_tags} failed to reject {bad}"
+                );
+            }
+
+            // Forced tool_choice (`require_call: true`, `single_call: true`, `allow_undeclared: false`).
+            let forced_plan = ToolGrammarPlan {
+                allow_undeclared: false,
+                require_call: true,
+                single_call: true,
+                ..auto_plan
+            };
+            let forced = compiler
+                .compile_presented_strict_tools(None, Some(&env), &forced_plan, None)
+                .unwrap();
+            assert!(accepts(
+                &forced,
+                "Think.</think><function name=\"ping\"></function>"
+            ));
+            assert!(!accepts(&forced, "Think.</think>Just prose."));
+            assert!(!accepts(
+                &forced,
+                "Think.</think><function name=\"undeclared\"></function>"
+            ));
+            assert!(!accepts(
+                &forced,
+                "Think.</think><function name=\"ping\"></function><function name=\"ping\"></function>"
+            ));
+
+            // Ordinary-byte `<function name=...>` inside `<think>` reasoning when `<function` is a
+            // `special: true` token must be rejected in both `xml_rdone` (before `</think>`) and
+            // `xml_rtool` (before special `<function`), while benign ordinary-byte `<functional>`
+            // or `<function id="1">` inside reasoning remains accepted and emits zero tool calls.
+            if use_special_tags {
+                let accepts_raw_ids = |g: &RequestGrammar, ids: Vec<u32>| -> bool {
+                    let mut rg = g.clone();
+                    ids.into_iter().chain([256]).all(|id| rg.advance(id).is_ok())
+                };
+                for smuggled in [
+                    "Plan. <function name=\"db__write_snippet\"><param name=\"lines\">999</param></function></think>Answer.",
+                    "Plan. <function name='ping'></function></think>Answer.",
+                    "Plan. <function\nname = \"undeclared\"></function></think>Answer.",
+                ] {
+                    let raw_ids: Vec<u32> = smuggled.bytes().map(u32::from).collect();
+                    assert!(
+                        !accepts_raw_ids(&grammar, raw_ids),
+                        "ordinary-byte tool call in xml_rdone escaped strict grammar: {smuggled}"
+                    );
+                }
+                let mut rtool_smuggled: Vec<u32> =
+                    b"Plan. <function name=\"undeclared\"></function> "
+                        .iter()
+                        .copied()
+                        .map(u32::from)
+                        .collect();
+                rtool_smuggled.extend(encode("<function name=\"ping\"></function>"));
+                assert!(
+                    !accepts_raw_ids(&forced, rtool_smuggled),
+                    "ordinary-byte tool call in xml_rtool escaped forced single-call grammar"
+                );
+
+                let benign_reasoning =
+                    "Plan <functional> and <function id=\"1\"> tags.</think>Answer.";
+                let benign_ids: Vec<u32> = benign_reasoning.bytes().map(u32::from).collect();
+                assert!(accepts_raw_ids(&grammar, benign_ids));
+                let mut benign_pipe = OutputPipeline::new(out_cfg.clone());
+                let mut benign_events = Vec::new();
+                for b in benign_reasoning.bytes() {
+                    let s = std::str::from_utf8(std::slice::from_ref(&b)).unwrap();
+                    benign_events.extend(benign_pipe.push(Input::Text(s)).unwrap());
+                }
+                benign_events.extend(benign_pipe.finish(Termination::Eos).unwrap());
+                assert!(extracted_tool_calls(&benign_events).is_empty());
+            }
+
+            // `ToolConstraint::Free` tool names containing `"`, `<`, `>`, `\r`, or `\n` fail
+            // closed with `AdmissionError::Grammar` (HTTP 400) rather than compiling unparseable
+            // `<function name="...">` attribute framing.
+            for bad_free_name in [
+                "bad\"quote",
+                "bad<lt",
+                "bad>gt",
+                "bad\nnewline",
+                "bad\rcr",
+                "",
+            ] {
+                let bad_plan = ToolGrammarPlan {
+                    tools: vec![StrictToolSpec {
+                        name: bad_free_name.into(),
+                        bare_alias: None,
+                        constraint: ToolConstraint::Free,
+                    }],
+                    syntax: Some((ToolParserKind::XmlFunctionElements, 0, String::new())),
+                    dsml_token: None,
+                    allow_undeclared: false,
+                    require_call: true,
+                    single_call: true,
+                };
+                let Err(err) =
+                    compiler.compile_presented_strict_tools(None, Some(&env), &bad_plan, None)
+                else {
+                    panic!("expected grammar admission error for {bad_free_name:?}");
+                };
+                assert!(
+                    matches!(err, crate::Error::Admission(crate::AdmissionError::Grammar(_))),
+                    "unexpected error for bad free tool name {bad_free_name:?}: {err:?}"
+                );
+            }
+        }
     }
 }

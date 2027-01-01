@@ -10,6 +10,30 @@ import json
 from pathlib import Path
 from signing import publisher
 
+TENSOR_MAP_SIZE = 128  # sizeof(CUtensorMap)
+
+
+def operand_pointers(raw, spans, operand_offsets, is_device_address):
+    """Return (byte offset, operand) for each device address in one kernel parameter."""
+    is_tensor_map = len(raw) == TENSOR_MAP_SIZE
+    found = []
+    for position in (0,) if is_tensor_map else range(0, len(raw) - 7, 4):
+        value = int.from_bytes(raw[position:position + 8], "little")
+        name = next((n for n, (start, end) in spans.items() if start <= value < end), None)
+        if name is None:
+            # Zero is never a live allocation; any other unmatched value must not be a device address.
+            assert value == 0 or not is_device_address(value), (
+                f"untracked device address {value:#x} at byte {position}"
+            )
+            continue
+        assert name in operand_offsets, f"byte {position} points at non-operand {name}"
+        delta = value - spans[name][0]
+        assert delta == operand_offsets[name], f"byte {position} points at {name}+{delta}"
+        assert position % 8 == 0, f"unaligned pointer to {name} at byte {position}"
+        found.append((position, name))
+    assert found or not is_tensor_map, "tensor map base is not a fixture operand"
+    return found
+
 
 def prepare(root, shard_size=64 << 30, legacy=False, *, capacity=65, allocation_padding=0,
             weight_delta=0., layer_groups=False, recorded_graphs=False):
@@ -111,23 +135,41 @@ def _prepare(root, images, shard_size, legacy, capacity, allocation_padding,
             assert status == cuda.CUresult.CUDA_ERROR_INVALID_VALUE
             break
         sizes.append(size)
-    assert sizes == [128, 4, 16, 16, 8, 8, 128, 8, 128, 8, 8, 128, 8, 8, 128,
-                     8, 16, 16, 16, 8, 16, 16, 4, 12, 12, 4, 12, 12, 8, 8, 8]
-    tensor_maps = {0: "input", 6: "weight", 8: "weight", 11: "weight", 14: "scratch"}
-    pointer_fields = {2: "input", 3: "input", 4: "alpha", 5: "alpha", 7: "weight",
-                      9: "scale", 10: "scale", 12: "scale", 13: "scale", 16: "scratch",
-                      28: "alpha", 29: "alpha", 30: "alpha"}
-    arguments = []
+    # Inspect captured kernel parameter bytes directly so the fixture tracks
+    # b12x dense_gemm ABI layout changes while rejecting untracked device
+    # pointers, non-operand hits, misaligned pointers, and missing tensor maps.
+    assert sizes, "dense_gemm kernel reported no parameters"
+    operand_offsets = {"input": 128, "weight": 0, "scale": 0, "alpha": 0, "scratch": 256}
+    spans = {
+        name: (tensor.data_ptr(), tensor.data_ptr() + tensor.numel() * tensor.element_size())
+        for name, tensor in tensors.items()
+    }
+    def is_device_address(value):
+        status = cuda.cuMemGetAddressRange(value)[0]
+        assert status in (cuda.CUresult.CUDA_SUCCESS, cuda.CUresult.CUDA_ERROR_NOT_FOUND), (
+            f"cuMemGetAddressRange({value:#x}) failed with {status}"
+        )
+        return status == cuda.CUresult.CUDA_SUCCESS
+
+    assert is_device_address(spans["input"][0])
     def reference(name):
-        return Reference(name, {"input": 128, "scratch": 256}.get(name, 0))
+        return Reference(name, operand_offsets.get(name, 0))
+    arguments = []
+    relocated = set()
+    map_index = {}
     for index, size in enumerate(sizes):
-        relocations = ()
-        if index in tensor_maps:
-            relocations = (Relocation(0, reference(tensor_maps[index]), "tensor_map"),)
-        elif index in pointer_fields:
-            relocations = (Relocation(0, reference(pointer_fields[index])),)
+        found = operand_pointers(C.string_at(pointers[index], size), spans, operand_offsets, is_device_address)
+        relocated.update(name for _, name in found)
+        if size == TENSOR_MAP_SIZE:
+            name = found[0][1]
+            map_index.setdefault(name, index)
+            relocations = (Relocation(0, reference(name), "tensor_map"),)
+        else:
+            relocations = tuple(Relocation(offset, reference(name)) for offset, name in found)
         arguments.append(Argument(size, relocations))
-    descriptor = C.string_at(pointers[0], 128)
+    assert relocated == operand_offsets.keys(), f"operands not passed: {operand_offsets.keys() - relocated}"
+    assert {"input", "weight", "scratch"} <= map_index.keys(), f"tensor maps found: {map_index}"
+    descriptor = C.string_at(pointers[map_index["input"]], TENSOR_MAP_SIZE)
     tensors["descriptor"] = torch.tensor(list(descriptor), dtype=torch.uint8, device="cuda")
     table_targets = (reference("input"), reference("weight"), reference("scratch"), reference("descriptor"))
     tensors["pointers"] = torch.tensor([tensors[r.allocation].data_ptr() + r.offset for r in table_targets],

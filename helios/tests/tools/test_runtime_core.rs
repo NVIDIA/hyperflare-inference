@@ -35,7 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("expected fixture directory")?,
     );
     let expected: Expected = serde_json::from_slice(&std::fs::read(root.join("expected.json"))?)?;
-    let allocations = allocation_watch::AllocationWatch::new()?;
+    let cupti = allocation_watch::cupti_arg()?;
+    let allocations = allocation_watch::AllocationWatch::new(cupti.as_deref())?;
     let owner = unsafe {
         NativeResources::load(
             flare_helios::runtime_core::test_support::authorize(root.join("core")),

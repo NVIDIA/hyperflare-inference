@@ -64,6 +64,16 @@ pub fn prepare_image_inputs(
             &images,
             config.contract.frontend.image_tokens.as_ref(),
         )?,
+        Some(ImageLayoutKind::SlicedCanvas) => {
+            crate::frontend::images::layouts::sliced_canvas::prepare_input(
+                frontend,
+                processor,
+                rendered,
+                &images,
+                config.contract.frontend.image_tokens.as_ref(),
+                config.contract.frontend.position_dimensions,
+            )?
+        }
         Some(ImageLayoutKind::Glm) => crate::frontend::images::layouts::glm::prepare_input(
             frontend,
             processor,
@@ -139,10 +149,20 @@ pub fn prepare_image_inputs(
         let geometry = images.iter().map(|i| i.geometry).collect::<Vec<_>>();
         let mut feature_offset = 0;
         let mut expansion_offset = 0;
+        let mut prev_span_end = 0usize;
         for ((input, geometry), (original, additional)) in inputs.into_iter().zip(&geometry)
             .zip(&prepared.token_expansions) {
             let start = original + expansion_offset;
             let span_end = start + additional + 1;
+            // Multi-token template placeholders (`match_len > 1`) anchor `original` at the
+            // final replaced token so subsequent message boundaries shift by the exact net
+            // delta; pull `span_start` back to the first owned visual feature if it precedes
+            // `start`.
+            let span_start = (prev_span_end..=start)
+                .find(|&p| {
+                    prepared.data.vision_token_indices.get(p) == Some(&(feature_offset as i32))
+                })
+                .unwrap_or(start);
             if let crate::frontend::images::ImageSource::VideoClip(clip) = input.source {
                 let chunks = usize::try_from(geometry.grid_thw[0])
                     .ok()
@@ -159,22 +179,26 @@ pub fn prepare_image_inputs(
                 };
                 // Split both timestamped-bracketed and contiguous video spans into per-chunk
                 // `PreparedImageInput` entries so every chunk executes in an independent vision
-                // attention sequence.
-                let mut pos = start;
+                // attention sequence. Advance across `chunk_tokens` visual positions so multi-view
+                // sliced frames (whose thumbnail and slices are separated by delimiter tokens)
+                // stay grouped into one frame chunk.
+                let mut pos = span_start;
                 for chunk in 0..chunks {
                     while pos < span_end && prepared.data.vision_token_indices[pos] < 0 {
                         pos += 1;
                     }
                     let run_start = pos;
-                    let run_end = run_start + chunk_tokens;
-                    if run_end > span_end
-                        || prepared.data.vision_token_indices[run_start..run_end]
-                            .iter()
-                            .any(|&idx| idx < 0)
-                    {
+                    let mut remaining_visual = chunk_tokens;
+                    while pos < span_end && remaining_visual > 0 {
+                        if prepared.data.vision_token_indices[pos] >= 0 {
+                            remaining_visual -= 1;
+                        }
+                        pos += 1;
+                    }
+                    if remaining_visual != 0 {
                         return Err("video chunk token span does not match frame geometry".into());
                     }
-                    pos = run_end;
+                    let run_end = pos;
                     let frame_start = chunk * clip.chunk_frames();
                     let frame_end = (frame_start + clip.chunk_frames()).min(clip.frame_count());
                     let identity = input
@@ -212,14 +236,16 @@ pub fn prepare_image_inputs(
                 {
                     return Err("video chunk token span has unexpected trailing visual tokens".into());
                 }
+                prev_span_end = span_end;
             } else {
                 prepared.conditioned_inputs.push(crate::frontend::images::PreparedImageInput::new(
                     input,
-                    start..span_end,
+                    span_start..span_end,
                     feature_offset..feature_offset + geometry.tokens,
                     processor.clone(),
                 ));
                 feature_offset += geometry.tokens;
+                prev_span_end = span_end;
             }
             expansion_offset += additional;
         }
@@ -619,6 +645,7 @@ mod tests {
             "<|image|>", "<|image>", "<image|>",
             "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
             "[IMG]", "[IMG_BREAK]", "[IMG_END]",
+            "<unk>", "</image>", "<slice>", "</slice>",
         ].map(|text| tokenizers::AddedToken::from(text, true))).unwrap();
         let asset = |name: &str, bytes: &[u8]| {
             let path = root.join(name); std::fs::write(&path, bytes).unwrap();
@@ -1556,6 +1583,157 @@ mod tests {
         assert!(prepared.data.spans.is_empty());
         for (event, input) in prepared.conditioning.iter().zip(&prepared.conditioned_inputs) {
             assert_eq!(event.position, (input.token_span.start + 1) as u64);
+        }
+    }
+
+    #[test]
+    fn row_broken_single_token_spans_stay_exact_while_sliced_canvas_pulls_back_multi_token_placeholder() {
+        use crate::frontend::images::{
+            ImageLimits, ImageSettings, MaxSidePatchMergeImageSettings, SlicedCanvasImageSettings,
+        };
+        use crate::model::contract::{ImagePreparationKind, ImageTokenLayout};
+        let frontend = image_frontend();
+        let row_img_tok = frontend.encode("[IMG]", false).unwrap()[0];
+
+        // 1. RowBroken expands a single-token placeholder (`match_len == 1`), so `token_span.start`
+        // stays pinned at the exact expanded placeholder start (`source_index + expansion_offset`).
+        let mut rb_cfg = super::super::tests::config();
+        rb_cfg.limits.max_sequence_tokens = 4096;
+        rb_cfg.limits.prefill_chunk_size = 640;
+        rb_cfg.contract.vocabulary = 1000;
+        rb_cfg.contract.input_vocabulary = 1000;
+        rb_cfg.contract.vision = crate::model::VisionCapabilities {
+            feature_slots: 4,
+            features_per_request: 1024,
+            max_images: 2,
+            patches_per_feature: 4,
+            patch_capacities: vec![256, 1024],
+            patch_features: 588,
+        };
+        rb_cfg.contract.frontend.image_layout = Some(ImageLayoutKind::RowBroken);
+        rb_cfg.contract.frontend.image_preparation = Some(ImagePreparationKind::MaxSidePatchMerge);
+        rb_cfg.contract.frontend.position_dimensions = 0;
+        rb_cfg.contract.frontend.rejected_tokens.clear();
+        rb_cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: row_img_tok,
+            span: None,
+            video_feature_token: None,
+        });
+        let rb_proc = ImageProcessor::load(
+            ImageSettings::MaxSidePatchMerge(MaxSidePatchMergeImageSettings {
+                patch_size: 14,
+                spatial_merge_size: 2,
+                max_image_size: 280,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                image_token: "[IMG]".into(),
+                image_break_token: "[IMG_BREAK]".into(),
+                image_end_token: "[IMG_END]".into(),
+            }),
+            ImageLimits {
+                max_patches_per_image: 1024,
+                max_total_patches: 2048,
+                patches_per_feature: 4,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let rb_text = "A[IMG]B[IMG]C".to_string();
+        let rb_rendered = RenderedPrompt {
+            token_ids: frontend.encode(&rb_text, false).unwrap(),
+            message_boundaries: vec![],
+            text: rb_text,
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        let rb_img = RgbImage::new(56, 56, vec![100; 56 * 56 * 3]).unwrap();
+        let rb_prepared = prepare_input(
+            &rb_cfg,
+            &frontend,
+            Some(&rb_proc),
+            &rb_rendered,
+            vec![rb_img.clone(), rb_img],
+        )
+        .unwrap();
+        assert_eq!(rb_prepared.conditioned_inputs.len(), 2);
+        for ci in &rb_prepared.conditioned_inputs {
+            assert_eq!(
+                rb_prepared.data.vision_token_indices[ci.token_span.start],
+                ci.feature_range.start as i32
+            );
+            assert!(
+                ci.token_span.start == 0
+                    || rb_prepared.data.vision_token_indices[ci.token_span.start - 1] < 0
+            );
+        }
+
+        // 2. SlicedCanvas expands a multi-token placeholder `(<image>./</image>)`, pulling
+        // `token_span.start` back to the first visual `<unk>` token owned by each image.
+        let unk_tok = frontend.encode("<unk>", false).unwrap()[0];
+        let mut sc_cfg = rb_cfg;
+        sc_cfg.contract.vision.patches_per_feature = 16;
+        sc_cfg.contract.vision.patch_capacities = vec![1024, 4096];
+        sc_cfg.contract.frontend.image_layout = Some(ImageLayoutKind::SlicedCanvas);
+        sc_cfg.contract.frontend.image_preparation = Some(ImagePreparationKind::SlicedCanvas);
+        sc_cfg.contract.frontend.position_dimensions = 3;
+        sc_cfg.contract.frontend.image_tokens = Some(ImageTokenLayout {
+            feature_token: unk_tok,
+            span: None,
+            video_feature_token: None,
+        });
+        let sc_proc = ImageProcessor::load(
+            ImageSettings::SlicedCanvas(SlicedCanvasImageSettings {
+                patch_size: 14,
+                spatial_merge_size: 4,
+                scale_resolution: 448,
+                max_slice_nums: 9,
+                position_grid_size: 70,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                placeholder_text: "<image>./</image>".into(),
+                image_token: "<unk>".into(),
+                image_start_token: "<image>".into(),
+                image_end_token: "</image>".into(),
+                slice_start_token: "<slice>".into(),
+                slice_end_token: "</slice>".into(),
+                image_id_start_token: String::new(),
+                image_id_end_token: String::new(),
+            }),
+            ImageLimits {
+                max_patches_per_image: 4096,
+                max_total_patches: 8192,
+                patches_per_feature: 16,
+                ..ImageLimits::default()
+            },
+        )
+        .unwrap();
+        let sc_text = "A(<image>./</image>)B(<image>./</image>)C".to_string();
+        let sc_rendered = RenderedPrompt {
+            token_ids: frontend.encode(&sc_text, false).unwrap(),
+            message_boundaries: vec![],
+            text: sc_text,
+            image_sources: vec![],
+            image_checkpoint_hints: vec![],
+            ordinary: vec![],
+        };
+        assert!(frontend.encode("(<image>./</image>)", false).unwrap().len() > 1);
+        let sc_img = RgbImage::new(448, 448, vec![120; 448 * 448 * 3]).unwrap();
+        let sc_prepared = prepare_input(
+            &sc_cfg,
+            &frontend,
+            Some(&sc_proc),
+            &sc_rendered,
+            vec![sc_img.clone(), sc_img],
+        )
+        .unwrap();
+        assert_eq!(sc_prepared.conditioned_inputs.len(), 2);
+        for ci in &sc_prepared.conditioned_inputs {
+            assert_eq!(
+                sc_prepared.data.vision_token_indices[ci.token_span.start],
+                ci.feature_range.start as i32
+            );
+            assert!(sc_prepared.data.vision_token_indices[ci.token_span.start - 1] < 0);
         }
     }
 }

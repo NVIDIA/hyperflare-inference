@@ -15,11 +15,12 @@ per platform and one Debian package per Linux architecture:
 | `flare-linux-arm64.tgz` | `linux-arm64-cpu32` | `flare/flare` (CLI with RoCE transport) |
 | `flare-windows-amd64.zip` | `windows-amd64-cpu16` (desktop launch verified on `windows-2025`) | `flare/flare.exe` (CLI), `flare/flare-app.exe` ([desktop client](../flare-winui/README.md)) |
 | `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe` (CLI), `flare/flare-app.exe` (desktop client) |
-| `flare-inference_VERSION-1_amd64.deb` | `linux-amd64-cpu32` | `/usr/bin/flare` (Debian package) |
-| `flare-inference_VERSION-1_arm64.deb` | `linux-arm64-cpu32` | `/usr/bin/flare` (Debian package with RoCE transport) |
+| `flare-linux-amd64.deb` | `linux-amd64-cpu32` | `/usr/bin/flare` (Debian package) |
+| `flare-linux-arm64.deb` | `linux-arm64-cpu32` | `/usr/bin/flare` (Debian package with RoCE transport) |
 
-Unversioned archive names keep `releases/latest/download/<asset>` stable across
-releases; Debian packages use `flare-inference_VERSION-1_ARCH.deb`. Each release
+Unversioned archive and Debian package names keep
+`releases/latest/download/<asset>` stable across releases (the Debian control
+package name remains `flare-inference`). Each release
 also attaches `SHA256SUMS` covering the four archives, `install.sh` (Linux
 standalone installer), and `install.ps1` (Windows 11 standalone installer).
 Each archive and Debian package ships `LICENSE`, `NOTICE`,
@@ -137,7 +138,7 @@ tests installation from the signed index on Ubuntu 24.04 `amd64`. It does not
 use release signing credentials.
 
 On tag pushes, only the serialized `publish-apt` job receives the production
-signing key. It skips publication unless both `secrets.APT_GPG_PRIVATE_KEY`
+signing key. It skips publication unless both `secrets.FLARE_APT_GPG_PRIVATE_KEY`
 and `vars.FLARE_APT_BRANCH` are set. It authenticates any existing APT index
 against the active key, merges its authenticated packages with the release
 packages, and verifies the signed result. Before pushing `apt/` to the configured
@@ -232,16 +233,15 @@ commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
 Spark). The package name avoids colliding with Ubuntu's `flare` game package;
 the installed command is `flare`.
 
-Download `flare-inference_VERSION-1_amd64.deb` or
-`flare-inference_VERSION-1_arm64.deb` from GitHub Releases (or build from
-source below), then install it for the host architecture:
+Download `flare-linux-amd64.deb` or `flare-linux-arm64.deb` from GitHub Releases
+(or build from source below), then install it for the host architecture:
 
 ```sh
-sudo apt install ./flare-inference_VERSION-1_ARCH.deb
+sudo apt install ./flare-linux-ARCH.deb
 flare --help
 ```
 
-Replace `VERSION` and `ARCH` with the values in the generated filename.
+Replace `ARCH` with `amd64` or `arm64`.
 
 ### Self-hosted signed APT repository
 
@@ -314,7 +314,7 @@ python3 packaging/apt_repo.py build \
   --suite noble --component main --architectures amd64,arm64 \
   --gpg-private-key-file /path/to/release-signing.key \
   --gpg-passphrase-env APT_GPG_PASSPHRASE \
-  dist/debian/flare-inference_*_amd64.deb dist/debian/flare-inference_*_arm64.deb
+  dist/debian/flare-linux-amd64.deb dist/debian/flare-linux-arm64.deb
 
 python3 packaging/apt_repo.py verify dist/apt --suite noble --component main
 ```

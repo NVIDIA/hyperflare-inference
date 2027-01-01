@@ -9,11 +9,12 @@ the pinned defaults that aliases name; a local directory or another Hugging Face
 repository replaces them for one invocation.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 import contextvars
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
+from fnmatch import fnmatchcase
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -83,7 +84,12 @@ def revision_snapshots(snapshots_dir: Path, revision: str) -> list[Path]:
     return candidates
 
 
-def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:
+def snapshot_directory(
+    hub_cache: Path,
+    checkpoint: Checkpoint,
+    *,
+    shard_names: Callable[[Path], Sequence[str] | None] | None = None,
+) -> Path:
     """Resolve a checkpoint's local source or pinned hub-cache directory."""
     if Path(checkpoint.repository).is_absolute():
         return Path(checkpoint.repository)
@@ -93,12 +99,22 @@ def snapshot_directory(hub_cache: Path, checkpoint: Checkpoint) -> Path:
     if not hub_cache.is_dir():
         return exact
     for snapshot in revision_snapshots(hub_cache / name / "snapshots", checkpoint.revision):
-        if _snapshot_cached(snapshot, checkpoint.overlay):
+        if _snapshot_cached(
+            snapshot,
+            checkpoint.overlay,
+            shard_names=shard_names,
+            allow_patterns=checkpoint.allow_patterns,
+        ):
             return snapshot
     for repository in sorted(hub_cache.iterdir()):
         if repository.name != name and repository.name.casefold() == name.casefold():
             for snapshot in revision_snapshots(repository / "snapshots", checkpoint.revision):
-                if _snapshot_cached(snapshot, checkpoint.overlay):
+                if _snapshot_cached(
+                    snapshot,
+                    checkpoint.overlay,
+                    shard_names=shard_names,
+                    allow_patterns=checkpoint.allow_patterns,
+                ):
                     return snapshot
     return exact
 
@@ -118,14 +134,65 @@ def _csf_stored_bytes(container, snapshot):
     return stored
 
 
-def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -> bool:
+def _unindexed_stored_bytes(
+    snapshot: Path,
+    shard_names_hook: Callable[[Path], Sequence[str] | None] | None,
+    *,
+    require_complete: bool = True,
+) -> int | None:
+    """Validate recipe-declared unindexed shards and return summed bytes, or `None` when inapplicable.
+
+    During pre-download verification (`require_complete=False`), a hook
+    `FileNotFoundError` for not-yet-downloaded metadata is treated as
+    not applicable; other hook metadata errors are wrapped as `UsageError`.
+    """
+    if shard_names_hook is None:
+        return None
+    from ignition.preparation.checkpoint import validate_unindexed_shard_names
+
+    try:
+        raw_shards = shard_names_hook(snapshot)
+    except FileNotFoundError as error:
+        if not require_complete:
+            return None
+        raise UsageError(f"{snapshot} has unreadable checkpoint shard metadata: {error}") from error
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise UsageError(f"{snapshot} has unreadable checkpoint shard metadata: {error}") from error
+    if raw_shards is None:
+        return None
+    try:
+        shards = validate_unindexed_shard_names(raw_shards, source=str(snapshot))
+    except (ValueError, TypeError) as error:
+        raise UsageError(str(error)) from error
+    stored = 0
+    for shard in shards:
+        size = _local_shard_size(snapshot / shard)
+        if size is None:
+            if require_complete:
+                raise UsageError(f"{snapshot} is missing checkpoint shard: {shard}")
+            continue
+        if size <= 0:
+            raise UsageError(f"{snapshot} has an empty checkpoint shard: {shard}")
+        stored += size
+    return stored
+
+
+def _snapshot_cached(
+    snapshot: Path,
+    overlay: CheckpointOverlay | None = None,
+    *,
+    shard_names: Callable[[Path], Sequence[str] | None] | None = None,
+    allow_patterns: Sequence[str] = (),
+) -> bool:
     """Report whether every checkpoint file required by `snapshot` (and `overlay`, when set) is present.
 
     For overlay checkpoints, validates the overlay manifest, required files,
     manifest-declared file sizes, and carrier safetensors index and non-empty
     shard files in one pass via `check_overlay`. For plain indexed checkpoints,
     confirms every shard named by `weight_map` is a present canonical relative
-    `.safetensors` file.
+    `.safetensors` file. For unindexed checkpoints with a recipe `shard_names`
+    hook, an absent snapshot directory returns False without invoking the hook;
+    otherwise the hook must declare shards that are all present and non-empty.
     """
     try:
         if overlay is not None:
@@ -139,7 +206,9 @@ def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -
             inspect_indexed_checkpoint(snapshot)
             return True
         if _is_diffusers_snapshot(snapshot):
-            _diffusers_stored_bytes(snapshot, str(snapshot), require_complete=True)
+            _diffusers_stored_bytes(
+                snapshot, str(snapshot), require_complete=True, allow_patterns=allow_patterns
+            )
             return True
         from ignition.preparation.checkpoint import (
             parse_safetensors_index,
@@ -152,6 +221,10 @@ def _snapshot_cached(snapshot: Path, overlay: CheckpointOverlay | None = None) -
             single_path = safetensors_single_path(snapshot)
             if single_path is not None:
                 return single_path.stat().st_size > 0
+            if not snapshot.exists():
+                return False
+            if _unindexed_stored_bytes(snapshot, shard_names, require_complete=True) is not None:
+                return True
             return any(p.is_file() and p.stat().st_size > 0 for p in snapshot.glob("*.gguf"))
         index = json.loads(index_path.read_text())
         _, shard_names = parse_safetensors_index(index, str(snapshot), require_shards=True)
@@ -189,7 +262,7 @@ class ResolvedModel:
         """Return the checkpoint directory, which exists only once the revision is cached."""
         if self.directory is not None:
             return self.directory
-        return snapshot_directory(hub_cache, self.checkpoint)
+        return snapshot_directory(hub_cache, self.checkpoint, shard_names=self.recipe.shard_names)
 
     def assets(self, hub_cache: Path) -> Path:
         """Return the directory holding carrier safetensors and frontend assets."""
@@ -223,11 +296,18 @@ class ResolvedModel:
         `model_index.json` plus any locally present component indexes and non-empty
         shards, while `complete=True` requires every declared component and weight
         shard to be present and non-empty.
+
+        For recipes declaring `Recipe.shard_names`, when no container, Diffusers
+        snapshot, indexed safetensors manifest, or single-file safetensors payload
+        matches, `complete=False` skips the hook when a declared Hub snapshot
+        directory is absent, treats a hook `FileNotFoundError` as not applicable,
+        rejects present empty shards, and permits absent shards; `complete=True`
+        requires every declared shard to be present and non-empty.
         """
         snapshot = self.snapshot(hub_cache)
+        require_complete = self.directory is not None if complete is None else complete
         overlay = self.checkpoint.overlay
         if overlay is not None:
-            require_complete = self.directory is not None if complete is None else complete
             if not require_complete and not snapshot.exists():
                 return
             from ignition.preparation.checkpoint import check_overlay
@@ -245,8 +325,12 @@ class ResolvedModel:
             _csf_stored_bytes(container, snapshot)
             return
         if _is_diffusers_snapshot(snapshot):
-            require_complete = self.directory is not None if complete is None else complete
-            _verify_diffusers_snapshot(snapshot, str(snapshot), require_complete=require_complete)
+            _verify_diffusers_snapshot(
+                snapshot,
+                str(snapshot),
+                require_complete=require_complete,
+                allow_patterns=self.checkpoint.allow_patterns,
+            )
             return
         from ignition.preparation.checkpoint import (
             parse_safetensors_index,
@@ -261,12 +345,18 @@ class ResolvedModel:
                 if single_path is not None:
                     if single_path.stat().st_size <= 0:
                         raise UsageError(f"{snapshot} has an invalid safetensors file size")
-                return
-            index = json.loads(index_path.read_text())
+                    return
+            else:
+                index = json.loads(index_path.read_text())
         except FileNotFoundError:
             return
         except (OSError, ValueError) as error:
             raise UsageError(f"{snapshot} has an unreadable safetensors index: {error}") from error
+        if index_path is None:
+            if not require_complete and not snapshot.exists():
+                return
+            _unindexed_stored_bytes(snapshot, self.recipe.shard_names, require_complete=require_complete)
+            return
         try:
             parse_safetensors_index(index, str(snapshot))
         except ValueError as error:
@@ -274,7 +364,12 @@ class ResolvedModel:
 
     def cached(self, hub_cache: Path) -> bool:
         """Report whether every required checkpoint file (and overlay payload, when set) is cached."""
-        return _snapshot_cached(self.snapshot(hub_cache), self.checkpoint.overlay)
+        return _snapshot_cached(
+            self.snapshot(hub_cache),
+            self.checkpoint.overlay,
+            shard_names=self.recipe.shard_names,
+            allow_patterns=self.checkpoint.allow_patterns,
+        )
 
 
 def aliases(recipes: Sequence[Recipe]) -> tuple[str, ...]:
@@ -481,7 +576,33 @@ def _is_diffusers_snapshot(snapshot: Path) -> bool:
     return not (snapshot / "config.json").exists() and (snapshot / "model_index.json").is_file()
 
 
-def _diffusers_component_dirs(snapshot: Path, source: str) -> tuple[str, ...]:
+def _diffusers_component_allowed(directory: str, allow_patterns: Sequence[str]) -> bool:
+    """Report whether any file under `directory/` can match `allow_patterns`."""
+    if not allow_patterns:
+        return True
+    for raw in allow_patterns:
+        pattern = raw.replace("\\", "/")
+        if pattern.endswith("/"):
+            pattern = f"{pattern}*"
+        if "/" in pattern:
+            first_segment, _ = pattern.split("/", 1)
+            if fnmatchcase(directory, first_segment):
+                return True
+        if (
+            fnmatchcase(f"{directory}/config.json", pattern)
+            or fnmatchcase(f"{directory}/model.safetensors", pattern)
+            or fnmatchcase(f"{directory}/diffusion_pytorch_model.safetensors", pattern)
+        ):
+            return True
+    return False
+
+
+def _diffusers_component_dirs(
+    snapshot: Path,
+    source: str,
+    *,
+    allow_patterns: Sequence[str] = (),
+) -> tuple[str, ...]:
     """Return validated single-segment component directory names declared in `model_index.json`."""
     from ignition.declaration import validate_relative_path
 
@@ -496,11 +617,21 @@ def _diffusers_component_dirs(snapshot: Path, source: str) -> tuple[str, ...]:
     for name, component in metadata.items():
         if isinstance(name, str) and name.startswith("_"):
             continue
-        if (
+        is_standard = (
             isinstance(component, list)
             and len(component) == 2
             and all(isinstance(part, str) and part.strip() for part in component)
-        ):
+        )
+        is_modular = (
+            isinstance(component, list)
+            and len(component) == 3
+            and isinstance(component[0], str)
+            and bool(component[0].strip())
+            and isinstance(component[1], str)
+            and bool(component[1].strip())
+            and isinstance(component[2], dict)
+        )
+        if is_standard or is_modular:
             try:
                 canonical = validate_relative_path(name, "model_index.json component")
             except ValueError as error:
@@ -511,7 +642,8 @@ def _diffusers_component_dirs(snapshot: Path, source: str) -> tuple[str, ...]:
                 raise UsageError(
                     f"{source} has invalid model_index.json component {name!r}: must be a single directory name"
                 )
-            components.append(canonical)
+            if _diffusers_component_allowed(canonical, allow_patterns):
+                components.append(canonical)
     return tuple(dict.fromkeys(components))
 
 
@@ -538,14 +670,22 @@ def _diffusers_dir_is_weight_bearing(entries: Sequence[Path]) -> bool:
     )
 
 
-def _verify_diffusers_snapshot(snapshot: Path, source: str, *, require_complete: bool) -> None:
+def _verify_diffusers_snapshot(
+    snapshot: Path,
+    source: str,
+    *,
+    require_complete: bool,
+    allow_patterns: Sequence[str] = (),
+) -> None:
     """Validate `model_index.json` and component weight indexes (and completeness when requested)."""
     if require_complete:
-        _diffusers_stored_bytes(snapshot, source, require_complete=True)
+        _diffusers_stored_bytes(
+            snapshot, source, require_complete=True, allow_patterns=allow_patterns
+        )
         return
     from ignition.preparation.checkpoint import parse_safetensors_index
 
-    component_dirs = _diffusers_component_dirs(snapshot, source)
+    component_dirs = _diffusers_component_dirs(snapshot, source, allow_patterns=allow_patterns)
     for directory in ("", *component_dirs):
         base = snapshot / directory if directory else snapshot
         if not base.is_dir():
@@ -583,9 +723,10 @@ def _diffusers_stored_bytes(
     hub_revision: str | None = None,
     hub_cache: Path | None = None,
     require_complete: bool = False,
+    allow_patterns: Sequence[str] = (),
 ) -> int:
     """Size native Diffusers root and declared component weights without downloading tensor payloads."""
-    component_dirs = _diffusers_component_dirs(snapshot, source)
+    component_dirs = _diffusers_component_dirs(snapshot, source, allow_patterns=allow_patterns)
     scan_dirs = ("", *component_dirs)
     total = 0
     found = False
@@ -974,13 +1115,25 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
         else:
             from ignition.preparation.checkpoint import safetensors_index_path, safetensors_single_path
 
-            index = safetensors_index_path(directory)
-            single = None if index is not None else safetensors_single_path(directory)
-            stored = (_csf_stored_bytes(container, directory) if container is not None else
-                      _diffusers_stored_bytes(directory, str(directory), require_complete=True)
-                      if _is_diffusers_snapshot(directory) else
-                      _stored_bytes(index, str(directory)) if index is not None else
-                      single.stat().st_size if single is not None else qualified.stored_bytes)
+            if container is not None:
+                stored = _csf_stored_bytes(container, directory)
+            elif _is_diffusers_snapshot(directory):
+                stored = _diffusers_stored_bytes(
+                    directory,
+                    str(directory),
+                    require_complete=True,
+                    allow_patterns=qualified.allow_patterns,
+                )
+            elif (index := safetensors_index_path(directory)) is not None:
+                stored = _stored_bytes(index, str(directory))
+            elif (single := safetensors_single_path(directory)) is not None:
+                stored = single.stat().st_size
+            elif (
+                unindexed_bytes := _unindexed_stored_bytes(directory, recipe.shard_names, require_complete=True)
+            ) is not None:
+                stored = unindexed_bytes
+            else:
+                stored = qualified.stored_bytes
         replacement = _resolve_replacement(recipe, qualified, metadata, str(directory), revision, stored, str(directory))
         return ResolvedModel(recipe, replacement, directory)
     repository, _, revision = model.partition("@")
@@ -1085,6 +1238,7 @@ def resolve(model: str, hub_cache: Path | None = None, *, recipes: Sequence[Reci
                             hub_repository=repository,
                             hub_revision=hub_revision,
                             hub_cache=hub_cache,
+                            allow_patterns=qualified.allow_patterns,
                         )
                         if is_model_index else
                         _stored_bytes(index_path, model, hub_repository=repository, hub_revision=hub_revision)

@@ -10,6 +10,7 @@
 
 mod process;
 pub use process::{ProcessMetrics, process_metrics};
+pub mod thp;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

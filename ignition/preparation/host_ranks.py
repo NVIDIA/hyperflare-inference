@@ -1405,7 +1405,12 @@ class HostRendezvous(_RendezvousBase):
                 f"prepared core tensor_parallel={importer.tensor_parallel} disagrees with rendezvous world={self.world}"
             )
         controls = [self.peers[rank].control for rank in range(1, self.world)]
-        _watch_until_closed(controls, self.stopping, "a tensor-parallel peer disconnected before shutdown")
+        _watch_until_closed(
+            controls,
+            self.stopping,
+            "a tensor-parallel peer disconnected before shutdown",
+            cleanup=lambda: _cleanup_export_stage(self._active_export_stage, self._export_stage_lock),
+        )
         from .prepared_source import (
             PreparedSourceServer,
             _peer_engram_manifest_subset,
@@ -1463,14 +1468,37 @@ class HostRendezvous(_RendezvousBase):
                 model.export_manifest()
             else:
                 model.manifest()
+            deadline = time.monotonic() + _PREPARE_REPORT_TIMEOUT
             for reader in readers:
+                _join_before(
+                    reader.thread,
+                    deadline,
+                    f"rank {getattr(reader, 'rank', '?')} prepared-weight reader timed out",
+                )
                 reader.join()
             if fabric is not None:
+                _join_before(fabric.thread, deadline, "prepared-weight fabric admission timed out")
+                for fabric_reader in fabric.readers.values():
+                    _join_before(
+                        fabric_reader.thread,
+                        deadline,
+                        f"rank {getattr(fabric_reader, 'rank', '?')} prepared-weight fabric reader timed out",
+                    )
                 fabric.join()
             with phase(progress, "Wait for tensor-parallel ranks", total=len(controls)) as stage:
                 reports = []
-                for control in controls:
-                    message = receive_json(control)
+                for rank, control in enumerate(controls, 1):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"rank {rank} rebuild report timed out")
+                    control.settimeout(remaining)
+                    try:
+                        message = receive_json(control)
+                    except TimeoutError as error:
+                        raise TimeoutError(f"rank {rank} rebuild report timed out") from error
+                    finally:
+                        with contextlib.suppress(OSError):
+                            control.settimeout(None)
                     if not isinstance(message, dict) or "report" not in message:
                         raise RuntimeError(f"peer rebuild failed: {message}")
                     reports.append(message["report"])
@@ -1483,6 +1511,11 @@ class HostRendezvous(_RendezvousBase):
         except BaseException:  # noqa: BLE001 - Preparation interruption must end every rank.
             traceback.print_exc()
             print("flare: terminating tensor-parallel rank group: rebuild failed", flush=True)
+            self.abort()
+            if fabric is not None:
+                with contextlib.suppress(BaseException):
+                    fabric.close()
+                fabric = None
             os._exit(1)
         finally:
             if fabric is not None:
@@ -1839,7 +1872,6 @@ def serve_peer_session(control, *, rank, gpu, world=None, config=None, checkpoin
     import signal
 
     finished = threading.Event()
-    child_active = threading.Event()
     proc_lock = threading.Lock()
     active_proc = [None]
     disconnected = threading.Event()
@@ -1855,12 +1887,18 @@ def serve_peer_session(control, *, rank, gpu, world=None, config=None, checkpoin
         poller = select.poll()
         poller.register(control.fileno(), select.POLLRDHUP | select.POLLHUP | select.POLLERR)
         while not finished.is_set():
-            events = poller.poll(200)
+            try:
+                events = poller.poll(200)
+            except (OSError, ValueError):
+                return
             if finished.is_set():
                 return
-            if events and child_active.is_set():
-                disconnected.set()
-                _stop_active_child(grace_seconds=5.0)
+            if events:
+                with proc_lock:
+                    disconnected.set()
+                    proc = active_proc[0]
+                if proc is not None and proc.poll() is None:
+                    _terminate_process_group(proc, grace_seconds=5.0)
                 return
 
     previous_sigterm = None
@@ -1928,17 +1966,19 @@ def serve_peer_session(control, *, rank, gpu, world=None, config=None, checkpoin
                 child_argv.extend(["--_session-parent-pid", str(os.getpid())])
             full_cmd = ignition_child_command(child_argv)
             if runner is not None:
+                if disconnected.is_set():
+                    return 1
                 rc = int(runner(full_cmd, label=label))
             else:
                 proc = None
                 try:
-                    proc = subprocess.Popen(full_cmd, start_new_session=True)
                     with proc_lock:
+                        if disconnected.is_set():
+                            return 1
+                        proc = subprocess.Popen(full_cmd, start_new_session=True)
                         active_proc[0] = proc
-                    child_active.set()
                     rc = proc.wait()
                 finally:
-                    child_active.clear()
                     with proc_lock:
                         active_proc[0] = None
                     if proc is not None and proc.poll() is None:

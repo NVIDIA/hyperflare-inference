@@ -1866,3 +1866,61 @@ fn device_margin_bytes_follow_compression_mode_and_owner_count() {
     assert_eq!(STORE_DEVICE_MARGIN_BYTES, 6 << 20);
     assert_eq!(GPU_CODEC_STORE_DEVICE_MARGIN_BYTES, 16 << 20);
 }
+
+#[test]
+fn multi_host_rank0_uncompressed_pool_only_uses_direct_gpu_puts() {
+    let local = crate::testing::geometry(64, &[("kv", 4096)], 4096);
+    let direct_options = PrefixCacheOffload {
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let Preparation::Store(rank0) = prepare_with_inputs(
+        &direct_options,
+        [0; 32],
+        vec![local.clone()],
+        vec![(0, 0)],
+        0,
+        Some((0, 2)),
+    )
+    .unwrap() else {
+        panic!("missing multi-host rank0 pool-only store");
+    };
+    assert_eq!(rank0.pool_only_mode, PoolOnlyMode::DirectGpu);
+    assert!(rank0.memory_pool.is_none());
+    assert_eq!(rank0.warm_bytes, 0);
+
+    // Peer ranks (rank > 0) do not open PooledStore directly and stay PoolOnlyMode::None.
+    let Preparation::Store(rank1) = prepare_with_inputs(
+        &direct_options,
+        [0; 32],
+        vec![local.clone()],
+        vec![(0, 0)],
+        0,
+        Some((1, 2)),
+    )
+    .unwrap() else {
+        panic!("missing multi-host rank1 pool-only store");
+    };
+    assert_eq!(rank1.pool_only_mode, PoolOnlyMode::None);
+    assert!(rank1.memory_pool.is_none());
+
+    // Compressed multi-host pool-only cannot allocate a single-process capture buffer.
+    let compressed_options = PrefixCacheOffload {
+        compression: KvCompression::Cpu,
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let Preparation::Store(compressed_rank0) = prepare_with_inputs(
+        &compressed_options,
+        [0; 32],
+        vec![local],
+        vec![(0, 0)],
+        0,
+        Some((0, 2)),
+    )
+    .unwrap() else {
+        panic!("missing compressed multi-host rank0 store");
+    };
+    assert_eq!(compressed_rank0.pool_only_mode, PoolOnlyMode::None);
+    assert!(compressed_rank0.memory_pool.is_none());
+}

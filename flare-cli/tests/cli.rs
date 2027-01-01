@@ -163,11 +163,10 @@ fn help_exits_successfully_before_accessing_files() {
             let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(
                 words.contains(
-                    "ranks in one process send uncompressed records directly to the pool (or through a capture buffer when compression is enabled)"
+                    "uncompressed single-process and separate rank processes send records directly to the pool; with compression enabled, single-process ranks use a capture buffer and separate rank processes only restore"
                 ),
                 "{help}"
             );
-            assert!(words.contains("Across rank processes, a pool without a local tier only restores"), "{help}");
             assert!(words.contains("Drain DRAM to local disk or the pool"), "{help}");
             assert!(help.contains("--host"), "{help}");
             assert!(help.contains("--port"), "{help}");
@@ -644,24 +643,42 @@ fn plan_with_no_visible_gpu_leaves_stdout_and_trust_store_empty() {
 
 #[test]
 fn device_capabilities_subcommand_reports_json_with_host_ram_and_empty_mask() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_flare"))
-        .arg("device-capabilities")
-        .env("CUDA_VISIBLE_DEVICES", "")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(parsed["devices"], serde_json::json!([]));
-    let host_ram = parsed["host_ram"]
-        .as_object()
-        .expect("device-capabilities must report host_ram");
-    let free = host_ram["free"].as_u64().unwrap();
-    let total = host_ram["total"].as_u64().unwrap();
-    assert!(total > 0 && free <= total, "{free} / {total}");
+    for mask in ["", "-1", "-1,0"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_flare"))
+            .arg("device-capabilities")
+            .env("CUDA_VISIBLE_DEVICES", mask)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mask={mask:?} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(parsed["devices"], serde_json::json!([]), "mask={mask:?}");
+        assert!(
+            parsed.get("probe_error").is_none(),
+            "mask={mask:?} parsed={parsed}"
+        );
+        let host_ram = parsed["host_ram"]
+            .as_object()
+            .expect("device-capabilities must report host_ram");
+        let free = host_ram["free"].as_u64().unwrap();
+        let total = host_ram["total"].as_u64().unwrap();
+        assert!(total > 0 && free <= total, "{free} / {total}");
+
+        let plan = std::process::Command::new(env!("CARGO_BIN_EXE_flare"))
+            .arg("hardware-plan")
+            .env("CUDA_VISIBLE_DEVICES", mask)
+            .output()
+            .unwrap();
+        assert!(!plan.status.success(), "mask={mask:?} plan={plan:?}");
+        let plan_err = String::from_utf8_lossy(&plan.stderr);
+        assert!(
+            plan_err.contains("no supported NVIDIA GPU visible; specify --revision"),
+            "mask={mask:?} stderr={plan_err}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

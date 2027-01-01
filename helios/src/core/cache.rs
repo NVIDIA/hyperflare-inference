@@ -59,7 +59,7 @@ const MAX_NAME: usize = 128;
 
 /// Top-level directories owned by a [`Root`] cache layout.
 pub const ROOT_DIRECTORIES: &[&str] = &[
-    "blobs", "models", "refs", "sources", "origins", "staging", "locks",
+    "adapters", "blobs", "models", "refs", "sources", "origins", "staging", "locks",
 ];
 
 static TRANSACTION: AtomicU64 = AtomicU64::new(0);
@@ -265,8 +265,8 @@ fn core_asset_payloads(verified: &protection::VerifiedCore) -> BTreeSet<Vec<u8>>
 /// Directory cores normally place one payload per companion. A size-sharded
 /// container may place several payload tensors in one file; those locations keep
 /// the container directory and name but gain a tensor-derived leaf. Packed
-/// locations use their packed tensor mapping. Collisions append the payload
-/// identity, so different payloads never target one entry path.
+/// locations use their packed tensor mapping. On collision, append the payload
+/// identity if it fits the manifest limits, otherwise use an identity-only leaf.
 fn companion_name(
     file: &str,
     tensor: &str,
@@ -276,7 +276,7 @@ fn companion_name(
     let primary = "model.safetensors";
     let candidate = crate::core::container::normalized_payload_companion(file, tensor, identity);
     if candidate != primary
-        && crate::core::container::validate_relative_path(&candidate).is_ok()
+        && schema::location_path(&candidate).is_ok()
         && !crate::core::container::path_conflicts(&candidate, used)
     {
         used.insert(candidate.clone());
@@ -293,16 +293,20 @@ fn companion_name(
         format!("{parent}/{stem}-{}.safetensors", identity.to_hex())
     };
     if fallback != primary
-        && crate::core::container::validate_relative_path(&fallback).is_ok()
+        && schema::location_path(&fallback).is_ok()
         && !crate::core::container::path_conflicts(&fallback, used)
     {
         used.insert(fallback.clone());
         return Ok(fallback);
     }
-    let fallback = format!("companions/{}", identity.file_name());
-    if !crate::core::container::path_conflicts(&fallback, used) {
-        used.insert(fallback.clone());
-        return Ok(fallback);
+    // A source companion can already occupy the identity-only path.
+    let name = identity.file_name();
+    for parent in ["companions", "packed"] {
+        let fallback = format!("{parent}/{name}");
+        if !crate::core::container::path_conflicts(&fallback, used) {
+            used.insert(fallback.clone());
+            return Ok(fallback);
+        }
     }
     Err(format!("cannot assign a unique companion path to payload {identity}").into())
 }
@@ -3321,6 +3325,10 @@ impl Root {
                 collect_inodes(&entry, &mut live)?;
             }
         }
+        let adapters_dir = self.root.join("adapters");
+        if adapters_dir.is_dir() {
+            collect_inodes(&adapters_dir, &mut live)?;
+        }
         for tree in read_dir(&self.root.join("staging/trees"))? {
             // A staging transaction that carries a Hugging Face transport cache is a
             // resumable download partial. It is preserved here and reclaimed only by
@@ -4367,6 +4375,16 @@ fn write_primary(
 ) -> Result<()> {
     use prost::Message;
     let metadata = &source.metadata;
+    let encoded = {
+        let set = wire::LocationSet {
+            version: metadata.locations.version,
+            locations,
+            available_deployments: source.deployments.clone(),
+            external_repositories: Vec::new(),
+        };
+        schema::validate_locations(&set)?;
+        set.encode_to_vec()
+    };
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -4395,13 +4413,6 @@ fn write_primary(
         }
         writer.add(&name, stored_nbytes, Source::Slice(tensor))?;
     }
-    let encoded = wire::LocationSet {
-        version: metadata.locations.version,
-        locations,
-        available_deployments: source.deployments.clone(),
-        external_repositories: Vec::new(),
-    }
-    .encode_to_vec();
     writer.add(
         reader::LOCATIONS,
         encoded.len() as u64,
@@ -5009,11 +5020,10 @@ struct Lock(File);
 #[cfg(unix)]
 impl Drop for Lock {
     fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
         // A concurrent `fork()` can briefly inherit this open file description before `execve`
         // closes it via `O_CLOEXEC`. Unlock explicitly so releasing the guard frees the `flock`
         // immediately instead of keeping it held until the child reaches `execve`.
-        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+        let _ = flock_retry(&self.0, libc::LOCK_UN);
     }
 }
 
@@ -5074,8 +5084,22 @@ fn open_lock(path: &Path) -> Result<File> {
 }
 
 #[cfg(unix)]
-fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
+fn flock_retry(file: &File, mode: libc::c_int) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: `file` owns a live open file descriptor for the duration of the call.
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
     let mut mode = if exclusive {
         libc::LOCK_EX
     } else {
@@ -5084,10 +5108,7 @@ fn lock(file: &File, exclusive: bool, blocking: bool) -> io::Result<()> {
     if !blocking {
         mode |= libc::LOCK_NB;
     }
-    if unsafe { libc::flock(file.as_raw_fd(), mode) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    flock_retry(file, mode)
 }
 
 #[cfg(windows)]
@@ -5284,7 +5305,7 @@ fn is_symlink_loop(error: &io::Error) -> bool {
 
 /// True when `error` indicates the filesystem refused hardlink creation (cross-device, unsupported
 /// filesystem, link-count limit, or permission denial on a link-incapable mount).
-fn is_hardlink_refusal(error: &io::Error) -> bool {
+pub(crate) fn is_hardlink_refusal(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
         io::ErrorKind::CrossesDevices
@@ -5861,6 +5882,67 @@ fn is_fd_exhaustion(error: &io::Error) -> bool {
 
 fn failure(error: io::Error) -> crate::Error {
     error.to_string().into()
+}
+
+/// Replace a test file at `path` with `temporary` (or move `temporary` to a new `path`).
+/// Windows refuses to replace a read-only file, so any read-only bit on an existing
+/// destination is lifted first; callers close their handles to it. External filesystem
+/// filters on Windows can transiently hold a newly written or unsealed file and reject
+/// the rename with `ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION`, so Windows
+/// retries those errors with bounded backoff.
+#[cfg(test)]
+pub(crate) fn replace_sealed(temporary: &Path, path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        match fs::metadata(path) {
+            Ok(metadata) => {
+                let mut permissions = metadata.permissions();
+                if permissions.readonly() {
+                    permissions.set_readonly(false);
+                    fs::set_permissions(path, permissions).unwrap();
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => panic!(
+                "replace_sealed metadata {} failed: {error}",
+                path.display()
+            ),
+        }
+        const MAX_ATTEMPTS: usize = 12;
+        let mut last_error = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(temporary, path) {
+                Ok(()) => return,
+                Err(error)
+                    if (error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
+                        && attempt + 1 < MAX_ATTEMPTS =>
+                {
+                    last_error = Some(error);
+                    if attempt == 0 {
+                        std::thread::yield_now();
+                    } else {
+                        let delay_ms = (1u64 << (attempt - 1).min(7)).min(100);
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    break;
+                }
+            }
+        }
+        panic!(
+            "replace_sealed rename {} -> {} failed: {}",
+            temporary.display(),
+            path.display(),
+            last_error.unwrap()
+        );
+    }
+    #[cfg(not(windows))]
+    fs::rename(temporary, path).unwrap();
 }
 
 #[cfg(test)]
@@ -7294,6 +7376,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -7314,18 +7397,6 @@ mod tests {
         };
         export::publish(&request, &key, Destination::Directory(directory)).unwrap();
         publisher
-    }
-
-    /// Replace a sealed entry file with `temporary`. Windows refuses to replace a
-    /// read-only file, so the seal is lifted first; callers close their handles to it.
-    fn replace_sealed(temporary: &Path, path: &Path) {
-        #[cfg(windows)]
-        {
-            let mut permissions = fs::metadata(path).unwrap().permissions();
-            permissions.set_readonly(false);
-            fs::set_permissions(path, permissions).unwrap();
-        }
-        fs::rename(temporary, path).unwrap();
     }
 
     fn rewrite_primary(
@@ -7608,6 +7679,7 @@ mod tests {
                     sha256: protection::sha256(asset_bytes).to_vec(),
                 }],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![asset_payload],
             deployments: vec![
@@ -7750,6 +7822,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![wire::PayloadLocation {
@@ -7933,6 +8006,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![
@@ -8472,6 +8546,83 @@ mod tests {
             assert_eq!(&stored, bytes);
         }
     }
+
+    #[test]
+    fn colliding_truncated_tensor_names_reopen_after_install() {
+        let temporary = Temporary::new();
+        let root = temporary.root();
+        let directory = temporary.0.join("colliding-tensors");
+        let first = b"11111111";
+        let second = b"22222222";
+        let publisher = publish_fixture(
+            &directory,
+            &[("first", first), ("second", second)],
+            &[(PayloadId::of(first), 0), (PayloadId::of(second), 8)],
+        );
+        let stem = "a".repeat(96);
+        let tensors: [(&str, &[u8]); 2] =
+            [(&format!("{stem}0"), first), (&format!("{stem}1"), second)];
+        let locations = tensors
+            .iter()
+            .map(|&(name, bytes)| wire::PayloadLocation {
+                payload_id: PayloadId::of(bytes).as_bytes().to_vec(),
+                tensor: name.into(),
+                ..Default::default()
+            })
+            .collect();
+        rewrite_primary_tensors(&directory, locations, &tensors);
+
+        let open = || core_source(&directory, &publisher);
+        let entry = root.install_core(open(), "collision", "entry").unwrap();
+        root.verify_ready(&entry, &open()).unwrap();
+        let installed = reader::Metadata::open(entry.directory()).unwrap();
+        let shared = format!("packed/{stem}.safetensors");
+        let mut shared_count = 0;
+        for bytes in [first, second] {
+            let id = PayloadId::of(bytes);
+            let location = installed
+                .locations
+                .locations
+                .iter()
+                .find(|loc| loc.payload_id == id.as_bytes().as_slice())
+                .unwrap();
+            if location.file == shared {
+                shared_count += 1;
+            } else {
+                assert_eq!(location.file, format!("companions/{id}.safetensors"));
+            }
+        }
+        assert_eq!(shared_count, 1);
+    }
+
+    #[test]
+    fn collision_suffix_must_fit_the_whole_location_path() {
+        let id = PayloadId::of(b"weights");
+        let parent = format!("{}/", "a".repeat(100)).repeat(4);
+        for len in [447, 448, 512] {
+            let stem = "b".repeat(len - parent.len() - ".safetensors".len());
+            let file = format!("{parent}{stem}.safetensors");
+            let mut used = BTreeSet::from([file.clone()]);
+            let name = companion_name(&file, COMPANION_TENSOR, id, &mut used).unwrap();
+            if len == 447 {
+                assert_eq!(name, format!("{parent}{stem}-{id}.safetensors"));
+            } else {
+                assert_eq!(name, format!("companions/{id}.safetensors"));
+            }
+        }
+    }
+
+    #[test]
+    fn occupied_identity_companion_uses_a_distinct_path() {
+        let id = PayloadId::of(b"weights");
+        let file = format!("companions/{id}.safetensors");
+        let mut used = BTreeSet::from([file.clone()]);
+        assert_eq!(
+            companion_name(&file, COMPANION_TENSOR, id, &mut used).unwrap(),
+            format!("packed/{id}.safetensors")
+        );
+    }
+
     #[test]
     fn sharded_container_payloads_get_distinct_companions() {
         use crate::core::container::{self, Writer};
@@ -8499,6 +8650,7 @@ mod tests {
             .unwrap();
         writer.finish().unwrap();
         output.sync_all().unwrap();
+        drop(output);
         rewrite_primary(
             &directory,
             vec![
@@ -10723,6 +10875,7 @@ mod selection_tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -11278,6 +11431,99 @@ mod selection_tests {
         );
         drop(reacquired);
         drop(inherited);
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_lock_retries_across_eintr() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::time::Duration;
+
+        static HANDLED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn handle_usr2(_: libc::c_int) {
+            HANDLED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        struct SigUsr2Guard {
+            previous: libc::sigaction,
+        }
+        impl Drop for SigUsr2Guard {
+            fn drop(&mut self) {
+                // SAFETY: Restores the signal disposition captured when installing the test handler.
+                unsafe {
+                    libc::sigaction(libc::SIGUSR2, &self.previous, std::ptr::null_mut());
+                }
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "flare-cache-lock-eintr-{}-{}",
+            std::process::id(),
+            TRANSACTION.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let lock_file = path.join("entry.lock");
+
+        // Install a SIGUSR2 handler without SA_RESTART so delivering SIGUSR2 to a thread
+        // blocked in flock(2) interrupts it with EINTR.
+        let _sig_guard = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handle_usr2 as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            let mut previous: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut previous), 0);
+            SigUsr2Guard { previous }
+        };
+
+        let holder = Lock::exclusive(&lock_file).unwrap();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_for_thread = Arc::clone(&worker_done);
+        let worker_path = lock_file.clone();
+        let before = HANDLED.load(Ordering::Relaxed);
+        let worker = std::thread::spawn(move || {
+            // SAFETY: pthread_self returns the identifier of the calling thread.
+            let tid = unsafe { libc::pthread_self() };
+            tid_tx.send(tid).unwrap();
+            let result = Lock::exclusive(&worker_path);
+            worker_done_for_thread.store(true, Ordering::Release);
+            result
+        });
+
+        let tid = tid_rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        // Deliver multiple SIGUSR2 signals while `holder` is held so at least one arrives
+        // while the worker is blocked in libc::flock(LOCK_EX).
+        let signal_until = std::time::Instant::now() + Duration::from_millis(120);
+        while HANDLED.load(Ordering::Relaxed) < before + 3
+            && std::time::Instant::now() < signal_until
+            && !worker_done.load(Ordering::Acquire)
+        {
+            // SAFETY: `tid` is still alive while `holder` keeps the exclusive lock held
+            // and `worker_done` is false.
+            let rc = unsafe { libc::pthread_kill(tid, libc::SIGUSR2) };
+            assert_eq!(rc, 0, "pthread_kill failed unexpectedly: {rc}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !worker_done.load(Ordering::Acquire),
+            "worker returned before holder released lock (likely failed on EINTR)"
+        );
+        assert!(
+            HANDLED.load(Ordering::Relaxed) > before,
+            "SIGUSR2 handler did not run"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        drop(holder);
+
+        let acquired = worker
+            .join()
+            .unwrap()
+            .expect("blocking Lock::exclusive must retry across EINTR");
+        drop(acquired);
         let _ = fs::remove_dir_all(path);
     }
 

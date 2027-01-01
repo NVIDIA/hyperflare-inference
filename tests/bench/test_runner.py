@@ -938,3 +938,269 @@ def test_study_close_retires_stream_when_external_graph_reference_survives(
     study3.close()
     assert study3.closed and release_calls == []
     del saved3
+
+
+def _minimal_benchmark_fixture(monkeypatch):
+    from types import SimpleNamespace as NS
+    import torch
+
+    from ignition.bench import runner
+    from ignition.direct.scheduler import Lane, Layout, Scheduler
+    from tests.direct.test_scheduler import layout, records, request
+
+    case = BenchmarkCase(1, 1, 1, 512)
+    catalog = layout(
+        capacity=1,
+        max_active=1,
+        widths=(1,),
+        graphs={
+            ("init", 1, 1): "init1",
+            ("prefill", 1, 512): "prefill512",
+            ("speculative", 1, 1, 1, 0): "round1",
+        },
+    )
+    rounds = {
+        "round1": NS(
+            owner=NS(generation=torch.tensor([0]), offset=torch.tensor([0]), block_size=1),
+            draft=None,
+            draft_inputs=None,
+            context=None,
+        )
+    }
+    model = NS(
+        benchmark_state={"requests": object()},
+        benchmark_requests=NS(generation=torch.tensor([0])),
+        benchmark_rounds=rounds,
+    )
+
+    def prefill(model, executor, layout, case, tokenizer, seed, generation):
+        scheduler = Scheduler(layout, prefix_cache=False)
+        member = request(1, [10] * 512, limit=2, seed=seed)
+        scheduler.submit(member)
+        step = scheduler.plan()
+        scheduler.complete(step, records(scheduler, step, {member: (1, 0, [], 0)}))
+        step = scheduler._step("prefill", 512, [Lane(member, 0, 512)])
+        scheduler.complete(step, records(scheduler, step, {member: (1, 512, [42], 0)}))
+        return scheduler
+
+    def complete(model, executor, scheduler, step, elapsed):
+        member = step.lanes[0].request
+        member.consumed += 1
+        member.generated.append(43)
+
+    monkeypatch.setattr(Layout, "of", lambda m: catalog)
+    monkeypatch.setattr(runner, "_prefill", prefill)
+    monkeypatch.setattr(runner, "_complete", complete)
+    monkeypatch.setattr(runner, "_check_request_state", lambda *args: None)
+    monkeypatch.setattr(runner, "_check_metadata", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runner, "_bound_observations", lambda *args: {})
+    monkeypatch.setattr(runner, "acceptance_observation", lambda forward: {})
+    return runner, model, (case,)
+
+
+@pytest.mark.parametrize(
+    ("exc_type", "exc_message"),
+    [
+        (ValueError, "injected benchmark run failure"),
+        (KeyboardInterrupt, "injected benchmark interrupt"),
+    ],
+)
+def test_run_benchmark_preserves_primary_exception_when_close_and_progress_fail(
+    monkeypatch, exc_type, exc_message
+):
+    runner, model, cases = _minimal_benchmark_fixture(monkeypatch)
+    calls = {"run": 0, "progress": 0, "close": 0}
+
+    class FailingExecutor:
+        def snapshot(self):
+            pass
+
+        def restore(self):
+            pass
+
+        def run(self, message):
+            calls["run"] += 1
+            raise exc_type(exc_message)
+
+        def release_snapshot(self):
+            pass
+
+        def close(self):
+            calls["close"] += 1
+            raise RuntimeError("injected close teardown error")
+
+    def failing_progress(payload):
+        calls["progress"] += 1
+        raise OSError("injected disk full")
+
+    monkeypatch.setattr(runner, "BenchmarkExecutor", lambda prepared: FailingExecutor())
+    with pytest.raises(exc_type, match=exc_message) as exc_info:
+        runner.run_benchmark(
+            model, None, scenarios=cases, warmup=1, repetitions=1, seeds=(0,), progress=failing_progress
+        )
+    assert calls == {"run": 1, "progress": 1, "close": 1}
+    notes = "\n".join(getattr(exc_info.value, "__notes__", ()))
+    assert "could not save incomplete benchmark measurements: injected disk full" in notes
+    assert "benchmark runner teardown failed: RuntimeError: injected close teardown error" in notes
+
+
+def test_run_benchmark_propagates_close_failure_when_measurement_succeeds(monkeypatch):
+    runner, model, cases = _minimal_benchmark_fixture(monkeypatch)
+    close_calls = [0]
+
+    class CloseFailingExecutor:
+        def snapshot(self):
+            pass
+
+        def restore(self):
+            pass
+
+        def run(self, message):
+            return 1_000_000
+
+        def release_snapshot(self):
+            pass
+
+        def close(self):
+            close_calls[0] += 1
+            raise RuntimeError("injected clean-run close failure")
+
+    monkeypatch.setattr(runner, "BenchmarkExecutor", lambda prepared: CloseFailingExecutor())
+    with pytest.raises(RuntimeError, match="injected clean-run close failure"):
+        runner.run_benchmark(model, None, scenarios=cases, warmup=1, repetitions=1, seeds=(0,))
+    assert close_calls == [1]
+
+
+def test_run_study_preserves_primary_exception_and_propagates_clean_close_failure(monkeypatch):
+    import contextlib
+    from types import SimpleNamespace as NS
+    import torch
+
+    from ignition.bench import study as study_mod
+    from ignition.direct import executor as direct_executor
+    from ignition.direct.scheduler import Layout
+    from tests.direct.test_scheduler import layout
+
+    case = BenchmarkCase(1, 8, 8, 512)
+    catalog = layout(
+        capacity=1,
+        max_active=1,
+        widths=(1, 8),
+        graphs={
+            ("init", 1, 1): "init1",
+            ("prefill", 1, 512): "prefill512",
+            ("speculative", 1, 8, 8, 7): "round8",
+        },
+    )
+    model = NS(
+        benchmark_state={"requests": object()},
+        benchmark_requests=NS(generation=torch.tensor([0])),
+        server_config={},
+    )
+    deployment = NS(model=model, studies={8: object()})
+    monkeypatch.setattr(Layout, "of", lambda m: catalog)
+
+    # 1. Primary exception during run_study is preserved with progress + close failures as notes.
+    calls = {"close": 0, "progress": 0}
+
+    class FailingStudyRunner:
+        def __init__(self, m, *, eager):
+            assert eager is False
+            self.stream = None
+
+        def close(self):
+            calls["close"] += 1
+            raise RuntimeError("injected study close failure")
+
+    def failing_prefill(*args, **kwargs):
+        raise ValueError("injected study prefill failure")
+
+    def failing_progress(payload):
+        calls["progress"] += 1
+        raise OSError("injected study disk full")
+
+    monkeypatch.setattr(direct_executor, "StepRunner", FailingStudyRunner)
+    monkeypatch.setattr(study_mod, "_prefill", failing_prefill)
+    with pytest.raises(ValueError, match="injected study prefill failure") as exc_info:
+        study_mod.run_study(
+            deployment,
+            None,
+            scenarios=(case,),
+            warmup=1,
+            repetitions=1,
+            seeds=(0,),
+            progress=failing_progress,
+        )
+    assert calls == {"close": 1, "progress": 1}
+    notes = "\n".join(getattr(exc_info.value, "__notes__", ()))
+    assert "could not save incomplete benchmark measurements: injected study disk full" in notes
+    assert "benchmark study runner teardown failed: RuntimeError: injected study close failure" in notes
+
+    # 2. When measurement succeeds, close() failure propagates instead of being swallowed.
+    close_calls = [0]
+    fake_stream = NS(synchronize=lambda: None)
+
+    class CleanRunnerWithStream:
+        def __init__(self, m, *, eager):
+            self.stream = fake_stream
+            self.device = "cpu"
+            self.started = NS(record=lambda s: None, elapsed_time=lambda f: 1.0)
+            self.finished = NS(record=lambda s: None, synchronize=lambda: None)
+
+        def close(self):
+            close_calls[0] += 1
+            raise RuntimeError("injected study clean close failure")
+
+    monkeypatch.setattr(
+        study_mod,
+        "_prefill",
+        lambda *a, **kw: NS(
+            active=[NS(slot=0, generation=1, sampling=NS(seed=0), max_new_tokens=16)]
+        ),
+    )
+    monkeypatch.setattr(
+        study_mod,
+        "StateSnapshot",
+        lambda state, stream: NS(restore=lambda s: None),
+    )
+
+    fake_study = NS(
+        name="study8",
+        observation_name="obs8",
+        observation_source="untimed_diagnostic_graph",
+        forward=object(),
+        owner=NS(block_size=8, inputs=NS(query_lengths=torch.zeros(1, dtype=torch.int32))),
+        graphs={"study8": NS(replay=lambda: None), "obs8": NS(replay=lambda: None)},
+        observer=NS(outputs={}),
+    )
+    deployment_clean = NS(
+        model=NS(
+            benchmark_state={"requests": object()},
+            benchmark_requests=NS(
+                generation=torch.tensor([0]),
+                pending_token=torch.tensor([0]),
+            ),
+            server_config={},
+        ),
+        studies={8: fake_study},
+    )
+    monkeypatch.setattr(direct_executor, "StepRunner", CleanRunnerWithStream)
+    monkeypatch.setattr(study_mod, "_round", lambda sched, c: NS(graph="round8", lanes=()))
+    monkeypatch.setattr(study_mod, "_message", lambda sched, step: {})
+    monkeypatch.setattr(study_mod, "_observe", lambda *a, **kw: {})
+    monkeypatch.setattr(study_mod, "_check_metadata", lambda *a, **kw: None)
+    monkeypatch.setattr(study_mod, "acceptance_observation", lambda obs: {})
+    monkeypatch.setattr(study_mod, "_check_request_state", lambda *a, **kw: 1)
+    monkeypatch.setattr(study_mod, "_upload_step", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda d: 0)
+    with pytest.raises(RuntimeError, match="injected study clean close failure"):
+        study_mod.run_study(
+            deployment_clean,
+            None,
+            scenarios=(case,),
+            warmup=1,
+            repetitions=1,
+            seeds=(0,),
+        )
+    assert close_calls == [1]

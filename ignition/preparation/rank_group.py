@@ -396,22 +396,28 @@ def _prepare_local_group(root_input, peer_input, config, prepare, *, progress=No
         for rank in range(1, len(config.devices)):
             root, peer = socket.socketpair()
             connections.append(root)
-            control, child_control = context.Pipe()
-            controls.append(control)
-            process = context.Process(target=_peer, args=(os.getpid(), worker_snapshot, config, rank,
-                address, peer, child_control, prepare, core_storage is not None, recording,
-                extra_roots, initial_options, compile_gpus, snapshot_options, worker_sm_count),
-                name=f"flare-rank-{rank}")
+            child_control = None
             try:
+                control, child_control = context.Pipe()
+                controls.append(control)
+                process = context.Process(target=_peer, args=(os.getpid(), worker_snapshot, config, rank,
+                    address, peer, child_control, prepare, core_storage is not None, recording,
+                    extra_roots, initial_options, compile_gpus, snapshot_options, worker_sm_count),
+                    name=f"flare-rank-{rank}")
                 process.start()
+                processes.append(process)
             finally:
                 peer.close()
-                child_control.close()
-            processes.append(process)
+                if child_control is not None:
+                    child_control.close()
         supervisor = flare_heliopause.RankSupervisor([process.pid for process in processes])
     except BaseException:
         for process in processes:
-            process.kill()
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+        for process in processes:
             process.join()
         for resource in (*connections, *controls):
             resource.close()
@@ -437,19 +443,24 @@ def _prepare_local_group(root_input, peer_input, config, prepare, *, progress=No
         return PreparedRankGroup(model, processes, connections, controls, supervisor, rendezvous, reports,
                                  progress=progress)
     except TuningComplete:
-        supervisor.begin_shutdown(60000)
-        for control in controls:
-            if control.recv() != "tuning_complete":
-                supervisor.abort("tuning replica did not confirm completion")
-            control.send("close")
-            control.close()
-        dist.destroy_process_group()
-        supervisor.finish_shutdown()
-        for process in processes:
-            process.join()
-        for connection in connections:
-            connection.close()
-        rendezvous.cleanup()
+        try:
+            supervisor.begin_shutdown(60000)
+            for control in controls:
+                if control.recv() != "tuning_complete":
+                    raise RuntimeError("tuning replica did not confirm completion")
+                control.send("close")
+                control.close()
+            dist.destroy_process_group()
+            supervisor.finish_shutdown()
+            for process in processes:
+                process.join()
+            for connection in connections:
+                connection.close()
+            rendezvous.cleanup()
+        except BaseException:  # noqa: BLE001 - Unconfirmed replica shutdown must abort every rank.
+            traceback.print_exc()
+            supervisor.abort("tuning replica shutdown could not confirm drain")
+            raise
         raise
     except BaseException:  # noqa: BLE001 - Preparation interruption must terminate every rank.
         traceback.print_exc()

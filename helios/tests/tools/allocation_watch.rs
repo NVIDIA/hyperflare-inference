@@ -7,8 +7,20 @@
 
 use std::{
     ffi::{CStr, c_char, c_int, c_void},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+pub fn cupti_arg() -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--cupti" {
+            let path = args.next().ok_or("expected path after --cupti")?;
+            return Ok(Some(PathBuf::from(path)));
+        }
+    }
+    Ok(None)
+}
 
 type Handle = *mut c_void;
 type Callback = unsafe extern "C" fn(Handle, c_int, u32, *const CallbackData);
@@ -51,9 +63,13 @@ pub struct AllocationWatch {
 }
 
 impl AllocationWatch {
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn new(library_path: Option<&Path>) -> Result<Self, Box<dyn std::error::Error>> {
         unsafe {
-            let library = libloading::Library::new("libcupti.so")?;
+            let library = match library_path {
+                Some(path) => libloading::Library::new(path)?,
+                None => libloading::Library::new("libcupti.so")
+                    .or_else(|_| libloading::Library::new("libcupti.so.13"))?,
+            };
             let subscribe = library
                 .get::<unsafe extern "C" fn(*mut Handle, Callback, Handle) -> c_int>(
                     b"cuptiSubscribe\0",

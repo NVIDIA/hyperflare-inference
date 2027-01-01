@@ -5,12 +5,6 @@
     exclusion in runtime_core/stack_limit.rs as a proven portable bound or
     allowing automatic sizing to lower a printf-bearing core's recorded limit.
 
-[ ] Qualify Execution.grammar_delivery on a two-host RoCE deployment with an
-    exported multi-host TP core (single-host multi-GPU TP and multi-GPU socket
-    parallel mask replication/teardown are implemented and verified on multi-GPU
-    CUDA hardware; cross-host RoCE fabric latency and end-to-end exported TP
-    core serving remain to be measured on a two-host pair).
-
 [ ] Validate `eos::map_host` (#616) on 16 KiB and 64 KiB base-page ARM64 Linux
     kernels (4 KiB ARM64 Linux GB10 `flare run --prefix-cache-memory --prefix-cache-disk`
     THP `enabled=madvise, defrag=madvise` unfragmented/fragmented startup A/B
@@ -22,6 +16,12 @@
     brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC) end to end through
     resolution, export, and `flare run` serving; remove when two distinct
     recipes have qualified overlay checkpoints.
+
+[ ] Qualify a recipe-declared unindexed multi-shard safetensors checkpoint
+    through resolution, export, and `flare run` serving in
+    local-inference-lab/hyperflare-recipes; remove when a recipe using
+    Recipe.shard_names has qualified an unindexed multi-shard checkpoint end to
+    end through resolution, export, and serving.
 
 [ ] Fix native TP4 shutdown reporting "free(): double free detected in tcache 2"
     after server drain with Inkling 2 cores. Reproduces with compiled and
@@ -35,17 +35,6 @@
     e.g. Inkling 2) served by `flare run`. Check Chat Completions and Responses,
     buffered and streamed, including max_tokens and max_output_tokens truncation.
     Close when a served TMLv0 core passes those checks and the result is recorded.
-
-[ ] Finish remaining GPU qualification of core-declared FP32 `core_parameters`:
-    run a fresh in-tree `ignition export`, verify joint per-row output parity
-    inside a proven co-batched `batch >= 2` native `flare run` wave, and
-    verify full-recipe `--direct` GPU execution. Pre-exported SM120 `flare run`
-    serving (declaring core + pre-existing declaration-free core) and
-    fixture-based `DirectServer` CUDA-graph / `--eager` GPU runs are covered in
-    tests/server/test_core_parameters.py and
-    tests/direct/test_core_parameters_cuda.py. Close when the remaining GPU
-    runs pass and the notes in docs/api.md and docs/direct-execution.md are
-    updated.
 
 [ ] Restore loading and serving for cores with separate proposal and verification
     graphs, whose operation identifiers 10, 11, and 13 are reserved in
@@ -145,10 +134,6 @@
 [ ] Reduce the host-bridge cost of the 512-thread selected barrier gather for
     512-byte rows at 1 MiB per rank: 20.1% above the best measured geometry.
 
-[ ] Replace "package" with "core" in Ignition help text: the `--mtp-only`
-    description in ignition/cli/__init__.py and ignition/cli/help.py reads
-    "package requires speculation at runtime".
-
 [ ] Reduce export memory with deferred graph executables and packed sparse
     initializers. Preserve core compatibility. See runtime-core-design.md.
 
@@ -172,16 +157,6 @@
 [ ] Budget the SM120 TMA tile path's device reservation, about 3.6 GiB per
     context when loaded, in the Helios memory plan, or establish that no
     prepared b12x kernel loads that path. See runtime-core-design.md.
-
-[x] Deduplicate received CX7 peer rank companions into the shared model cache
-    blob store and unify Orbit pre-staging reuse so peer serving receivers read
-    Orbit-staged entries and verified `blobs/` companions through
-    `helios/src/core/cache.rs` instead of `flare-cli/src/core_cache.rs`
-    (`helios/src/core/cache.rs`, `flare-cli/src/distribution.rs`). See
-    core-format-design.md and orbit.md.
-
-[x] Implement the recipe importer that validates a prepared-weight catalog and
-    the core rebuild command designed in runtime-core-design.md.
 
 [x] Implement multi-host core rebuild (`--ranks > 1`) and unified multi-TP
     LCM core rebuild (`--tp N[,N...]`) in `ignition/cli/rebuild.py`,
@@ -257,10 +232,19 @@
     multi-host.md#roce-ring-and-chain-transport.
 
 [ ] Verify ConnectX-7 peer reachability and measure throughput with MTU 1500
-    and MTU 9000 on direct and switched DGX Spark fabrics before preferring
-    an MTU in flare doctor. Run the local preflight on Linux RTX Spark N1X
-    hardware and verify that hosts without a ConnectX-7 adapter skip it.
-    See cli-design.md#54-flare-doctor.
+    and MTU 9000 on switched DGX Spark fabrics before preferring an MTU in
+    flare doctor, and run the local preflight on Linux RTX Spark N1X hardware.
+    Verified so far: on a direct-cabled dual-rail GB10 ConnectX-7 pair
+    (`rocep1s0f0` / `roceP2p1s0f0`, RoCEv2 GID index 3), `flare doctor --json`
+    passes on both hosts at MTU 9000 and MTU 1500 without warning, DF-bit ping
+    confirms peer reachability (`-s 1472` and `-s 8972` pass at MTU 9000;
+    `-s 1472` passes and `-s 8972` fails at MTU 1500), `ib_write_bw` stays flat
+    (`108.82–109.13 Gbps` at MTU 9000 vs `108.62–109.01 Gbps` at MTU 1500
+    across 64 KiB, 1 MiB, and 16 MiB), and `ib_read_bw` drops ~26% at MTU 1500
+    (`active_mtu` 4096 -> 1024: `108.96–109.20 Gbps` vs `80.45–80.86 Gbps`);
+    on a Linux x86_64 host without a ConnectX-7 adapter (`15b3:1021`), `flare
+    doctor --json` skips the `spark.cx7` check. See
+    cli-design.md#54-flare-doctor.
 
 [ ] Qualify x86_64 RoCE serving on RDMA hardware; its coverage is functional,
     over Soft-RoCE. See multi-host.md.
@@ -298,12 +282,6 @@
     Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
     to check device numbering, download selection, and compatibility filtering.
 
-[ ] Update the hardcoded 31-element dense_gemm parameter-size list in
-    helios/tests/runtime_core_fixture.py so it matches the parameter sizes
-    emitted by b12x kernels, and re-enable
-    tests/preparation/test_core_snapshot.py and
-    tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
-
 [ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
     Windows desktop archive redistributes the Windows App SDK and Visual C++
     runtime files. Close when the project owner has approved the wording.
@@ -313,7 +291,7 @@
     index installation pass on the release runners.
 
 [ ] Provision `vars.FLARE_DEB_MAINTAINER`, `vars.FLARE_APT_BRANCH`,
-    `secrets.APT_GPG_PRIVATE_KEY`, and a hosting endpoint. Close when
+    `secrets.FLARE_APT_GPG_PRIVATE_KEY`, and a hosting endpoint. Close when
     `publish-apt` publishes a signed index for a release tag and clients can
     install that version. See packaging-and-release.md#debian-package.
 
@@ -329,8 +307,8 @@
     Metaspace, or loading rejects it.
 
 [ ] Qualify --row-shard-prefill on SM103 GPUs and remove the SM103 planning
-    refusal in ignition/planning.py once tensor-parallel export and native
-    serving pass on SM103.
+    refusals in recipe validators in local-inference-lab/hyperflare-recipes
+    once tensor-parallel export and native serving pass on SM103.
 
 [ ] Qualify --row-shard-attention on SM121 and multi-host RoCE topologies, and
     on SM103 GPUs alongside --row-shard-prefill. Close each target when
@@ -361,30 +339,27 @@
     transition times, and post-grow output parity. Close when both cores pass
     on both topologies.
 
-[ ] Support live VMM KV cache resizing on multi-host clusters
-    (`RankExecutor::Parallel`), which the server rejects with
-    `unsupported_feature`, by coordinating the withheld page range, drain,
-    and unmap or remap across hosts. Close when verified end to end on a
-    multi-host RoCE cluster.
+[ ] Qualify live VMM KV cache resizing (`POST /v1/cache/capacity`,
+    `flare orbit resize`) on discrete-GPU multi-host clusters
+    (`RankExecutor::Parallel`) over RoCE. Multi-host coordination of resize
+    geometry, cross-host alignment, withheld-page drain, and peer/rank-zero
+    VMM unmap/remap with rollback is implemented and covered by CPU and
+    loopback control-socket tests; integrated GPUs remain excluded by design.
+    Close when verified end to end on a discrete-GPU multi-host RoCE cluster
+    with continuous decode, device free-memory change, and post-grow parity.
 
-[ ] Qualify cluster placement on a count-split GB10 partition that reports
-    co-scheduled alignment 2; record actual SM geometry and confirm cluster-4
-    occupancy on the compute partition. Load and replay the TP4 core from #807
-    with --lossless-kv-compression gpu. Also qualify structured partition
-    placement on CUDA 13.1 and clustered cooperative replay with an effective
-    preferred cluster dimension (attribute 11).
-
-[ ] Qualify end-to-end HTTP GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`)
-    with an exported `Execution.async_transfers` core on a physical
-    unified-memory integrated GPU host (GB10 or Jetson with
-    `CU_DEVICE_ATTRIBUTE_INTEGRATED != 0`). Non-`async_transfers` single-rank
-    `flare run` serving (HTTP 400 level-1 rejection, level-2 physical
-    unified-DRAM reclamation, HTTP 503 while sleeping, and post-wake serving
-    parity) and the live CUDA VMM `Execution.async_transfers` level-2
-    sleep/wake, direct-I/O reload, tuning-graph replay, and channel-reset test
-    in `helios/src/runtime_core/sleep.rs` are qualified on physical GB10. Close
-    when live HTTP `flare run` serving passes on an exported
-    `Execution.async_transfers` core on GB10 or Jetson.
+[ ] Qualify cluster placement on any count-split GB10 driver/partition build
+    that reports co-scheduled alignment 2 (physical GB10 SM121 with driver
+    580.196.07 / CUDA 13.0 driver API reports `smCount=48`,
+    `minSmPartitionSize=8`, `smCoscheduledAlignment=8`, passes all 8
+    `persistent_worker` Green Context CUDA tests across 2-way `40+8` and 3-way
+    `32+8+8` count-split partitions, achieves full cluster-4 occupancy of 20
+    and 16 active clusters respectively with live `cuLaunchKernelEx` cluster-4
+    execution, and increases 40-SM cluster-8 occupancy from 8 to 9 under
+    `CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE`). Load and replay the
+    TP4 core from #807 with --lossless-kv-compression gpu. Also qualify
+    structured partition placement on CUDA 13.1 and clustered cooperative replay
+    with an effective preferred cluster dimension (attribute 11).
 
 [ ] Qualify GPU sleep and wake (`/v1/sleep`, `/v1/wake_up`, `flare orbit sleep`,
     `flare orbit wake`) for `Execution.async_transfers` cores on a multi-host
@@ -395,14 +370,27 @@
     and `helios/src/server/{runtime,diffusion_runtime}.rs`. Close when verified
     end-to-end on physical multi-host RoCE hardware.
 
-[ ] Qualify `ignition join --local-checkpoint [require|prefer]` on multi-host
-    GPU hardware against an equivalent base export, recording per-rank weight
-    load time, local and wire bytes, and peak shared memory (including a
-    mixed-shard `prefer` run with both local and remote shards) and serving
-    the exported core with `flare run` to verify output correctness. Close
-    when the multi-host qualification run passes and its measurements are
-    recorded alongside the maintainer decision on pinned-revision payload
-    trust (issue #126).
+[ ] Record the maintainer decision on pinned-revision payload trust for
+    `ignition join --local-checkpoint [require|prefer]` (issue #126).
+    Multi-host GPU qualification is complete on a two-host GB10 SM121
+    ConnectX-7 pair (`Muse-Glimmer-1.5-30B-NVFP4`, 5 shards, cold OS page
+    caches, warm kernel cache): compared against base `fabric-tcp` streaming
+    (rank 0 `26.74 s`, rank 1 `15.93 s`, `0.00 GiB` local / `7.30 GiB` wire in
+    `15.37 s` at `4.08 Gbit/s`, rank-1 peak `memfd` `8.00 MiB` / `RssShmem`
+    `72.02 MiB` / pre-export system `Shmem` `50.45 MiB`), `--local-checkpoint
+    require` (5/5 local shards) reduced rank-1 weight load to `6.67 s`
+    (`2.39×` faster; rank 0 `19.62 s`, `7.30 GiB` local at `10.21 Gbit/s`,
+    `0.00 GiB` wire, `0.00 MiB` `memfd`, `48.45 MiB` pre-export `Shmem`), and
+    mixed-shard `--local-checkpoint prefer` (3/5 local shards, 2/5 remote)
+    loaded rank 1 in `9.00 s` (`1.77×` faster; rank 0 `23.81 s`, `4.16 GiB`
+    local at `4.32 Gbit/s` + `3.13 GiB` wire at `3.21 Gbit/s`, `8.00 MiB`
+    `memfd`, `50.83 MiB` pre-export `Shmem`); missing-shard `require` failed
+    fast in `3.60 s`. All `106/106` exported weight blobs matched by SHA-256
+    across `base`, `require`, and `prefer`, and two-host `flare run` serving
+    over dual-rail RoCE (`rocep1s0f0,roceP2p1s0f0`) produced exact
+    `temperature=0.0` cross-core token agreement (`253` completion tokens,
+    including `242` reasoning tokens) with clean `SIGTERM` shutdown. Close
+    once the issue #126 trust decision is recorded.
 
 [ ] Implement serving routes for `VIDEO_RGB_U8`. Close when implemented,
     covered by scheduler/API and lifecycle tests, and the corresponding
@@ -416,14 +404,6 @@
     lifecycle coverage, `live_cuda_vmm_pure_diffusion_runtime_sleep_wake_roundtrip`,
     `live_cuda_vmm_pure_diffusion_http_idle_sleep_and_wake_on_request_roundtrip`,
     and `docs/api.md` / `docs/cli-design.md` updates are in place.
-
-[x] Support cross-rank bulk output gathering and agreement for `OutputReadback`
-    bindings with `rank_zero_only = false` on multi-rank deployments
-    (`world_size > 1`, previously rejected at core selection and executor
-    startup). Rank zero gathers every peer copy and verifies it against its own
-    copy (helios/manifest.md). CPU coordinator and socket tests cover agreement,
-    divergence, absent, and malformed payloads; live multi-GPU and multi-host
-    qualification remain open below.
 
 [ ] Qualify all-rank `OutputReadback` agreement (`rank_zero_only = false`) on
     real multi-GPU and multi-host deployments with an exported tensor-parallel
@@ -462,15 +442,25 @@
     on live Windows serving workloads without hangs. Close when Windows
     `AsyncTransfer` H2D batching is re-enabled and verified on Windows hardware.
 
-[ ] Qualify hardware NVDEC MP4 decoding and live `flare run` video serving on
-    an exported Qwen VL core declaring `image_tokens.video_feature_token` and
-    `FrontendSettings.video` (`VideoInputSettings`), including
+[ ] Complete remaining hardware NVDEC MP4 qualification with live `flare run`
+    `/v1/chat/completions` `video_url` serving on an exported Qwen VL core
+    declaring `image_tokens.video_feature_token` and `FrontendSettings.video`
+    (`VideoInputSettings`). On physical GB10 (SM121, 20 ARM cores: 10×
+    Cortex-X925 + 10× Cortex-A725, driver `580.196.07`, CUDA 13.2),
     `FLARE_RUN_CUDA_TESTS=1` test
     `frontend::images::video::tests::nvdec_probes_and_decodes_h264_mp4_on_gpu`
-    plus end-to-end `/v1/chat/completions` `video_url` serving, and measure
-    CPU NV12-to-RGB8 conversion plus bicubic resize latency on target hardware.
-    Close when live GPU NVDEC decode, live Qwen VL `video_url` serving, and
-    conversion latency measurements are recorded.
+    passed (`1 passed` in `1.49 s` via `libnvcuvid.so.580.196.07`), and
+    single-threaded release CPU `nv12_to_rgb8_with_lut` plus bicubic resize
+    median/p95 frame latencies (`YuvLut::new` BT.709 limited setup `1.685 us`)
+    measured `0.063/0.143 ms` (`256x192` no resize), `3.540/3.547 ms`
+    (`640x360->448x252`: `0.299` + `3.241 ms`), `8.786/8.797 ms`
+    (`1280x720->448x252`: `1.195` + `7.590 ms`), `11.462/11.488 ms`
+    (`1280x720->672x392`: `1.195` + `10.267 ms`), `14.521/14.551 ms`
+    (`1920x1080->448x252`: `2.685` + `11.835 ms`), `19.732/19.767 ms`
+    (`1920x1080->672x392`: `2.688` + `17.043 ms`), and `53.681/54.131 ms`
+    (`3840x2160->672x392`: `10.987` + `42.685 ms`), with bicubic resize
+    accounting for 79–92% of per-frame CPU time on resized frames. Close when
+    live Qwen VL `video_url` serving is verified on target hardware.
 
 [ ] Complete remaining live multi-GPU qualification of same-host disaggregated
     prefill/decode serving (`docs/disaggregated-serving.md`): an 8-GPU SM120
@@ -491,11 +481,12 @@
     `selene-manager/` without expanding Helios's `PrefillService` contract:
     (1) cross-host RDMA on the `Put` leg (and multi-rank RDMA) so remote
     Prefill and Decode hosts share a centralized `flare selene` over RoCEv2, and
-    (2) multi-host `--rank` uncompressed `PutSource::Gpu` in
-    `selene/src/pool/{engine/writer.rs,agent.rs,rank.rs}` so multi-host TP
-    Prefill groups can publish directly to a pool without local disk tiers.
-    Close when cross-host RDMA `Put` and multi-host `--rank` direct GPU puts
-    are implemented and qualified on multi-host hardware.
+    (2) live multi-host GPU hardware qualification of multi-host `--rank`
+    uncompressed `PutSource::Gpu` (implemented and CPU/loopback-tested across
+    `selene/src/pool/{engine/writer.rs,agent.rs}` and `selene/src/offload.rs`
+    for both shared-memory and data-channel pool links). Close when cross-host
+    RDMA `Put` is implemented and multi-host `--rank` direct GPU puts are
+    qualified on multi-host GPU hardware.
 
 [ ] Add multi-Decode (`M > 1`) front-end load balancing and Orbit
     disaggregated-group supervision (`designed, not implemented`) if
@@ -503,24 +494,37 @@
     groups. Close when multi-Decode routing and Orbit group supervision are
     implemented and tested.
 
-[ ] Audit and fence remaining discrete-Linux PCIe Relaxed Ordering D2H
-    completion paths outside `GraphExecutor`:
-    `helios/src/offload/transfer.rs`,
-    `helios/src/offload/transfer/gpu_codec.rs`, and
-    `helios/src/runtime_core/sleep.rs` (`launch_tuning_graph` 4-byte status
-    D2H followed by `cuEventQuery`). Also consolidate
-    `/proc/driver/nvidia/params` PCIe Relaxed Ordering parsing between
-    `helios/src/execution/transport.rs` and `flare-cli/src/doctor.rs` into one
-    shared parser after `#1215` and `#1436` land. Close when those remaining
-    discrete-Linux D2H paths are fenced or proven safe under `RO=1` and the
-    params parser lives in a single shared module.
+[ ] Consolidate `/proc/driver/nvidia/params` PCIe Relaxed Ordering parsing
+    between `helios/src/cuda.rs` and `flare-cli/src/doctor.rs` into one shared
+    parser after `#1215` and `#1436` land, and qualify the discrete-Linux
+    `RO=1` D2H tail fences in `helios/src/offload/transfer.rs`,
+    `helios/src/offload/transfer/gpu_codec.rs`,
+    `helios/src/runtime_core/sleep.rs`, `helios/src/execution/kv_migration.rs`,
+    and `helios/src/async_transfer/worker.rs` (`Opcode::DevToHost`) on discrete
+    Linux hardware with `EnablePCIERelaxedOrderingMode=1`. Close when the
+    params parser lives in a single shared module and those discrete-Linux
+    `RO=1` paths are hardware-qualified.
 
 [ ] Qualify export-time fat-cubin linking (docs/core-format-design.md) across
     full-model SM120 TP1 export and `flare run` serving under CAPMERC parity
-    validation and graph-set bucketing, multi-rank exports, SM103 and SM121
-    exports, and Windows `libnvJitLink` discovery. Only the SM120 CAPMERC
-    linker and device-execution parity tests with `libnvJitLink` 13.5.79 (and
-    an earlier gemma-4-e2b SM120 TP1 export that predated CAPMERC validation
-    and graph-set bucketing) have run. Close when each configuration exports a
-    core whose fat cubins load and serve through `flare run`, or when the
-    configuration is excluded from linking.
+    validation and graph-set bucketing, multi-rank exports, SM103 exports,
+    SM121 export with `libnvJitLink` 13.5+ (checking whether the `sm_121a`
+    Triton buckets that fell back under 13.4 link cleanly), and Windows
+    `libnvJitLink` discovery. Qualified so far: SM120 CAPMERC linker and
+    device-execution parity tests with `libnvJitLink` 13.5.79 (plus an earlier
+    gemma-4-e2b SM120 TP1 export that predated CAPMERC validation and
+    graph-set bucketing), SM121 (GB10) CAPMERC linker and device-execution
+    parity tests with `libnvJitLink` 13.0.88 (zero-SMEM fat-cubin execution
+    plus `< 13.5` reserved-SMEM fallback), and full-model SM121 TP1 export and
+    live `flare run` serving on GB10 (`Muse-Glimmer-1.5-30B-NVFP4` with DFlash2
+    `mtp-draft-tokens=7`, driver `580.196.07`, `libnvJitLink` 13.4), which
+    linked `336` of `480` eligible stateless modules into `43` fat cubins (`71`
+    unpaired standalone; `73` in `23` `sm_121a` Triton buckets fell back
+    cleanly to standalone after CAPMERC static shared-memory / `.nv.info`
+    parity rejection or `nvJitLinkAddData` failure), passed `flare inspect`,
+    loaded all `2,118` kernels across `36` graphs in `0.2 s`, served
+    deterministic greedy `/v1/chat/completions` (`403` completion tokens
+    exact match on content and reasoning_content across cached repeat, `177`
+    speculative rounds), and exited cleanly on `SIGTERM`. Close when each
+    remaining configuration exports a core whose fat cubins load and serve
+    through `flare run`, or when the configuration is excluded from linking.

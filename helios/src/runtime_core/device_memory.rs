@@ -53,6 +53,9 @@ pub struct DeviceCapability {
     #[serde(default)]
     pub memory_class: DeviceMemoryClass,
     pub memory: MemorySnapshot,
+    /// Physical RAM before firmware reservations, used only for shared desktop sizing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_ram_bytes: Option<u64>,
     /// Multiprocessor count when queried through the CUDA driver; `None` on the pre-context NVML
     /// fast path where NVML does not expose SM count without initializing CUDA.
     #[serde(default)]
@@ -88,6 +91,19 @@ unsafe fn discrete_free(pci: &[c_char]) -> Result<u64> {
     Ok(memory.free)
 }
 
+/// Return true when `CUDA_VISIBLE_DEVICES` hides all GPUs (`""`, whitespace, or leading `< 0`).
+pub fn is_disabled_cuda_visible_devices(mask: &str) -> bool {
+    let first = mask.split(',').next().unwrap_or("").trim();
+    mask.trim().is_empty() || first.parse::<i32>().is_ok_and(|n| n < 0)
+}
+
+/// Return true when Linux Tegra `nvgpu` device nodes are present.
+pub fn has_tegra_igpu_device() -> bool {
+    use std::path::Path;
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && (Path::new("/dev/nvgpu").exists() || Path::new("/dev/nvhost-ctrl-gpu").exists())
+}
+
 impl NativeResources {
     pub(super) unsafe fn memory_before_context(ordinal: i32) -> Result<MemorySnapshot> {
         Ok(unsafe { Self::device_capability_before_context_strict(ordinal, true)? }.memory)
@@ -112,12 +128,22 @@ impl NativeResources {
     /// or environments without NVML. RTX Spark needs CUDA on Windows because NVML reports
     /// only the dedicated carveout.
     pub fn visible_device_capabilities(ordinals: &[i32]) -> Result<Vec<DeviceCapability>> {
+        if ordinals.is_empty()
+            && std::env::var("CUDA_VISIBLE_DEVICES")
+                .is_ok_and(|m| is_disabled_cuda_visible_devices(&m))
+        {
+            return Ok(Vec::new());
+        }
         if let Some(devices) = visible_device_capabilities_nvml(ordinals) {
             return Ok(devices);
         }
         let driver = Driver::load()?;
         unsafe {
-            driver.check("cuInit", (driver.init)(0))?;
+            let status = (driver.init)(0);
+            if status == super::driver::CUDA_ERROR_NO_DEVICE && ordinals.is_empty() {
+                return Ok(Vec::new());
+            }
+            driver.check("cuInit", status)?;
             let targets: Vec<i32> = if ordinals.is_empty() {
                 let mut count = 0;
                 driver.check("cuDeviceGetCount", (driver.device_count)(&mut count))?;
@@ -174,6 +200,7 @@ impl NativeResources {
                 "cuDeviceTotalMem_v2",
                 (driver.device_total_memory)(&mut total, device),
             )?;
+            let memory_class = probe_device_memory_class(integrated != 0, [major, minor]);
             let free = if integrated == 0 {
                 let mut pci = [0; 32];
                 driver.check(
@@ -221,10 +248,23 @@ impl NativeResources {
                         .min(super::memory::commit_available()?)
                 }
             };
-            let is_integrated = integrated != 0;
+            #[cfg(windows)]
+            let installed_ram_bytes = if memory_class == DeviceMemoryClass::UnifiedShared {
+                use windows_sys::Win32::System::SystemInformation::GetPhysicallyInstalledSystemMemory;
+                let mut kib = 0;
+                (GetPhysicallyInstalledSystemMemory(&mut kib) != 0)
+                    .then_some(kib)
+                    .and_then(|size| size.checked_mul(1024))
+            } else {
+                None
+            };
             Ok(DeviceCapability {
                 architecture: [major, minor],
-                memory_class: probe_device_memory_class(is_integrated, [major, minor]),
+                memory_class,
+                #[cfg(windows)]
+                installed_ram_bytes,
+                #[cfg(not(windows))]
+                installed_ram_bytes: None,
                 memory: MemorySnapshot {
                     free,
                     total: total as u64,
@@ -254,31 +294,21 @@ fn select_visible_entries<'a>(
         return Err(());
     }
     match visible_env {
-        None => {
-            if ordinals.is_empty() {
-                Ok((0..nvml_count).map(VisibleEntry::Index).collect())
-            } else {
-                ordinals
-                    .iter()
-                    .map(|&ordinal| {
-                        let index = u32::try_from(ordinal).map_err(|_| ())?;
-                        if index < nvml_count {
-                            Ok(VisibleEntry::Index(index))
-                        } else {
-                            Err(())
-                        }
-                    })
-                    .collect()
-            }
-        }
+        None if ordinals.is_empty() && nvml_count == 0 => Err(()),
+        None if ordinals.is_empty() => Ok((0..nvml_count).map(VisibleEntry::Index).collect()),
+        None => ordinals
+            .iter()
+            .map(|&ordinal| {
+                let index = u32::try_from(ordinal).map_err(|_| ())?;
+                (index < nvml_count)
+                    .then_some(VisibleEntry::Index(index))
+                    .ok_or(())
+            })
+            .collect(),
         Some(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == "-1" {
-                return if ordinals.is_empty() {
-                    Ok(Vec::new())
-                } else {
-                    Err(())
-                };
+            if is_disabled_cuda_visible_devices(trimmed) {
+                return ordinals.is_empty().then_some(Vec::new()).ok_or(());
             }
             let mut parsed = Vec::new();
             for token in trimmed.split(',') {
@@ -416,12 +446,16 @@ fn nvml_device_capability(
             free: memory.free.min(memory.total),
             total: memory.total,
         },
+        installed_ram_bytes: None,
         multi_processor_count: None,
     };
     Some((identity, capability))
 }
 
 fn visible_device_capabilities_nvml(ordinals: &[i32]) -> Option<Vec<DeviceCapability>> {
+    if has_tegra_igpu_device() {
+        return None;
+    }
     let nvml = Nvml::load().ok()?;
     let count = nvml.device_count().ok()?;
     let visible_env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
@@ -529,6 +563,18 @@ mod tests {
         );
         assert_eq!(select_visible_entries(Some(""), &[], 4), Ok(vec![]));
         assert_eq!(select_visible_entries(Some("-1"), &[], 4), Ok(vec![]));
+        assert_eq!(select_visible_entries(Some("-1,0"), &[], 4), Ok(vec![]));
+        assert_eq!(select_visible_entries(Some("-2"), &[], 4), Ok(vec![]));
+        assert_eq!(select_visible_entries(Some("   "), &[], 4), Ok(vec![]));
+        assert!(select_visible_entries(None, &[], 0).is_err());
+        assert_eq!(select_visible_entries(Some(""), &[], 0), Ok(vec![]));
+        assert_eq!(select_visible_entries(Some("-1"), &[], 0), Ok(vec![]));
+        for mask in ["", "   ", "-1", "-1,0"] {
+            assert!(is_disabled_cuda_visible_devices(mask), "{mask:?}");
+        }
+        for mask in ["0", "0,1", "GPU-abcdef"] {
+            assert!(!is_disabled_cuda_visible_devices(mask), "{mask:?}");
+        }
         assert!(select_visible_entries(Some("MIG-GPU-1234/0/0"), &[], 4).is_err());
         assert!(select_visible_entries(Some("0"), &[1], 4).is_err());
         assert!(select_visible_entries(None, &[-1], 4).is_err());

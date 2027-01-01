@@ -954,7 +954,10 @@ def _can_retain_deferred_guards(device, *, retained_bytes: int, headroom_bytes: 
                 available = min(available, free)
         except (RuntimeError, OSError):
             return False
-    headroom = max(host_memory._HEADROOM_BYTES, headroom_bytes if is_integrated else 0)
+    if is_integrated:
+        headroom = max(host_memory._integrated_headroom_bytes(), headroom_bytes)
+    else:
+        headroom = host_memory._HEADROOM_BYTES
     return available > headroom + _DEFERRED_GUARD_EXTRA_HEADROOM_BYTES
 
 
@@ -1028,6 +1031,16 @@ def _reuse_guard_manager(guard_manager, guards_state_digest):
         finally:
             package.load_guard_manager = original_load_manager
             package.load_guards_state = original_load_state
+
+
+def _release_retired_unused(generation: int = 1) -> int:
+    """Run ``release_unused`` for a retired forward and return the effective generation collected."""
+    if release_unused is host_memory.release_unused:
+        effective = host_memory._effective_generation(generation)
+        release_unused(generation=effective)
+        return effective
+    release_unused(generation=generation)
+    return generation
 
 
 @dataclass
@@ -1136,14 +1149,17 @@ class BoundForward:
         self.artifact = _CapturedForwardResources(backend)
         return True
 
-    def retire_after_capture(self):
+    def retire_after_capture(self) -> int | None:
         """Release Python guards and backend compilation metadata while retaining CUDA kernel owners."""
         if self._retire_artifact():
             # Guard retirement runs per captured or trial forward while the full model
             # catalog stays live. Collect young and retired gen-1 cycles here (escalating
-            # to generation 2 under low host RAM unless guarded against heavy VmSwap on
-            # > 16 GiB Linux hosts) and scan the full heap once at the phase boundary.
-            release_unused(generation=1)
+            # to generation 2 under low host RAM, or via host_memory.release_pinned_capture
+            # in capture_forwards when a graph-pool allocation stays pinned, both unless
+            # guarded against heavy VmSwap on > 16 GiB Linux hosts) and scan the full heap
+            # once at the phase boundary.
+            return _release_retired_unused(1)
+        return None
 
 
 def _retire_stage_bound(bound):
@@ -1515,9 +1531,10 @@ class CompiledCompositeForward:
         self.stages = ()
         return retired_any
 
-    def retire_after_capture(self, *, keep_bound_ids=None):
+    def retire_after_capture(self, *, keep_bound_ids=None) -> int | None:
         if self._retire_after_capture(keep_bound_ids=keep_bound_ids):
-            release_unused(generation=1)
+            return _release_retired_unused(1)
+        return None
 
 
 def _capture_stage_template_cache(ordered_names, compiled):
@@ -1538,17 +1555,17 @@ def _capture_stage_template_cache(ordered_names, compiled):
     )
 
 
-def _retire_composite_after_capture(composite, *, stage_cache=None, step=None):
+def _retire_composite_after_capture(composite, *, stage_cache=None, step=None) -> int | None:
     """Retire a captured forward while keeping stage templates still needed by later graphs."""
     if stage_cache is None or not isinstance(composite, CompiledCompositeForward):
-        composite.retire_after_capture()
-        return
+        return composite.retire_after_capture()
     dropped = stage_cache.pop_finished(step)
     retired_any = composite._retire_after_capture(keep_bound_ids=stage_cache.retained_ids)
     for bound in dropped:
         retired_any = _retire_stage_bound(bound) or retired_any
     if retired_any:
-        release_unused(generation=1)
+        return _release_retired_unused(1)
+    return None
 
 
 @dataclass
@@ -1562,6 +1579,7 @@ class DeferredCompiledForward:
     capture_allocation_sizes: tuple[int, ...]
     before_run: object = None
     execution_identity: str | None = None
+    load_sm_budget: tuple | None = None
     _guard_manager: object = dataclass_field(default=None, repr=False, compare=False)
     _guards_state_digest: bytes | None = dataclass_field(default=None, repr=False, compare=False)
 
@@ -1574,6 +1592,8 @@ class DeferredCompiledForward:
         self._guard_manager = None
         self._guards_state_digest = None
         load_kwargs = {"required": True, "before_run": self.before_run}
+        if self.load_sm_budget is not None:
+            load_kwargs["load_sm_budget"] = self.load_sm_budget
         if guard_manager is not None and guards_state_digest is not None:
             load_kwargs["guard_manager"] = guard_manager
             load_kwargs["guards_state_digest"] = guards_state_digest
@@ -1603,6 +1623,7 @@ class DeferredCompositeForward:
     carry_allocation_bytes: int = 0
     large_carry_allocation_bytes: int | None = None
     single_segment_allocation_bytes: int | None = None
+    template_load_sm_budgets: tuple = ()
 
     def prepare_capture(self):
         return 0
@@ -1615,6 +1636,7 @@ class DeferredCompositeForward:
         for stage in stages:
             grouped.setdefault(stage.template_key, []).append(stage)
         path_map = dict(self.template_paths)
+        budget_map = dict(self.template_load_sm_budgets)
         needed_keys = set()
         for tkey in grouped:
             path = path_map.get(tkey)
@@ -1639,8 +1661,11 @@ class DeferredCompositeForward:
                     if bound is not None:
                         _validate_reused_stage(bound, group_stages, before_run=self.before_run)
                     else:
-                        bound = self.cache._load_stage(group_stages, path, required=True,
-                                                       before_run=self.before_run)
+                        load_kwargs = {"required": True, "before_run": self.before_run}
+                        stage_budget = budget_map.get(tkey)
+                        if stage_budget is not None:
+                            load_kwargs["load_sm_budget"] = stage_budget
+                        bound = self.cache._load_stage(group_stages, path, **load_kwargs)
                         loaded_any = True
                         bound.prepare_capture()
                         newly_loaded.append((cache_key, bound))
@@ -1940,6 +1965,67 @@ def _variant_compilers(selections):
     return compilers
 
 
+def _resolve_variant_sm_budgets(selections, rank_sm_budgets, rank_effective_sms):
+    """Resolve each shared variant's tightest consumer SM budget across ranks.
+
+    Returns ``(variant_sm_budgets, variant_effective_sms)`` keyed by ``(item_key, variant)``.
+    A shared artifact must satisfy the tightest active SM cap and smallest effective SM count
+    among every rank that will load and execute it.
+    """
+    variant_sm_budgets = {}
+    variant_effective_sms = {}
+    for name in selections[0]:
+        for variant in dict.fromkeys(chosen[name] for chosen in selections):
+            consumers = [index for index, chosen in enumerate(selections) if chosen[name] == variant]
+            codec_budgets = [
+                rank_sm_budgets[index][0]
+                for index in consumers
+                if rank_sm_budgets[index][0] is not None
+            ]
+            sm_caps = [
+                rank_sm_budgets[index][1]
+                for index in consumers
+                if rank_sm_budgets[index][1] is not None
+            ]
+            effective_counts = [
+                rank_effective_sms[index]
+                for index in consumers
+                if rank_effective_sms[index] is not None
+            ]
+            min_codec = (
+                min(codec_budgets, key=lambda budget: budget.target_compute_sms)
+                if codec_budgets
+                else None
+            )
+            if min_codec is not None and min_codec.feasible:
+                sm_caps.append(min_codec.target_compute_sms)
+            min_cap = min(sm_caps) if sm_caps else None
+            min_effective = min(effective_counts) if effective_counts else None
+            variant_sm_budgets[name, variant] = (min_codec, min_cap)
+            variant_effective_sms[name, variant] = min_effective
+    return variant_sm_budgets, variant_effective_sms
+
+
+def _compile_sm_budget_for_worker(resolved_budget, resolved_effective_sms, *, worker_physical_sms):
+    """Derive the ``(codec_budget, sm_cap)`` snapshot a compiler worker must bind.
+
+    Preserves uncapped ``(None, None)`` compilation when no consumer is capped and the worker's
+    physical SM count does not exceed ``resolved_effective_sms``; clamps whenever any consumer
+    carries an explicit cap or a smaller effective SM count than the compiling GPU.
+    """
+    codec_budget, sm_cap = resolved_budget
+    caps = []
+    if sm_cap is not None:
+        caps.append(sm_cap)
+    if (
+        resolved_effective_sms is not None
+        and worker_physical_sms is not None
+        and resolved_effective_sms < worker_physical_sms
+    ):
+        caps.append(resolved_effective_sms)
+    return codec_budget, (min(caps) if caps else None)
+
+
 def _balance_compilations(counts, workers):
     """Spread forwards missing from one host's cache over its ranks' compilers.
 
@@ -2013,7 +2099,7 @@ class ForwardCache:
     """Load complete compiled forwards before tracing the serving catalog."""
 
     def __init__(self, *, namespace, device, root=None, headroom_bytes=0, options=None, compile_workers=None,
-                 compile_gpus=None, lock_gpu_clocks=False):
+                 compile_gpus=None, lock_gpu_clocks=False, shared_hardware=True):
         runtime_patches.apply()
         import flashinfer
         from torch._inductor.codecache import torch_key
@@ -2028,14 +2114,22 @@ class ForwardCache:
         self.options = MappingProxyType(_compile_options(options))
         from ignition.runtime_patches.dynamo import cuda_hardware_geometry_key
 
+        geometry = cuda_hardware_geometry_key(self.device)
+        properties = torch.cuda.get_device_properties(self.device)
+        self._physical_sm_count = int(properties.multi_processor_count)
+        self._effective_sm_count = geometry[-1]
+        max_smem_mp = getattr(properties, "shared_memory_per_multiprocessor", None)
+        hardware_key = (*geometry[:-1], max_smem_mp, geometry[-1])
         options = {name: value for name, value in self.options.items() if name != 'compile_threads'}
         key_tail = (
             options,
             _b12x_forward_env(),
             torch_key(),
             runtime_patches.identity(),
-            *cuda_hardware_geometry_key(self.device),
+            *hardware_key,
         )
+        self._hardware_key = hardware_key
+        self._shared_hardware = bool(shared_hardware)
         key = hashlib.sha256(pickle.dumps((namespace, *key_tail)))
         from .source_identity import current_source_roots, forward_source_identity
 
@@ -2115,12 +2209,13 @@ class ForwardCache:
         """Hold this host's cache roots against other launches from compilation through binding.
 
         Cached variants share filenames, so another launch must not replace a catalog still in
-        use. When forwards or stages exclude namespace keys, all distinct touched cache roots are
-        locked in sorted path order to prevent concurrent writes and deadlocks across sibling
-        namespaces. Ranks on one host share its cache directory: the host's first rank holds the
-        locks for all of them. No rank compiles before every host's locks are held, and no host
-        releases them before every rank has bound its forwards.
+        use. When forwards or stages exclude namespace keys, or when ranks on one host use
+        distinct hardware cache roots, the host's first rank locks the sorted deduplicated
+        union of all touched cache roots for that host to prevent concurrent writes and
+        circular waits across sibling namespaces. No rank compiles before every host's locks
+        are held, and no host releases them before every rank has bound its forwards.
         """
+        lock_roots = (self.root,) if not roots else tuple(sorted({Path(root) for root in roots}))
         host, hosts, holder = None, [None], True
         if coordinator is not None:
             import torch.distributed as dist
@@ -2129,7 +2224,19 @@ class ForwardCache:
             host = coordinator.hosts[index]
             holder = coordinator.hosts.index(host) == index
             hosts = sorted(set(coordinator.hosts))
-        lock_roots = (self.root,) if not roots else tuple(sorted({Path(root) for root in roots}))
+            gathered = [None] * len(coordinator.ranks)
+            dist.all_gather_object(
+                gathered,
+                (host, tuple(str(root) for root in lock_roots)),
+                group=coordinator.group,
+            )
+            if holder:
+                lock_roots = tuple(sorted({
+                    Path(root)
+                    for peer_host, peer_roots in gathered
+                    if peer_host == host
+                    for root in peer_roots
+                }))
         locks = []
         try:
             # Hosts lock in one order, and roots lock in sorted path order, preventing circular waits.
@@ -2221,6 +2328,10 @@ class ForwardCache:
         stage_paths, stage_cached_hits, stage_sizes_cache, stage_saved = {}, set(), {}, set()
         missing_items = []
         total_compile_units = len(plain_names) + len(stage_groups)
+        _, _, local_effective_sms = self._local_sm_budget_state()
+        sm_key = self._variant_sm_budget_key(local_effective_sms)
+        restore_sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
+        stage_sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
         with phase(progress, "Compile model forwards", total=total_compile_units) as stage:
             check_token = _CHECK_ONLY.set(stream)
             try:
@@ -2231,6 +2342,7 @@ class ForwardCache:
                             forward, name=name, signature=signatures[name],
                             deferred=materialize is not None,
                             before_run=None if before_run is None else lambda name=name: before_run(name),
+                            **restore_sm_kwargs,
                         )
                     if bound is not None:
                         if materialize is None and bound.cache_hit:
@@ -2261,7 +2373,7 @@ class ForwardCache:
             try:
                 for tkey, entries in stage_groups.items():
                     rep_stage = entries[0][1]
-                    path = self._stage_path(rep_stage)
+                    path = self._stage_path(rep_stage, **stage_sm_kwargs)
                     with _guard_code_cache(self.root / 'guards'):
                         bound, path = self._restore_stage(
                             entries, path, deferred=materialize is not None, before_run=before_run,
@@ -2647,15 +2759,18 @@ class ForwardCache:
                        before_run, stream=False):
         """Compile the catalog for a rank group, then bind and warm it on every rank.
 
-        Compiled forwards serve every rank, so the catalog compiles once: each forward variant a
-        rank selects through `compilation_variant` compiles on a rank that selects it, from that
-        rank's own forward, unless an idle rank on the same host borrows it and compiles it from
-        the owner's traced forward metadata. Compiler pools are budgeted for the host's ranks.
-        Ranks on one host share its cache directory; a rank on another host receives the
-        artifacts it lacks from the ranks that compiled them. While any rank compiles or closes
-        its compiler pool, all ranks periodically exchange compact status on the process group so
-        healthy compilations do not exhaust the Gloo timeout while preserving failure propagation
-        and dead-peer detection. Every rank then binds the same artifacts.
+        When every rank shares matching hardware geometry and tuning parity, the catalog
+        compiles once: each forward variant a rank selects through `compilation_variant`
+        compiles on a rank that selects it, from that rank's own forward, unless an idle
+        rank on the same host borrows it and compiles it from the owner's traced forward
+        metadata, and ranks on other hosts receive the artifacts they lack. When ranks
+        differ in hardware geometry or tuning parity, each rank compiles and binds its
+        own forwards without cross-rank lending or cross-host artifact transfers, and
+        `InductorSelections` keeps Triton winners local per rank. Compiler pools are
+        budgeted for each host's ranks. While any rank compiles or closes its compiler
+        pool, all ranks periodically exchange compact status on the process group so
+        healthy compilations do not exhaust the Gloo timeout while preserving failure
+        propagation and dead-peer detection.
         """
         import torch.distributed as dist
         from ignition.progress import phase
@@ -2695,11 +2810,75 @@ class ForwardCache:
             local_items[item_key] = _CompileUnit(
                 kind="stage", item_key=item_key, target_key=tkey, variant=rep_stage.variant, payload=entries,
             )
-        selections = [None] * len(ranks)
-        dist.all_gather_object(selections, local_catalog, group=group)
-        if any(chosen.keys() != selections[0].keys() for chosen in selections):
+        local_sm_budget, local_physical_sms, local_effective_sms = self._local_sm_budget_state()
+        local_roots = tuple(str(root) for root in self._catalog_roots(functions))
+        local_hardware = (
+            getattr(self, "_hardware_key", None),
+            bool(getattr(self, "_shared_hardware", True)),
+            local_roots,
+        )
+        gathered = [None] * len(ranks)
+        dist.all_gather_object(
+            gathered,
+            (local_hardware, local_catalog, local_sm_budget, local_effective_sms),
+            group=group,
+        )
+        hardware_reports = [hw for hw, _, _, _ in gathered]
+        raw_selections = [chosen for _, chosen, _, _ in gathered]
+        rank_sm_budgets = [budget for _, _, budget, _ in gathered]
+        rank_effective_sms = [effective_sms for _, _, _, effective_sms in gathered]
+        if any(chosen.keys() != raw_selections[0].keys() for chosen in raw_selections):
             raise RuntimeError("ranks prepared different forward catalogs")
+        all_hardware_match = (
+            all(shared for _, shared, _ in hardware_reports)
+            and all(key == hardware_reports[0][0] for key, _, _ in hardware_reports[1:])
+        )
+        peer_same_host_roots = set()
+        if not all_hardware_match:
+            for idx, (_, _, root_strs) in enumerate(hardware_reports):
+                if idx != share and coordinator.hosts[idx] == coordinator.hosts[share]:
+                    peer_same_host_roots.update(root_strs)
+
+        def _scope_variant(variant):
+            return variant if all_hardware_match else (variant, share)
+
+        def _disk_variant(variant, *, root):
+            return f"{variant}.rank{share}" if str(root) in peer_same_host_roots else variant
+
+        def _forward_disk_name(name, forward, variant):
+            root = self._root_for(getattr(forward, "compilation_namespace_exclude", ()))
+            return f"{name}.{_disk_variant(variant, root=root)}"
+
+        def _stage_disk_path(stage, **sm_kwargs):
+            root = self._root_for(stage.namespace_exclude)
+            disk_variant = _disk_variant(stage.variant, root=root)
+            if disk_variant == stage.variant:
+                return self._stage_path(stage, **sm_kwargs)
+            return self._stage_path(replace(stage, variant=disk_variant), **sm_kwargs)
+
+        selections = (
+            raw_selections
+            if all_hardware_match
+            else [
+                {item_key: (variant, rank_idx) for item_key, variant in chosen.items()}
+                for rank_idx, chosen in enumerate(raw_selections)
+            ]
+        )
         compilers = _variant_compilers(selections)
+        variant_sm_budgets, variant_effective_sms = _resolve_variant_sm_budgets(
+            selections, rank_sm_budgets, rank_effective_sms,
+        )
+        variant_load_budgets = {
+            variant_key: _compile_sm_budget_for_worker(
+                variant_sm_budgets[variant_key],
+                variant_effective_sms[variant_key],
+                worker_physical_sms=local_physical_sms,
+            )
+            for variant_key in variant_sm_budgets
+        }
+        def _load_budget_override(variant_key):
+            resolved = variant_load_budgets[variant_key]
+            return None if resolved == local_sm_budget else resolved
         work = [
             local_items[item_key]
             for (item_key, _variant), compiler_rank in compilers.items()
@@ -2713,18 +2892,26 @@ class ForwardCache:
             # Variants that only one rank selects, such as rank zero's sampling, can leave that rank most of
             # the catalog. Ranks on one host share its cache, so a rank lends forwards it cannot restore, whether
             # missing or bound differently by another launch, to ranks whose compilers would otherwise finish
-            # first; the borrower compiles the owner's metadata.
+            # first; the borrower compiles the owner's metadata under the resolved variant SM budget.
             restored, sizes_cache, missing = {}, {}, []
             check_token = _CHECK_ONLY.set(stream)
             try:
                 for index, unit in enumerate(work):
+                    variant_key = (unit.item_key, _scope_variant(unit.variant))
+                    sm_key = self._variant_sm_budget_key(variant_effective_sms[variant_key])
+                    sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
+                    load_budget = _load_budget_override(variant_key)
+                    load_budget_kwargs = {} if load_budget is None else {"load_sm_budget": load_budget}
                     if unit.kind == "forward":
                         name, forward = unit.target_key, unit.payload
                         with _guard_code_cache(self.root / 'guards'):
                             bound, path = self._restore(
-                                forward, name=f"{name}.{unit.variant}", signature=signatures[name],
+                                forward, name=_forward_disk_name(name, forward, unit.variant),
+                                signature=signatures[name],
                                 deferred=materialize is not None,
                                 before_run=None if before_run is None else lambda name=name: before_run(name),
+                                **sm_kwargs,
+                                **load_budget_kwargs,
                             )
                         if bound is None:
                             missing.append(index)
@@ -2738,12 +2925,13 @@ class ForwardCache:
                     else:
                         entries = unit.payload
                         rep_stage = entries[0][1]
-                        path = self._stage_path(rep_stage)
+                        path = _stage_disk_path(rep_stage, **sm_kwargs)
                         stage_token = _CHECK_ONLY.set(True)
                         try:
                             with _guard_code_cache(self.root / 'guards'):
                                 bound, path = self._restore_stage(
                                     entries, path, deferred=materialize is not None, before_run=before_run,
+                                    **load_budget_kwargs,
                                 )
                         finally:
                             _CHECK_ONLY.reset(stage_token)
@@ -2814,20 +3002,35 @@ class ForwardCache:
                 elif not any(forward_counts):
                     rank_batches.append((
                         None, stage_missing, stage_counts,
-                        allocate_workers(staged_resources, stage_counts, coordinator.hosts),
+                        allocate_workers(
+                            staged_resources, stage_counts, coordinator.hosts,
+                            allow_lending=all_hardware_match,
+                        ),
                         staged_resources,
                     ))
                 elif not any(stage_counts):
                     rank_batches.append((
                         None, forward_missing, forward_counts,
-                        allocate_workers(all_resources, forward_counts, coordinator.hosts),
+                        allocate_workers(
+                            all_resources, forward_counts, coordinator.hosts,
+                            allow_lending=all_hardware_match,
+                        ),
                         all_resources,
                     ))
                 else:
-                    combined_workers = allocate_workers(all_resources, total_counts, coordinator.hosts)
-                    stage_workers = allocate_workers(staged_resources, stage_counts, coordinator.hosts)
+                    combined_workers = allocate_workers(
+                        all_resources, total_counts, coordinator.hosts,
+                        allow_lending=all_hardware_match,
+                    )
+                    stage_workers = allocate_workers(
+                        staged_resources, stage_counts, coordinator.hosts,
+                        allow_lending=all_hardware_match,
+                    )
                     if any(sw > cw for sw, cw in zip(stage_workers, combined_workers)):
-                        forward_workers = allocate_workers(all_resources, forward_counts, coordinator.hosts)
+                        forward_workers = allocate_workers(
+                            all_resources, forward_counts, coordinator.hosts,
+                            allow_lending=all_hardware_match,
+                        )
                         rank_batches.append(("staged templates", stage_missing, stage_counts, stage_workers, staged_resources))
                         rank_batches.append(("complete forwards", forward_missing, forward_counts, forward_workers, all_resources))
                     else:
@@ -2857,14 +3060,23 @@ class ForwardCache:
                             detail = f"{batch_label}: {detail}"
                         stage.update(detail)
                         assigned = [[] for _ in ranks]
-                        for host in dict.fromkeys(coordinator.hosts):
-                            members = [index for index, name in enumerate(coordinator.hosts) if name == host]
-                            if not any(batch_counts[index] for index in members):
-                                continue
-                            local = _balance_compilations([batch_counts[index] for index in members],
-                                                          [workers[index] for index in members])
-                            for borrower, forwards in zip(members, local):
-                                assigned[borrower] = [(members[owner], index) for owner, index in forwards]
+                        if all_hardware_match:
+                            for host in dict.fromkeys(coordinator.hosts):
+                                members = [index for index, name in enumerate(coordinator.hosts) if name == host]
+                                if not any(batch_counts[index] for index in members):
+                                    continue
+                                local = _balance_compilations([batch_counts[index] for index in members],
+                                                              [workers[index] for index in members])
+                                for borrower, forwards in zip(members, local):
+                                    assigned[borrower] = [(members[owner], index) for owner, index in forwards]
+                        else:
+                            starved = [ranks[i] for i, count in enumerate(batch_counts) if count and not workers[i]]
+                            if starved:
+                                raise MemoryError(
+                                    f"ranks {starved} have missing forwards on heterogeneous hardware "
+                                    "and cannot borrow compiler workers from mismatched GPUs"
+                                )
+                            assigned = [[(index, item) for item in range(batch_counts[index])] for index in range(len(ranks))]
                         if workers[share]:
                             if use_compile_gpus:
                                 pool_helper_kwargs = {
@@ -2886,9 +3098,12 @@ class ForwardCache:
                             jobs.mkdir(parents=True, exist_ok=True)
                             for borrower, index in loans:
                                 unit = work[index]
+                                variant_key = (unit.item_key, _scope_variant(unit.variant))
+                                sm_key = self._variant_sm_budget_key(variant_effective_sms[variant_key])
+                                sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
                                 if unit.kind == "stage":
                                     rep_stage = unit.payload[0][1]
-                                    path = self._stage_path(rep_stage)
+                                    path = _stage_disk_path(rep_stage, **sm_kwargs)
                                     target = CompilePool.compile_payload(
                                         rep_stage.forward,
                                         example_args=rep_stage.example_args,
@@ -2896,13 +3111,26 @@ class ForwardCache:
                                     )
                                 else:
                                     name, forward = unit.target_key, unit.payload
-                                    path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
+                                    path = self._path(
+                                        forward,
+                                        name=_forward_disk_name(name, forward, unit.variant),
+                                        signature=signatures[name],
+                                        **sm_kwargs,
+                                    )
                                     target = forward
+                                loan_budget = variant_sm_budgets[variant_key]
+                                loan_effective_sms = variant_effective_sms[variant_key]
                                 job = jobs / f"{path.stem}.forward"
-                                _atomic_write_file(job, lambda file, target=target, path=path: pickle.dump((dumps(target), str(path)), file))
+                                _atomic_write_file(
+                                    job,
+                                    lambda file, target=target, path=path, loan_budget=loan_budget,
+                                    loan_effective_sms=loan_effective_sms: pickle.dump(
+                                        (dumps(target), str(path), loan_budget, loan_effective_sms), file
+                                    ),
+                                )
                                 sent.append((borrower, str(job)))
                                 # The borrower compiles it before every rank gathers the outcome below.
-                                batch_paths[unit.item_key, unit.variant] = path.relative_to(share_root).as_posix(), True
+                                batch_paths[unit.item_key, _scope_variant(unit.variant)] = path.relative_to(share_root).as_posix(), True
                 except Exception as failure:
                     batch_error = batch_error or f"{type(failure).__name__}: {failure}"
                 mailed = [None] * len(ranks)
@@ -2924,7 +3152,9 @@ class ForwardCache:
                                 selected[unit.item_key] = bound
                             if unit is not None:
                                 # Each forward's cache-relative path, and whether this launch compiled it rather than restoring it.
-                                batch_paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), bound.pending is not None
+                                batch_paths[unit.item_key, _scope_variant(unit.variant)] = (
+                                    Path(path).relative_to(share_root).as_posix(), bound.pending is not None
+                                )
                                 stage.update(advance=1)
 
                         for index in batch_missing:
@@ -2932,21 +3162,39 @@ class ForwardCache:
                             unit = work[index]
                             if (unit.item_key, unit.variant) in lent:
                                 continue
+                            variant_key = (unit.item_key, _scope_variant(unit.variant))
+                            sm_key = self._variant_sm_budget_key(variant_effective_sms[variant_key])
+                            sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
+                            compile_budget = variant_load_budgets[variant_key]
+                            pass_sm_budget = (
+                                compile_budget != (None, None)
+                                or any(b != (None, None) for b in rank_sm_budgets)
+                            )
+                            compile_budget_kwargs = {"sm_budget": compile_budget} if pass_sm_budget else {}
                             if unit.kind == "stage":
                                 rep_stage = unit.payload[0][1]
-                                path = self._stage_path(rep_stage)
+                                path = _stage_disk_path(rep_stage, **sm_kwargs)
                                 future = compiler.submit(
                                     rep_stage.forward,
                                     path,
                                     example_args=rep_stage.example_args,
                                     isolate_outputs=rep_stage.isolate_outputs,
+                                    **compile_budget_kwargs,
                                 )
                                 bound = BoundForward(None, rep_stage.forward, False, future,
                                                      takes_args=rep_stage.example_args is not None)
                             else:
                                 name, forward = unit.target_key, unit.payload
-                                path = self._path(forward, name=f"{name}.{unit.variant}", signature=signatures[name])
-                                bound = BoundForward(None, forward, False, compiler.submit(forward, path))
+                                path = self._path(
+                                    forward,
+                                    name=_forward_disk_name(name, forward, unit.variant),
+                                    signature=signatures[name],
+                                    **sm_kwargs,
+                                )
+                                bound = BoundForward(
+                                    None, forward, False,
+                                    compiler.submit(forward, path, **compile_budget_kwargs),
+                                )
                             pending.append((unit, bound, path))
                             if compiler is not None and len(pending) >= compiler.workers:
                                 finish()
@@ -2957,7 +3205,9 @@ class ForwardCache:
                                     continue
                                 bound, path = restored[index]
                                 if bound is None:
-                                    batch_paths[unit.item_key, unit.variant] = Path(path).relative_to(share_root).as_posix(), False
+                                    batch_paths[unit.item_key, _scope_variant(unit.variant)] = (
+                                        Path(path).relative_to(share_root).as_posix(), False
+                                    )
                                     stage.update(advance=1)
                                     continue
                                 pending.append((unit, bound, path))
@@ -2966,9 +3216,14 @@ class ForwardCache:
                         for job in borrowed:
                             heartbeat.poll()
                             with open(job, 'rb') as file:
-                                payload, path = pickle.load(file)
+                                payload, path, loan_budget, loan_effective_sms = pickle.load(file)
                             os.unlink(job)
-                            future = compiler.submit_payload(payload, Path(path))
+                            compile_budget = _compile_sm_budget_for_worker(
+                                loan_budget,
+                                loan_effective_sms,
+                                worker_physical_sms=local_physical_sms,
+                            )
+                            future = compiler.submit_payload(payload, Path(path), sm_budget=compile_budget)
                             pending.append((None, BoundForward(None, None, False, future), path))
                             if len(pending) >= compiler.workers:
                                 finish()
@@ -3016,7 +3271,7 @@ class ForwardCache:
         bound = None
         paths = all_paths
         # Ranks on one host compiled into its cache directory; only other hosts lack their shares.
-        if coordinator.spans_hosts:
+        if coordinator.spans_hosts and all_hardware_match:
             _share_artifacts([sorted(owned) for owned in owned_by_rank],
                              group, ranks, root=share_root)
         error, sizes = None, None
@@ -3032,13 +3287,16 @@ class ForwardCache:
                     sizes[name] = self._composite_sizes(
                         stages_map[name],
                         sizes_cache,
-                        lambda s: _resolve_shared_path(share_root, paths[s.item_key, s.variant][0]),
+                        lambda s: _resolve_shared_path(share_root, paths[s.item_key, _scope_variant(s.variant)][0]),
                     )
                 else:
                     sizes[name] = (selected[name].capture_allocation_sizes if name in selected
                                    else sizes_cache[name] if name in sizes_cache
                                    else self._allocation_sizes(
-                                       _resolve_shared_path(share_root, paths[name, getattr(forward, "compilation_variant", "shared")][0])))
+                                       _resolve_shared_path(
+                                           share_root,
+                                           paths[name, _scope_variant(getattr(forward, "compilation_variant", "shared"))][0],
+                                       )))
         except Exception as failure:
             error = f"{type(failure).__name__}: {failure}"
         errors = [None] * len(ranks)
@@ -3046,8 +3304,10 @@ class ForwardCache:
         if any(errors):
             raise RuntimeError(f"compiled forward materialization failed: {errors}")
         ordered_names = allocation_order(functions, sizes, coordinator)
+        selections_kwargs = {} if all_hardware_match else {"reconcile_across_ranks": False}
         selections = InductorSelections(self.device, coordinator=coordinator,
-                                        lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name)
+                                        lock_gpu_clocks=self.lock_gpu_clocks, source_identity=self.root.name,
+                                        **selections_kwargs)
         published, released, stage_saved, stage_frozen, retained_guard_bytes = [], 0, set(), set(), 0
         stage_cache = None
         if stream and stages_map:
@@ -3055,7 +3315,7 @@ class ForwardCache:
             for index, name in enumerate(ordered_names):
                 if name in stages_map:
                     for stage_item in stages_map[name]:
-                        rel_path, _ = paths[stage_item.item_key, stage_item.variant]
+                        rel_path, _ = paths[stage_item.item_key, _scope_variant(stage_item.variant)]
                         local_path = _resolve_shared_path(share_root, rel_path)
                         stage_last_use[(stage_item.template_key, Path(local_path))] = index
             if stage_last_use:
@@ -3083,7 +3343,7 @@ class ForwardCache:
                         with _guard_code_cache(self.root / 'guards'):
                             for tkey, group_stages in grouped.items():
                                 rep = group_stages[0]
-                                rel_path, compiled_flag = paths[rep.item_key, rep.variant]
+                                rel_path, compiled_flag = paths[rep.item_key, _scope_variant(rep.variant)]
                                 local_path = _resolve_shared_path(share_root, rel_path)
                                 cache_key = (tkey, Path(local_path))
                                 needed_keys.add(cache_key)
@@ -3092,8 +3352,15 @@ class ForwardCache:
                                     _validate_reused_stage(bound, group_stages, before_run=call_before_run)
                                     reused_tkeys.add(tkey)
                                 else:
+                                    stage_load_budget = _load_budget_override(
+                                        (rep.item_key, _scope_variant(rep.variant))
+                                    )
+                                    stage_load_kwargs = (
+                                        {} if stage_load_budget is None else {"load_sm_budget": stage_load_budget}
+                                    )
                                     bound = self._load_stage(group_stages, local_path, required=True,
-                                                             before_run=call_before_run)
+                                                             before_run=call_before_run,
+                                                             **stage_load_kwargs)
                                     loaded_any = True
                                     selections.register(bound)
                                     unreleased.append(bound)
@@ -3151,7 +3418,7 @@ class ForwardCache:
                                     selections.freeze(bound, update_serialized=False)
                                 else:
                                     selections.freeze(bound)
-                                    if compilers[item_key, variant] == share and tkey not in stage_saved:
+                                    if compilers[item_key, _scope_variant(variant)] == share and tkey not in stage_saved:
                                         local_path.parent.mkdir(parents=True, exist_ok=True)
                                         _save_compiled_function(bound.artifact, local_path)
                                         stage_saved.add(tkey)
@@ -3170,6 +3437,11 @@ class ForwardCache:
                                     carry_allocation_bytes=carry_bytes,
                                     large_carry_allocation_bytes=large_carry_bytes,
                                     single_segment_allocation_bytes=single_segment_bytes,
+                                    template_load_sm_budgets=tuple(
+                                        (tkey, budget)
+                                        for tkey, item_key, variant, _, _ in template_meta
+                                        if (budget := _load_budget_override((item_key, _scope_variant(variant)))) is not None
+                                    ),
                                 )
                                 released_any = False
                                 for tkey, _, _, _, local_path in template_meta:
@@ -3214,17 +3486,21 @@ class ForwardCache:
                     stage.update(advance=1)
                     continue
                 variant = getattr(forward, "compilation_variant", "shared")
+                forward_load_budget = _load_budget_override((name, _scope_variant(variant)))
                 failure = None
                 bound = None
                 try:
                     if name in selected:
                         bound = selected.pop(name)
                     else:
-                        rel_path, compiled = paths[name, variant]
+                        rel_path, compiled = paths[name, _scope_variant(variant)]
                         local_path = _resolve_shared_path(share_root, rel_path)
+                        load_kwargs = (
+                            {} if forward_load_budget is None else {"load_sm_budget": forward_load_budget}
+                        )
                         with _guard_code_cache(self.root / 'guards'):
                             bound = self._load(forward, local_path, required=True,
-                                               before_run=call_before_run)
+                                               before_run=call_before_run, **load_kwargs)
                         bound.cache_hit = not compiled
                     selections.register(bound)
                 except Exception as error:
@@ -3250,9 +3526,9 @@ class ForwardCache:
                         selections.freeze(bound, update_serialized=False)
                     else:
                         selections.freeze(bound)
-                    rel_path, _ = paths[name, variant]
+                    rel_path, _ = paths[name, _scope_variant(variant)]
                     local_path = _resolve_shared_path(share_root, rel_path)
-                    if compilers[name, variant] == share and not unchanged_frozen:
+                    if compilers[name, _scope_variant(variant)] == share and not unchanged_frozen:
                         _save_compiled_function(bound.artifact, local_path)
                         published.append(rel_path)
                     if stream:
@@ -3270,6 +3546,7 @@ class ForwardCache:
                             capture_allocation_sizes=bound.capture_allocation_sizes,
                             before_run=call_before_run,
                             execution_identity=bound.execution_identity,
+                            load_sm_budget=forward_load_budget,
                             _guard_manager=gm,
                             _guards_state_digest=gm_digest,
                         )
@@ -3292,7 +3569,7 @@ class ForwardCache:
             else:
                 stage.update(f"{released >> 20} MiB portable state released; guards and kernel owners retained")
         release_unused()
-        if coordinator.spans_hosts:
+        if coordinator.spans_hosts and all_hardware_match:
             _share_artifacts(selections._gather(published), group, ranks, root=share_root)
         return selected
 
@@ -3316,7 +3593,11 @@ class ForwardCache:
         before_run=None,
         guard_manager=None,
         guards_state_digest=None,
+        load_sm_budget=None,
     ):
+        from .compilation import _cuda_device_context
+        from .kv_codec import bind_active_sm_budget
+
         path = Path(path)
         try:
             file = path.open('rb')
@@ -3325,9 +3606,14 @@ class ForwardCache:
                 raise
             return None
         reused_guards = False
+        load_budget_ctx = (
+            nullcontext()
+            if load_sm_budget is None
+            else bind_active_sm_budget(self.device, load_sm_budget, replace=True, bind_b12x=False)
+        )
         try:
             with file, bind_device(self.device, freeze_tuning=self.options.get(
-                    'triton.autotune_at_compile_time', False)):
+                    'triton.autotune_at_compile_time', False)), _cuda_device_context(self.device), load_budget_ctx:
                 if guard_manager is not None and guards_state_digest is not None:
                     with _reuse_guard_manager(guard_manager, guards_state_digest) as reuse_state:
                         artifact = torch.compiler.load_compiled_function(file)
@@ -3381,7 +3667,11 @@ class ForwardCache:
             _CHECK_BINDINGS.reset(token)
         raise RuntimeError("compiled forward did not validate its storage bindings")
 
-    def _load_stage(self, stages, path, *, required=False, before_run=None, deferred_specs=False):
+    def _load_stage(self, stages, path, *, required=False, before_run=None, deferred_specs=False,
+                    load_sm_budget=None):
+        from .compilation import _cuda_device_context
+        from .kv_codec import bind_active_sm_budget
+
         path = Path(path)
         try:
             file = path.open('rb')
@@ -3389,9 +3679,14 @@ class ForwardCache:
             if required:
                 raise
             return None
+        load_budget_ctx = (
+            nullcontext()
+            if load_sm_budget is None
+            else bind_active_sm_budget(self.device, load_sm_budget, replace=True, bind_b12x=False)
+        )
         try:
             with file, bind_device(self.device, freeze_tuning=self.options.get(
-                    'triton.autotune_at_compile_time', False)):
+                    'triton.autotune_at_compile_time', False)), _cuda_device_context(self.device), load_budget_ctx:
                 artifact = torch.compiler.load_compiled_function(file)
         except _CORRUPT_ARTIFACT_ERRORS as error:
             if required:
@@ -3416,35 +3711,71 @@ class ForwardCache:
         return BoundForward(artifact, entries[0][1].forward, True, takes_args=takes_args,
                             variant=entries[0][1].variant)
 
-    def _path(self, forward, *, name, signature):
+    def _physical_sm_count_for_device(self):
+        physical_sms = getattr(self, "_physical_sm_count", None)
+        if physical_sms is not None:
+            return physical_sms
+        if torch.device(self.device).type != "cuda":
+            return None
+        try:
+            sms = getattr(torch.cuda.get_device_properties(self.device), "multi_processor_count", None)
+        except (RuntimeError, AssertionError):
+            return None
+        return None if sms is None else int(sms)
+
+    def _local_sm_budget_state(self):
+        from .kv_codec import effective_device_sm_count, snapshot_active_sm_budget
+
+        local_sm_budget = snapshot_active_sm_budget(self.device)
+        local_physical_sms = self._physical_sm_count_for_device()
+        local_effective_sms = (
+            effective_device_sm_count(self.device, local_physical_sms)
+            if local_physical_sms is not None
+            else local_sm_budget[1]
+        )
+        return local_sm_budget, local_physical_sms, local_effective_sms
+
+    def _variant_sm_budget_key(self, resolved_effective_sms):
+        """Return an artifact-identity SM budget discriminator when ``self.root`` does not already isolate it."""
+        cache_effective_sms = getattr(self, "_effective_sm_count", None)
+        if cache_effective_sms is not None:
+            return None if resolved_effective_sms == cache_effective_sms else resolved_effective_sms
+        return resolved_effective_sms
+
+    def _path(self, forward, *, name, signature, sm_budget=None):
         root = self._root_for(getattr(forward, "compilation_namespace_exclude", ()))
         identity = (type(forward).__module__, type(forward).__qualname__, name, signature)
+        if sm_budget is not None:
+            identity = (*identity, ("sm_budget", sm_budget))
         return root / (hashlib.sha256(pickle.dumps(identity)).hexdigest() + '.bin')
 
-    def _stage_path(self, stage):
+    def _stage_path(self, stage, *, sm_budget=None):
         root = self._root_for(stage.namespace_exclude)
         identity = ("stage-v1", type(stage.forward).__module__, type(stage.forward).__qualname__,
                     stage.key, stage.variant, stage.signature)
+        if sm_budget is not None:
+            identity = (*identity, ("sm_budget", sm_budget))
         return root / (hashlib.sha256(pickle.dumps(identity)).hexdigest() + '.bin')
 
     def _restore(self, forward, *, name, signature, deferred=False, report=None,
-                 before_run=None):
+                 before_run=None, sm_budget=None, load_sm_budget=None):
         """The cached forward bound to `forward`, or None when it is missing or its guards reject it, and its path."""
-        path = self._path(forward, name=name, signature=signature)
+        path = self._path(forward, name=name, signature=signature, sm_budget=sm_budget)
         if not path.is_file():
             return None, path
         if report is not None:
             report("restoring compiled forward")
         token = _DEFERRED_BINDINGS.set(deferred)
         try:
-            bound = self._load(forward, path, before_run=before_run)
+            load_kwargs = {} if load_sm_budget is None else {"load_sm_budget": load_sm_budget}
+            bound = self._load(forward, path, before_run=before_run, **load_kwargs)
         finally:
             _DEFERRED_BINDINGS.reset(token)
         if report is not None:
             report("checking compiled bindings")
         return bound, path
 
-    def _restore_stage(self, entries, path, *, deferred=False, before_run=None):
+    def _restore_stage(self, entries, path, *, deferred=False, before_run=None, load_sm_budget=None):
         """Restore a cached stage template and validate every stage instance referencing it."""
         if not path.is_file():
             return None, path
@@ -3456,8 +3787,9 @@ class ForwardCache:
         )
         token = _DEFERRED_BINDINGS.set(deferred or any_spec)
         try:
+            load_kwargs = {} if load_sm_budget is None else {"load_sm_budget": load_sm_budget}
             bound = self._load_stage(entries, path, required=False, before_run=before_run,
-                                     deferred_specs=any_spec)
+                                     deferred_specs=any_spec, **load_kwargs)
         finally:
             _DEFERRED_BINDINGS.reset(token)
         return bound, path
@@ -3467,8 +3799,11 @@ class ForwardCache:
         def report(operation):
             if progress is not None:
                 progress.update(f"{name} \xb7 {operation}")
+        _, _, local_effective_sms = self._local_sm_budget_state()
+        sm_key = self._variant_sm_budget_key(local_effective_sms)
+        restore_sm_kwargs = {"sm_budget": sm_key} if sm_key is not None else {}
         bound, path = self._restore(forward, name=name, signature=signature, deferred=deferred,
-                                    report=report, before_run=before_run)
+                                    report=report, before_run=before_run, **restore_sm_kwargs)
         if bound is not None:
             return bound, path
         report("tracing and compiling forward")

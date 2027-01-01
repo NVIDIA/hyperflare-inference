@@ -21,6 +21,10 @@ use std::{collections::HashSet, num::NonZeroU64, ops::ControlFlow, thread};
 
 pub struct NativeModel {
     core_envelope_digest: [u8; 32],
+    model_identity: String,
+    architecture: [i32; 2],
+    tensor_parallel: u32,
+    rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
     pub(super) ranks: Vec<NativeResources>,
     _core_files: Vec<std::sync::Arc<std::fs::File>>,
     pub(super) server_config: serde_json::Value,
@@ -60,6 +64,8 @@ fn highest_fitting_slots(
 /// Authenticated metadata and pinned input files shared by startup catalog selections.
 struct LoadCatalog {
     core_envelope_digest: [u8; 32],
+    model_identity: String,
+    rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
     cores: Vec<Core>,
     files: FilesRef,
     config: serde_json::Value,
@@ -202,6 +208,16 @@ pub struct RoceSpec {
     /// (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires `Shape::Ring`
     /// (`--roce-ring --roce-proxy`).
     pub requires_closed_ring_proxy: bool,
+    /// Outcome of the load-time baked-rail probe for legacy ABI <= 15 cores. Always
+    /// `NoCandidateKernel` for rail-agnostic ABI 16 cores.
+    pub legacy_rail_probe: super::policy::LegacyRoceRailProbe,
+}
+
+impl RoceSpec {
+    /// Return the detected legacy baked rail count (`1` or `2`), if any.
+    pub fn detected_rails(&self) -> Option<usize> {
+        self.legacy_rail_probe.detected_rails()
+    }
 }
 
 /// Returns true when a captured CUDA function symbol is a RoCEnante closed-ring 1-hop
@@ -250,6 +266,7 @@ fn roce_spec(
         varlen_bytes: wire.varlen_bytes,
         ctrl_offset: wire.ctrl_offset,
         requires_closed_ring_proxy: core_uses_closed_ring_collectives(core),
+        legacy_rail_probe: super::policy::LegacyRoceRailProbe::NoCandidateKernel,
     };
     let within = |address: u64, nbytes: u64, memory: super::format::Memory| {
         core.allocations.iter().any(|a| {
@@ -512,7 +529,7 @@ pub fn rank_ranges(
     rank: usize,
 ) -> Result<Vec<super::archive::CoreFile>> {
     let (archive, index) = match &core.kind {
-        AuthorizedKind::Legacy { archive, index } => (archive, index),
+        AuthorizedKind::Legacy { archive, index, .. } => (archive, index),
         AuthorizedKind::Payload(payload) => return payload.rank_ranges(rank),
     };
     if index.cluster.is_none() {
@@ -626,6 +643,57 @@ impl NativeModel {
     }
 }
 
+/// Validate disjoint rank allocations and merge all recorded reservations for rank zero.
+/// Cold retries call this repeatedly, so rank reservations must remain intact.
+fn stage_memory_layout(cores: &mut [Core]) -> Result<()> {
+    let mut allocations = Vec::new();
+    let mut ranges = Vec::new();
+    for core in cores.iter() {
+        // Peer allocations name storage another rank owns and are checked against the model index below.
+        for allocation in core
+            .allocations
+            .iter()
+            .filter(|a| !matches!(a.memory, Memory::Peer))
+        {
+            let address = allocation
+                .address
+                .ok_or_else(|| invalid("model allocations require recorded addresses"))?;
+            let end = address
+                .checked_add(allocation.extent() as u64)
+                .ok_or_else(|| invalid("allocation range overflow"))?;
+            allocations.push((address, end));
+        }
+        for reservation in &core.reservations {
+            ranges.push((
+                reservation.address,
+                reservation.address + reservation.nbytes as u64,
+            ));
+        }
+    }
+    allocations.sort_unstable();
+    if allocations.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(invalid("rank allocation addresses overlap"));
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<Reservation> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(previous) = merged
+            .last_mut()
+            .filter(|r| start <= r.address + r.nbytes as u64)
+        {
+            previous.nbytes = (end.max(previous.address + previous.nbytes as u64)
+                - previous.address) as usize;
+        } else {
+            merged.push(Reservation {
+                address: start,
+                nbytes: (end - start) as usize,
+            });
+        }
+    }
+    cores[0].reservations = merged;
+    Ok(())
+}
+
 impl LoadCatalog {
     fn open(
         authorized: AuthorizedCore,
@@ -636,6 +704,7 @@ impl LoadCatalog {
         authorized.require_loadable()?;
         let core_envelope_digest = authorized.envelope_digest();
         let mut options = options.clone();
+        options.shared_ceiling = authorized.shared_ceiling();
         if let Some(reason) = options.embedding_share_requirement(false) {
             if !options.embedding_table_share_from_config {
                 return Err(invalid(reason));
@@ -674,7 +743,7 @@ impl LoadCatalog {
         }
         let phase = progress.phase("Prepare model", None);
         let (mut descriptor, mut legacy_bundles, mut ready_cores, files) = match authorized.kind {
-            AuthorizedKind::Legacy { archive, index } => {
+            AuthorizedKind::Legacy { archive, index, .. } => {
                 let (descriptor, bundles) = super::protection::LoadedModelDescriptor::from_legacy(index);
                 (descriptor, Some(bundles), None, FilesRef::Legacy(archive))
             }
@@ -771,14 +840,20 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-        let zero_kv = match serving.model_contract.as_ref() {
-            Some(model) => matches!(
-                crate::core::schema::validate_contract_mode(model)?,
-                crate::core::schema::ContractMode::DiffusionOnly
-                    | crate::core::schema::ContractMode::Encode
-            ),
-            None => false,
+        let mode = match serving.model_contract.as_ref() {
+            Some(model) => crate::core::schema::validate_contract_mode(model)?,
+            None => crate::core::schema::ContractMode::Text,
         };
+        if mode == crate::core::schema::ContractMode::Adapter || descriptor.adapter.is_some() {
+            return Err(invalid(
+                "cannot serve an adapter core directly; run its compatible base model core instead",
+            ));
+        }
+        let zero_kv = matches!(
+            mode,
+            crate::core::schema::ContractMode::DiffusionOnly
+                | crate::core::schema::ContractMode::Encode
+        );
         let dedicated_transcription = serving
             .model_contract
             .as_ref()
@@ -824,6 +899,8 @@ impl LoadCatalog {
         let prepared_active = options.select(&mut cores, &mut server_config)?;
         let catalog = Self {
             core_envelope_digest,
+            model_identity: descriptor.model_identity,
+            rank_initializers: descriptor.rank_initializers,
             cores,
             files,
             config: server_config,
@@ -906,51 +983,7 @@ impl LoadCatalog {
             return Err(invalid("graph requires an absent embedding-table resource"));
         }
         validate_staged_state_geometry(&prepared, server_config, cores)?;
-        let mut allocations = Vec::new();
-        let mut ranges = Vec::new();
-        for core in cores.iter_mut() {
-            // Peer allocations name storage another rank owns and are checked against the model index below.
-            for allocation in core
-                .allocations
-                .iter()
-                .filter(|a| !matches!(a.memory, Memory::Peer))
-            {
-                let address = allocation
-                    .address
-                    .ok_or_else(|| invalid("model allocations require recorded addresses"))?;
-                let end = address
-                    .checked_add(allocation.extent() as u64)
-                    .ok_or_else(|| invalid("allocation range overflow"))?;
-                allocations.push((address, end));
-            }
-            for reservation in core.reservations.drain(..) {
-                ranges.push((
-                    reservation.address,
-                    reservation.address + reservation.nbytes as u64,
-                ));
-            }
-        }
-        allocations.sort_unstable();
-        if allocations.windows(2).any(|pair| pair[0].1 > pair[1].0) {
-            return Err(invalid("rank allocation addresses overlap"));
-        }
-        ranges.sort_unstable();
-        let mut merged: Vec<Reservation> = Vec::new();
-        for (start, end) in ranges {
-            if let Some(previous) = merged
-                .last_mut()
-                .filter(|r| start <= r.address + r.nbytes as u64)
-            {
-                previous.nbytes = (end.max(previous.address + previous.nbytes as u64)
-                    - previous.address) as usize;
-            } else {
-                merged.push(Reservation {
-                    address: start,
-                    nbytes: (end - start) as usize,
-                });
-            }
-        }
-        cores[0].reservations = merged;
+        stage_memory_layout(cores)?;
         validate_peer_memory(cores, peer_memory)?;
         let peer_readers = actual_peer_readers(cores, peer_memory);
         phase.finish(format!(
@@ -1303,6 +1336,10 @@ impl NativeModel {
             .map(|graph| graph.node_count as u64 + 1)
             .sum();
         let phase = progress.phase("Prepare execution", Some(nodes));
+        debug_assert_eq!(self.ranks.len(), self.roce.len());
+        for (rank, roce_opt) in self.ranks.iter_mut().zip(self.roce.iter()) {
+            rank.arm_legacy_roce_probe(roce_opt.as_ref());
+        }
         self.parallel(cores, files, |rank, core, files| unsafe {
             rank.prepare_graphs(files, core, &phase)
         })?;
@@ -1492,7 +1529,6 @@ impl NativeModel {
         let core_envelope_digest = *core_envelope_digest;
         let prepared_active = *prepared_active;
         let files = &*files;
-        let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         let mut embedding_table_shared =
             options.embedding_table_share_directory.is_some() && !engram.is_empty();
         if !embedding_table_shared && options.embedding_table_share_from_config {
@@ -1547,8 +1583,14 @@ impl NativeModel {
         } else {
             Vec::new()
         };
+        let architecture = cores.first().map_or([0, 0], |c| c.architecture);
+        let tensor_parallel = u32::try_from(cores.len()).unwrap_or(1);
         let mut model = Self {
             core_envelope_digest,
+            model_identity: catalog.model_identity.clone(),
+            architecture,
+            tensor_parallel,
+            rank_initializers: catalog.rank_initializers.clone(),
             _core_files: core_files,
             ranks: Vec::new(),
             server_config: server_config.clone(),
@@ -1590,6 +1632,7 @@ impl NativeModel {
                 }) =>
                 {
                     let caps = NativeResources::visible_device_capabilities(devices)?;
+                    options.shared_ceiling = options.shared_ceiling.for_devices(&caps);
                     caps.iter()
                         .any(|cap| {
                             cap.memory_class == super::policy::DeviceMemoryClass::UnifiedShared
@@ -1645,7 +1688,7 @@ impl NativeModel {
             phase.finish(
                 cores
                     .iter()
-                    .zip(device_labels)
+                    .zip(options.device_labels.as_deref().unwrap_or(devices))
                     .map(|(core, device)| {
                         format!(
                             "GPU {device} · SM{}{}",
@@ -1767,6 +1810,7 @@ impl NativeModel {
                         total: min_total,
                     },
                     memory_limit: options.memory_limit,
+                    shared_ceiling: options.shared_ceiling,
                     default_headroom,
                     fixed_model_bytes,
                     min_device_pool_bytes,
@@ -2603,8 +2647,49 @@ impl NativeModel {
                             )?;
                             prepare_embeddings(model, stage_progress)?;
                         }
-                        for rank in &mut model.ranks {
+                        debug_assert_eq!(model.ranks.len(), model.roce.len());
+                        for (rank, roce_opt) in model.ranks.iter_mut().zip(model.roce.iter_mut()) {
+                            let mut probe_err = None;
+                            if let Some(spec) = roce_opt {
+                                if spec.proxy_abi <= 15
+                                    && matches!(
+                                        spec.legacy_rail_probe,
+                                        super::policy::LegacyRoceRailProbe::NoCandidateKernel
+                                    )
+                                {
+                                    // SAFETY: `prepare_graphs` loaded all modules/functions and
+                                    // every mapped-host/device allocation (including `spec.region_address`
+                                    // and `spec.counters_address`) is live before `functions.clear()`.
+                                    let outcome = rank.probe_legacy_roce_rails(spec);
+                                    match &outcome {
+                                        super::policy::LegacyRoceRailProbe::Detected(_) => {}
+                                        super::policy::LegacyRoceRailProbe::NoCandidateKernel => {
+                                            eprintln!(
+                                                "warning: legacy RoCE ABI {} rank {} found no compatible engine-owned two-slot collective kernel to probe baked rail count; defaulting to discovered physical rails",
+                                                spec.proxy_abi, spec.rank
+                                            );
+                                        }
+                                        super::policy::LegacyRoceRailProbe::Failed(reason) => {
+                                            let msg = format!(
+                                                "legacy RoCE ABI {} rank {} baked rail probe failed: {reason}",
+                                                spec.proxy_abi, spec.rank
+                                            );
+                                            eprintln!("error: {msg}");
+                                            probe_err = Some(msg);
+                                        }
+                                    }
+                                    spec.legacy_rail_probe = outcome;
+                                }
+                            }
+                            rank.legacy_roce_probe_target = None;
+                            rank.legacy_roce_probe = None;
                             rank.functions.clear();
+                            if let Some(msg) = probe_err {
+                                return Err(
+                                    crate::ExecutionError::Poisoned(crate::Failure::new(msg))
+                                        .into(),
+                                );
+                            }
                         }
                         let has_peer_copy_nodes = model
                             .ranks
@@ -3765,6 +3850,61 @@ impl NativeModel {
         )
     }
 
+    /// Return a domain-agnostic dynamic weight-patching adapter controller bound weakly to this
+    /// model's ranks and discovering verified adapter cores across `adapter_roots` in priority order.
+    pub fn adapter_controller(
+        &self,
+        adapter_roots: Vec<std::path::PathBuf>,
+        trust: super::AdapterTrustPolicy,
+    ) -> std::sync::Arc<dyn crate::execution::AdapterController> {
+        let ranks = self
+            .ranks
+            .iter()
+            .filter_map(|rank| rank.vmm_sleep.as_ref().map(std::sync::Arc::downgrade))
+            .collect();
+        let base_reservations: Vec<Vec<(u64, u64)>> = self
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.reservations
+                    .iter()
+                    .filter_map(|&(addr, len)| {
+                        addr.checked_add(len as u64).map(|end| (addr, end))
+                    })
+                    .collect()
+            })
+            .collect();
+        let base_allocations: Vec<std::collections::HashMap<String, (u64, usize)>> = self
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.vmm_sleep
+                    .as_ref()
+                    .map(|lock| {
+                        let vmm = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        vmm.adapter_view()
+                            .fixed_allocations
+                            .iter()
+                            .filter(|a| !a.pinned && a.nbytes > 0)
+                            .map(|a| (a.name.clone(), (a.address, a.nbytes)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        super::adapter::NativeAdapterController::new(
+            self.model_identity.clone(),
+            self.architecture,
+            self.tensor_parallel,
+            ranks,
+            base_allocations,
+            base_reservations,
+            self.rank_initializers.clone(),
+            adapter_roots,
+            trust,
+        )
+    }
+
     /// The RoCE transport local rank `rank` launches, if any.
     pub fn roce(&self, rank: usize) -> Option<&RoceSpec> {
         self.roce.get(rank).and_then(Option::as_ref)
@@ -4213,6 +4353,52 @@ mod tests {
     use protobuf::wire;
 
     #[test]
+    fn cold_retry_preserves_tp_rank_reservations() {
+        let reservation_core = |rank: usize| {
+            let reservation = 0x8000_0000_0000 + (rank as u64) * (1 << 40);
+            protobuf::decode(wire::BundleIndex {
+                architecture: vec![12, 0],
+                context: Some(Default::default()),
+                allocations: vec![wire::Allocation {
+                    name: format!("device-{rank}"),
+                    address: Some(reservation + 0x3e0_0000),
+                    alignment: 4096,
+                    nbytes: 4096,
+                    memory: wire::Memory::Device as i32,
+                    ..Default::default()
+                }],
+                graphs: vec![wire::GraphIndex {
+                    name: "decode".into(),
+                    resource: "graph".into(),
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                reservations: vec![wire::Reservation {
+                    address: reservation,
+                    nbytes: 1 << 40,
+                }],
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let mut cores = vec![reservation_core(0), reservation_core(1)];
+
+        for _ in 0..2 {
+            for core in &cores {
+                core.validate().unwrap();
+            }
+            stage_memory_layout(&mut cores).unwrap();
+        }
+
+        assert_eq!(cores[0].reservations.len(), 1);
+        assert_eq!(cores[0].reservations[0].nbytes, 2 << 40);
+        assert_eq!(cores[1].reservations.len(), 1);
+        for core in &cores {
+            core.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn actual_imports_preserve_tp16_static_access_and_scope_dcp_cache_access() {
         for group_size in [8, 16] {
             for overdeclared in [false, true] {
@@ -4304,6 +4490,10 @@ mod tests {
             ranks: Vec::new(),
             server_config: serde_json::Value::Null,
             core_envelope_digest: [0; 32],
+            model_identity: "test-model".to_string(),
+            architecture: [12, 0],
+            tensor_parallel: 1,
+            rank_initializers: Vec::new(),
             engram: Vec::new(),
             offload: Default::default(),
             copy_gate: None,
@@ -5025,19 +5215,21 @@ mod identity_tests {
         );
         assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
 
-        // ABI 15 requires an 8 KiB control page at ctrl_offset, while ABI 14 accepts 4 KiB.
+        // ABI 15 and ABI 16 require an 8 KiB control page at ctrl_offset, while ABI 14 accepts 4 KiB.
         let mut wire14_edge = wire();
         wire14_edge.ctrl_offset = wire14_edge.region_bytes - 4096;
         assert!(roce_spec(wire14_edge.clone(), &mesh_core).is_ok());
 
-        let mut wire15_too_small = wire14_edge;
-        wire15_too_small.proxy_abi = 15;
-        assert!(roce_spec(wire15_too_small, &mesh_core).is_err());
+        for abi in [15u32, 16u32] {
+            let mut too_small = wire14_edge.clone();
+            too_small.proxy_abi = abi;
+            assert!(roce_spec(too_small, &mesh_core).is_err(), "ABI {abi}");
 
-        let mut wire15_edge = wire();
-        wire15_edge.proxy_abi = 15;
-        wire15_edge.ctrl_offset = wire15_edge.region_bytes - 8192;
-        assert_eq!(roce_spec(wire15_edge, &mesh_core).unwrap().proxy_abi, 15);
+            let mut edge = wire();
+            edge.proxy_abi = abi;
+            edge.ctrl_offset = edge.region_bytes - 8192;
+            assert_eq!(roce_spec(edge, &mesh_core).unwrap().proxy_abi, abi);
+        }
     }
 
     #[cfg(feature = "server")]
@@ -6073,6 +6265,7 @@ mod identity_tests {
             staging_and_queue_bytes: 64 * mib,
         };
         let mem_plan = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,
@@ -6145,6 +6338,7 @@ mod identity_tests {
         );
         assert_eq!(mtp_doomed, u64::MAX);
         let doomed_plan = plan_unified_memory(UnifiedMemoryRequest {
+            shared_ceiling: Default::default(),
             memory_class: super::super::policy::DeviceMemoryClass::UnifiedDedicated,
             memory: MemorySnapshot {
                 free: 50 * gib,

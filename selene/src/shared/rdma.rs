@@ -107,13 +107,64 @@ fn no_gid(local_address: IpAddr) -> io::Error {
 }
 
 #[cfg(any(feature = "rdma", test))]
-fn select_gid(local_address: IpAddr, entries: &[GidEntry]) -> io::Result<GidEntry> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SelectedGid {
+    #[cfg_attr(not(test), allow(dead_code))]
+    device: usize,
+    port: u8,
+    gid_index: u8,
+    gid: [u8; 16],
+    lid: u16,
+}
+
+#[cfg(any(feature = "rdma", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GidSelection {
+    Selected(SelectedGid),
+    OutOfRange(u32),
+    Missing,
+}
+
+#[cfg(any(feature = "rdma", test))]
+fn gid_index_out_of_range(local_address: IpAddr, gid_index: u32) -> io::Error {
+    invalid(&format!(
+        "RoCE v2 GID for {local_address} has index {gid_index}, which exceeds libibverbs sgid_index limit {}",
+        u8::MAX
+    ))
+}
+
+#[cfg(any(feature = "rdma", test))]
+fn find_gid(local_address: IpAddr, entries: &[GidEntry]) -> GidSelection {
     let gid = ip_to_gid(local_address);
-    entries
-        .iter()
-        .find(|entry| entry.roce_v2 && entry.gid == gid)
-        .copied()
-        .ok_or_else(|| no_gid(local_address))
+    let mut out_of_range = None;
+    for entry in entries {
+        if !entry.roce_v2 || entry.gid != gid {
+            continue;
+        }
+        if let Ok(gid_index) = u8::try_from(entry.gid_index) {
+            return GidSelection::Selected(SelectedGid {
+                device: entry.device,
+                port: entry.port,
+                gid_index,
+                gid: entry.gid,
+                lid: entry.lid,
+            });
+        }
+        out_of_range.get_or_insert(entry.gid_index);
+    }
+    match out_of_range {
+        Some(gid_index) => GidSelection::OutOfRange(gid_index),
+        None => GidSelection::Missing,
+    }
+}
+
+#[cfg(test)]
+fn select_gid(local_address: IpAddr, entries: &[GidEntry]) -> io::Result<SelectedGid> {
+    match find_gid(local_address, entries) {
+        GidSelection::Selected(selected) => Ok(selected),
+        GidSelection::OutOfRange(gid_index) => Err(gid_index_out_of_range(local_address, gid_index)),
+        GidSelection::Missing => Err(no_gid(local_address)),
+    }
 }
 
 #[cfg(feature = "rdma")]
@@ -129,7 +180,7 @@ mod verbs {
         port: u8,
         lid: u16,
         gid: [u8; 16],
-        gid_index: u32,
+        gid_index: u8,
     }
 
     // SAFETY: libibverbs handles allow concurrent use and stay live until the last owner drops.
@@ -146,6 +197,7 @@ mod verbs {
                 return Err(io::Error::last_os_error());
             }
             let result = (|| {
+                let mut out_of_range_error = None;
                 for index in 0..count as usize {
                     // SAFETY: the list has `count` entries.
                     let device = unsafe { *list.add(index) };
@@ -176,7 +228,7 @@ mod verbs {
                             if status != 0 || attr.state != ffi::ibv_port_state::IBV_PORT_ACTIVE {
                                 continue;
                             }
-                            for gid_index in 0..attr.gid_tbl_len as u32 {
+                            for gid_index in 0..u32::try_from(attr.gid_tbl_len).unwrap_or(0) {
                                 let mut entry = unsafe { std::mem::zeroed::<ffi::ibv_gid_entry>() };
                                 // SAFETY: context is open and entry has the supplied size.
                                 let status = unsafe {
@@ -203,27 +255,36 @@ mod verbs {
                             }
                         }
                     }
-                    if let Ok(entry) = select_gid(local_address, &entries) {
-                        // SAFETY: the context is open.
-                        let pd = unsafe { ffi::ibv_alloc_pd(context) };
-                        if pd.is_null() {
-                            let error = io::Error::last_os_error();
-                            unsafe { ffi::ibv_close_device(context) };
-                            return Err(error);
+                    match find_gid(local_address, &entries) {
+                        GidSelection::Selected(entry) => {
+                            // SAFETY: the context is open.
+                            let pd = unsafe { ffi::ibv_alloc_pd(context) };
+                            if pd.is_null() {
+                                let error = io::Error::last_os_error();
+                                unsafe { ffi::ibv_close_device(context) };
+                                return Err(error);
+                            }
+                            return Ok(Arc::new(Self {
+                                context,
+                                pd,
+                                port: entry.port,
+                                lid: entry.lid,
+                                gid: entry.gid,
+                                gid_index: entry.gid_index,
+                            }));
                         }
-                        return Ok(Arc::new(Self {
-                            context,
-                            pd,
-                            port: entry.port,
-                            lid: entry.lid,
-                            gid: entry.gid,
-                            gid_index: entry.gid_index,
-                        }));
+                        GidSelection::OutOfRange(gid_index) => {
+                            out_of_range_error.get_or_insert(gid_index);
+                        }
+                        GidSelection::Missing => {}
                     }
                     // SAFETY: no PD or registration uses this context.
                     unsafe { ffi::ibv_close_device(context) };
                 }
-                Err(no_gid(local_address))
+                Err(match out_of_range_error {
+                    Some(gid_index) => gid_index_out_of_range(local_address, gid_index),
+                    None => no_gid(local_address),
+                })
             })();
             // SAFETY: all contexts were opened before freeing the list.
             unsafe { ffi::ibv_free_device_list(list) };
@@ -253,6 +314,42 @@ mod verbs {
     unsafe impl Send for Qp {}
     // SAFETY: its methods take `&self` and libibverbs allows concurrent use of a queue pair.
     unsafe impl Sync for Qp {}
+
+    /// Destroy uninitialized handles created inside `Qp::new` without attempting
+    /// an illegal `IBV_QPS_RESET -> IBV_QPS_ERR` transition.
+    fn destroy_reset_handles(
+        device: &Arc<Device>,
+        qp: *mut ffi::ibv_qp,
+        cq: *mut ffi::ibv_cq,
+    ) {
+        let mut failed = false;
+        if !qp.is_null() {
+            // SAFETY: the QP is still in RESET and owned locally, so no remote peer
+            // or posted work can reference it.
+            let status = unsafe { ffi::ibv_destroy_qp(qp) };
+            if status != 0 {
+                eprintln!(
+                    "warning: failed to destroy RESET RDMA pair: {}",
+                    io::Error::from_raw_os_error(status)
+                );
+                failed = true;
+            }
+        }
+        if !failed && !cq.is_null() {
+            // SAFETY: no QP references this CQ.
+            let status = unsafe { ffi::ibv_destroy_cq(cq) };
+            if status != 0 {
+                eprintln!(
+                    "warning: failed to destroy RDMA completion queue: {}",
+                    io::Error::from_raw_os_error(status)
+                );
+                failed = true;
+            }
+        }
+        if failed {
+            std::mem::forget(device.clone());
+        }
+    }
 
     impl Qp {
         pub fn new(
@@ -293,21 +390,9 @@ mod verbs {
             let qp = unsafe { ffi::ibv_create_qp(device.pd, &mut init) };
             if qp.is_null() {
                 let error = io::Error::last_os_error();
-                let mut pair = Self {
-                    cq,
-                    qp,
-                    psn,
-                    device: device.clone(),
-                };
-                let _ = pair.close();
+                destroy_reset_handles(device, ptr::null_mut(), cq);
                 return Err(error);
             }
-            let pair = Self {
-                cq,
-                qp,
-                psn,
-                device: device.clone(),
-            };
             let mut attr = ffi::ibv_qp_attr {
                 qp_state: ffi::ibv_qp_state::IBV_QPS_INIT,
                 pkey_index: 0,
@@ -320,10 +405,17 @@ mod verbs {
                 | ffi::ibv_qp_attr_mask::IBV_QP_PORT.0
                 | ffi::ibv_qp_attr_mask::IBV_QP_ACCESS_FLAGS.0;
             // SAFETY: the pair is in RESET and the attributes are valid for INIT.
-            if unsafe { ffi::ibv_modify_qp(pair.qp, &mut attr, mask as i32) } != 0 {
-                return Err(io::Error::last_os_error());
+            let status = unsafe { ffi::ibv_modify_qp(qp, &mut attr, mask as i32) };
+            if status != 0 {
+                destroy_reset_handles(device, qp, cq);
+                return Err(io::Error::from_raw_os_error(status));
             }
-            Ok(pair)
+            Ok(Self {
+                cq,
+                qp,
+                psn,
+                device: device.clone(),
+            })
         }
 
         /// This end's description: the queue pair and the registered staging.
@@ -353,7 +445,7 @@ mod verbs {
                     is_global: u8::from(peer.gid != [0; 16]),
                     grh: ffi::ibv_global_route {
                         dgid: ffi::ibv_gid { raw: peer.gid },
-                        sgid_index: self.device.gid_index as u8,
+                        sgid_index: self.device.gid_index,
                         hop_limit: 64,
                         ..Default::default()
                     },
@@ -369,8 +461,9 @@ mod verbs {
                 | ffi::ibv_qp_attr_mask::IBV_QP_MAX_DEST_RD_ATOMIC.0
                 | ffi::ibv_qp_attr_mask::IBV_QP_MIN_RNR_TIMER.0;
             // SAFETY: the pair is in INIT and the RTR attributes are valid.
-            if unsafe { ffi::ibv_modify_qp(self.qp, &mut attr, mask as i32) } != 0 {
-                return Err(io::Error::last_os_error());
+            let status = unsafe { ffi::ibv_modify_qp(self.qp, &mut attr, mask as i32) };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status));
             }
             let mut attr = ffi::ibv_qp_attr {
                 qp_state: ffi::ibv_qp_state::IBV_QPS_RTS,
@@ -388,8 +481,9 @@ mod verbs {
                 | ffi::ibv_qp_attr_mask::IBV_QP_SQ_PSN.0
                 | ffi::ibv_qp_attr_mask::IBV_QP_MAX_QP_RD_ATOMIC.0;
             // SAFETY: the pair is in RTR and the RTS attributes are valid.
-            if unsafe { ffi::ibv_modify_qp(self.qp, &mut attr, mask as i32) } != 0 {
-                return Err(io::Error::last_os_error());
+            let status = unsafe { ffi::ibv_modify_qp(self.qp, &mut attr, mask as i32) };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status));
             }
             Ok(())
         }
@@ -486,11 +580,25 @@ mod tests {
                 lid: 0,
             },
         ];
-        assert_eq!(select_gid(ipv4, &entries).unwrap(), entries[2]);
-        assert_eq!(select_gid(ipv6, &entries).unwrap(), entries[1]);
+        let selected_2 = SelectedGid {
+            device: entries[2].device,
+            port: entries[2].port,
+            gid_index: entries[2].gid_index as u8,
+            gid: entries[2].gid,
+            lid: entries[2].lid,
+        };
+        let selected_1 = SelectedGid {
+            device: entries[1].device,
+            port: entries[1].port,
+            gid_index: entries[1].gid_index as u8,
+            gid: entries[1].gid,
+            lid: entries[1].lid,
+        };
+        assert_eq!(select_gid(ipv4, &entries).unwrap(), selected_2);
+        assert_eq!(select_gid(ipv6, &entries).unwrap(), selected_1);
         assert_eq!(
             select_gid("::ffff:172.16.1.6".parse().unwrap(), &entries).unwrap(),
-            entries[2]
+            selected_2
         );
         let error = select_gid(ipv4, &entries[..2]).unwrap_err();
         assert_eq!(
@@ -498,6 +606,46 @@ mod tests {
             "no RDMA device has a RoCE v2 GID for 172.16.1.6; RDMA needs the data connection on a RoCE interface"
         );
         assert!(select_gid("172.16.1.7".parse().unwrap(), &entries).is_err());
+    }
+
+    #[test]
+    fn gid_selection_skips_and_rejects_indices_above_u8_max() {
+        let ipv4: IpAddr = "172.16.1.6".parse().unwrap();
+        let mapped = ip_to_gid(ipv4);
+        let out_of_range = GidEntry {
+            device: 0,
+            port: 1,
+            gid_index: u32::from(u8::MAX) + 1,
+            gid: mapped,
+            roce_v2: true,
+            lid: 0,
+        };
+        let boundary = GidEntry {
+            device: 0,
+            port: 1,
+            gid_index: u32::from(u8::MAX),
+            gid: mapped,
+            roce_v2: true,
+            lid: 0,
+        };
+
+        let error = select_gid(ipv4, &[out_of_range]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("exceeds libibverbs sgid_index limit"),
+            "unexpected error: {error}"
+        );
+
+        assert_eq!(
+            select_gid(ipv4, &[out_of_range, boundary]).unwrap(),
+            SelectedGid {
+                device: boundary.device,
+                port: boundary.port,
+                gid_index: u8::MAX,
+                gid: boundary.gid,
+                lid: boundary.lid,
+            }
+        );
     }
 
     #[test]

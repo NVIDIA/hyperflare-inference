@@ -485,6 +485,54 @@ fn read<T: DeserializeOwned>(
         .read_to_string()?;
     Ok(serde_json::from_str(&text)?)
 }
+fn collect_candidate_batches<T, E, F, S>(
+    urls: Vec<url::Url>,
+    fetch_one: F,
+    mut spawn_worker: S,
+) -> crate::settings::Result<Vec<T>>
+where
+    T: Send,
+    E: Into<Box<dyn std::error::Error + Send + Sync>> + Send,
+    F: Fn(&str) -> Result<T, E> + Sync,
+    S: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        Box<dyn FnOnce() -> Result<T, E> + Send + 'env>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, Result<T, E>>>,
+{
+    let fetch_one = &fetch_one;
+    let mut batches = Vec::new();
+    let mut error: Option<E> = None;
+    std::thread::scope(|scope| -> crate::settings::Result<()> {
+        let mut workers = Vec::new();
+        for url in urls {
+            let inline_url = url.clone();
+            match spawn_worker(scope, Box::new(move || fetch_one(url.as_str()))) {
+                Ok(handle) => workers.push(handle),
+                Err(_) => match fetch_one(inline_url.as_str()) {
+                    Ok(entries) => batches.push(entries),
+                    Err(failure) => error = Some(failure),
+                },
+            }
+        }
+        for worker in workers {
+            match worker
+                .join()
+                .map_err(|_| "Hugging Face discovery worker failed")?
+            {
+                Ok(entries) => batches.push(entries),
+                Err(failure) => error = Some(failure),
+            }
+        }
+        Ok(())
+    })?;
+    if batches.is_empty()
+        && let Some(error) = error
+    {
+        return Err(error.into());
+    }
+    Ok(batches)
+}
+
 fn fetch_candidates(
     agent: &ureq::Agent,
     endpoint: &str,
@@ -499,9 +547,9 @@ fn fetch_candidates(
         .chain(RUNTIME_TAGS)
         .map(|tag| ("filter", tag));
     let base = url::Url::parse(endpoint)?;
-    std::thread::scope(|scope| {
-        let mut workers = Vec::new();
-        for (key, value) in names.chain(tags) {
+    let urls: Vec<url::Url> = names
+        .chain(tags)
+        .map(|(key, value)| {
             let mut url = base.clone();
             url.query_pairs_mut()
                 .append_pair(key, value)
@@ -510,32 +558,23 @@ fn fetch_candidates(
                 .append_pair("limit", "500")
                 .append_pair("sort", "downloads")
                 .append_pair("direction", "-1");
-            workers.push(
-                scope.spawn(move || read::<Vec<HubEntry>>(agent, url.as_str(), 4 * 1024 * 1024)),
-            );
-        }
-        let mut batches = Vec::new();
-        let mut error = None;
-        for worker in workers {
-            match worker
-                .join()
-                .map_err(|_| "Hugging Face discovery worker failed")?
-            {
-                Ok(entries) => batches.push(entries),
-                Err(failure) => error = Some(failure),
-            }
-        }
-        if batches.is_empty()
-            && let Some(error) = error
-        {
-            return Err(error);
-        }
-        Ok(candidates(
-            batches.into_iter().flatten(),
-            query,
-            recommended,
-        ))
-    })
+            url
+        })
+        .collect();
+    let batches = collect_candidate_batches(
+        urls,
+        |url| read::<Vec<HubEntry>>(agent, url, 4 * 1024 * 1024),
+        |scope, job| {
+            std::thread::Builder::new()
+                .name("flare-catalog-fetch".into())
+                .spawn_scoped(scope, job)
+        },
+    )?;
+    Ok(candidates(
+        batches.into_iter().flatten(),
+        query,
+        recommended,
+    ))
 }
 struct MetadataClient<'a> {
     agent: ureq::Agent,
@@ -897,6 +936,27 @@ pub fn search_for_target(
     search_catalog(query, target, None)
 }
 
+fn run_scoped_pool_with<F, S>(worker_count: usize, work: &F, mut spawn_worker: S)
+where
+    F: Fn() + Sync,
+    S: for<'scope, 'env> FnMut(
+        &'scope std::thread::Scope<'scope, 'env>,
+        Box<dyn FnOnce() + Send + 'env>,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, ()>>,
+{
+    if worker_count == 0 {
+        return;
+    }
+    std::thread::scope(|scope| {
+        for _ in 1..worker_count {
+            if spawn_worker(scope, Box::new(work)).is_err() {
+                break;
+            }
+        }
+        work();
+    });
+}
+
 fn search_catalog(
     query: &str,
     target: Option<SearchTarget<'_>>,
@@ -918,22 +978,21 @@ fn search_catalog(
         .collect();
     let cursor = AtomicUsize::new(0);
     let client = MetadataClient::new(Duration::from_secs(12), None);
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                loop {
-                    if client.stopped() {
-                        break;
-                    }
-                    let index = cursor.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = entries.get(index) else {
-                        break;
-                    };
-                    *slots[index].lock().unwrap_or_else(|e| e.into_inner()) =
-                        enrich(item.clone(), Lookup::Discover(target), &client);
-                }
-            });
+    let work = || loop {
+        if client.stopped() {
+            break;
         }
+        let index = cursor.fetch_add(1, Ordering::Relaxed);
+        let Some(item) = entries.get(index) else {
+            break;
+        };
+        *slots[index].lock().unwrap_or_else(|e| e.into_inner()) =
+            enrich(item.clone(), Lookup::Discover(target), &client);
+    };
+    run_scoped_pool_with(entries.len().min(4), &work, |scope, job| {
+        std::thread::Builder::new()
+            .name("flare-catalog-enrich".into())
+            .spawn_scoped(scope, job)
     });
     Ok(slots
         .into_iter()
@@ -1946,5 +2005,98 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].entry.id, "b/core");
         assert_eq!(found[1].entry.id, "a/CORE");
+    }
+
+    #[test]
+    fn collect_candidate_batches_falls_back_inline_on_spawn_failure() {
+        let urls: Vec<_> = (0..4)
+            .map(|i| url::Url::parse(&format!("https://example.invalid/q/{i}")).unwrap())
+            .collect();
+
+        // Total spawn failure: all URLs execute inline on the calling thread.
+        let all_inline = collect_candidate_batches(
+            urls.clone(),
+            |url| Ok::<String, &'static str>(url.to_string()),
+            |_scope, _job| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        )
+        .unwrap();
+        assert_eq!(all_inline.len(), 4);
+
+        // Partial spawn failure: first 2 spawn real scoped threads, remaining 2 run inline.
+        let mut spawned = 0usize;
+        let mixed = collect_candidate_batches(
+            urls.clone(),
+            |url| {
+                if url.ends_with("/1") {
+                    Err("transient endpoint error")
+                } else {
+                    Ok(url.to_string())
+                }
+            },
+            |scope, job| {
+                if spawned < 2 {
+                    spawned += 1;
+                    std::thread::Builder::new().spawn_scoped(scope, job)
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(spawned, 2);
+        assert_eq!(mixed.len(), 3);
+
+        // All-error fallback propagates the error cleanly.
+        let err = collect_candidate_batches(
+            urls,
+            |_url| Err::<String, &'static str>("hub unavailable"),
+            |_scope, _job| Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("hub unavailable"), "{err}");
+    }
+
+    #[test]
+    fn run_scoped_pool_completes_all_items_on_partial_or_total_spawn_failure() {
+        // Total spawn failure: caller thread still drains every slot.
+        let cursor = AtomicUsize::new(0);
+        let completed = Mutex::new(Vec::new());
+        let work = || loop {
+            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+            if idx >= 12 {
+                break;
+            }
+            completed.lock().unwrap().push(idx);
+        };
+        run_scoped_pool_with(4, &work, |_scope, _job| {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        });
+        let mut done = completed.into_inner().unwrap();
+        done.sort_unstable();
+        assert_eq!(done, (0..12).collect::<Vec<_>>());
+
+        // Partial spawn failure: 1 worker spawns + caller thread drains the rest.
+        let cursor = AtomicUsize::new(0);
+        let completed = Mutex::new(Vec::new());
+        let work = || loop {
+            let idx = cursor.fetch_add(1, Ordering::Relaxed);
+            if idx >= 12 {
+                break;
+            }
+            completed.lock().unwrap().push(idx);
+        };
+        let mut spawned = 0usize;
+        run_scoped_pool_with(4, &work, |scope, job| {
+            if spawned == 0 {
+                spawned += 1;
+                std::thread::Builder::new().spawn_scoped(scope, job)
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
+        });
+        assert_eq!(spawned, 1);
+        let mut done = completed.into_inner().unwrap();
+        done.sort_unstable();
+        assert_eq!(done, (0..12).collect::<Vec<_>>());
     }
 }

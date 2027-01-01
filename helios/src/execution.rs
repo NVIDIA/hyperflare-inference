@@ -6,6 +6,13 @@
 
 //! Fixed-capacity graph execution over two pinned transport frames.
 
+mod adapter;
+pub use adapter::{
+    AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+    PatchPhase, ResolvedAdapter, canonical_scale,
+};
+#[cfg(feature = "runtime-core")]
+pub(crate) use adapter::{merge_va_ranges, union_va_ranges, va_range_overlaps};
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 pub(crate) mod host_wait;
 pub(crate) mod kv_migration;

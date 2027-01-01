@@ -463,3 +463,238 @@ def test_symbolic_geometry_keeps_fx_trace(transformed):
         transformed(module.graph)
     assert traces.call_count == 1
     assert_execution(module, 1)
+
+
+FLOAT8 = torch.float8_e4m3fn
+
+
+@pytest.fixture
+def unsupported_float8(monkeypatch):
+    """Report E4M3 as not compilable by Triton, as torch reports it on SM86."""
+    from torch._inductor import lowering
+
+    supported = lowering.is_triton_fp8_dtype_supported
+
+    def is_supported(dtype, device=None, **kwargs):
+        if dtype == torch.float8_e4m3fn:
+            return False
+        return supported(dtype, device, **kwargs)
+
+    monkeypatch.setattr(lowering, "is_triton_fp8_dtype_supported", is_supported)
+
+
+@torch.library.custom_op(
+    "flare_runtime_functionalization::float8_write", mutates_args={"x"}
+)
+def float8_write(x: torch.Tensor, y: torch.Tensor) -> None:
+    x[: y.shape[0]].view(torch.uint8).copy_(y.view(torch.uint8))
+
+
+@float8_write.register_fake
+def float8_write_fake(x, y):
+    pass
+
+
+FLOAT8_WRITE = torch.ops.flare_runtime_functionalization.float8_write.default
+
+
+@torch.library.custom_op(
+    "flare_runtime_functionalization::float8_read", mutates_args={"out"}
+)
+def float8_read(k: torch.Tensor, v: torch.Tensor, out: torch.Tensor) -> None:
+    out[: k.shape[0]].copy_((k.float() + v.float())[:, : out.shape[1]])
+
+
+@float8_read.register_fake
+def float8_read_fake(k, v, out):
+    pass
+
+
+FLOAT8_READ = torch.ops.flare_runtime_functionalization.float8_read.default
+
+
+@torch.library.custom_op(
+    "flare_runtime_functionalization::float8_out", mutates_args={"x"}
+)
+def float8_out(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    x[: y.shape[0]].view(torch.uint8).copy_(y.view(torch.uint8))
+    return y.clone()
+
+
+@float8_out.register_fake
+def float8_out_fake(x, y):
+    return torch.empty_like(y)
+
+
+FLOAT8_OUT = torch.ops.flare_runtime_functionalization.float8_out.default
+
+
+def float8_module(op, operands, outputs, v2=True):
+    graph = Graph()
+    placeholders = [graph.placeholder(name) for name in ("x", "y", "z")]
+    wrapper = graph.call_function(HOPS[v2], (op,), operands(*placeholders))
+    wrapper.meta["only_clone_these_tensors"] = []
+    graph.output(tuple(graph.call_function(operator.getitem, (wrapper, index))
+                       for index in outputs))
+    module = GraphModule({}, graph)
+    FakeTensorProp(module).propagate(
+        torch.zeros(8, 16, dtype=FLOAT8), torch.ones(4, 16, dtype=FLOAT8),
+        torch.zeros(8, 8, dtype=torch.bfloat16),
+    )
+    return module, wrapper
+
+
+def float8_bytes(tensor):
+    return tensor.view(torch.uint8)
+
+
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("op", [FLOAT8_WRITE, FLOAT8_READ])
+def test_unsupported_float8_operands_are_decomposed(transformed, unsupported_float8, v2, op):
+    if op is FLOAT8_WRITE:
+        def operands(x, y, z):
+            return ({"y": y, "_all_bases": [x], "_x_base_index": 0} if v2
+                    else {"x": x, "y": y})
+    else:
+        def operands(x, y, z):
+            return ({"k": x, "v": y, "_all_bases": [z], "_out_base_index": 0}
+                    if v2 else {"k": x, "v": y, "out": z})
+    module, wrapper = float8_module(op, operands, (1,), v2)
+    assert pm.fallback_node_due_to_unsupported_type(wrapper, allow_cpu_inputs=False)
+    transformed(module.graph)
+    assert not any(node.target in HOPS for node in module.graph.nodes)
+    module.recompile()
+    rows = torch.ones(4, 16, dtype=FLOAT8)
+    value = torch.zeros(8, 16, dtype=FLOAT8)
+    out = torch.zeros(8, 8, dtype=torch.bfloat16)
+    if op is FLOAT8_WRITE:
+        state, = module(value, rows, out)
+        assert state.data_ptr() == value.data_ptr()
+        assert torch.equal(float8_bytes(value[:4]), float8_bytes(rows))
+        assert float8_bytes(value[4:]).eq(0).all()
+    else:
+        state, = module(rows, rows, out)
+        assert state.data_ptr() == out.data_ptr()
+        assert out[:4].eq(2.0).all()
+        assert out[4:].eq(0.0).all()
+
+
+def test_unsupported_float8_base_selected_for_cloning(transformed, unsupported_float8):
+    module, wrapper = float8_module(
+        FLOAT8_WRITE, lambda x, y, z: {"y": y, "_all_bases": [x], "_x_base_index": 0}, (1,)
+    )
+    wrapper.meta["only_clone_these_tensors"] = [0]
+    assert pm.fallback_node_due_to_unsupported_type(wrapper, allow_cpu_inputs=False)
+    transformed(module.graph)
+    assert not any(node.target in HOPS for node in module.graph.nodes)
+    clones = [node for node in module.graph.nodes
+              if node.target == torch.ops.aten.clone.default]
+    assert len(clones) == 1
+    assert clones[0].meta["val"].dtype == FLOAT8
+    module.recompile()
+    rows = torch.ones(4, 16, dtype=FLOAT8)
+    value = torch.zeros(8, 16, dtype=FLOAT8)
+    state, = module(value, rows, torch.zeros(8, 8, dtype=torch.bfloat16))
+    assert state.data_ptr() != value.data_ptr()
+    assert torch.equal(float8_bytes(state[:4]), float8_bytes(rows))
+    assert float8_bytes(value).eq(0).all()
+
+
+def test_unsupported_float8_mutable_view_is_rebuilt(transformed, unsupported_float8):
+    module, wrapper = float8_module(
+        FLOAT8_WRITE,
+        lambda x, y, z: {"y": y, "_all_bases": [x], "_x_base_index": 0, "_x_slice_dim": 0,
+                        "_x_slice_start": 4, "_x_slice_end": 8},
+        (1,),
+    )
+    assert pm.fallback_node_due_to_unsupported_type(wrapper, allow_cpu_inputs=False)
+    transformed(module.graph)
+    assert not any(node.target in HOPS for node in module.graph.nodes)
+    views = {torch.ops.aten.as_strided.default, torch.ops.aten.slice.Tensor}
+    assert any(node.target in views for node in module.graph.nodes)
+    module.recompile()
+    rows = torch.ones(4, 16, dtype=FLOAT8)
+    value = torch.zeros(8, 16, dtype=FLOAT8)
+    state, = module(value, rows, torch.zeros(8, 8, dtype=torch.bfloat16))
+    assert float8_bytes(value[:4]).eq(0).all()
+    assert torch.equal(float8_bytes(value[4:]), float8_bytes(rows))
+    assert state.data_ptr() == value.data_ptr()
+
+
+def test_unsupported_float8_result_op_is_decomposed(transformed, unsupported_float8):
+    module, wrapper = float8_module(
+        FLOAT8_OUT, lambda x, y, z: {"y": y, "_all_bases": [x], "_x_base_index": 0}, (0, 1)
+    )
+    assert pm.fallback_node_due_to_unsupported_type(wrapper, allow_cpu_inputs=False)
+    transformed(module.graph)
+    assert not any(node.target in HOPS for node in module.graph.nodes)
+    module.recompile()
+    rows = torch.ones(4, 16, dtype=FLOAT8)
+    value = torch.zeros(8, 16, dtype=FLOAT8)
+    result, state = module(value, rows, torch.zeros(8, 8, dtype=torch.bfloat16))
+    assert torch.equal(float8_bytes(result), float8_bytes(rows))
+    assert state.data_ptr() == value.data_ptr()
+    assert torch.equal(float8_bytes(value[:4]), float8_bytes(rows))
+    assert float8_bytes(value[4:]).eq(0).all()
+
+
+@pytest.mark.parametrize("kind", ["write", "read"])
+def test_unsupported_float8_mutation_compiles_with_inductor(
+    transformed, unsupported_float8, kind
+):
+    from torch._inductor.utils import fresh_cache
+
+    applied = patch.object(
+        functionalization, "_apply_auto_functionalized_patterns",
+        wraps=functionalization._apply_auto_functionalized_patterns,
+    )
+    rows = torch.ones(4, 16, dtype=FLOAT8)
+    value = torch.zeros(8, 16, dtype=FLOAT8)
+    out = torch.zeros(8, 8, dtype=torch.bfloat16)
+    with fresh_cache(), applied as passes:
+        if kind == "write":
+            def forward(value, rows):
+                float8_write(value, rows)
+                return value.clone()
+
+            result = torch.compile(forward, backend="inductor", fullgraph=True)(value, rows)
+            assert torch.equal(float8_bytes(result[:4]), float8_bytes(rows))
+            assert float8_bytes(result[4:]).eq(0).all()
+        else:
+            def forward(rows, out):
+                float8_read(rows, rows, out)
+                return out.clone()
+
+            result = torch.compile(forward, backend="inductor", fullgraph=True)(rows, out)
+            assert result[:4].eq(2.0).all()
+            assert result[4:].eq(0.0).all()
+    assert passes.call_count >= 1
+    if kind == "write":
+        assert torch.equal(float8_bytes(value[:4]), float8_bytes(rows))
+        assert float8_bytes(value[4:]).eq(0).all()
+    else:
+        assert out[:4].eq(2.0).all()
+        assert out[4:].eq(0.0).all()
+
+
+def test_unsupported_complex_operand_is_decomposed(transformed):
+    graph = Graph()
+    x = graph.placeholder("x")
+    y = graph.placeholder("y")
+    wrapper = graph.call_function(HOPS[1], (NO_RESULT,), {
+        "y": y, "scale": 1.0, "bias": 0.0, "_all_bases": [x], "_x_base_index": 0,
+    })
+    wrapper.meta["only_clone_these_tensors"] = []
+    graph.output(graph.call_function(operator.getitem, (wrapper, 1)))
+    module = GraphModule({}, graph)
+    FakeTensorProp(module).propagate(
+        torch.ones(4, dtype=torch.complex64), torch.full((4,), 2.0, dtype=torch.complex64)
+    )
+    assert pm.fallback_node_due_to_unsupported_type(wrapper, allow_cpu_inputs=False)
+    transformed(module.graph)
+    assert not any(node.target in HOPS for node in module.graph.nodes)
+    module.recompile()
+    value = torch.ones(4, dtype=torch.complex64)
+    state = module(value, torch.full((4,), 2.0, dtype=torch.complex64))
+    assert state.data_ptr() == value.data_ptr()
+    torch.testing.assert_close(value, torch.full((4,), 3.0, dtype=torch.complex64))

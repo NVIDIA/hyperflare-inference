@@ -7602,6 +7602,7 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
     /// Driver entry points for loading and launching cubins in the real-linker test.
     struct TestDriver {
         _library: Library,
+        compute_capability: (c_int, c_int),
         load_data: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> c_int,
         unload: unsafe extern "C" fn(*mut c_void) -> c_int,
         get_function: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int,
@@ -7637,6 +7638,11 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
                 let device_get = *library
                     .get::<unsafe extern "C" fn(*mut c_int, c_int) -> c_int>(b"cuDeviceGet\0")
                     .unwrap();
+                let device_get_attribute = *library
+                    .get::<unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int>(
+                        b"cuDeviceGetAttribute\0",
+                    )
+                    .unwrap();
                 let retain = *library
                     .get::<unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int>(
                         b"cuDevicePrimaryCtxRetain\0",
@@ -7648,10 +7654,15 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
                 assert_eq!(init(0), 0);
                 let mut device = 0;
                 assert_eq!(device_get(&mut device, 0), 0);
+                let (mut major, mut minor) = (0, 0);
+                // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, MINOR = 76.
+                assert_eq!(device_get_attribute(&mut major, 75, device), 0);
+                assert_eq!(device_get_attribute(&mut minor, 76, device), 0);
                 let mut context = std::ptr::null_mut();
                 assert_eq!(retain(&mut context, device), 0);
                 assert_eq!(set_current(context), 0);
                 Self {
+                    compute_capability: (major, minor),
                     load_data: *library.get(b"cuModuleLoadData\0").unwrap(),
                     unload: *library.get(b"cuModuleUnload\0").unwrap(),
                     get_function: *library.get(b"cuModuleGetFunction\0").unwrap(),
@@ -7664,6 +7675,11 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
                     _library: library,
                 }
             }
+        }
+
+        fn sm_arch(&self) -> u32 {
+            u32::try_from(self.compute_capability.0 * 10 + self.compute_capability.1)
+                .expect("positive CUDA compute capability")
         }
 
         /// Load `image`, then return `(shared bytes, local bytes, registers)` of `symbol` and its
@@ -7719,10 +7735,24 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
         }
     }
 
-    /// Requires `FLARE_RUN_CUDA_TESTS=1`, a loadable `libnvJitLink` and `libnvrtc`, and an SM120
-    /// device 0. Each fat cubin must pass Helios stack analysis, load through the CUDA driver with
-    /// the shared-memory, local-memory, and register attributes of the standalone module,
-    /// and compute the standalone kernel's output.
+    fn supported_blackwell_live_sm(host_sm: u32) -> Option<u32> {
+        matches!(host_sm, 103 | 120 | 121).then_some(host_sm)
+    }
+
+    #[test]
+    fn blackwell_live_sm_selection_matches_supported_architectures() {
+        assert_eq!(supported_blackwell_live_sm(103), Some(103));
+        assert_eq!(supported_blackwell_live_sm(120), Some(120));
+        assert_eq!(supported_blackwell_live_sm(121), Some(121));
+        assert_eq!(supported_blackwell_live_sm(89), None);
+        assert_eq!(supported_blackwell_live_sm(80), None);
+    }
+
+    /// Requires `FLARE_RUN_CUDA_TESTS=1` and loadable `libnvJitLink` and `libnvrtc`. Runs offline
+    /// `sm_120a` CAPMERC consolidation and Helios stack analysis on every host, and when device 0
+    /// is a supported Blackwell GPU (`sm_103`, `sm_120`, or `sm_121`), compiles and consolidates
+    /// cubins for the host GPU's compute capability and verifies `cuModuleLoadData` attribute and
+    /// kernel-execution parity against the standalone modules.
     #[test]
     fn real_nvjitlink_consolidates_sm120_cubins_offline_with_smem_and_stack_parity() {
         if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -7735,6 +7765,7 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
             .expect("libnvJitLink must report its version through nvJitLinkVersion");
         let linker = &nvjitlink;
         let driver = TestDriver::current_device_zero();
+        let host_live_sm = supported_blackwell_live_sm(driver.sm_arch());
         type NvrtcCreateFn = unsafe extern "C" fn(
             *mut *mut c_void,
             *const c_char,
@@ -7754,19 +7785,7 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
             .find_map(|name| unsafe { Library::new(name).ok() })
             .expect("FLARE_RUN_CUDA_TESTS=1 requires a loadable libnvrtc");
         let threads = |count: i32, f: fn(i32) -> i32| (0..count).map(f).collect::<Vec<i32>>();
-        let assert_driver_parity = |standalone: &[u8],
-                                    fat: &[u8],
-                                    symbol: &str,
-                                    block: u32,
-                                    dynamic_shared: u32,
-                                    expected: &[i32]| {
-            let (attributes, output) = driver.run(standalone, symbol, block, dynamic_shared);
-            let (fat_attributes, fat_output) = driver.run(fat, symbol, block, dynamic_shared);
-            assert_eq!(fat_attributes, attributes, "{symbol} driver attributes");
-            assert_eq!(output, expected, "{symbol} standalone output");
-            assert_eq!(fat_output, expected, "{symbol} fat cubin output");
-        };
-        let compile_cubin = |src: &str| -> Vec<u8> {
+        let compile_cubin = |sm_arch: u32, src: &str| -> Vec<u8> {
             let create = *unsafe { nvrtc.get::<NvrtcCreateFn>(b"nvrtcCreateProgram\0").unwrap() };
             let compile = *unsafe { nvrtc.get::<NvrtcCompileFn>(b"nvrtcCompileProgram\0").unwrap() };
             let get_sz = *unsafe { nvrtc.get::<NvrtcGetSizeFn>(b"nvrtcGetCUBINSize\0").unwrap() };
@@ -7774,6 +7793,7 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
             let destroy = *unsafe { nvrtc.get::<NvrtcDestroyFn>(b"nvrtcDestroyProgram\0").unwrap() };
             let csrc = CString::new(src).unwrap();
             let cname = CString::new("k.cu").unwrap();
+            let arch_flag = CString::new(format!("--gpu-architecture=sm_{sm_arch}a")).unwrap();
             let mut prog = std::ptr::null_mut();
             assert_eq!(
                 unsafe {
@@ -7788,8 +7808,9 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
                 },
                 0
             );
-            let opts = [c"--gpu-architecture=sm_120a".as_ptr()];
-            assert_eq!(unsafe { compile(prog, 1, opts.as_ptr()) }, 0);
+            let opts = [arch_flag.as_ptr()];
+            let status = unsafe { compile(prog, 1, opts.as_ptr()) };
+            assert_eq!(status, 0, "nvrtcCompileProgram failed for sm_{sm_arch}a (status={status})");
             let mut sz = 0usize;
             assert_eq!(unsafe { get_sz(prog, &mut sz) }, 0);
             let mut buf = vec![0u8; sz];
@@ -7818,148 +7839,178 @@ extern "C" __global__ void dead_kernel(const float* in, float* out, int n) {
         extern "C" __global__ void fat_frame(int *x, int n) {
             x[threadIdx.x] = stack_helper(n + threadIdx.x);
         }"#;
-
         let plain_a_src = r#"extern "C" __global__ void fat_plain_a(int *x) { x[threadIdx.x] = threadIdx.x + 1; }"#;
         let plain_b_src = r#"extern "C" __global__ void fat_plain_b(int *x) { x[threadIdx.x] = threadIdx.x + 2; }"#;
-        let img_pa = strip_debug(&compile_cubin(plain_a_src)).unwrap();
-        let img_pb = strip_debug(&compile_cubin(plain_b_src)).unwrap();
-        let img_frame = strip_debug(&compile_cubin(frame_src)).unwrap();
-        let in_frame_info = inspect_for_consolidation(&img_frame).unwrap();
-        assert!(in_frame_info.has_nonzero_stack_or_calls);
 
-        // 1. Stateless zero-stack ET_EXEC kernels consolidate while ET_EXEC stack-frame stays standalone.
-        let disc_plain = vec!["m_pa".to_owned(), "m_pb".to_owned(), "m_frame".to_owned()];
-        let mut mods_plain: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
-            ("m_pa".to_owned(), Arc::from(img_pa)),
-            ("m_pb".to_owned(), Arc::from(img_pb)),
-            ("m_frame".to_owned(), Arc::from(img_frame)),
-        ]);
-        let mut kerns_plain = vec![
-            Kernel { function: 1, module: "m_pa".into(), arguments: vec![] },
-            Kernel { function: 2, module: "m_pb".into(), arguments: vec![] },
-            Kernel { function: 3, module: "m_frame".into(), arguments: vec![] },
-        ];
-        let mut funcs_plain = vec![
-            wire::Function { module: "m_pa".into(), symbol: "fat_plain_a".into(), parameter_sizes: vec![8], attributes: vec![] },
-            wire::Function { module: "m_pb".into(), symbol: "fat_plain_b".into(), parameter_sizes: vec![8], attributes: vec![] },
-            wire::Function { module: "m_frame".into(), symbol: "fat_frame".into(), parameter_sizes: vec![8, 4], attributes: vec![] },
-        ];
-        let standalone_plain = mods_plain.clone();
-        let stats_plain = consolidate_stateless_modules(
-            &disc_plain,
-            &mut mods_plain,
-            &mut kerns_plain,
-            &shared_graph(&funcs_plain),
-            &mut funcs_plain,
-            linker,
-        );
-        assert_eq!(
-            (stats_plain.consolidated_modules, stats_plain.fat_cubins),
-            (2, 1),
-            "{} {stats_plain:?}",
-            linker.label()
-        );
-        assert_helios_bounds_every_function(&mods_plain, &funcs_plain);
-        let fat_plain_image = &mods_plain["fat-cubin-sm120-0"];
-        assert_driver_parity(
-            &standalone_plain["m_pa"],
-            fat_plain_image,
-            "fat_plain_a",
-            32,
-            0,
-            &threads(32, |t| t + 1),
-        );
-        assert_driver_parity(
-            &standalone_plain["m_pb"],
-            fat_plain_image,
-            "fat_plain_b",
-            32,
-            0,
-            &threads(32, |t| t + 2),
-        );
-        assert!(mods_plain.contains_key("m_frame"), "ET_EXEC stack-frame cubin must remain standalone");
-        assert_eq!(funcs_plain[2].module, "m_frame");
-        let fat_plain = mods_plain.get("fat-cubin-sm120-0").unwrap();
-        let fat_plain_info = inspect_for_consolidation(fat_plain).unwrap();
-        assert_eq!(fat_plain_info.e_type, ET_EXEC);
-        assert!(!fat_plain_info.is_stateful);
-        assert!(!fat_plain_info.has_undef_global_symbols);
-        for name in ["fat_plain_a", "fat_plain_b"] {
-            assert!(fat_plain_info.defined_global_functions.contains(name));
-        }
+        let check_arch = |sm_arch: u32, live_driver: Option<&TestDriver>| {
+            let fat_name = format!("fat-cubin-sm{sm_arch}-0");
+            let assert_driver_parity = |standalone: &[u8],
+                                        fat: &[u8],
+                                        symbol: &str,
+                                        block: u32,
+                                        dynamic_shared: u32,
+                                        expected: &[i32]| {
+                let Some(driver) = live_driver else {
+                    return;
+                };
+                let (attributes, output) = driver.run(standalone, symbol, block, dynamic_shared);
+                let (fat_attributes, fat_output) = driver.run(fat, symbol, block, dynamic_shared);
+                assert_eq!(fat_attributes, attributes, "sm_{sm_arch} {symbol} driver attributes");
+                assert_eq!(output, expected, "sm_{sm_arch} {symbol} standalone output");
+                assert_eq!(fat_output, expected, "sm_{sm_arch} {symbol} fat cubin output");
+            };
 
-        // 2. Dynamic-SMEM (0x400 reserved) + 64 B static-SMEM (0x440) ET_EXEC kernels consolidate
-        //    with exact 0x400 / 0x440 .nv.shared parity (never doubled to 0x800 / 0x840) on
-        //    linker version 13.5 or later. Earlier libnvJitLink versions drop .nv.shared sections
-        //    when re-linking converted ET_EXEC inputs, so the bucket must stay standalone.
-        let img_dyn = strip_debug(&compile_cubin(dyn99_src)).unwrap();
-        let img_stat = strip_debug(&compile_cubin(stat64_src)).unwrap();
-        let in_dyn_info = inspect_for_consolidation(&img_dyn).unwrap();
-        let in_stat_info = inspect_for_consolidation(&img_stat).unwrap();
-        assert_eq!(in_dyn_info.sass["fat_dyn99"].shared_size, Some(0x400));
-        assert_eq!(in_stat_info.sass["fat_stat64"].shared_size, Some(0x440));
-        let discovered = vec!["m_dyn".to_owned(), "m_stat".to_owned()];
-        let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
-            ("m_dyn".to_owned(), Arc::from(img_dyn)),
-            ("m_stat".to_owned(), Arc::from(img_stat)),
-        ]);
-        let standalone_smem = modules.clone();
-        let mut kernels = vec![
-            Kernel { function: 1, module: "m_dyn".into(), arguments: vec![] },
-            Kernel { function: 2, module: "m_stat".into(), arguments: vec![] },
-        ];
-        let mut functions = vec![
-            wire::Function { module: "m_dyn".into(), symbol: "fat_dyn99".into(), parameter_sizes: vec![8], attributes: vec![] },
-            wire::Function { module: "m_stat".into(), symbol: "fat_stat64".into(), parameter_sizes: vec![8], attributes: vec![] },
-        ];
-        let stats = consolidate_stateless_modules(
-            &discovered,
-            &mut modules,
-            &mut kernels,
-            &shared_graph(&functions),
-            &mut functions,
-            linker,
-        );
-        assert_eq!(
-            stats.fat_cubins == 1,
-            version >= (13, 5),
-            "{} at version {}.{} must consolidate reserved-SMEM cubins exactly from 13.5: {stats:?}",
-            linker.label(),
-            version.0,
-            version.1
-        );
-        if stats.fat_cubins == 1 {
-            assert_eq!(stats.consolidated_modules, 2);
-            assert_helios_bounds_every_function(&modules, &functions);
-            let fat = modules.get("fat-cubin-sm120-0").unwrap();
-            assert_driver_parity(
-                &standalone_smem["m_dyn"],
-                fat,
-                "fat_dyn99",
-                32,
-                32,
-                &threads(32, |t| t),
+            let img_pa = strip_debug(&compile_cubin(sm_arch, plain_a_src)).unwrap();
+            let img_pb = strip_debug(&compile_cubin(sm_arch, plain_b_src)).unwrap();
+            let img_frame = strip_debug(&compile_cubin(sm_arch, frame_src)).unwrap();
+            let in_frame_info = inspect_for_consolidation(&img_frame).unwrap();
+            assert!(in_frame_info.has_nonzero_stack_or_calls);
+
+            // 1. Stateless zero-stack ET_EXEC kernels consolidate while ET_EXEC stack-frame stays standalone.
+            let disc_plain = vec!["m_pa".to_owned(), "m_pb".to_owned(), "m_frame".to_owned()];
+            let mut mods_plain: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
+                ("m_pa".to_owned(), Arc::from(img_pa)),
+                ("m_pb".to_owned(), Arc::from(img_pb)),
+                ("m_frame".to_owned(), Arc::from(img_frame)),
+            ]);
+            let mut kerns_plain = vec![
+                Kernel { function: 1, module: "m_pa".into(), arguments: vec![] },
+                Kernel { function: 2, module: "m_pb".into(), arguments: vec![] },
+                Kernel { function: 3, module: "m_frame".into(), arguments: vec![] },
+            ];
+            let mut funcs_plain = vec![
+                wire::Function { module: "m_pa".into(), symbol: "fat_plain_a".into(), parameter_sizes: vec![8], attributes: vec![] },
+                wire::Function { module: "m_pb".into(), symbol: "fat_plain_b".into(), parameter_sizes: vec![8], attributes: vec![] },
+                wire::Function { module: "m_frame".into(), symbol: "fat_frame".into(), parameter_sizes: vec![8, 4], attributes: vec![] },
+            ];
+            let standalone_plain = mods_plain.clone();
+            let stats_plain = consolidate_stateless_modules(
+                &disc_plain,
+                &mut mods_plain,
+                &mut kerns_plain,
+                &shared_graph(&funcs_plain),
+                &mut funcs_plain,
+                linker,
             );
+            assert_eq!(
+                (stats_plain.consolidated_modules, stats_plain.fat_cubins),
+                (2, 1),
+                "sm_{sm_arch} {} {stats_plain:?}",
+                linker.label()
+            );
+            assert_helios_bounds_every_function(&mods_plain, &funcs_plain);
+            let fat_plain_image = &mods_plain[&fat_name];
             assert_driver_parity(
-                &standalone_smem["m_stat"],
-                fat,
-                "fat_stat64",
-                16,
+                &standalone_plain["m_pa"],
+                fat_plain_image,
+                "fat_plain_a",
+                32,
                 0,
-                &threads(16, |t| t),
+                &threads(32, |t| t + 1),
             );
-            let fat_info = inspect_for_consolidation(fat).unwrap();
-            assert_eq!(fat_info.e_type, ET_EXEC);
-            assert!(!fat_info.is_stateful);
-            assert!(!fat_info.has_undef_global_symbols);
-            assert_eq!(fat_info.sass["fat_dyn99"].shared_size, Some(0x400));
-            assert_eq!(fat_info.sass["fat_stat64"].shared_size, Some(0x440));
-            assert_eq!(fat_info.sass["fat_dyn99"].regcount, in_dyn_info.sass["fat_dyn99"].regcount);
-            assert_eq!(fat_info.sass["fat_stat64"].regcount, in_stat_info.sass["fat_stat64"].regcount);
-        } else {
-            assert_eq!(stats.consolidated_modules, 0);
-            assert_eq!(stats.fallback_modules, 2);
-            assert!(modules.contains_key("m_dyn") && modules.contains_key("m_stat"));
+            assert_driver_parity(
+                &standalone_plain["m_pb"],
+                fat_plain_image,
+                "fat_plain_b",
+                32,
+                0,
+                &threads(32, |t| t + 2),
+            );
+            assert!(mods_plain.contains_key("m_frame"), "ET_EXEC stack-frame cubin must remain standalone");
+            assert_eq!(funcs_plain[2].module, "m_frame");
+            let fat_plain = mods_plain.get(&fat_name).unwrap();
+            let fat_plain_info = inspect_for_consolidation(fat_plain).unwrap();
+            assert_eq!(fat_plain_info.e_type, ET_EXEC);
+            assert!(!fat_plain_info.is_stateful);
+            assert!(!fat_plain_info.has_undef_global_symbols);
+            for name in ["fat_plain_a", "fat_plain_b"] {
+                assert!(fat_plain_info.defined_global_functions.contains(name));
+            }
+
+            // 2. Dynamic-SMEM (0x400 reserved) + 64 B static-SMEM (0x440) ET_EXEC kernels consolidate
+            //    with exact 0x400 / 0x440 .nv.shared parity (never doubled to 0x800 / 0x840) on
+            //    linker version 13.5 or later. Earlier libnvJitLink versions drop .nv.shared sections
+            //    when re-linking converted ET_EXEC inputs, so the bucket must stay standalone.
+            let img_dyn = strip_debug(&compile_cubin(sm_arch, dyn99_src)).unwrap();
+            let img_stat = strip_debug(&compile_cubin(sm_arch, stat64_src)).unwrap();
+            let in_dyn_info = inspect_for_consolidation(&img_dyn).unwrap();
+            let in_stat_info = inspect_for_consolidation(&img_stat).unwrap();
+            assert_eq!(in_dyn_info.sass["fat_dyn99"].shared_size, Some(0x400));
+            assert_eq!(in_stat_info.sass["fat_stat64"].shared_size, Some(0x440));
+            let discovered = vec!["m_dyn".to_owned(), "m_stat".to_owned()];
+            let mut modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::from([
+                ("m_dyn".to_owned(), Arc::from(img_dyn)),
+                ("m_stat".to_owned(), Arc::from(img_stat)),
+            ]);
+            let standalone_smem = modules.clone();
+            let mut kernels = vec![
+                Kernel { function: 1, module: "m_dyn".into(), arguments: vec![] },
+                Kernel { function: 2, module: "m_stat".into(), arguments: vec![] },
+            ];
+            let mut functions = vec![
+                wire::Function { module: "m_dyn".into(), symbol: "fat_dyn99".into(), parameter_sizes: vec![8], attributes: vec![] },
+                wire::Function { module: "m_stat".into(), symbol: "fat_stat64".into(), parameter_sizes: vec![8], attributes: vec![] },
+            ];
+            let stats = consolidate_stateless_modules(
+                &discovered,
+                &mut modules,
+                &mut kernels,
+                &shared_graph(&functions),
+                &mut functions,
+                linker,
+            );
+            assert_eq!(
+                stats.fat_cubins == 1,
+                version >= (13, 5),
+                "sm_{sm_arch} {} at version {}.{} must consolidate reserved-SMEM cubins exactly from 13.5: {stats:?}",
+                linker.label(),
+                version.0,
+                version.1
+            );
+            if stats.fat_cubins == 1 {
+                assert_eq!(stats.consolidated_modules, 2);
+                assert_helios_bounds_every_function(&modules, &functions);
+                let fat = modules.get(&fat_name).unwrap();
+                assert_driver_parity(
+                    &standalone_smem["m_dyn"],
+                    fat,
+                    "fat_dyn99",
+                    32,
+                    32,
+                    &threads(32, |t| t),
+                );
+                assert_driver_parity(
+                    &standalone_smem["m_stat"],
+                    fat,
+                    "fat_stat64",
+                    16,
+                    0,
+                    &threads(16, |t| t),
+                );
+                let fat_info = inspect_for_consolidation(fat).unwrap();
+                assert_eq!(fat_info.e_type, ET_EXEC);
+                assert!(!fat_info.is_stateful);
+                assert!(!fat_info.has_undef_global_symbols);
+                assert_eq!(fat_info.sass["fat_dyn99"].shared_size, Some(0x400));
+                assert_eq!(fat_info.sass["fat_stat64"].shared_size, Some(0x440));
+                assert_eq!(fat_info.sass["fat_dyn99"].regcount, in_dyn_info.sass["fat_dyn99"].regcount);
+                assert_eq!(fat_info.sass["fat_stat64"].regcount, in_stat_info.sass["fat_stat64"].regcount);
+            } else {
+                assert_eq!(stats.consolidated_modules, 0);
+                assert_eq!(stats.fallback_modules, 2);
+                assert!(modules.contains_key("m_dyn") && modules.contains_key("m_stat"));
+            }
+        };
+
+        // Always verify offline sm_120a CAPMERC consolidation; run live GPU module-load and
+        // execution parity on whichever supported Blackwell compute capability device 0 provides.
+        match host_live_sm {
+            Some(120) => check_arch(120, Some(&driver)),
+            Some(live_sm) => {
+                check_arch(120, None);
+                check_arch(live_sm, Some(&driver));
+            }
+            None => check_arch(120, None),
         }
     }
 }

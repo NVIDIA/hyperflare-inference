@@ -399,6 +399,7 @@ mod tests {
                     free: 112 << 30,
                     total: 128 << 30,
                 },
+                installed_ram_bytes: Some(128 << 30),
                 multi_processor_count: Some(48),
             }],
             host_ram: Some(MemorySnapshot {
@@ -414,11 +415,13 @@ mod tests {
         let decoded: ProbedCapabilities = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, sample);
         let mut legacy = value;
+        legacy["devices"][0].as_object_mut().unwrap().remove("installed_ram_bytes");
         legacy["devices"][0]
             .as_object_mut()
             .unwrap()
             .remove("memory_class");
         let legacy: ProbedCapabilities = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.devices[0].installed_ram_bytes, None);
         assert_eq!(legacy.devices[0].memory_class, DeviceMemoryClass::Discrete);
 
         let with_err = ProbedCapabilities {
@@ -568,6 +571,7 @@ esac"#,
                     free: 31 << 30,
                     total: 32 << 30,
                 },
+                installed_ram_bytes: None,
                 multi_processor_count: Some(170),
             },
             DeviceCapability {
@@ -577,6 +581,7 @@ esac"#,
                     free: 112 << 30,
                     total: 128 << 30,
                 },
+                installed_ram_bytes: None,
                 multi_processor_count: Some(48),
             },
         ];
@@ -649,6 +654,7 @@ esac"#,
                     free: 23 << 30,
                     total: 24 << 30,
                 },
+                installed_ram_bytes: None,
                 multi_processor_count: Some(170),
             },
             DeviceCapability {
@@ -658,6 +664,7 @@ esac"#,
                     free: 24 << 30,
                     total: 24 << 30,
                 },
+                installed_ram_bytes: None,
                 multi_processor_count: Some(170),
             },
             DeviceCapability {
@@ -667,6 +674,7 @@ esac"#,
                     free: 32 << 30,
                     total: 32 << 30,
                 },
+                installed_ram_bytes: None,
                 multi_processor_count: Some(170),
             },
         ];

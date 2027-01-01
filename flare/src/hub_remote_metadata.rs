@@ -31,6 +31,32 @@ const MAX_REDIRECTS: usize = 6;
 const MAX_SHORT_RANGE_CHUNKS: usize = 64;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TOTAL_METADATA_BYTES: u64 = (schema::MAX_ENVELOPE as u64) + (schema::MAX_BODY as u64);
+/// Upper bound on cumulative HTTP Range bytes a single `RangeClient` session may transfer:
+/// container prefix + header (`8 + MAX_HEADER`), manifest (`MAX_ENVELOPE`), locations
+/// (`MAX_BODY`), externalized signed metadata bodies (`MAX_TOTAL_METADATA_BYTES`), plus bounded
+/// initial-window / coalescing slack.
+const MAX_SESSION_METADATA_BYTES: u64 = 8
+    + container::MAX_HEADER
+    + (schema::MAX_ENVELOPE as u64)
+    + (schema::MAX_BODY as u64)
+    + MAX_TOTAL_METADATA_BYTES
+    + (2 * INITIAL_RANGE_BYTES);
+
+/// Return the byte length of inclusive range `[start, end]`, rejecting inverted bounds and
+/// ranges that overflow `u64` or exceed `MAX_TOTAL_METADATA_BYTES`.
+fn checked_inclusive_range_len(start: u64, end: u64) -> Result<u64> {
+    if start > end {
+        return Err("invalid HTTP Range bounds".into());
+    }
+    let len = end
+        .checked_sub(start)
+        .and_then(|delta| delta.checked_add(1))
+        .ok_or("requested HTTP Range exceeds metadata safety limit")?;
+    if len > MAX_TOTAL_METADATA_BYTES {
+        return Err("requested HTTP Range exceeds metadata safety limit".into());
+    }
+    Ok(len)
+}
 
 /// Authenticated-ready metadata slices fetched via HTTP Range without downloading bulk weights.
 pub struct RemoteCoreMetadata {
@@ -476,6 +502,10 @@ fn fetch_spans(
         let end = start
             .checked_add(span.len)
             .ok_or("remote tensor end overflow")?;
+        if span.len == 0 {
+            results[idx] = Some(Vec::new());
+            continue;
+        }
         if end <= initial_len {
             let start_usize =
                 usize::try_from(start).map_err(|_| "remote tensor offset exceeds memory")?;
@@ -514,7 +544,10 @@ fn fetch_spans(
     for group in groups {
         let fetch_start = group[0].1;
         let fetch_end = group.iter().map(|&(_, _, e)| e).max().unwrap();
-        let (chunk, _) = client.get_range_exact(url, fetch_start, fetch_end - 1)?;
+        let inclusive_end = fetch_end
+            .checked_sub(1)
+            .ok_or("invalid HTTP Range bounds")?;
+        let (chunk, _) = client.get_range_exact(url, fetch_start, inclusive_end)?;
         for (idx, start, end) in group {
             let rel_start = usize::try_from(start - fetch_start)
                 .map_err(|_| "remote tensor slice offset overflow")?;
@@ -536,6 +569,7 @@ struct RangeClient<'a> {
     token: Option<&'a str>,
     resolved_urls: BTreeMap<String, String>,
     bytes_received: u64,
+    max_total_bytes: u64,
 }
 
 impl<'a> RangeClient<'a> {
@@ -552,7 +586,22 @@ impl<'a> RangeClient<'a> {
             token,
             resolved_urls: BTreeMap::new(),
             bytes_received: 0,
+            max_total_bytes: MAX_SESSION_METADATA_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_total_bytes(mut self, max_total_bytes: u64) -> Self {
+        self.max_total_bytes = max_total_bytes;
+        self
+    }
+
+    fn ensure_transfer_budget(&self, additional_bytes: u64) -> Result<()> {
+        let remaining = self.max_total_bytes.saturating_sub(self.bytes_received);
+        if additional_bytes > remaining {
+            return Err("cumulative HTTP Range metadata transfer exceeds safety limit".into());
+        }
+        Ok(())
     }
 
     fn fetch_revision_info(
@@ -649,13 +698,8 @@ impl<'a> RangeClient<'a> {
         start: u64,
         end: u64,
     ) -> Result<(Vec<u8>, Option<u64>)> {
-        if start > end {
-            return Err("invalid HTTP Range bounds".into());
-        }
-        let expected_len = end - start + 1;
-        if expected_len > MAX_TOTAL_METADATA_BYTES {
-            return Err("requested HTTP Range exceeds metadata safety limit".into());
-        }
+        let expected_len = checked_inclusive_range_len(start, end)?;
+        self.ensure_transfer_budget(expected_len)?;
         let mut out = Vec::with_capacity(
             usize::try_from(expected_len).map_err(|_| "requested HTTP Range exceeds memory")?,
         );
@@ -702,13 +746,8 @@ impl<'a> RangeClient<'a> {
         start: u64,
         end: u64,
     ) -> Result<(Vec<u8>, Option<u64>)> {
-        if start > end {
-            return Err("invalid HTTP Range bounds".into());
-        }
-        let expected_max = end - start + 1;
-        if expected_max > MAX_TOTAL_METADATA_BYTES {
-            return Err("requested HTTP Range exceeds metadata safety limit".into());
-        }
+        let expected_max = checked_inclusive_range_len(start, end)?;
+        self.ensure_transfer_budget(expected_max)?;
         if let Some(cached) = self.resolved_urls.get(original_url).cloned() {
             match self.get_range_from(original_url, &cached, start, end, true)? {
                 Some(result) => return Ok(result),
@@ -810,11 +849,19 @@ impl<'a> RangeClient<'a> {
                 )
                 .into());
             }
-            let expected_len = last - first + 1;
+            let expected_len = checked_inclusive_range_len(first, last).map_err(|_| {
+                format!(
+                    "remote server returned Content-Range {content_range:?} exceeding metadata safety limit"
+                )
+            })?;
+            self.ensure_transfer_budget(expected_len)?;
+            let read_limit = expected_len
+                .checked_add(1)
+                .ok_or("remote server returned HTTP 206 Content-Range length overflow")?;
             let bytes = response
                 .body_mut()
                 .with_config()
-                .limit(expected_len + 1)
+                .limit(read_limit)
                 .read_to_vec()
                 .map_err(|e| format!("failed to read HTTP Range body: {e}"))?;
             if bytes.len() as u64 != expected_len {
@@ -824,7 +871,10 @@ impl<'a> RangeClient<'a> {
                 )
                 .into());
             }
-            self.bytes_received = self.bytes_received.saturating_add(bytes.len() as u64);
+            self.bytes_received = self
+                .bytes_received
+                .checked_add(bytes.len() as u64)
+                .ok_or("cumulative HTTP Range metadata transfer overflow")?;
             if current != original_url {
                 self.resolved_urls.insert(original_url.to_owned(), current);
             }
@@ -1829,5 +1879,209 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(addr);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn fetch_spans_handles_zero_length_spans_past_initial_buffer_without_range_requests() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let payload: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let server = start_range_server(
+            "org/zero-span",
+            "gb202",
+            commit,
+            "model.safetensors",
+            payload.clone(),
+            None,
+            false,
+        );
+        let url = format!(
+            "{}/org/zero-span/resolve/{commit}/model.safetensors",
+            server.endpoint
+        );
+        let mut client = RangeClient::new(&server.endpoint, None);
+
+        // Zero-length spans past `initial_len` (and at offset 0 with empty initial buffer)
+        // must succeed without issuing any Range request or underflowing `fetch_end - 1`.
+        let empty_only = fetch_spans(
+            &mut client,
+            &url,
+            &[],
+            0,
+            &[
+                container::TensorSpan { offset: 0, len: 0 },
+                container::TensorSpan {
+                    offset: 1024,
+                    len: 0,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(empty_only, vec![Vec::<u8>::new(), Vec::<u8>::new()]);
+        assert_eq!(server.range_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(client.bytes_received, 0);
+
+        // Mixed batch: zero-length span past `initial_len` alongside a non-empty span.
+        let mixed = fetch_spans(
+            &mut client,
+            &url,
+            &payload[..64],
+            128,
+            &[
+                container::TensorSpan {
+                    offset: 500,
+                    len: 0,
+                },
+                container::TensorSpan {
+                    offset: 600,
+                    len: 32,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(mixed[0].is_empty());
+        assert_eq!(mixed[1], payload[728..760]);
+        assert_eq!(server.range_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(client.bytes_received, 32);
+    }
+
+    #[test]
+    fn checked_range_length_rejects_u64_max_wraparound_without_network_io() {
+        assert_eq!(
+            checked_inclusive_range_len(0, MAX_TOTAL_METADATA_BYTES - 1).unwrap(),
+            MAX_TOTAL_METADATA_BYTES
+        );
+        let over_err = checked_inclusive_range_len(0, MAX_TOTAL_METADATA_BYTES)
+            .err()
+            .expect("length MAX_TOTAL_METADATA_BYTES + 1 must fail")
+            .to_string();
+        assert!(over_err.contains("exceeds metadata safety limit"), "{over_err}");
+
+        let mut client = RangeClient::new("http://127.0.0.1:1", None);
+        for (start, end, expected_substr) in [
+            (0, u64::MAX, "exceeds metadata safety limit"),
+            (10, 5, "invalid HTTP Range bounds"),
+            (0, MAX_TOTAL_METADATA_BYTES, "exceeds metadata safety limit"),
+        ] {
+            let err_exact = client
+                .get_range_exact("http://127.0.0.1:1/never", start, end)
+                .err()
+                .expect("invalid/overflowing get_range_exact must fail")
+                .to_string();
+            assert!(
+                err_exact.contains(expected_substr),
+                "get_range_exact({start}, {end}): {err_exact}"
+            );
+            let err_once = client
+                .get_range_once("http://127.0.0.1:1/never", start, end)
+                .err()
+                .expect("invalid/overflowing get_range_once must fail")
+                .to_string();
+            assert!(
+                err_once.contains(expected_substr),
+                "get_range_once({start}, {end}): {err_once}"
+            );
+        }
+        assert_eq!(client.bytes_received, 0);
+    }
+
+    #[test]
+    fn cumulative_metadata_transfer_cap_rejects_multi_group_and_gap_padding_overflow() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let payload: Vec<u8> = (0..65536u32).map(|i| (i % 251) as u8).collect();
+        let server = start_range_server(
+            "org/cap-check",
+            "gb202",
+            commit,
+            "model.safetensors",
+            payload.clone(),
+            Some(64),
+            false,
+        );
+        let url = format!(
+            "{}/org/cap-check/resolve/{commit}/model.safetensors",
+            server.endpoint
+        );
+
+        // Case 1: Two distant groups (gap > COALESCE_GAP_BYTES) of 200 bytes each; each group
+        // fits inside the 256-byte cap alone, but their cumulative transfer (400 > 256) fails
+        // closed before the second group hits the network.
+        let mut client = RangeClient::new(&server.endpoint, None).with_max_total_bytes(256);
+        let err = fetch_spans(
+            &mut client,
+            &url,
+            &[],
+            0,
+            &[
+                container::TensorSpan {
+                    offset: 128,
+                    len: 200,
+                },
+                container::TensorSpan {
+                    offset: 32768,
+                    len: 200,
+                },
+            ],
+        )
+        .err()
+        .expect("cumulative multi-group transfer exceeding cap must fail closed")
+        .to_string();
+        assert!(
+            err.contains("cumulative HTTP Range metadata transfer exceeds safety limit"),
+            "{err}"
+        );
+        assert_eq!(client.bytes_received, 200);
+        let hits_after_group1 = server.range_hits.load(Ordering::Relaxed);
+        assert!(hits_after_group1 >= 4, "first 200-byte group ran with 64-byte chunks");
+
+        // Case 2: Coalesced gap padding (two 16-byte spans separated by 1024 bytes <=
+        // COALESCE_GAP_BYTES -> 1056-byte range > 512-byte cap) fails closed before any I/O.
+        let mut gap_client = RangeClient::new(&server.endpoint, None).with_max_total_bytes(512);
+        let err = fetch_spans(
+            &mut gap_client,
+            &url,
+            &[],
+            0,
+            &[
+                container::TensorSpan {
+                    offset: 128,
+                    len: 16,
+                },
+                container::TensorSpan {
+                    offset: 128 + 16 + 1024,
+                    len: 16,
+                },
+            ],
+        )
+        .err()
+        .expect("coalesced gap padding exceeding cumulative cap must fail closed")
+        .to_string();
+        assert!(
+            err.contains("cumulative HTTP Range metadata transfer exceeds safety limit"),
+            "{err}"
+        );
+        assert_eq!(gap_client.bytes_received, 0);
+        assert_eq!(
+            server.range_hits.load(Ordering::Relaxed),
+            hits_after_group1,
+            "rejected coalesced request must not perform network I/O"
+        );
+
+        // Case 3: Short 206 continuation that exactly fills the cumulative budget succeeds,
+        // and any subsequent 1-byte request fails closed before network I/O.
+        let mut exact_client = RangeClient::new(&server.endpoint, None).with_max_total_bytes(128);
+        let (bytes, _) = exact_client.get_range_exact(&url, 0, 127).unwrap();
+        assert_eq!(bytes, payload[..128]);
+        assert_eq!(exact_client.bytes_received, 128);
+        let hits_before_extra = server.range_hits.load(Ordering::Relaxed);
+        let err = exact_client
+            .get_range_exact(&url, 128, 128)
+            .err()
+            .expect("1 byte past cumulative budget must fail closed")
+            .to_string();
+        assert!(
+            err.contains("cumulative HTTP Range metadata transfer exceeds safety limit"),
+            "{err}"
+        );
+        assert_eq!(server.range_hits.load(Ordering::Relaxed), hits_before_extra);
     }
 }

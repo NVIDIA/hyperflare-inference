@@ -1074,37 +1074,8 @@ pub fn available_bytes(path: &Path) -> Option<u64> {
     }
 }
 
-#[cfg(unix)]
 fn free_bytes_at(path: &Path) -> Option<u64> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
-    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `path` is a valid C string and `stat` a valid out-pointer.
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
-        return None;
-    }
-    Some(stat.f_bavail as u64 * stat.f_frsize as u64)
-}
-
-#[cfg(windows)]
-fn free_bytes_at(path: &Path) -> Option<u64> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut available = 0u64;
-    // SAFETY: `wide` is NUL-terminated and `available` a valid out-pointer.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut available,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 { None } else { Some(available) }
+    flare_helios::free_space(path).ok()
 }
 
 /// One advisory line about space for the transfer. Estimates never reject an

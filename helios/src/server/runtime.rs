@@ -780,6 +780,9 @@ struct Incoming {
     record: super::metrics::RequestRecord,
     /// Consult the host prefix store at admission; cleared after a failed restore.
     host_lookup: bool,
+    /// Snapshot-publication generation when the last admission attempt marked
+    /// conditioned images that need an image slot.
+    image_slot_required: Option<u64>,
     /// Admitted once already, so the admission counter is not advanced again.
     readmitted: bool,
     prompt_score_end: usize,
@@ -823,6 +826,7 @@ struct AdmissionResources {
     free_snapshots: usize,
     free_slots: usize,
     free_audio_slots: usize,
+    free_image_slots: usize,
     device_page_capacity: u32,
 }
 
@@ -836,6 +840,7 @@ impl AdmissionResources {
             free_snapshots: scheduler.free_snapshot_count(),
             free_slots: scheduler.free_slot_count(),
             free_audio_slots: scheduler.free_audio_slot_count(),
+            free_image_slots: scheduler.free_image_slot_count(),
             device_page_capacity: scheduler.device_page_capacity(),
         }
     }
@@ -1090,6 +1095,7 @@ impl Incoming {
             })
         {
             self.pool_lookup_started = None;
+            self.image_slot_required = None;
             if !self.is_group_follower() {
                 self.blocked = None;
             }
@@ -1553,6 +1559,7 @@ pub(super) struct SleepRuntimeState {
     pub(super) sleep: crate::execution::SleepStatus,
     pub(super) balloon: crate::execution::CacheCapacityStatus,
     pub(super) progressive: crate::execution::ProgressivePromotionStatus,
+    pub(super) is_multi_host: bool,
 }
 
 impl SleepRuntimeState {
@@ -1646,6 +1653,7 @@ enum AdminCommand {
         timeout: std::time::Duration,
         reply: mpsc::SyncSender<Result<crate::execution::CacheResizeOutcome>>,
     },
+    SyncCacheCapacity(mpsc::SyncSender<Result<()>>),
 }
 
 enum WorkerMessage {
@@ -1747,6 +1755,30 @@ pub(crate) trait RuntimeExecutor: 'static {
     fn replay_wake_tuning(&mut self, _timeout: std::time::Duration) -> Result<()> {
         Ok(())
     }
+    fn query_peers_cache_capacity(
+        &mut self,
+    ) -> Result<Option<Vec<Option<crate::execution::CacheCapacityVmmGeometry>>>> {
+        Ok(None)
+    }
+    fn align_peers_cache_capacity(&mut self, _target_pages: u32) -> Result<Option<(u32, u64)>> {
+        Ok(None)
+    }
+    fn resize_kv_peers(
+        &mut self,
+        _target_pages: u32,
+        _previous_pages: u32,
+        _timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::CacheResizeVmmOutcome>> {
+        Ok(None)
+    }
+    fn rollback_kv_peers(
+        &mut self,
+        _previous_pages: u32,
+        _timeout: std::time::Duration,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn poison_peer_state(&mut self, _error: Error) {}
     fn close(&mut self) -> Shutdown;
 }
 
@@ -1839,6 +1871,32 @@ impl RuntimeExecutor for RankExecutor {
     }
     fn replay_wake_tuning(&mut self, timeout: std::time::Duration) -> Result<()> {
         RankExecutor::replay_wake_tuning(self, timeout)
+    }
+    fn query_peers_cache_capacity(
+        &mut self,
+    ) -> Result<Option<Vec<Option<crate::execution::CacheCapacityVmmGeometry>>>> {
+        RankExecutor::query_peers_cache_capacity(self)
+    }
+    fn align_peers_cache_capacity(&mut self, target_pages: u32) -> Result<Option<(u32, u64)>> {
+        RankExecutor::align_peers_cache_capacity(self, target_pages)
+    }
+    fn resize_kv_peers(
+        &mut self,
+        target_pages: u32,
+        previous_pages: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Option<crate::execution::CacheResizeVmmOutcome>> {
+        RankExecutor::resize_kv_peers(self, target_pages, previous_pages, timeout)
+    }
+    fn rollback_kv_peers(
+        &mut self,
+        previous_pages: u32,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        RankExecutor::rollback_kv_peers(self, previous_pages, timeout)
+    }
+    fn poison_peer_state(&mut self, error: Error) {
+        RankExecutor::poison_peer_state(self, error);
     }
     fn close(&mut self) -> Shutdown {
         RankExecutor::close(self)
@@ -2447,7 +2505,13 @@ impl ModelRuntime {
                                 .filter(|g| g.kind == GraphKind::Mixed)
                                 .map(|g| (g.batch_capacity, g.token_capacity, g.prefill_capacity))
                                 .collect::<Vec<_>>(),
-                        )
+                        )?;
+                        let mixed_conditioning = crate::model::mixed_prompt_conditioning(
+                            &worker_config,
+                            executor.manifest(),
+                        )?;
+                        scheduler.set_mixed_prompt_conditioning(&mixed_conditioning);
+                        Ok(())
                     })
                     .and_then(|()| {
                         let mut scored = Vec::new();
@@ -2533,12 +2597,7 @@ impl ModelRuntime {
                     ) {
                         Ok(cache) => {
                             let restored = match cache.load(&mut scheduler) {
-                                Ok(n) => {
-                                    if n > 0 && log_to_stderr {
-                                        eprintln!("Scheduler graph costs restored: {n}");
-                                    }
-                                    n
-                                }
+                                Ok(n) => n,
                                 Err(error) => {
                                     if log_to_stderr {
                                         eprintln!(
@@ -2590,6 +2649,7 @@ impl ModelRuntime {
                 // so background workers keep the full process cpuset.
                 flare_eos::prefer_high_capacity_cpus();
                 worker.update_metrics();
+                worker.sleep_state().is_multi_host = executor.is_multi_host();
                 worker_health.store(true, Ordering::Release);
                 let _ = ready_tx.send(Ok(()));
                 let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2754,6 +2814,8 @@ impl ModelRuntime {
             requests,
             permits,
             self.event_capacity,
+            &self.metrics.media,
+            catalog,
         );
         self.sender
             .try_send(WorkerMessage::Diffusion(incoming))
@@ -2836,15 +2898,25 @@ impl ModelRuntime {
     }
     /// Attach a VMM sleep/wake controller owned by the model loader.
     pub fn attach_sleep_controller(&self, controller: Arc<dyn crate::execution::SleepController>) {
-        let geometry = controller.cache_capacity_geometry();
-        self.sleep_state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .set_geometry(geometry);
+        let is_multi_host = {
+            let mut state = self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.is_multi_host {
+                state.set_geometry(None);
+                true
+            } else {
+                state.set_geometry(controller.cache_capacity_geometry());
+                false
+            }
+        };
         *self
             .sleep_controller
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(controller);
+        if is_multi_host {
+            if let Err(err) = self.admin_request(AdminCommand::SyncCacheCapacity) {
+                eprintln!("warning: initial cluster KV cache capacity sync failed: {err}");
+            }
+        }
     }
     /// Current VMM sleep state sampled without blocking the model worker loop.
     pub fn sleep_status(&self) -> crate::execution::SleepStatus {
@@ -3281,6 +3353,7 @@ impl ModelRuntime {
                 timings: Default::default(),
                 record: Default::default(),
                 host_lookup,
+                image_slot_required: None,
                 readmitted: false,
                 blocked: None,
                 pool_lookup: None,
@@ -3607,6 +3680,7 @@ struct Worker<'a> {
     /// flush ends once in-flight transfers settle instead of serving exports indefinitely.
     refusing_exports_for_sleep: bool,
     quiescing_store_for_balloon: bool,
+    pending_cache_capacity_sync: bool,
     next_balloon_resize_id: u64,
     scheduler: RequestScheduler,
     omni: Option<OmniDiffusion>,
@@ -3810,6 +3884,7 @@ impl<'a> Worker<'a> {
             draining_for_sleep: false,
             refusing_exports_for_sleep: false,
             quiescing_store_for_balloon: false,
+            pending_cache_capacity_sync: false,
             next_balloon_resize_id: 0,
             queue_capacity,
             store: None,
@@ -3937,21 +4012,341 @@ impl<'a> Worker<'a> {
                 .is_some_and(|c| c.load(Ordering::Acquire))
     }
 
-    fn sync_balloon_status(&self, controller: &dyn crate::execution::SleepController) {
-        let geometry = controller.cache_capacity_geometry();
-        self.sleep_state().set_geometry(geometry);
+    fn resolve_cluster_balloon_geometry<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        controller: &dyn crate::execution::SleepController,
+    ) -> Result<Option<crate::execution::CacheCapacityVmmGeometry>> {
+        let Some(local) = controller.cache_capacity_geometry() else {
+            return Ok(None);
+        };
+        if !executor.is_multi_host() {
+            return Ok(Some(local));
+        }
+        let peer_geoms = match executor.query_peers_cache_capacity() {
+            Ok(Some(peer_geoms)) => peer_geoms,
+            Ok(None) => return Ok(Some(local)),
+            Err(Error::Admission(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if peer_geoms.is_empty() {
+            return Ok(Some(local));
+        }
+        let mut page_bytes = local.page_bytes;
+        let mut max_device_bytes = local.max_device_bytes;
+        let mut active_device_bytes = local.active_device_bytes;
+        let mut granule_pages = local.granule_pages;
+        let mut min_device_pages = local.min_device_pages;
+        for (index, peer) in peer_geoms.into_iter().enumerate() {
+            let Some(peer) = peer else {
+                return Ok(None);
+            };
+            if peer.max_device_pages != local.max_device_pages
+                || peer.resizable_device_end != local.resizable_device_end
+            {
+                return Ok(None);
+            }
+            if peer.active_device_pages != local.active_device_pages {
+                let err = Error::execution(
+                    ExecutionError::Worker,
+                    format!(
+                        "rank {} active KV cache pages ({}) diverged from rank 0 ({})",
+                        index + 1,
+                        peer.active_device_pages,
+                        local.active_device_pages,
+                    ),
+                );
+                executor.poison_peer_state(err.clone());
+                return Err(err);
+            }
+            page_bytes = page_bytes.saturating_add(peer.page_bytes);
+            max_device_bytes = max_device_bytes.saturating_add(peer.max_device_bytes);
+            active_device_bytes = active_device_bytes.saturating_add(peer.active_device_bytes);
+            granule_pages = granule_pages.max(peer.granule_pages);
+            min_device_pages = min_device_pages.max(peer.min_device_pages);
+        }
+        let aligned_min = match self.align_cluster_balloon_pages(
+            executor,
+            controller,
+            min_device_pages,
+            local.max_device_pages,
+        ) {
+            Ok((aligned, _)) => aligned,
+            Err(Error::Admission(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if aligned_min >= local.max_device_pages {
+            return Ok(None);
+        }
+        Ok(Some(crate::execution::CacheCapacityVmmGeometry {
+            max_device_pages: local.max_device_pages,
+            resizable_device_end: local.resizable_device_end,
+            active_device_pages: local.active_device_pages,
+            page_bytes,
+            granule_pages,
+            min_device_pages: aligned_min,
+            max_device_bytes,
+            active_device_bytes,
+        }))
     }
 
-    fn transition_balloon(
-        &self,
+    fn align_cluster_balloon_pages<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
         controller: &dyn crate::execution::SleepController,
+        target_pages: u32,
+        max_device_pages: u32,
+    ) -> Result<(u32, u64)> {
+        if !executor.is_multi_host() {
+            let aligned = controller.align_cache_capacity_pages(target_pages)?;
+            let bytes = controller.cache_capacity_bytes_at_pages(aligned)?;
+            return Ok((aligned, bytes));
+        }
+        let mut candidate = target_pages.min(max_device_pages);
+        loop {
+            let local_aligned = controller.align_cache_capacity_pages(candidate)?;
+            if local_aligned < candidate {
+                let err = Error::execution(
+                    ExecutionError::Worker,
+                    format!(
+                        "local KV cache alignment returned {local_aligned} below requested {candidate}"
+                    ),
+                );
+                executor.poison_peer_state(err.clone());
+                return Err(err);
+            }
+            let Some((peer_aligned, peer_bytes)) = executor.align_peers_cache_capacity(candidate)?
+            else {
+                let bytes = controller.cache_capacity_bytes_at_pages(local_aligned)?;
+                return Ok((local_aligned, bytes));
+            };
+            let next = local_aligned.max(peer_aligned);
+            if next > max_device_pages {
+                return Err(Error::admission(
+                    AdmissionError::Invalid,
+                    format!(
+                        "aligned target_device_pages ({next}) exceeds max device page capacity ({max_device_pages})"
+                    ),
+                ));
+            }
+            if next == candidate {
+                let local_bytes = controller.cache_capacity_bytes_at_pages(candidate)?;
+                return Ok((candidate, local_bytes.saturating_add(peer_bytes)));
+            }
+            candidate = next;
+        }
+    }
+
+    fn align_cluster_balloon_bytes<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        controller: &dyn crate::execution::SleepController,
+        target_bytes: u64,
+        geom: crate::execution::CacheCapacityVmmGeometry,
+    ) -> Result<u32> {
+        if !executor.is_multi_host() {
+            return controller.align_cache_capacity_bytes(target_bytes);
+        }
+        if target_bytes > geom.max_device_bytes {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "target_kv_bytes ({target_bytes}) exceeds max device KV bytes ({})",
+                    geom.max_device_bytes
+                ),
+            ));
+        }
+        if target_bytes == 0 {
+            return Ok(self
+                .align_cluster_balloon_pages(executor, controller, 0, geom.max_device_pages)?
+                .0);
+        }
+        let mut lo = 0u32;
+        let mut hi = geom.max_device_pages;
+        let mut best = geom.max_device_pages;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let (aligned, bytes) = self.align_cluster_balloon_pages(
+                executor,
+                controller,
+                mid,
+                geom.max_device_pages,
+            )?;
+            if bytes >= target_bytes {
+                best = best.min(aligned);
+                if mid == 0 {
+                    break;
+                }
+                hi = mid - 1;
+            } else {
+                let Some(next) = aligned.max(mid).checked_add(1) else {
+                    break;
+                };
+                if next > hi {
+                    break;
+                }
+                lo = next;
+            }
+        }
+        Ok(best)
+    }
+
+    fn sync_cluster_balloon_status<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        controller: &dyn crate::execution::SleepController,
+    ) -> Result<()> {
+        if controller.cache_capacity_geometry().is_none() {
+            self.pending_cache_capacity_sync = false;
+            self.sleep_state().set_geometry(None);
+            return Ok(());
+        }
+        if executor.is_multi_host()
+            && (executor.outstanding() > 0 || self.kv_migration.is_some())
+        {
+            self.pending_cache_capacity_sync = true;
+            return Ok(());
+        }
+        self.pending_cache_capacity_sync = false;
+        match self.resolve_cluster_balloon_geometry(executor, controller) {
+            Ok(geometry) => {
+                self.sleep_state().set_geometry(geometry);
+                Ok(())
+            }
+            Err(Error::Admission(_)) => {
+                self.sleep_state().set_geometry(None);
+                Ok(())
+            }
+            Err(err) => {
+                self.sleep_state().set_geometry(None);
+                Err(err)
+            }
+        }
+    }
+
+    fn maybe_retry_cache_capacity_sync<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+    ) -> Result<()> {
+        if !self.pending_cache_capacity_sync
+            || self.sleeping_level().is_some()
+            || executor.outstanding() > 0
+            || self.kv_migration.is_some()
+        {
+            return Ok(());
+        }
+        let controller = self
+            .sleep_controller
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(controller) = controller else {
+            self.pending_cache_capacity_sync = false;
+            self.sleep_state().set_geometry(None);
+            return Ok(());
+        };
+        let result = self.sync_cluster_balloon_status(executor, controller.as_ref());
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| matches!(error, Error::Execution(_)))
+            && let Some(health) = self.worker_health
+        {
+            health.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    fn transition_balloon<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        controller: &dyn crate::execution::SleepController,
+        cluster_geom: crate::execution::CacheCapacityVmmGeometry,
         target: u32,
+        previous: u32,
+        timeout: std::time::Duration,
     ) -> Result<crate::execution::CacheResizeVmmOutcome> {
         let _transition = VmmTransitionGuard::new(self.balloon_transitioning);
-        let result = controller.resize_device_kv(target);
-        // A failed transition may have poisoned the controller.
-        self.sync_balloon_status(controller);
-        result
+        let peer = if executor.is_multi_host() {
+            match executor.resize_kv_peers(target, previous, timeout) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    if matches!(err, Error::Execution(_)) {
+                        self.sleep_state().set_geometry(None);
+                    } else {
+                        self.sync_cluster_balloon_status(executor, controller)?;
+                    }
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let local = match controller.resize_device_kv(target) {
+            Ok(local) => local,
+            Err(err) => {
+                if peer.is_some() {
+                    if matches!(err, Error::Admission(_)) {
+                        if let Err(rb_err) = executor
+                            .rollback_kv_peers(previous, std::time::Duration::from_secs(120))
+                        {
+                            self.sleep_state().set_geometry(None);
+                            return Err(Error::execution(
+                                ExecutionError::Worker,
+                                format!(
+                                    "KV cache resize rollback failed to restore peers to {previous} pages after rank 0 rejected ({err}): {rb_err}"
+                                ),
+                            ));
+                        }
+                        self.sync_cluster_balloon_status(executor, controller)?;
+                    } else {
+                        executor.poison_peer_state(Error::execution(
+                            ExecutionError::Worker,
+                            format!(
+                                "KV cache resize failed fatally on rank 0 after peers committed {target} pages: {err}"
+                            ),
+                        ));
+                        self.sleep_state().set_geometry(None);
+                    }
+                } else {
+                    self.sync_cluster_balloon_status(executor, controller)?;
+                }
+                return Err(err);
+            }
+        };
+        if peer.is_some() && local.active_device_pages != target {
+            let err = Error::execution(
+                ExecutionError::Worker,
+                format!(
+                    "rank 0 resized KV cache to {} pages after peers committed {target} pages",
+                    local.active_device_pages
+                ),
+            );
+            executor.poison_peer_state(err.clone());
+            self.sleep_state().set_geometry(None);
+            return Err(err);
+        }
+        let combined = crate::execution::CacheResizeVmmOutcome {
+            active_device_pages: local.active_device_pages,
+            active_device_bytes: local
+                .active_device_bytes
+                .saturating_add(peer.map_or(0, |p| p.active_device_bytes)),
+            reclaimed_bytes: local
+                .reclaimed_bytes
+                .saturating_add(peer.map_or(0, |p| p.reclaimed_bytes)),
+            restored_bytes: local
+                .restored_bytes
+                .saturating_add(peer.map_or(0, |p| p.restored_bytes)),
+        };
+        self.pending_cache_capacity_sync = false;
+        self.sleep_state().set_geometry(Some(
+            crate::execution::CacheCapacityVmmGeometry {
+                active_device_pages: combined.active_device_pages,
+                active_device_bytes: combined.active_device_bytes,
+                ..cluster_geom
+            },
+        ));
+        Ok(combined)
     }
 
     fn sleeping_level(&self) -> Option<crate::execution::SleepLevel> {
@@ -4019,6 +4414,7 @@ impl<'a> Worker<'a> {
                 self.proactive_demotion_exhausted = false;
                 continue;
             }
+            self.maybe_retry_cache_capacity_sync(executor)?;
             let std::ops::ControlFlow::Continue((mut progress, _)) = self.drain_and_reap()? else {
                 return Ok(());
             };
@@ -4032,6 +4428,7 @@ impl<'a> Worker<'a> {
                 progress = true;
             }
             progress |= self.poll_kv_migration(executor)?;
+            self.maybe_retry_cache_capacity_sync(executor)?;
             progress |= self.publish()?;
             let defer_store = self.store.is_some() && !self.store_needs_pre_plan();
             if self.store.is_some() && !defer_store {
@@ -4070,28 +4467,10 @@ impl<'a> Worker<'a> {
             if progress {
                 self.update_metrics();
             }
-            self.metrics.scheduler_trace.details(|| {
-                use super::metrics::scheduler::{RequestDetail, SchedulerDetail};
-                SchedulerDetail {
-                    at_ns: super::observation::monotonic_ns(),
-                    outstanding: executor.outstanding(),
-                    requests: std::array::from_fn(|slot| {
-                        let active = self.active.get(slot)?.as_ref()?;
-                        let live = self.scheduler.request(active.request).ok()?;
-                        let accounting = live.accounting();
-                        Some(RequestDetail {
-                            handle: live.handle,
-                            phase: live.phase,
-                            consumed: live.consumed_tokens,
-                            prompt: live.prompt_tokens,
-                            generated: live.generated_tokens,
-                            last_progress_ns: accounting.last_progress_ns,
-                            last_output_ns: accounting.last_output_ns,
-                            published_deliveries: accounting.published_deliveries,
-                        })
-                    }),
-                }
-            });
+            self.metrics.scheduler_trace.sample_requests(
+                &self.scheduler,
+                |slot| self.active.get(slot)?.as_ref().map(|active| active.request),
+            );
             if progress {
                 #[cfg(all(feature = "runtime-core", target_os = "linux"))]
                 {
@@ -4302,6 +4681,41 @@ impl<'a> Worker<'a> {
                     Ok(())
                 }
             }
+            AdminCommand::SyncCacheCapacity(reply) => {
+                let controller = self
+                    .sleep_controller
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let result = if self.sleeping_level().is_some()
+                    || (executor.is_multi_host()
+                        && (executor.outstanding() > 0 || self.kv_migration.is_some()))
+                {
+                    if controller.is_some() {
+                        self.pending_cache_capacity_sync = true;
+                    }
+                    Ok(())
+                } else if let Some(controller) = controller {
+                    self.sync_cluster_balloon_status(executor, controller.as_ref())
+                } else {
+                    self.pending_cache_capacity_sync = false;
+                    self.sleep_state().set_geometry(None);
+                    Ok(())
+                };
+                let fatal = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|error| matches!(error, Error::Execution(_)));
+                if fatal && let Some(health) = self.worker_health {
+                    health.store(false, Ordering::Release);
+                }
+                let _ = reply.send(result.clone());
+                if fatal {
+                    result
+                } else {
+                    Ok(())
+                }
+            }
         }
     }
 
@@ -4418,9 +4832,11 @@ impl<'a> Worker<'a> {
             let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
             // Run local downgrade first: rank 0 prepares all tuning slices before mutating, so a
             // recoverable host OOM leaves rank 0 and every peer untouched at level 1.
-            let local = controller
-                .sleep(level)
-                .inspect_err(|_| self.sync_balloon_status(controller.as_ref()))?;
+            let local = controller.sleep(level).inspect_err(|_| {
+                if controller.cache_capacity_geometry().is_none() {
+                    self.sleep_state().set_geometry(None);
+                }
+            })?;
             let peer = match executor.downgrade_peers(timeout) {
                 Ok(peer) => peer,
                 Err(err) => {
@@ -4680,14 +5096,25 @@ impl<'a> Worker<'a> {
         self.scheduler.assert_idle()?;
         executor.synchronize_idle()?;
         let _transition = VmmTransitionGuard::new(self.sleep_transitioning);
-        let peer = executor.sleep_peers(level, timeout)?;
+        let peer = match executor.sleep_peers(level, timeout) {
+            Ok(peer) => peer,
+            Err(err) => {
+                // `ParallelCoordinator::sleep_peers_inner` may wake already-sleeping peers on a
+                // recoverable peer rejection (`world >= 3`), zeroing their device mask buffers
+                // while rank zero stayed awake. Invalidate rank-0 upload-skip caches so resumed
+                // serving re-uploads unconstrained masks to every rank.
+                if matches!(err, Error::Admission(_)) {
+                    self.invalidate_wake_device_caches();
+                }
+                return Err(err);
+            }
+        };
         let local = match match host_vmm_chunk_bytes {
             Some(chunk_bytes) => controller.sleep_with_host_vmm(level, chunk_bytes),
             None => controller.sleep(level),
         } {
             Ok(local) => local,
             Err(err) => {
-                self.sync_balloon_status(controller.as_ref());
                 // If peers slept and rank 0 rejected with a recoverable admission/OOM rollback,
                 // wake peers back up so the cluster returns cleanly to awake. On multi-host
                 // `Execution.async_transfers` cores, peers already unmapped their reloadable
@@ -4695,6 +5122,7 @@ impl<'a> Worker<'a> {
                 // peers without a full-cluster tuning replay.
                 if peer.is_some() && matches!(err, Error::Admission(_)) {
                     if executor.manifest().async_transfers.is_some() {
+                        self.sleep_state().set_geometry(None);
                         return Err(Error::execution(
                             ExecutionError::Worker,
                             format!(
@@ -4705,6 +5133,7 @@ impl<'a> Worker<'a> {
                     if let Err(wake_err) =
                         executor.wake_peers(level, std::time::Duration::from_secs(600))
                     {
+                        self.sleep_state().set_geometry(None);
                         return Err(Error::execution(
                             ExecutionError::Worker,
                             format!(
@@ -4712,6 +5141,14 @@ impl<'a> Worker<'a> {
                             ),
                         ));
                     }
+                    // Peers remapped and zeroed device buffers on wake; invalidate rank-0
+                    // host-side upload-skip caches so resumed serving re-uploads masks to peers.
+                    self.invalidate_wake_device_caches();
+                    self.sync_cluster_balloon_status(executor, controller.as_ref())?;
+                } else if peer.is_none() {
+                    self.sync_cluster_balloon_status(executor, controller.as_ref())?;
+                } else if controller.cache_capacity_geometry().is_none() {
+                    self.sleep_state().set_geometry(None);
                 }
                 return Err(err);
             }
@@ -4750,6 +5187,17 @@ impl<'a> Worker<'a> {
             evicted_pages: reset.evicted_pages,
             warm_preserved_checkpoints: warm_prefixes,
         })
+    }
+
+    /// Invalidate host-side upload-skip caches (`grammar_row_mask_index`, `sampling_grammar_mask`)
+    /// after any local or remote rank wakes from VMM sleep and remaps/zeroes device buffers.
+    fn invalidate_wake_device_caches(&mut self) {
+        if let Some(grammar) = self.grammar_delivery.as_ref() {
+            grammar.invalidate_device_caches();
+        }
+        if let Some(inputs) = self.inputs.as_mut() {
+            inputs.invalidate_device_caches();
+        }
     }
 
     fn handle_wake<E: RuntimeExecutor>(
@@ -4829,7 +5277,9 @@ impl<'a> Worker<'a> {
         } {
             Ok(local) => local,
             Err(err) => {
-                self.sync_balloon_status(controller.as_ref());
+                if controller.cache_capacity_geometry().is_none() {
+                    self.sleep_state().set_geometry(None);
+                }
                 // If peers woke and rank 0 hit a recoverable CUDA OOM rollback, return peers to
                 // sleep so the cluster stays consistently sleeping and retryable.
                 if peer.is_some()
@@ -4846,6 +5296,7 @@ impl<'a> Worker<'a> {
                 return Err(err);
             }
         };
+        self.invalidate_wake_device_caches();
         // Every rank's VMM backing, restored weights, zeroed DEVICE_POOL/device_completions, and
         // restarted async-transfer channels are live. Coordinate concurrent per-graph `TUNE`/`TUNED`
         // replay across multi-host `Execution.async_transfers` ranks within the remaining wake
@@ -4861,7 +5312,8 @@ impl<'a> Worker<'a> {
         self.promotion_oom_failures = 0;
         self.sleeping_level1_host_vmm = None;
         self.draining_for_sleep = false;
-        let geometry = controller.cache_capacity_geometry();
+        self.pending_cache_capacity_sync = false;
+        let geometry = self.resolve_cluster_balloon_geometry(executor, controller.as_ref())?;
         let mut state = self.sleep_state();
         let warm_preserved_checkpoints = std::mem::take(&mut state.sleep).warm_sleep_prefixes;
         state.progressive = progressive_status;
@@ -5009,16 +5461,11 @@ impl<'a> Worker<'a> {
         target: CacheCapacityTarget,
         timeout: std::time::Duration,
     ) -> Result<crate::execution::CacheResizeOutcome> {
+        let started = std::time::Instant::now();
         if self.sleeping_level().is_some() {
             return Err(Error::admission(
                 AdmissionError::Conflict,
                 "cannot resize the KV cache while the server is sleeping",
-            ));
-        }
-        if executor.is_multi_host() {
-            return Err(Error::admission(
-                AdmissionError::Feature,
-                "live KV cache resizing requires a single host",
             ));
         }
         let controller = self
@@ -5032,17 +5479,38 @@ impl<'a> Worker<'a> {
                     "live KV cache resizing is not configured for this runtime",
                 )
             })?;
-        let Some(geom) = controller.cache_capacity_geometry() else {
+        if controller.cache_capacity_geometry().is_none() {
             // A controller that lost its geometry (poisoned by a failed VMM transition, or left
             // without a chunk eligible for resizing) must not stay reported as supported.
-            self.sync_balloon_status(controller.as_ref());
+            self.sleep_state().set_geometry(None);
+            return Err(Error::admission(
+                AdmissionError::Feature,
+                "live KV cache resizing is not supported for this model cache layout",
+            ));
+        }
+        let current = self.scheduler.device_page_capacity();
+        let max_device_pages = self.scheduler.max_device_page_capacity();
+        if let CacheCapacityTarget::TargetPages(pages) = target
+            && pages > max_device_pages
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "target_device_pages ({pages}) exceeds max device page capacity ({max_device_pages})"
+                ),
+            ));
+        }
+        if executor.is_multi_host() {
+            self.quiesce_executor_steps_for_control(executor, started, timeout)?;
+        }
+        let Some(geom) = self.resolve_cluster_balloon_geometry(executor, controller.as_ref())?
+        else {
+            self.sleep_state().set_geometry(None);
             return Err(Error::admission(
                 AdmissionError::Feature,
                 "live KV cache resizing is not supported for this model cache layout",
             ));
         };
-        let current = self.scheduler.device_page_capacity();
-        let max_device_pages = self.scheduler.max_device_page_capacity();
         if geom.max_device_pages != max_device_pages {
             return Err(Error::admission(
                 AdmissionError::Invalid,
@@ -5054,27 +5522,11 @@ impl<'a> Worker<'a> {
         }
         let aligned_target: u32 = match target {
             CacheCapacityTarget::TargetPages(pages) => {
-                if pages > max_device_pages {
-                    return Err(Error::admission(
-                        AdmissionError::Invalid,
-                        format!(
-                            "target_device_pages ({pages}) exceeds max device page capacity ({max_device_pages})"
-                        ),
-                    ));
-                }
-                controller.align_cache_capacity_pages(pages)?
+                self.align_cluster_balloon_pages(executor, controller.as_ref(), pages, max_device_pages)?
+                    .0
             }
             CacheCapacityTarget::TargetBytes(bytes) => {
-                if bytes > geom.max_device_bytes {
-                    return Err(Error::admission(
-                        AdmissionError::Invalid,
-                        format!(
-                            "target_kv_bytes ({bytes}) exceeds max device KV bytes ({})",
-                            geom.max_device_bytes
-                        ),
-                    ));
-                }
-                controller.align_cache_capacity_bytes(bytes)?
+                self.align_cluster_balloon_bytes(executor, controller.as_ref(), bytes, geom)?
             }
             CacheCapacityTarget::DeltaBytes(delta) => {
                 if delta == 0 {
@@ -5083,7 +5535,7 @@ impl<'a> Worker<'a> {
                     let current_bytes = geom.active_device_bytes as i128;
                     let desired = current_bytes + delta as i128;
                     let aligned = if desired < 0 {
-                        controller.align_cache_capacity_bytes(0)?
+                        self.align_cluster_balloon_bytes(executor, controller.as_ref(), 0, geom)?
                     } else {
                         let desired_u64 = u64::try_from(desired).unwrap_or(u64::MAX);
                         if desired_u64 > geom.max_device_bytes {
@@ -5095,7 +5547,12 @@ impl<'a> Worker<'a> {
                                 ),
                             ));
                         }
-                        controller.align_cache_capacity_bytes(desired_u64)?
+                        self.align_cluster_balloon_bytes(
+                            executor,
+                            controller.as_ref(),
+                            desired_u64,
+                            geom,
+                        )?
                     };
                     if delta < 0 {
                         aligned.min(current)
@@ -5120,9 +5577,8 @@ impl<'a> Worker<'a> {
             .saturating_sub(permanently_mapped_top)
             .min(hole_end);
 
-        let started = std::time::Instant::now();
         if aligned_target == current {
-            self.sync_balloon_status(controller.as_ref());
+            self.sleep_state().set_geometry(Some(geom));
             return Ok(crate::execution::CacheResizeOutcome {
                 previous_device_pages: current,
                 active_device_pages: current,
@@ -5139,7 +5595,15 @@ impl<'a> Worker<'a> {
 
         if aligned_target > current {
             self.quiesce_executor_for_balloon(executor, started, timeout, None)?;
-            let vmm = self.transition_balloon(controller.as_ref(), aligned_target)?;
+            let remaining = timeout.saturating_sub(started.elapsed());
+            let vmm = self.transition_balloon(
+                executor,
+                controller.as_ref(),
+                geom,
+                aligned_target,
+                current,
+                remaining,
+            )?;
             self.scheduler
                 .commit_balloon_grow_range(target_hole_start, hole_end)?;
             self.update_metrics();
@@ -5176,13 +5640,21 @@ impl<'a> Worker<'a> {
             Ok(counts) => counts,
             Err(err) => {
                 self.rollback_balloon_shrink_range(prev_hole_start, prev_hole_end);
-                self.sync_balloon_status(controller.as_ref());
                 self.update_metrics();
+                self.sync_cluster_balloon_status(executor, controller.as_ref())?;
                 return Err(err);
             }
         };
 
-        match self.transition_balloon(controller.as_ref(), aligned_target) {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        match self.transition_balloon(
+            executor,
+            controller.as_ref(),
+            geom,
+            aligned_target,
+            previous_ceiling,
+            remaining,
+        ) {
             Ok(vmm) => {
                 self.commit_balloon_shrink()?;
                 self.update_metrics();
@@ -5207,6 +5679,55 @@ impl<'a> Worker<'a> {
                 Err(err)
             }
         }
+    }
+
+    /// Finish already-submitted GPU frames and any in-flight KV migration before exchanging
+    /// read-only control messages with peer ranks, without draining active decode requests.
+    fn quiesce_executor_steps_for_control<E: RuntimeExecutor>(
+        &mut self,
+        executor: &mut E,
+        started: std::time::Instant,
+        timeout: std::time::Duration,
+    ) -> Result<()> {
+        while executor.outstanding() > 0 || self.kv_migration.is_some() {
+            if self.balloon_cancelled() {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native model runtime is stopping",
+                ));
+            }
+            let mut progress = false;
+            while let Some(completion) = executor.poll()? {
+                if self.scheduler.is_diffusion_submission(completion.fence) {
+                    self.complete_diffusion(completion)?;
+                } else {
+                    let kind = executor.manifest().graphs[completion.graph_index].kind;
+                    self.complete(kind, completion)?;
+                }
+                progress = true;
+            }
+            progress |= self.poll_kv_migration(executor)?;
+            if executor.outstanding() == 0 && self.kv_migration.is_none() {
+                break;
+            }
+            if started.elapsed() >= timeout {
+                return Err(Error::admission(
+                    AdmissionError::Conflict,
+                    "timed out quiescing in-flight GPU work before resizing the KV cache",
+                ));
+            }
+            if !progress {
+                if executor.outstanding() > 0 {
+                    if !executor.park() {
+                        std::hint::spin_loop();
+                    }
+                    thread::yield_now();
+                } else {
+                    thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn commit_balloon_shrink(&mut self) -> Result<()> {
@@ -5541,8 +6062,7 @@ impl<'a> Worker<'a> {
                     let err = Error::admission(AdmissionError::Unavailable, "server is sleeping");
                     for incoming in group {
                         if !incoming.is_cancelled() {
-                            incoming.fail(err.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            incoming.fail(self.metrics, err.clone());
                         }
                     }
                 }
@@ -5639,8 +6159,7 @@ impl<'a> Worker<'a> {
                     );
                     for item in batch {
                         if !item.is_cancelled() {
-                            item.fail(error.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            item.fail(self.metrics, error.clone());
                         }
                     }
                 }
@@ -6067,8 +6586,7 @@ impl<'a> Worker<'a> {
                         let removed = self.omni.as_mut().unwrap().active[slot].take().unwrap();
                         removed
                             .incoming
-                            .fail(classify_image_preparation_error(error));
-                        self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            .fail(self.metrics, classify_image_preparation_error(error));
                     }
                 }
             } else {
@@ -6557,6 +7075,35 @@ impl<'a> Worker<'a> {
         Ok(std::ops::ControlFlow::Continue(progress))
     }
 
+    fn record_media_inputs(&self, prompt: &Prompt) {
+        use crate::frontend::images::ImageSource;
+
+        if prompt.conditioned_inputs.is_empty() && prompt.data.audio_reference.is_none() {
+            return;
+        }
+        let mut images = 0;
+        let mut clips = 0;
+        let mut frames = 0;
+        // Count the full prompt, including chunks covered by a prefix hit.
+        for input in &prompt.conditioned_inputs {
+            match &input.source {
+                ImageSource::Decoded(_) | ImageSource::Encoded { .. } => images += 1,
+                ImageSource::VideoChunk { frame_range, .. } => {
+                    clips += u64::from(frame_range.start == 0);
+                    frames += frame_range.len() as u64;
+                }
+                ImageSource::VideoClip(clip) => {
+                    clips += 1;
+                    frames += clip.frame_count() as u64;
+                }
+            }
+        }
+        let audio_ns = prompt.data.audio_reference.as_ref().map_or(0, |audio| {
+            (audio.samples_per_channel as u128 * 1_000_000_000 / u128::from(audio.sample_rate)) as u64
+        });
+        self.metrics.media.inputs(images, clips, frames, audio_ns);
+    }
+
     fn try_admit_one_text<E: RuntimeExecutor>(
         &mut self,
         mut executor: Option<&mut E>,
@@ -6618,6 +7165,16 @@ impl<'a> Worker<'a> {
             }
             if incoming.prompt.data.audio_reference.is_some()
                 && !self.scheduler.has_available_audio_slot()
+            {
+                incoming.blocked = Some(AdmissionBlock::Capacity(resources));
+                match parked {
+                    Some(parked) => self.parked.insert(position, (incoming, parked)),
+                    None => self.pending.insert(position, incoming),
+                }
+                continue;
+            }
+            if incoming.image_slot_required == Some(self.scheduler.snapshot_publications())
+                && !self.scheduler.has_available_image_slot()
             {
                 incoming.blocked = Some(AdmissionBlock::Capacity(resources));
                 match parked {
@@ -6845,6 +7402,11 @@ impl<'a> Worker<'a> {
                 .cloned()
                 .collect();
             let inputs = conditioned_inputs_from_images(&selected_images);
+            incoming.image_slot_required = if inputs.is_empty() {
+                None
+            } else {
+                Some(self.scheduler.snapshot_publications())
+            };
             if let Err(error) = self.scheduler.set_conditioned_inputs(handle, &inputs) {
                 self.scheduler.cancel(handle)?;
                 if matches!(error, Error::Admission(AdmissionError::Capacity(_))) {
@@ -6964,6 +7526,7 @@ impl<'a> Worker<'a> {
             let request = self.scheduler.request(handle)?;
             if !incoming.readmitted {
                 self.metrics.admitted.fetch_add(1, Ordering::Relaxed);
+                self.record_media_inputs(&incoming.prompt);
                 if let Some(tokens) = request.admission_gpu_prefix_tokens() {
                     self.metrics.admission_gpu_prefix(tokens);
                 }
@@ -7312,6 +7875,7 @@ impl<'a> Worker<'a> {
             self.metrics.model_step(prefill + generated.len() as u64);
         }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
+        self.metrics.media.graph(kind, completion.timing);
         if prefill > 0 && self.store.is_some() {
             self.observe_prefill_rate(&measured_step, prefill, completion.timing);
         }
@@ -8367,6 +8931,7 @@ impl<'a> Worker<'a> {
         // Selene key (preserving `ephemeral_branch_salt` for final cleanup).
         incoming.prompt.prefix_handoff = None;
         incoming.one_shot_mask = one_shot_mask;
+        incoming.image_slot_required = None;
         incoming.readmitted = true;
         // A request parked before committing any token has not started output
         // yet, so its wait through the park and readmission is queue time.
@@ -8702,7 +9267,7 @@ impl<'a> Worker<'a> {
         }
         self.metrics
             .scheduler_trace
-            .submitted(submitted_ns, graph, step, feedback);
+            .submitted(graph, step.lanes.len(), step.estimated_duration_ns(), feedback);
         Ok(true)
     }
 
@@ -8750,6 +9315,7 @@ impl<'a> Worker<'a> {
         let mut requeued = Vec::new();
         let mut released = false;
         let mut fetched = false;
+        let mut prefix_availability_changed = false;
         for event in events {
             match event {
                 StoreEvent::Stored {
@@ -8759,6 +9325,7 @@ impl<'a> Worker<'a> {
                 } => {
                     match &result {
                         Ok(bytes) => {
+                            prefix_availability_changed = true;
                             self.scheduler.mark_checkpoint_host_resident(
                                 checkpoint,
                                 Some(estimate_restore_ns(*bytes)),
@@ -8805,6 +9372,7 @@ impl<'a> Worker<'a> {
                     match &result {
                         Ok(bytes) => {
                             if !is_ephemeral {
+                                prefix_availability_changed = true;
                                 self.scheduler.mark_checkpoint_host_resident(
                                     checkpoint,
                                     Some(estimate_restore_ns(*bytes)),
@@ -9000,6 +9568,15 @@ impl<'a> Worker<'a> {
         }
         for key in self.scheduler.take_reused() {
             store.reused(key);
+        }
+        if prefix_availability_changed || fetched {
+            for incoming in self
+                .pending
+                .iter_mut()
+                .chain(self.parked.iter_mut().map(|(incoming, _)| incoming))
+            {
+                incoming.image_slot_required = None;
+            }
         }
         if released || fetched {
             for incoming in self
@@ -9267,31 +9844,50 @@ impl<'a> Worker<'a> {
         // of its deferred parent.
         let mut blocked_ancestors: HashMap<flare_selene::PrefixKey, Option<StoreReason>> =
             HashMap::new();
+        enum Disposition {
+            Claimed,
+            Waiting,
+            Unavailable,
+        }
+        let mut reconsider = |id, reason: Option<StoreReason>, retry| {
+            if let Some(&idx) = pending.at.get(&id) {
+                if reason.is_some() {
+                    pending.list[idx].prior_retry = reason;
+                }
+                return Disposition::Claimed;
+            }
+            if retry {
+                let Some(publication) = self.scheduler.publication(id) else {
+                    return Disposition::Unavailable;
+                };
+                pending.claim(publication, reason, false);
+                Disposition::Claimed
+            } else {
+                let Ok(checkpoint) = self.scheduler.cache().checkpoint(id) else {
+                    return Disposition::Unavailable;
+                };
+                blocked_ancestors.insert(checkpoint.prefix(), reason);
+                Disposition::Waiting
+            }
+        };
         let mut waiting = Vec::new();
         let mut seen_waiting = HashSet::new();
         for (id, reason) in self.deferred_stores.drain(..) {
-            if let Some(&idx) = pending.at.get(&id) {
-                pending.list[idx].prior_retry = Some(reason);
-                continue;
-            }
-            if let Some(publication) = self.scheduler.publication(id) {
-                // Rolling back a streamed write releases its pin, budget, and queue slot,
-                // not disk space. Hold Budget and Queue retries until backoff expires.
-                if retry
-                    && !(matches!(reason, StoreReason::Budget | StoreReason::Queue)
-                        && store_stats.disk_write_backoff)
-                {
-                    pending.claim(publication, Some(reason), false);
-                } else {
-                    blocked_ancestors.insert(publication.key, Some(reason));
+            // Rolling back a streamed write releases its pin, budget, and queue slot,
+            // not disk space. Hold Budget and Queue retries until backoff expires.
+            let disk_blocked = store_stats.disk_write_backoff
+                && matches!(reason, StoreReason::Budget | StoreReason::Queue);
+            match reconsider(id, Some(reason), retry && !disk_blocked) {
+                Disposition::Claimed => {}
+                Disposition::Waiting => {
                     if seen_waiting.insert(id) {
                         waiting.push((id, reason));
                     }
                 }
-            } else {
-                self.metrics
-                    .host_retry_abandoned[reason as usize]
-                    .fetch_add(1, Ordering::Relaxed);
+                Disposition::Unavailable => {
+                    self.metrics.host_retry_abandoned[reason as usize]
+                        .fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         let resources = CopyoutResources::capture(
@@ -9307,18 +9903,11 @@ impl<'a> Worker<'a> {
             deferred_copyouts.iter().copied().collect();
         let mut seen_copyouts = HashSet::new();
         for id in deferred_copyouts {
-            if !pending.at.contains_key(&id)
-                && !seen_waiting.contains(&id)
-                && let Some(publication) = self.scheduler.publication(id)
+            if !seen_waiting.contains(&id)
+                && let Disposition::Waiting = reconsider(id, None, retry_copyouts)
+                && seen_copyouts.insert(id)
             {
-                if retry_copyouts {
-                    pending.claim(publication, None, false);
-                } else {
-                    blocked_ancestors.insert(publication.key, None);
-                    if seen_copyouts.insert(id) {
-                        self.deferred_copyouts.push(id);
-                    }
-                }
+                self.deferred_copyouts.push(id);
             }
         }
         // Enforce parent-before-child topological order across the entire pass
@@ -9691,6 +10280,7 @@ impl<'a> Worker<'a> {
         }
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
+        incoming.image_slot_required = None;
         if let Some(grammar) = reclaimed_grammar {
             incoming.prompt.grammar = Some(grammar);
         }
@@ -9804,8 +10394,7 @@ impl<'a> Worker<'a> {
                 WorkerMessage::Diffusion(batch) => {
                     for item in batch {
                         if !item.is_cancelled() {
-                            item.fail(error.clone());
-                            self.metrics.failed.fetch_add(1, Ordering::Relaxed);
+                            item.fail(self.metrics, error.clone());
                         }
                     }
                 }
@@ -10967,6 +11556,7 @@ mod tests {
             timings: Default::default(),
             record: Default::default(),
             host_lookup: true,
+            image_slot_required: None,
             readmitted: false,
             prompt_score_end: 0,
             prompt_scored: 0,
@@ -12170,7 +12760,7 @@ mod tests {
             Ok(vec![Vec::new(), vec![0]])
         })
         .unwrap();
-        assert_eq!(summary.as_deref(), Some("pool only, restores only"));
+        assert_eq!(summary.as_deref(), Some("pool only, direct GPU puts"));
 
         // After join_rank_zero: accepted for 1 peer, rejected for 2 peers.
         assert!(validate_rank_process_offload(Some(&peers_one), Some(&pool_binding)).is_ok());

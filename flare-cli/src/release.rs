@@ -24,6 +24,9 @@ pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_EXPANDED_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_DRAIN_GRACE: Duration = Duration::from_millis(500);
+const PROBE_BUSY_RETRY_LIMIT: Duration = Duration::from_secs(1);
+const PROBE_BUSY_INITIAL_BACKOFF: Duration = Duration::from_millis(2);
+const PROBE_BUSY_MAX_BACKOFF: Duration = Duration::from_millis(50);
 pub const MAX_PROBE_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -228,7 +231,7 @@ pub(crate) fn parse_pax_record_updates(
 /// `path` and `size` overrides when present. Fails closed on malformed records and empty
 /// `path=` / `size=` deletion records (callers supporting POSIX deletion semantics use
 /// [`parse_pax_record_updates`]).
-#[cfg(any(unix, test))]
+#[cfg(test)]
 pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
     let (path, size) = parse_pax_record_updates(data)?;
     let path_val = match path {
@@ -244,7 +247,7 @@ pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u
     Ok((path_val, size_val))
 }
 
-fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
         match reader.read(buf) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -464,22 +467,53 @@ pub(crate) fn probe_binary_version(binary: &Path, label: &str) -> Result<String,
     probe_binary_version_with_timeout(binary, label, PROBE_TIMEOUT, PROBE_DRAIN_GRACE)
 }
 
+fn spawn_probe_command(
+    binary: &Path,
+    label: &str,
+    deadline: Instant,
+) -> Result<std::process::Child, Failure> {
+    let busy_deadline = deadline.min(Instant::now() + PROBE_BUSY_RETRY_LIMIT);
+    let mut backoff = PROBE_BUSY_INITIAL_BACKOFF;
+    loop {
+        match Command::new(binary)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => return Ok(child),
+            // On Linux, executing a freshly written file can transiently fail with ETXTBSY when
+            // another thread forks before the writer's O_CLOEXEC descriptor closes.
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                let remaining = busy_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        format!("failed to execute {label} {}: {err}", binary.display()).into(),
+                    );
+                }
+                thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(PROBE_BUSY_MAX_BACKOFF);
+            }
+            Err(err) => {
+                return Err(
+                    format!("failed to execute {label} {}: {err}", binary.display()).into(),
+                );
+            }
+        }
+    }
+}
+
 fn probe_binary_version_with_timeout(
     binary: &Path,
     label: &str,
     timeout: Duration,
     drain_grace: Duration,
 ) -> Result<String, Failure> {
-    let mut child = Command::new(binary)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to execute {label} {}: {e}", binary.display()))?;
+    let deadline = Instant::now() + timeout;
+    let mut child = spawn_probe_command(binary, label, deadline)?;
     let stdout_rx = child.stdout.take().map(spawn_bounded_pipe_reader);
     let stderr_rx = child.stderr.take().map(spawn_bounded_pipe_reader);
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -811,6 +845,56 @@ mod tests {
                 "test binary {} --version timed out after 0s",
                 hanging.display()
             )
+        );
+        assert!(
+            (timeout..Duration::from_secs(5)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn version_probe_retries_transient_text_file_busy_and_bounds_persistent_busy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("version");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'flare 0.2.0\\n'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Hold an open writable descriptor briefly to force Linux execve ETXTBSY, then release it.
+        let writer = std::fs::OpenOptions::new().append(true).open(&script).unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            drop(writer);
+        });
+        let version = probe_binary_version_with_timeout(
+            &script,
+            "test binary",
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        releaser.join().unwrap();
+        assert_eq!(version, "0.2.0");
+
+        // A descriptor held open past the probe timeout fails with the underlying busy error.
+        let _held_writer = std::fs::OpenOptions::new().append(true).open(&script).unwrap();
+        let timeout = Duration::from_millis(80);
+        let start = Instant::now();
+        let err = probe_binary_version_with_timeout(
+            &script,
+            "test binary",
+            timeout,
+            Duration::from_secs(1),
+        )
+        .unwrap_err()
+        .to_string();
+        let elapsed = start.elapsed();
+        assert!(err.contains("failed to execute test binary"), "{err}");
+        assert!(
+            err.contains("Text file busy") || err.contains("os error 26"),
+            "{err}"
         );
         assert!(
             (timeout..Duration::from_secs(5)).contains(&elapsed),

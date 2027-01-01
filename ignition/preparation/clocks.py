@@ -30,9 +30,29 @@ def _set_clocks(uuid, option):
         )
 
 
+def max_graphics_clock_mhz(uuid) -> int:
+    """Query the maximum supported graphics clock (MHz) for one GPU UUID."""
+    from cuda.bindings import nvml
+
+    if not uuid:
+        raise PreparationError("GPU clock locking requires the preparation device's UUID")
+    try:
+        nvml.init_v2()
+        try:
+            handle = nvml.device_get_handle_by_uuid(uuid)
+            maximum = int(nvml.device_get_max_clock_info(handle, nvml.ClockType.CLOCK_GRAPHICS))
+        finally:
+            nvml.shutdown()
+    except Exception as error:
+        raise PreparationError(f"Cannot query supported GPU clocks for {uuid}: {error}") from error
+    if maximum <= 0:
+        raise PreparationError(f"GPU maximum graphics clock must be positive, got {maximum}")
+    return maximum
+
+
 @contextmanager
-def locked_gpu_clocks(uuid):
-    """Lock the selected GPU at its maximum graphics clock, then reset driver defaults."""
+def locked_gpu_clocks(uuid, *, clock_mhz: int | None = None):
+    """Lock the selected GPU at a target (or its maximum) graphics clock, then reset defaults."""
     from cuda.bindings import nvml
 
     if not uuid:
@@ -42,12 +62,15 @@ def locked_gpu_clocks(uuid):
         try:
             handle = nvml.device_get_handle_by_uuid(uuid)
             uuid = nvml.device_get_uuid(handle)
-            maximum = nvml.device_get_max_clock_info(handle, nvml.ClockType.CLOCK_GRAPHICS)
+            maximum = int(nvml.device_get_max_clock_info(handle, nvml.ClockType.CLOCK_GRAPHICS))
         finally:
             nvml.shutdown()
     except Exception as error:
         raise PreparationError(f"Cannot query supported GPU clocks for {uuid}: {error}") from error
-    _set_clocks(uuid, f"--lock-gpu-clocks={maximum},{maximum}")
+    target = maximum if clock_mhz is None else min(int(clock_mhz), maximum)
+    if target <= 0:
+        raise PreparationError(f"GPU clock target must be positive, got {target}")
+    _set_clocks(uuid, f"--lock-gpu-clocks={target},{target}")
     failure = None
     try:
         yield

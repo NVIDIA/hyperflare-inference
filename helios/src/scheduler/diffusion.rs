@@ -863,6 +863,16 @@ pub struct DiffusionCompletionEvent {
     pub cancelled: bool,
 }
 
+#[cfg(feature = "server")]
+#[derive(Clone, Copy)]
+pub(crate) struct DiffusionProgress {
+    pub handle: RequestHandle,
+    pub phase: DiffusionPhase,
+    pub completed_steps: u32,
+    pub total_steps: u32,
+    pub last_progress_ns: u64,
+}
+
 pub(super) struct LiveDiffusionRequest {
     pub(super) handle: RequestHandle,
     pub(super) spec: DiffusionRequestSpec,
@@ -1065,6 +1075,7 @@ impl RequestScheduler {
             prefix_topology_epoch: 0,
             cached_shared_pages: std::cell::Cell::new((u64::MAX, 0)),
             retired: Vec::new(),
+            pending_image_releases: Vec::new(),
             submissions: BTreeMap::new(),
             completed: Fence(0),
             submitted: Fence(0),
@@ -1083,6 +1094,7 @@ impl RequestScheduler {
             packed_prefill_catalog: Vec::new(),
             mixed_catalog: Vec::new(),
             mixed_prefill_catalog: Vec::new(),
+            mixed_prompt_conditioning: Vec::new(),
             forecasts: rounds::Forecasts::new(1),
             costs: cost::ActionCosts::default(),
             snapshot_discovery: None,
@@ -2270,6 +2282,18 @@ impl RequestScheduler {
         true
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn diffusion_progress(&self, slot: usize) -> Option<DiffusionProgress> {
+        let request = self.slots.get(slot)?.diffusion.as_ref()?;
+        Some(DiffusionProgress {
+            handle: request.handle,
+            phase: request.phase,
+            completed_steps: request.completed_steps,
+            total_steps: request.spec.total_steps,
+            last_progress_ns: request.last_progress_ns,
+        })
+    }
+
     pub fn diffusion_active_count(&self) -> usize {
         self.slots
             .iter()
@@ -3029,6 +3053,11 @@ pub struct DiffusionScheduler(RequestScheduler);
 impl DiffusionScheduler {
     pub fn new(catalog: DiffusionCatalog, policy: DiffusionPolicyConfig) -> Result<Self> {
         Ok(Self(RequestScheduler::new_diffusion(catalog, policy)?))
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn as_request_scheduler(&self) -> &RequestScheduler {
+        &self.0
     }
 
     #[cfg_attr(not(feature = "server"), allow(dead_code))]

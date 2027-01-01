@@ -666,34 +666,42 @@ class PreparedWeightImporter:
             load_ranks=bool(load_ranks),
             expected_envelope_digest=expected_envelope_digest,
         )
-        metadata = json.loads(native.metadata())
-        envelope_digest = str(metadata["envelope_digest"])
-        if expected_envelope_digest is not None and envelope_digest != expected_envelope_digest:
-            native.close()
-            raise ValueError(
-                f"reopened core envelope digest {envelope_digest} does not match expected "
-                f"{expected_envelope_digest}"
+        try:
+            metadata = json.loads(native.metadata())
+            envelope_digest = str(metadata["envelope_digest"])
+            if expected_envelope_digest is not None and envelope_digest != expected_envelope_digest:
+                raise ValueError(
+                    f"reopened core envelope digest {envelope_digest} does not match expected "
+                    f"{expected_envelope_digest}"
+                )
+            anchored_source = str(Path(metadata["source_path"]).resolve())
+            anchored_cache = None if cache_path is None else cache_path.resolve()
+            spec = PreparedCoreSource(
+                source=anchored_source,
+                profiles=normalized_profiles,
+                cache=anchored_cache,
+                deployment=metadata["deployment_id"],
+                tensor_parallel=int(metadata["tensor_parallel"]),
+                verify_payloads=bool(verify_payloads),
+                allow_initial_state=bool(allow_initial_state),
+                expected_envelope_digest=envelope_digest,
             )
-        anchored_source = str(Path(metadata["source_path"]).resolve())
-        anchored_cache = None if cache_path is None else cache_path.resolve()
-        spec = PreparedCoreSource(
-            source=anchored_source,
-            profiles=normalized_profiles,
-            cache=anchored_cache,
-            deployment=metadata["deployment_id"],
-            tensor_parallel=int(metadata["tensor_parallel"]),
-            verify_payloads=bool(verify_payloads),
-            allow_initial_state=bool(allow_initial_state),
-            expected_envelope_digest=envelope_digest,
-        )
-        return cls(
-            native,
-            spec,
-            metadata,
-            open_rank=rank,
-            load_payloads=load_payloads,
-            load_ranks=load_ranks,
-        )
+            return cls(
+                native,
+                spec,
+                metadata,
+                open_rank=rank,
+                load_payloads=load_payloads,
+                load_ranks=load_ranks,
+            )
+        except BaseException as exc:
+            try:
+                native.close()
+            except Exception as close_exc:
+                exc.add_note(
+                    f"cleanup close() failed after open() error: {type(close_exc).__name__}: {close_exc}"
+                )
+            raise
 
     def __reduce__(self):
         self._ensure_open()
@@ -707,10 +715,12 @@ class PreparedWeightImporter:
             raise RuntimeError("PreparedWeightImporter has been closed")
 
     def close(self) -> None:
-        if not self._closed and self._native is not None:
-            self._native.close()
+        native = self._native
+        was_closed = self._closed
         self._native = None
         self._closed = True
+        if not was_closed and native is not None:
+            native.close()
 
     def __enter__(self) -> PreparedWeightImporter:
         self._ensure_open()
@@ -817,6 +827,38 @@ class PreparedWeightImporter:
         if rank not in self._catalogs:
             raise ValueError(f"rank {rank} is not loaded in PreparedWeightImporter (loaded: {self.ranks})")
         return self._catalogs[rank]
+
+    def _rank_metadata(self, rank: int) -> Mapping[str, Any]:
+        self._ensure_open()
+        for entry in self._metadata.get("ranks", ()):
+            if int(entry["rank"]) == int(rank):
+                return entry
+        raise ValueError(f"rank {rank} is not loaded in PreparedWeightImporter (loaded: {self.ranks})")
+
+    def rank_allocations(self, rank: int = 0) -> tuple[Mapping[str, Any], ...]:
+        """Return signed allocation descriptors (including fixed virtual addresses) for `rank`."""
+        entry = self._rank_metadata(rank)
+        return tuple(MappingProxyType(dict(alloc)) for alloc in entry.get("allocations", ()))
+
+    def rank_reservations(self, rank: int = 0) -> tuple[Mapping[str, Any], ...]:
+        """Return signed fixed virtual address reservation descriptors for `rank`."""
+        entry = self._rank_metadata(rank)
+        return tuple(MappingProxyType(dict(res)) for res in entry.get("reservations", ()))
+
+    def adapter_span_commitment(
+        self,
+        rank: int,
+        allocation_name: str,
+        byte_offset: int,
+        byte_length: int,
+    ) -> bytes:
+        """Compute the signed-metadata SHA-256 commitment for one base-core device weight span."""
+        self._ensure_open()
+        return bytes(
+            self._native.adapter_span_commitment(
+                int(rank), str(allocation_name), int(byte_offset), int(byte_length)
+            )
+        )
 
     def validate_catalog(
         self,

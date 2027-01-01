@@ -32,6 +32,9 @@ pub struct LoadOptions {
     /// Online KV cache extension beyond device VRAM via host-backed CUDA VMM.
     pub kv_cache_extend: super::KvCacheExtend,
     pub memory_limit: Option<super::MemoryLimit>,
+    /// Callers should leave this at `Default::default()`. The runtime selects the
+    /// shared-memory budget and the loader reads it from the authorized core.
+    pub shared_ceiling: super::policy::SharedMemoryCeiling,
     /// Optional per-device budget for runtime-sized `Capacity::DEVICE_POOL` allocations.
     pub pool_vram_limit: Option<super::PoolMemoryLimit>,
     /// Optional per-host budget for `AsyncTransfer` pinned host RAM pools (`0` disables host pool).
@@ -384,6 +387,11 @@ impl LoadOptions {
                     saw_diffusion = true;
                 } else if kind == GraphKind::Encode {
                     saw_encode = true;
+                } else if kind.is_patch() {
+                    // Patch graphs live on adapter cores, never on serving cores.
+                    return Err(invalid(
+                        "adapter patch graphs cannot be loaded as a serving core",
+                    ));
                 } else if kind == GraphKind::Vision {
                     saw_vision = true;
                 } else if kind.is_text_forward() {

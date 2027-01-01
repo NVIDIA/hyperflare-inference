@@ -125,8 +125,34 @@ def tuning_devices(plan: planning.Plan, host: Host, flag: str | None) -> plannin
     selected = tuple(available[index] for index in indices)
     for position, gpu in enumerate(selected[count:], start=count):
         owner = plan.gpus[position % count]
-        if (gpu.name, gpu.capability) != (owner.name, owner.capability):
+        if gpu.cuda_cores is not None and owner.cuda_cores is not None:
+            compatible = (
+                (gpu.capability, gpu.integrated, gpu.cuda_cores)
+                == (owner.capability, owner.integrated, owner.cuda_cores)
+            )
+        else:
+            compatible = (
+                (gpu.name, gpu.capability, gpu.integrated)
+                == (owner.name, owner.capability, owner.integrated)
+            )
+        if not compatible:
             raise UsageError("each tuning replica must match its corresponding serving GPU model and architecture")
+        if plan.autotune_effort != "off":
+            gpu_power = (
+                ("power_mw", gpu.power_limit_mw)
+                if gpu.power_limit_mw is not None
+                else ("product", gpu.name)
+            )
+            owner_power = (
+                ("power_mw", owner.power_limit_mw)
+                if owner.power_limit_mw is not None
+                else ("product", owner.name)
+            )
+            if gpu_power != owner_power:
+                raise UsageError(
+                    "tuning replicas require identical enforced power limits during autotuning "
+                    "(apply a uniform nvidia-smi -pl cap or pass --autotune-effort off)"
+                )
         minimum = (plan.fixed_bytes + plan.headroom_bytes + plan.reserve_bytes
                    + plan.minimum_pages * plan.costs.page_bytes)
         if gpu.free_bytes < minimum:
@@ -177,8 +203,11 @@ def fetch(model: ResolvedModel, hub_cache, *, progress_bars: bool = True) -> str
 
         if not progress_bars:
             disable_progress_bars()
+        kwargs = {}
+        if model.checkpoint.allow_patterns:
+            kwargs["allow_patterns"] = list(model.checkpoint.allow_patterns)
         return snapshot_download(model.checkpoint.repository, revision=model.checkpoint.revision,
-                                 cache_dir=hub_cache)
+                                 cache_dir=hub_cache, **kwargs)
     except Exception as error:  # noqa: BLE001 - Network, authorization, and disk failures share one exit code.
         raise FetchError(f"cannot download {model.checkpoint.repository} at revision"
                          f" {model.checkpoint.revision[:8]}: {error}") from error

@@ -1534,7 +1534,13 @@ pub(crate) fn serving_metadata(
         .filter(|value| !value.is_null());
     let frontend = server
         .remove("frontend")
-        .ok_or_else(|| super::invalid("frontend metadata is required"))?;
+        .filter(|value| !value.is_null());
+    let adapter = server
+        .remove("adapter")
+        .filter(|value| !value.is_null());
+    let adapter_base_spans = server
+        .remove("adapter_base_spans")
+        .filter(|value| !value.is_null());
     if server.contains_key("generation_defaults") || server.contains_key("eos_token_ids") {
         return Err(super::invalid(
             "sampling and token defaults require typed core fields",
@@ -1565,7 +1571,8 @@ pub(crate) fn serving_metadata(
     );
     let diffusion_only = mode == helios_core::core::schema::ContractMode::DiffusionOnly;
     let encode_only = mode == helios_core::core::schema::ContractMode::Encode;
-    let zero_kv = diffusion_only || encode_only;
+    let is_adapter = mode == helios_core::core::schema::ContractMode::Adapter;
+    let zero_kv = diffusion_only || encode_only || is_adapter;
     let dedicated_transcription = contract
         .model_contract
         .as_ref()
@@ -1683,6 +1690,66 @@ pub(crate) fn serving_metadata(
     } else {
         index.sampling_defaults = None;
     }
+    if is_adapter {
+        let adapter_value = adapter.ok_or_else(|| {
+            super::invalid("adapter metadata is required for PATCH_* adapter cores")
+        })?;
+        let adapter_info: wire::AdapterInfo = message("AdapterInfo", &adapter_value)?;
+        if adapter_info.base_model_identity.is_empty() || adapter_info.adapter_name.is_empty() {
+            return Err(super::invalid(
+                "adapter metadata requires nonempty base_model_identity and adapter_name",
+            ));
+        }
+        if !adapter_info.default_scale.is_finite() {
+            return Err(super::invalid("adapter default_scale must be finite"));
+        }
+        let has_staged_targets = contract
+            .model_contract
+            .as_ref()
+            .is_some_and(|mc| mc.graphs.iter().any(|g| !g.patch_target.is_empty()));
+        if has_staged_targets && adapter_info.staging_buffer.is_empty() {
+            return Err(super::invalid(
+                "adapter cores with staged patch_target graphs must declare adapter.staging_buffer",
+            ));
+        }
+        index.adapter = Some(adapter_info);
+        if let Some(spans_value) = adapter_base_spans {
+            let items = spans_value
+                .as_array()
+                .ok_or_else(|| super::invalid("adapter_base_spans must be an array"))?;
+            let mut spans = Vec::with_capacity(items.len());
+            for item in items {
+                spans.push(message::<wire::AdapterBaseSpan>("AdapterBaseSpan", item)?);
+            }
+            if let Some(rank) = index.ranks.first_mut() {
+                rank.adapter_base_spans = spans;
+            }
+        }
+        if frontend.is_some() {
+            return Err(super::invalid("adapter cores cannot declare frontend metadata"));
+        }
+        let assets = assets
+            .as_object()
+            .ok_or_else(|| super::invalid("serving assets must be an object"))?;
+        if !assets.is_empty() {
+            return Err(super::invalid("adapter cores cannot declare frontend assets"));
+        }
+        index.frontend = None;
+        if let Some(preparation) = preparation {
+            let manifest: super::wire::PreparationManifest =
+                message("PreparationManifest", &preparation)?;
+            helios_core::runtime_core::validate_preparation_manifest(&manifest)?;
+            index.preparation = Some(manifest);
+        }
+        index.contract = Some(contract);
+        return Ok(assets.clone());
+    }
+    if adapter.is_some() || adapter_base_spans.is_some() {
+        return Err(super::invalid(
+            "adapter metadata requires PATCH_* graph operations",
+        ));
+    }
+    let frontend = frontend.ok_or_else(|| super::invalid("frontend metadata is required"))?;
     let frontend: wire::FrontendSettings = message("FrontendSettings", &frontend)?;
     let prompt_encoder = super::wire::PromptEncoder::try_from(frontend.prompt_encoder)
         .map_err(|_| super::invalid("unsupported prompt encoder"))?;
@@ -3363,6 +3430,96 @@ mod asset_tests {
         assert_eq!(decode_graph.output_bindings.len(), 1);
         assert_eq!(decode_graph.output_bindings[0].buffer_name, "rgb_output");
         assert!(decode_graph.output_bindings[0].rank_zero_only);
+    }
+
+    #[test]
+    fn serving_metadata_accepts_adapter_core_and_rejects_mismatched_metadata() {
+        let mut index = super::super::wire::ModelIndex {
+            version: 5,
+            ranks: vec![super::super::wire::BundleIndex {
+                architecture: vec![12, 0],
+                graphs: vec![super::super::wire::GraphIndex {
+                    name: "patch_accumulate".into(),
+                    resource: "patch_accumulate.graph".into(),
+                    node_count: 1,
+                    ..Default::default()
+                }],
+                execution: Some(super::super::wire::Execution {
+                    abi_version: 6,
+                    max_active: 1,
+                    input_frame_bytes: 0,
+                    graphs: vec![super::super::wire::ExecutionGraph {
+                        name: "patch_accumulate".into(),
+                        kind: "patch_accumulate".into(),
+                        batch_capacity: 1,
+                        token_capacity: 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let valid_server = serde_json::json!({
+            "model_id": "style-a",
+            "identity": "0000000000000000000000000000000000000000000000000000000000000000",
+            "max_sequence_tokens": 0,
+            "prefill_chunk_size": 0,
+            "pages": 0,
+            "state_rows": 0,
+            "snapshots": 0,
+            "page_tokens": 0,
+            "assets": {},
+            "adapter": {
+                "base_model_identity": "98e0fe118d17c9e3547fbb2e25acdbae2cadf7c7",
+                "adapter_name": "style-a",
+                "default_scale": 1.0
+            },
+            "adapter_base_spans": [{
+                "allocation": "weights_0",
+                "fixed_va": 0x800_0000_0000u64,
+                "byte_offset": 0,
+                "byte_length": 4096,
+                "base_payload_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            }],
+            "model_contract": {
+                "version": 3,
+                "vocabulary": 0,
+                "input_vocabulary": 0,
+                "cache": {"page_tokens": 0, "regions": [], "page_tables": []},
+                "frontend": {"assistant_marker": ""},
+                "graphs": [{
+                    "graph": "patch_accumulate",
+                    "kind": "PATCH_ACCUMULATE",
+                    "state_rows_per_request": 0
+                }]
+            }
+        });
+        let mut ok_index = index.clone();
+        let assets = super::serving_metadata(&mut ok_index, &valid_server).unwrap();
+        assert!(assets.is_empty());
+        assert_eq!(
+            ok_index.adapter.as_ref().unwrap().adapter_name,
+            "style-a"
+        );
+        assert_eq!(ok_index.ranks[0].adapter_base_spans.len(), 1);
+        assert!(ok_index.frontend.is_none());
+
+        // Adapter core declaring frontend metadata must be rejected.
+        let mut with_frontend = valid_server.clone();
+        with_frontend["frontend"] = serde_json::json!({
+            "tokenizer": {},
+            "prompt_encoder": "PROMPT_RAW_TEXT",
+            "eos_token_ids": []
+        });
+        let mut bad_idx = index.clone();
+        assert!(super::serving_metadata(&mut bad_idx, &with_frontend).is_err());
+
+        // Adapter core missing adapter metadata must be rejected.
+        let mut without_adapter = valid_server.clone();
+        without_adapter.as_object_mut().unwrap().remove("adapter");
+        assert!(super::serving_metadata(&mut index, &without_adapter).is_err());
     }
 }
 

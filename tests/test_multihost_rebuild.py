@@ -1288,8 +1288,12 @@ def test_host_rendezvous_rebuild_forwards_worker_sm_count(monkeypatch):
         rendezvous.identity = "id-sha"
         rendezvous._key = b"k" * 32
         rendezvous.stopping = threading.Event()
-        rendezvous.peers = {1: SimpleNamespace(control=object())}
+        rendezvous.peers = {
+            1: SimpleNamespace(control=SimpleNamespace(settimeout=lambda _timeout: None), executor=None)
+        }
         rendezvous.store = None
+        rendezvous._export_stage_lock = threading.Lock()
+        rendezvous._active_export_stage = [None]
 
         monkeypatch.setattr(host_ranks, "_watch_until_closed", lambda *a, **k: None)
         monkeypatch.setattr(host_ranks, "_use_interface", lambda *a, **k: None)
@@ -1323,3 +1327,298 @@ def test_host_rendezvous_rebuild_forwards_worker_sm_count(monkeypatch):
     assigned_no_storage = _run_case(None)
     assert assigned_no_storage["worker_sm_count"] == 0
     assert assigned_no_storage["exporting"] is False
+
+
+def _open_fabric_remote_importer(streams: int = 2):
+    """Connect a RemotePreparedWeightImporter over real loopback socketpair fabric streams."""
+    from ignition.preparation.checkpoint_source import _json, authenticate
+
+    importer, _, _, _ = _make_fake_importer()
+    key = b"k" * 32
+    identity = "test-fabric-teardown-sha"
+    peer_meta = _peer_metadata_subset(importer._metadata, rank=1)
+    catalog = {
+        "kind": "prepared-core",
+        "core_id": importer.core_id,
+        "deployment_id": importer.deployment_id,
+        "tensor_parallel": importer.tensor_parallel,
+        "rank": 1,
+    }
+    ctrl_srv, ctrl_cli = socket.socketpair()
+    stream_pairs = [socket.socketpair() for _ in range(streams)]
+    srv_channels = [None] * streams
+    srv_errors: list[BaseException] = []
+
+    def _serve_control():
+        try:
+            ch, _ = authenticate(ctrl_srv, key, rank=1, identity=identity, catalog=catalog)
+            ch.send("catalog", _json(catalog), transport={"streams": streams})
+            msg, _ = ch.receive("ready")
+            assert msg["kind"] == "ready"
+            ch.send("ready")
+        except BaseException as exc:
+            srv_errors.append(exc)
+
+    def _serve_stream(idx: int):
+        try:
+            ch, _ = authenticate(stream_pairs[idx][0], key, rank=1, identity=identity, catalog=catalog)
+            ch.send("catalog", _json(catalog))
+            msg, _ = ch.receive("ready")
+            assert msg["kind"] == "ready"
+            ch.send("ready")
+            stream_pairs[idx][0].settimeout(None)
+            srv_channels[idx] = ch
+        except BaseException as exc:
+            srv_errors.append(exc)
+
+    class _PairFabric:
+        def __init__(self, sockets):
+            self.streams = len(sockets)
+            self._sockets = sockets
+
+        def connect(self, index: int):
+            return self._sockets[index]
+
+    threads = [threading.Thread(target=_serve_control, daemon=True)] + [
+        threading.Thread(target=_serve_stream, args=(i,), daemon=True) for i in range(streams)
+    ]
+    for t in threads:
+        t.start()
+    remote = RemotePreparedWeightImporter(
+        ctrl_cli,
+        key,
+        rank=1,
+        identity=identity,
+        metadata=peer_meta,
+        fabric=_PairFabric([pair[1] for pair in stream_pairs]),
+    )
+    for t in threads:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+    assert not srv_errors, srv_errors
+    return remote, ctrl_srv, ctrl_cli, stream_pairs, srv_channels
+
+
+def test_remote_prepared_importer_close_transport_unblocks_stalled_fabric_worker():
+    from concurrent.futures import thread as cf_thread
+    import time
+
+    remote, ctrl_srv, ctrl_cli, stream_pairs, srv_channels = _open_fabric_remote_importer(streams=2)
+    peer_read_entered = threading.Event()
+    worker_done = threading.Event()
+    worker_error: list[BaseException] = []
+    fabric_socks = list(remote.fabric_connections)
+    pool_threads = list(remote._pool._threads)
+    try:
+        # Pool threads must be daemon threads outside ThreadPoolExecutor's atexit registry.
+        assert all(t.daemon for t in pool_threads)
+        assert all(t not in cf_thread._threads_queues for t in pool_threads)
+        assert all(s.gettimeout() is None for s in fabric_socks)
+
+        def _stall_peer():
+            # Receive the read_span request on whichever stream receives it, then stall forever.
+            for ch in srv_channels:
+                ch.connection.settimeout(0.05)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                for ch in srv_channels:
+                    try:
+                        msg, _ = ch.receive("read_span")
+                        if msg["kind"] == "read_span":
+                            peer_read_entered.set()
+                            return
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        return
+
+        peer_thread = threading.Thread(target=_stall_peer, daemon=True)
+        peer_thread.start()
+
+        def _blocked_fetch():
+            try:
+                remote._fetch_span_chunk(0, 0, 64)
+            except BaseException as exc:
+                worker_error.append(exc)
+            finally:
+                worker_done.set()
+
+        fut = remote._pool.submit(lambda _: _blocked_fetch(), None)
+        assert peer_read_entered.wait(timeout=3.0), "peer never received read_span"
+
+        # close_transport() must shut down fabric sockets before joining the worker pool.
+        t0 = time.monotonic()
+        remote.close_transport(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.5, f"close_transport hung for {elapsed:.2f}s"
+        assert worker_done.wait(timeout=1.5)
+        assert fut.done()
+        assert worker_error and isinstance(worker_error[0], (OSError, ConnectionError, RuntimeError))
+        assert all(not t.is_alive() for t in pool_threads)
+        assert all(s.fileno() == -1 for s in fabric_socks)
+        assert remote._pool is None
+        assert remote.fabric_connections == []
+        assert remote.channels is None
+        assert remote.report()["transport"] == "fabric TCP"
+        peer_thread.join(timeout=1.0)
+    finally:
+        remote.close()
+        ctrl_srv.close()
+        ctrl_cli.close()
+        for s_srv, s_cli in stream_pairs:
+            s_srv.close()
+            s_cli.close()
+
+
+@pytest.mark.parametrize(("stall_first",), [(False,), (True,)])
+def test_remote_prepared_importer_fill_span_window_aborts_stalled_sibling_on_error(stall_first: bool):
+    import time
+    from ignition.preparation.checkpoint_source import BLOCK_BYTES
+
+    remote, ctrl_srv, ctrl_cli, stream_pairs, srv_channels = _open_fabric_remote_importer(streams=2)
+    fabric_socks = list(remote.fabric_connections)
+    stalled_entered = threading.Event()
+    try:
+        # Decide deterministically by chunk offset (0 vs BLOCK_BYTES), not stream index, so
+        # `stall_first=True` reliably puts futures[0] on the stalled chunk and futures[1] on the
+        # failing chunk regardless of worker-to-stream scheduling.
+        stall_offset = 0 if stall_first else BLOCK_BYTES
+
+        def _serve_stream(channel):
+            try:
+                msg, _ = channel.receive("read_span")
+            except OSError:
+                return
+            assert msg["kind"] == "read_span"
+            if msg["read"]["offset"] == stall_offset:
+                stalled_entered.set()
+                # Intentionally never send a reply until the client shuts down the socket.
+                try:
+                    channel.connection.recv(1)
+                except OSError:
+                    pass
+            else:
+                if stall_first:
+                    assert stalled_entered.wait(timeout=3.0), "stalled first chunk never entered recv"
+                channel.send("data", b"\x00" * 16)
+
+        t0_srv = threading.Thread(target=_serve_stream, args=(srv_channels[0],), daemon=True)
+        t1_srv = threading.Thread(target=_serve_stream, args=(srv_channels[1],), daemon=True)
+        t0_srv.start()
+        t1_srv.start()
+
+        buf = bytearray(BLOCK_BYTES * 2)
+        started = time.monotonic()
+        with pytest.raises(ConnectionError, match="truncated"):
+            remote._fill_span_window(0, 0, len(buf), memoryview(buf))
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, f"_fill_span_window hung for {elapsed:.2f}s waiting on stalled sibling"
+
+        t_close = time.monotonic()
+        remote.close_transport(timeout=2.0)
+        assert time.monotonic() - t_close < 1.0
+        assert all(s.fileno() == -1 for s in fabric_socks)
+        t0_srv.join(timeout=1.0)
+        t1_srv.join(timeout=1.0)
+    finally:
+        remote.close()
+        ctrl_srv.close()
+        ctrl_cli.close()
+        for s_srv, s_cli in stream_pairs:
+            s_srv.close()
+            s_cli.close()
+
+
+def test_remote_prepared_importer_close_transport_retains_fds_until_retry_drains():
+    import errno
+    import gc
+    import os
+    import time
+
+    remote, ctrl_srv, ctrl_cli, stream_pairs, _ = _open_fabric_remote_importer(streams=2)
+    srv_socks = [s_srv for s_srv, _ in stream_pairs]
+    client_fds = [s.fileno() for s in remote.fabric_connections]
+    pool_threads = list(remote._pool._threads)
+    # Drop all external client-socket references so fds stay open only if `remote` retains them.
+    del stream_pairs
+    started = threading.Event()
+    release = threading.Event()
+    try:
+        # Simulate a worker that ignores socket shutdown until explicitly released.
+        remote._pool.submit(lambda _: (started.set(), release.wait(timeout=5.0)), None)
+        assert started.wait(timeout=2.0)
+
+        t0 = time.monotonic()
+        remote.close_transport(timeout=0.05)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"close_transport did not honor bounded timeout ({elapsed:.2f}s)"
+        gc.collect()
+        # Because the worker did not drain within timeout, remote retains its pool and socket
+        # references so GC cannot prematurely close fds while the live worker still runs.
+        assert remote._pool is not None
+        assert len(remote.fabric_connections) == 2
+        for fd in client_fds:
+            os.fstat(fd)
+
+        # Once the worker exits, a follow-up close_transport() finishes draining and closes fds.
+        release.set()
+        remote.close_transport(timeout=2.0)
+        assert all(not t.is_alive() for t in pool_threads)
+        assert remote._pool is None
+        assert remote.fabric_connections == []
+        assert remote.channels is None
+        for fd in client_fds:
+            with pytest.raises(OSError) as exc_info:
+                os.fstat(fd)
+            assert exc_info.value.errno == errno.EBADF
+    finally:
+        release.set()
+        remote.close_transport(timeout=2.0)
+        ctrl_srv.close()
+        ctrl_cli.close()
+        for s_srv in srv_socks:
+            s_srv.close()
+
+
+def test_daemon_worker_pool_repeated_cancel_preserves_exit_sentinels_and_wakes_waiters():
+    from concurrent.futures import CancelledError, as_completed
+    import time
+    from ignition.preparation.prepared_source import _DaemonWorkerPool
+
+    pool = _DaemonWorkerPool(max_workers=1, thread_name_prefix="test-daemon-pool")
+    started = threading.Event()
+    release = threading.Event()
+    try:
+        f_running = pool.submit(lambda _: (started.set(), release.wait(timeout=5.0)), None)
+        assert started.wait(timeout=2.0)
+        f_queued = pool.submit(lambda x: x, 42)
+
+        waiter_result: list[str] = []
+
+        def _wait_queued():
+            for fut in as_completed([f_queued]):
+                try:
+                    fut.result()
+                except CancelledError:
+                    waiter_result.append("cancelled")
+
+        waiter = threading.Thread(target=_wait_queued, daemon=True)
+        waiter.start()
+        time.sleep(0.02)
+
+        # First shutdown times out while f_running is busy and cancels f_queued.
+        assert pool.shutdown(wait=True, cancel_futures=True, timeout=0.05) is False
+        waiter.join(timeout=2.0)
+        assert not waiter.is_alive(), "as_completed() hung after pool.shutdown(cancel_futures=True)"
+        assert waiter_result == ["cancelled"]
+
+        # A second cancel_futures=True shutdown while f_running is still busy must preserve the
+        # queued exit sentinel so the worker still exits cleanly once released.
+        assert pool.shutdown(wait=True, cancel_futures=True, timeout=0.05) is False
+        release.set()
+        assert pool.shutdown(wait=True, cancel_futures=True, timeout=2.0) is True
+        assert f_running.done()
+        assert all(not t.is_alive() for t in pool._threads)
+    finally:
+        release.set()
+        pool.shutdown(wait=True, cancel_futures=True, timeout=2.0)

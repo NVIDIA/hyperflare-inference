@@ -264,16 +264,44 @@ impl Peers {
         result
     }
 }
+
+fn stop_nodes_in_parallel<T: Sync>(nodes: &[T], stop: impl Fn(&T) + Sync) {
+    if nodes.len() <= 1 {
+        for node in nodes {
+            stop(node);
+        }
+        return;
+    }
+    let stop = &stop;
+    thread::scope(|scope| {
+        let mut fallback = Vec::new();
+        for node in nodes {
+            if thread::Builder::new()
+                .name("flare-peer-stop".into())
+                .spawn_scoped(scope, move || stop(node))
+                .is_err()
+            {
+                fallback.push(node);
+            }
+        }
+        for node in fallback {
+            stop(node);
+        }
+    });
+}
+
 impl Drop for Peers {
     fn drop(&mut self) {
-        for node in &self.nodes {
-            let result = self.client.node_session(node).and_then(|(mut session, _)| {
-                session.request(frame::STOP, &json!({"group": self.group}))
+        let client = &self.client;
+        let group = self.group.as_str();
+        stop_nodes_in_parallel(&self.nodes, |node| {
+            let result = client.node_session(node).and_then(|(mut session, _)| {
+                session.request(frame::STOP, &json!({"group": group}))
             });
             if let Err(e) = result {
                 eprintln!("{}: could not stop peer: {e}", node.name);
             }
-        }
+        });
         for socket in &self.sockets {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
@@ -689,5 +717,120 @@ mod tests {
             done.try_recv().unwrap();
         });
         assert!(stopped.is_empty());
+    }
+
+    #[test]
+    fn drop_stops_healthy_peer_in_parallel_while_earlier_peer_stalls() {
+        use crate::orbit::{
+            PROTOCOL_VERSION,
+            agent::{Hello, exchange_hello},
+            identity::Key,
+            store::{Node, Orbit},
+        };
+        use std::{collections::BTreeMap, net::TcpListener};
+
+        let temp = tempfile::tempdir().unwrap();
+        let controller_key = Key::generate().unwrap();
+        let stalled_key = Key::from_seed(&[61; 32]).unwrap();
+        let healthy_key = Key::from_seed(&[62; 32]).unwrap();
+
+        // Peer 1 accepts the STOP TCP connection and stalls the handshake until released.
+        let stalled_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stalled_addr = stalled_listener.local_addr().unwrap().to_string();
+        let (stalled_accepted_tx, stalled_accepted_rx) = mpsc::channel();
+        let (release_stalled_tx, release_stalled_rx) = mpsc::channel();
+        let stalled_thread = thread::spawn(move || {
+            if let Ok((stream, _)) = stalled_listener.accept() {
+                let _ = stalled_accepted_tx.send(());
+                let _ = release_stalled_rx.recv_timeout(Duration::from_secs(5));
+                drop(stream);
+            }
+        });
+
+        // Peer 2 answers HELLO and records the STOP group immediately.
+        let healthy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap().to_string();
+        let (healthy_stopped_tx, healthy_stopped_rx) = mpsc::channel();
+        let healthy_thread = thread::spawn(move || {
+            let key = Key::from_seed(&[62; 32]).unwrap();
+            let (stream, _) = healthy_listener.accept().unwrap();
+            let mut session = Session::accept(stream, &key).unwrap();
+            let hello = Hello {
+                version: PROTOCOL_VERSION,
+                kind: "node".into(),
+                name: "healthy-peer".into(),
+                public_key: key.public().to_hex(),
+                controllers_revision: 1,
+                free_bytes: 1 << 40,
+                executable: Some("/bin/true".into()),
+                download_progress: true,
+                roce_hairpin: false,
+                sleep: false,
+                cache_capacity: false,
+                sparse_transfer: false,
+                rendezvous_auth: false,
+                self_update: false,
+                cli_version: None,
+                os: None,
+                arch: None,
+                instance_id: None,
+                roce_transport: false,
+            };
+            exchange_hello(&mut session, &hello).unwrap();
+            let (kind, body) = session.read_frame().unwrap();
+            assert_eq!(kind, frame::STOP);
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            session.write_frame(frame::OK, b"{}").unwrap();
+            let _ = healthy_stopped_tx.send(value["group"].as_str().unwrap().to_owned());
+        });
+
+        let stalled_node = Node {
+            name: "stalled-peer".into(),
+            fingerprint: stalled_key.public().fingerprint(),
+            public_key: stalled_key.public().to_hex(),
+            address: stalled_addr,
+        };
+        let healthy_node = Node {
+            name: "healthy-peer".into(),
+            fingerprint: healthy_key.public().fingerprint(),
+            public_key: healthy_key.public().to_hex(),
+            address: healthy_addr,
+        };
+        let orbit = Orbit {
+            controllers: None,
+            node: vec![stalled_node.clone(), healthy_node.clone()],
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        let client = Client::new(controller_key, orbit, temp.path().join("orbit.toml"));
+        let (_tx, ended) = mpsc::channel();
+        let peers = Peers {
+            client,
+            group: "parallel-stop-group".into(),
+            nodes: vec![stalled_node, healthy_node],
+            sockets: Vec::new(),
+            workers: Vec::new(),
+            ended,
+            remaining: 0,
+            rendezvous_token: None,
+        };
+
+        let drop_thread = thread::spawn(move || drop(peers));
+
+        // Both peers are contacted concurrently: healthy-peer must receive STOP while
+        // stalled-peer is still holding its handshake open.
+        stalled_accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stalled peer should be contacted during Drop");
+        let stopped_group = healthy_stopped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("healthy peer must receive STOP without waiting on stalled earlier peer");
+        assert_eq!(stopped_group, "parallel-stop-group");
+
+        // Release the stalled peer so Drop finishes cleanly.
+        let _ = release_stalled_tx.send(());
+        drop_thread.join().unwrap();
+        stalled_thread.join().unwrap();
+        healthy_thread.join().unwrap();
     }
 }

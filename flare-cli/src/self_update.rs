@@ -22,17 +22,19 @@ use flate2::read::DeflateDecoder;
 use flate2::read::MultiGzDecoder;
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::release::parse_pax_records;
 #[cfg(any(unix, test))]
 use crate::release::{
-    BoundedReader, c_str_field, discard_exact, drain_to_eof, parse_pax_records, parse_tar_octal,
-    read_full_block, validate_elf_header, verify_tar_checksum,
+    BoundedReader, PaxValue, c_str_field, discard_exact, drain_to_eof, parse_pax_record_updates,
+    parse_tar_octal, read_full_block, tar_padded_size, validate_elf_header, verify_tar_checksum,
 };
 pub use crate::release::{
     DEFAULT_RELEASE_BASE_URL, asset_name_for_platform, normalize_tag, strip_version_prefix,
 };
 use crate::release::{
     Failure, MAX_ARCHIVE_BYTES, MAX_EXPANDED_ARCHIVE_BYTES, check_release_transport_compat,
-    constant_time_equal, hex, probe_binary_version, sha256, unhex32,
+    constant_time_equal, hex, probe_binary_version, read_retry, sha256, unhex32,
 };
 
 const AUTO_CHECK_COOLDOWN_SECS: u64 = 6 * 3600;
@@ -392,12 +394,17 @@ fn http_agent(timeout: Duration, https_only: bool, follow_redirects: bool) -> ur
     builder.build().into()
 }
 
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
 /// Resolve the latest release tag via HTTP redirect on `<release_base_url>/latest`
 /// (avoiding unauthenticated GitHub REST API rate limits).
 pub fn resolve_latest_tag(release_base_url: &str) -> Result<String, Failure> {
     let base = release_base_url.trim_end_matches('/');
     let latest_url = format!("{base}/latest");
-    let https_only = base.starts_with("https://");
+    let https_only = is_https_url(base);
     let agent = http_agent(METADATA_TIMEOUT, https_only, false);
 
     let mut location: Option<String> = None;
@@ -513,7 +520,7 @@ pub fn fetch_verified_archive(
     asset_name: &str,
 ) -> Result<Vec<u8>, Failure> {
     let base = release_base_url.trim_end_matches('/');
-    let https_only = base.starts_with("https://");
+    let https_only = is_https_url(base);
     let sums_url = format!("{base}/download/{tag}/SHA256SUMS");
     let archive_url = format!("{base}/download/{tag}/{asset_name}");
     verify_official_download_url(base, &sums_url)?;
@@ -636,8 +643,10 @@ pub fn extract_tgz_to_dir(
     };
     let mut header = [0u8; 512];
     let mut gnu_long_name: Option<String> = None;
-    let mut pax_path: Option<String> = None;
-    let mut pax_size: Option<u64> = None;
+    let mut pax_path: Option<PaxValue<String>> = None;
+    let mut pax_size: Option<PaxValue<u64>> = None;
+    let mut pax_global_path: Option<String> = None;
+    let mut pax_global_size: Option<u64> = None;
     let mut entries = 0usize;
     let mut total_bytes = 0u64;
 
@@ -660,15 +669,11 @@ pub fn extract_tgz_to_dir(
             if header_size > 64 * 1024 {
                 return Err("tar PAX header exceeds 64 KiB".into());
             }
-            let padded_size = header_size
-                .checked_add(511)
-                .ok_or("tar entry size overflow")?
-                / 512
-                * 512;
+            let padded_size = tar_padded_size(header_size)?;
             let mut raw = vec![0u8; header_size as usize];
             decoder.read_exact(&mut raw)?;
             discard_exact(&mut decoder, padded_size - header_size)?;
-            let (p, s) = parse_pax_records(&raw)?;
+            let (p, s) = parse_pax_record_updates(&raw)?;
             if p.is_some() {
                 pax_path = p;
             }
@@ -679,12 +684,24 @@ pub fn extract_tgz_to_dir(
         }
 
         if typeflag == b'g' {
-            let padded_size = header_size
-                .checked_add(511)
-                .ok_or("tar entry size overflow")?
-                / 512
-                * 512;
-            discard_exact(&mut decoder, padded_size)?;
+            if header_size > 64 * 1024 {
+                return Err("tar PAX global extended header exceeds 64 KiB".into());
+            }
+            let padded_size = tar_padded_size(header_size)?;
+            let mut raw = vec![0u8; header_size as usize];
+            decoder.read_exact(&mut raw)?;
+            discard_exact(&mut decoder, padded_size - header_size)?;
+            let (p, s) = parse_pax_record_updates(&raw)?;
+            match p {
+                Some(PaxValue::Set(v)) => pax_global_path = Some(v),
+                Some(PaxValue::Clear) => pax_global_path = None,
+                None => {}
+            }
+            match s {
+                Some(PaxValue::Set(v)) => pax_global_size = Some(v),
+                Some(PaxValue::Clear) => pax_global_size = None,
+                None => {}
+            }
             continue;
         }
 
@@ -692,11 +709,7 @@ pub fn extract_tgz_to_dir(
             if header_size > 64 * 1024 {
                 return Err("tar GNU longname entry exceeds 64 KiB".into());
             }
-            let padded_size = header_size
-                .checked_add(511)
-                .ok_or("tar entry size overflow")?
-                / 512
-                * 512;
+            let padded_size = tar_padded_size(header_size)?;
             let mut raw = vec![0u8; header_size as usize];
             decoder.read_exact(&mut raw)?;
             discard_exact(&mut decoder, padded_size - header_size)?;
@@ -709,25 +722,41 @@ pub fn extract_tgz_to_dir(
             continue;
         }
 
-        let size = pax_size.take().unwrap_or(header_size);
-        let padded_size = size
-            .checked_add(511)
-            .ok_or("tar entry size overflow")?
-            / 512
-            * 512;
+        let raw_size = match pax_size.take() {
+            Some(PaxValue::Set(s)) => s,
+            Some(PaxValue::Clear) => header_size,
+            None => pax_global_size.unwrap_or(header_size),
+        };
+        // Directory headers carry no payload even if a header field or PAX global record sets size.
+        let size = if typeflag == b'5' { 0 } else { raw_size };
+        let padded_size = tar_padded_size(size)?;
 
-        let entry_path = if let Some(p) = pax_path.take() {
-            let _ = gnu_long_name.take();
-            p
-        } else if let Some(long) = gnu_long_name.take() {
-            long
-        } else {
-            let name = c_str_field(&header[0..100]);
-            let prefix = c_str_field(&header[345..500]);
-            if prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{prefix}/{name}")
+        let gnu_name = gnu_long_name.take();
+        let entry_path = match pax_path.take() {
+            Some(PaxValue::Set(path)) => path,
+            pax_update => {
+                let global_path = if matches!(pax_update, Some(PaxValue::Clear)) {
+                    None
+                } else {
+                    pax_global_path.as_deref()
+                };
+                if let Some(long) = gnu_name {
+                    long
+                } else if let Some(global) = global_path {
+                    global.to_owned()
+                } else {
+                    let name = c_str_field(&header[0..100]);
+                    let prefix = if &header[257..263] == b"ustar\0" {
+                        c_str_field(&header[345..500])
+                    } else {
+                        ""
+                    };
+                    if prefix.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{prefix}/{name}")
+                    }
+                }
             }
         };
 
@@ -1118,12 +1147,11 @@ fn find_zip_eocd(archive: &[u8]) -> Result<usize, Failure> {
     Err("release zip archive lacks an end-of-central-directory record".into())
 }
 
-fn read_file_prefix(path: &Path, max_len: usize) -> io::Result<Vec<u8>> {
-    let mut file = fs::File::open(path)?;
+fn read_prefix_from(reader: &mut impl Read, max_len: usize) -> io::Result<Vec<u8>> {
     let mut buf = vec![0u8; max_len];
     let mut read = 0;
     while read < max_len {
-        let n = file.read(&mut buf[read..])?;
+        let n = read_retry(reader, &mut buf[read..])?;
         if n == 0 {
             break;
         }
@@ -1131,6 +1159,11 @@ fn read_file_prefix(path: &Path, max_len: usize) -> io::Result<Vec<u8>> {
     }
     buf.truncate(read);
     Ok(buf)
+}
+
+fn read_file_prefix(path: &Path, max_len: usize) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    read_prefix_from(&mut file, max_len)
 }
 
 /// Verify a Windows PE executable header matches `expected_arch`.
@@ -1165,7 +1198,7 @@ fn copy_exact(reader: &mut impl Read, writer: &mut impl Write, mut remaining: u6
     let mut buf = [0u8; 32 * 1024];
     while remaining > 0 {
         let chunk = remaining.min(buf.len() as u64) as usize;
-        let n = reader.read(&mut buf[..chunk])?;
+        let n = read_retry(reader, &mut buf[..chunk])?;
         if n == 0 {
             return Err("truncated tar file entry in release archive".into());
         }
@@ -3446,5 +3479,242 @@ mod tests {
         assert!(reacquired.is_some());
         drop(reacquired);
         drop(inherited);
+    }
+
+    #[cfg(unix)]
+    fn build_raw_tar_header(
+        name: &str,
+        typeflag: u8,
+        size: u64,
+        magic: &[u8; 6],
+        version: &[u8; 2],
+        prefix_bytes: &[u8],
+    ) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        header[100..107].copy_from_slice(b"0000755");
+        header[108..115].copy_from_slice(b"0000000");
+        header[116..123].copy_from_slice(b"0000000");
+        let size_octal = format!("{size:011o}");
+        header[124..135].copy_from_slice(size_octal.as_bytes());
+        header[136..147].copy_from_slice(b"00000000000");
+        header[148..156].fill(b' ');
+        header[156] = typeflag;
+        header[257..263].copy_from_slice(magic);
+        header[263..265].copy_from_slice(version);
+        header[345..345 + prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        let checksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        let checksum_octal = format!("{checksum:06o}\0 ");
+        header[148..156].copy_from_slice(checksum_octal.as_bytes());
+        header
+    }
+
+    #[cfg(unix)]
+    fn append_tar_entry(tar: &mut Vec<u8>, header: [u8; 512], payload: &[u8]) {
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(payload);
+        let rem = payload.len() % 512;
+        if rem != 0 {
+            tar.resize(tar.len() + (512 - rem), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn gzip_tar(mut tar: Vec<u8>) -> Vec<u8> {
+        tar.resize(tar.len() + 1024, 0);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&tar).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!("{key}={value}\n");
+        let mut total = body.len() + 2;
+        while format!("{total} ").len() + body.len() != total {
+            total = format!("{total} ").len() + body.len();
+        }
+        format!("{total} {body}").into_bytes()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tgz_ignores_gnu_tar_atime_prefix_and_preserves_ustar_prefix() {
+        let elf = fake_elf("x86_64", b"gnu-tar-elf");
+        let mut tar = Vec::new();
+        // GNU tar ("ustar  \0") stores atime/ctime starting at byte 345, not a POSIX prefix.
+        let gnu_hdr = build_raw_tar_header(
+            "flare/flare",
+            b'0',
+            elf.len() as u64,
+            b"ustar ",
+            b" \0",
+            b"14567012345\0",
+        );
+        append_tar_entry(&mut tar, gnu_hdr, &elf);
+        let gnu_tgz = gzip_tar(tar);
+
+        let dest = tempfile::tempdir().unwrap();
+        extract_tgz_to_dir(&gnu_tgz, dest.path(), "x86_64").unwrap();
+        assert_eq!(fs::read(dest.path().join("flare")).unwrap(), elf);
+
+        // POSIX ustar ("ustar\0" + "00") continues to join prefix and name.
+        let mut ustar_tar = Vec::new();
+        let ustar_hdr = build_raw_tar_header(
+            "flare",
+            b'0',
+            elf.len() as u64,
+            b"ustar\0",
+            b"00",
+            b"flare",
+        );
+        append_tar_entry(&mut ustar_tar, ustar_hdr, &elf);
+        let ustar_tgz = gzip_tar(ustar_tar);
+
+        let dest2 = tempfile::tempdir().unwrap();
+        extract_tgz_to_dir(&ustar_tgz, dest2.path(), "x86_64").unwrap();
+        assert_eq!(fs::read(dest2.path().join("flare")).unwrap(), elf);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tgz_applies_pax_global_headers_clear_records_and_zero_dir_size() {
+        let elf = fake_elf("x86_64", b"pax-global-elf");
+        let notice = b"license-notice";
+        let mut tar = Vec::new();
+
+        // PAX global header sets default path and size for subsequent entries.
+        let mut global_pax = pax_record("path", "flare/licenses/NOTICE.txt");
+        global_pax.extend_from_slice(&pax_record("size", &notice.len().to_string()));
+        let g_hdr = build_raw_tar_header(
+            "pax_global_header",
+            b'g',
+            global_pax.len() as u64,
+            b"ustar\0",
+            b"00",
+            b"",
+        );
+        append_tar_entry(&mut tar, g_hdr, &global_pax);
+
+        // Directory header with PAX path clear and nonzero header size must not consume the next header.
+        let clear_path = pax_record("path", "");
+        let x_dir_hdr = build_raw_tar_header(
+            "pax_x_dir",
+            b'x',
+            clear_path.len() as u64,
+            b"ustar\0",
+            b"00",
+            b"",
+        );
+        append_tar_entry(&mut tar, x_dir_hdr, &clear_path);
+        let dir_hdr = build_raw_tar_header("flare/", b'5', 512, b"ustar\0", b"00", b"");
+        tar.extend_from_slice(&dir_hdr);
+
+        // Regular file inheriting both global PAX path and size (header name/size are placeholders).
+        let inherited_hdr =
+            build_raw_tar_header("ignored/placeholder", b'0', 0, b"ustar\0", b"00", b"");
+        append_tar_entry(&mut tar, inherited_hdr, notice);
+
+        // Per-entry PAX clear removes both global path and size so header name and size take effect.
+        let mut clear_both = pax_record("path", "");
+        clear_both.extend_from_slice(&pax_record("size", ""));
+        let x_elf_hdr = build_raw_tar_header(
+            "pax_x_elf",
+            b'x',
+            clear_both.len() as u64,
+            b"ustar\0",
+            b"00",
+            b"",
+        );
+        append_tar_entry(&mut tar, x_elf_hdr, &clear_both);
+        let elf_hdr = build_raw_tar_header(
+            "flare/flare",
+            b'0',
+            elf.len() as u64,
+            b"ustar\0",
+            b"00",
+            b"",
+        );
+        append_tar_entry(&mut tar, elf_hdr, &elf);
+
+        let tgz = gzip_tar(tar);
+        let dest = tempfile::tempdir().unwrap();
+        extract_tgz_to_dir(&tgz, dest.path(), "x86_64").unwrap();
+        assert_eq!(fs::read(dest.path().join("flare")).unwrap(), elf);
+        assert_eq!(
+            fs::read(dest.path().join("licenses/NOTICE.txt")).unwrap(),
+            notice
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tgz_rejects_oversized_pax_global_header() {
+        let mut tar = Vec::new();
+        let oversized = (64 * 1024 + 1) as u64;
+        let g_hdr = build_raw_tar_header("pax_global", b'g', oversized, b"ustar\0", b"00", b"");
+        tar.extend_from_slice(&g_hdr);
+        let tgz = gzip_tar(tar);
+
+        let dest = tempfile::tempdir().unwrap();
+        let err = extract_tgz_to_dir(&tgz, dest.path(), "x86_64")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("64 KiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn copy_exact_and_read_prefix_retry_interrupted_reads() {
+        struct InterruptedOnceReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupted: bool,
+        }
+
+        impl Read for InterruptedOnceReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.len()).min(3);
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let payload = b"0123456789abcdef";
+        let mut reader = InterruptedOnceReader {
+            data: payload,
+            pos: 0,
+            interrupted: false,
+        };
+        let prefix = read_prefix_from(&mut reader, 10).unwrap();
+        assert_eq!(prefix, &payload[..10]);
+
+        #[cfg(unix)]
+        {
+            let mut reader = InterruptedOnceReader {
+                data: payload,
+                pos: 0,
+                interrupted: false,
+            };
+            let mut out = Vec::new();
+            copy_exact(&mut reader, &mut out, payload.len() as u64).unwrap();
+            assert_eq!(out, payload);
+        }
+    }
+
+    #[test]
+    fn is_https_url_matches_scheme_case_insensitively() {
+        assert!(is_https_url("https://github.com/NVIDIA/hyperflare-inference/releases"));
+        assert!(is_https_url("HTTPS://github.com/NVIDIA/hyperflare-inference/releases"));
+        assert!(is_https_url("Https://example.com/releases"));
+        assert!(!is_https_url("http://127.0.0.1:8080/releases"));
+        assert!(!is_https_url("HTTP://127.0.0.1:8080/releases"));
+        assert!(!is_https_url("https:"));
     }
 }

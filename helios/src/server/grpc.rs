@@ -75,6 +75,7 @@ fn tool_parser_kind_name(kind: ToolParserKind) -> &'static str {
         ToolParserKind::TmlJson => "tml_json",
         ToolParserKind::TaggedJson => "tagged_json",
         ToolParserKind::DelimitedArgsJson => "delimited_args_json",
+        ToolParserKind::XmlFunctionElements => "xml_function_elements",
     }
 }
 
@@ -86,6 +87,7 @@ fn supports_strict_tools_dialect(kind: ToolParserKind) -> bool {
             | ToolParserKind::Dsml
             | ToolParserKind::QwenCoder
             | ToolParserKind::GlmArgumentTags
+            | ToolParserKind::XmlFunctionElements
     )
 }
 
@@ -1440,20 +1442,6 @@ impl ActiveTurnTask {
     }
 }
 
-async fn send_session_event(
-    tx: &mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
-    sequence: &mut u64,
-    event: session_server_event::Event,
-) -> bool {
-    *sequence += 1;
-    tx.send(Ok(SessionServerEvent {
-        sequence: *sequence,
-        event: Some(event),
-    }))
-    .await
-    .is_ok()
-}
-
 fn make_session_error(
     code: impl Into<String>,
     message: impl Into<String>,
@@ -1466,12 +1454,125 @@ fn make_session_error(
 
 async fn run_session_loop(
     state: Arc<HttpState>,
-    mut inbound: Streaming<SessionClientEvent>,
+    inbound: Streaming<SessionClientEvent>,
     out_tx: mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
 ) {
-    let mut shutdown = state.shutdown_tx.subscribe();
+    let shutdown = state.shutdown_tx.subscribe();
+    let spawn_state = state.clone();
+    run_session_loop_with_stream(shutdown, inbound, out_tx, move |start, turn_tx| {
+        let turn_state = spawn_state.clone();
+        tokio::spawn(async move {
+            run_session_turn(turn_state, start, turn_tx).await;
+        })
+    })
+    .await;
+}
+
+async fn apply_session_client_event<F>(
+    msg: SessionClientEvent,
+    active_turn: &mut Option<ActiveTurnTask>,
+    pending_turn: &mut Option<TurnOutput>,
+    pending_error: &mut Option<session_server_event::Event>,
+    spawn_turn: &mut F,
+) where
+    F: FnMut(StartTurn, mpsc::Sender<TurnOutput>) -> tokio::task::JoinHandle<()>,
+{
+    match msg.event {
+        Some(session_client_event::Event::Cancel(_)) => {
+            if let Some(turn) = active_turn.take() {
+                // Aborting and awaiting the turn task drops the active `Generation` handle and
+                // releases its ingress permit before returning control to the session loop.
+                turn.cancel().await;
+            }
+            // Drop any backpressured event belonging to the cancelled turn.
+            *pending_turn = None;
+        }
+        Some(session_client_event::Event::Start(start)) => {
+            if active_turn.is_some() {
+                *pending_error = Some(make_session_error(
+                    "failed_precondition",
+                    "a turn is already in progress in this session",
+                ));
+                return;
+            }
+            let (turn_tx, turn_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
+            let handle = spawn_turn(start, turn_tx);
+            *active_turn = Some(ActiveTurnTask {
+                handle,
+                rx: turn_rx,
+            });
+        }
+        None => {
+            *pending_error = Some(make_session_error(
+                "invalid_argument",
+                "empty SessionClientEvent",
+            ));
+        }
+    }
+}
+
+fn try_flush_pending_outbound(
+    out_tx: &mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
+    sequence: &mut u64,
+    active_turn: &mut Option<ActiveTurnTask>,
+    pending_error: &mut Option<session_server_event::Event>,
+    pending_turn: &mut Option<TurnOutput>,
+) -> bool {
+    loop {
+        if let Some(error_event) = pending_error.take() {
+            match out_tx.try_reserve() {
+                Ok(permit) => {
+                    *sequence = sequence.saturating_add(1);
+                    permit.send(Ok(SessionServerEvent {
+                        sequence: *sequence,
+                        event: Some(error_event),
+                    }));
+                    continue;
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    *pending_error = Some(error_event);
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => return false,
+            }
+        }
+        if let Some(output) = pending_turn.take() {
+            match out_tx.try_reserve() {
+                Ok(permit) => {
+                    *sequence = sequence.saturating_add(1);
+                    permit.send(Ok(SessionServerEvent {
+                        sequence: *sequence,
+                        event: Some(output.event),
+                    }));
+                    if output.terminal {
+                        *active_turn = None;
+                    }
+                    continue;
+                }
+                Err(mpsc::error::TrySendError::Full(())) => {
+                    *pending_turn = Some(output);
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Closed(())) => return false,
+            }
+        }
+        return true;
+    }
+}
+
+async fn run_session_loop_with_stream<S, F>(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut inbound: S,
+    out_tx: mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
+    mut spawn_turn: F,
+) where
+    S: futures_util::Stream<Item = std::result::Result<SessionClientEvent, Status>> + Unpin,
+    F: FnMut(StartTurn, mpsc::Sender<TurnOutput>) -> tokio::task::JoinHandle<()>,
+{
     let mut sequence: u64 = 0;
     let mut active_turn: Option<ActiveTurnTask> = None;
+    let mut pending_error: Option<session_server_event::Event> = None;
+    let mut pending_turn: Option<TurnOutput> = None;
 
     loop {
         if *shutdown.borrow() {
@@ -1479,6 +1580,69 @@ async fn run_session_loop(
                 turn.abort();
             }
             break;
+        }
+
+        if pending_error.is_some() || pending_turn.is_some() {
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        if let Some(turn) = active_turn.take() {
+                            turn.abort();
+                        }
+                        break;
+                    }
+                }
+                permit = out_tx.reserve() => {
+                    match permit {
+                        Ok(permit) => {
+                            if let Some(error_event) = pending_error.take() {
+                                sequence = sequence.saturating_add(1);
+                                permit.send(Ok(SessionServerEvent {
+                                    sequence,
+                                    event: Some(error_event),
+                                }));
+                            } else if let Some(output) = pending_turn.take() {
+                                sequence = sequence.saturating_add(1);
+                                permit.send(Ok(SessionServerEvent {
+                                    sequence,
+                                    event: Some(output.event),
+                                }));
+                                if output.terminal {
+                                    active_turn = None;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(turn) = active_turn.take() {
+                                turn.abort();
+                            }
+                            break;
+                        }
+                    }
+                }
+                maybe_client = inbound.next() => {
+                    match maybe_client {
+                        Some(Ok(msg)) => {
+                            apply_session_client_event(
+                                msg,
+                                &mut active_turn,
+                                &mut pending_turn,
+                                &mut pending_error,
+                                &mut spawn_turn,
+                            )
+                            .await;
+                        }
+                        Some(Err(_)) | None => {
+                            if let Some(turn) = active_turn.take() {
+                                turn.abort();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
         }
 
         if let Some(turn) = active_turn.as_mut() {
@@ -1500,82 +1664,18 @@ async fn run_session_loop(
                 maybe_event = turn.rx.recv() => {
                     match maybe_event {
                         Some(output) => {
-                            let terminal = output.terminal;
-                            let mut pending_event = Some(output.event);
-                            let mut keep_running = true;
-                            while let Some(event) = pending_event.take() {
-                                tokio::select! {
-                                    biased;
-                                    _ = shutdown.changed() => {
-                                        if *shutdown.borrow() {
-                                            if let Some(turn) = active_turn.take() {
-                                                turn.abort();
-                                            }
-                                            keep_running = false;
-                                        } else {
-                                            pending_event = Some(event);
-                                        }
-                                    }
-                                    maybe_client = inbound.next() => {
-                                        match maybe_client {
-                                            Some(Ok(msg)) => {
-                                                if matches!(
-                                                    msg.event,
-                                                    Some(session_client_event::Event::Cancel(_))
-                                                ) {
-                                                    if let Some(turn) = active_turn.take() {
-                                                        turn.cancel().await;
-                                                    }
-                                                    // Drop the backpressured event from the cancelled turn.
-                                                    break;
-                                                }
-                                                if !handle_session_client_event(
-                                                    &state,
-                                                    msg,
-                                                    &out_tx,
-                                                    &mut sequence,
-                                                    &mut active_turn,
-                                                ).await {
-                                                    if let Some(turn) = active_turn.take() {
-                                                        turn.abort();
-                                                    }
-                                                    keep_running = false;
-                                                    break;
-                                                }
-                                                pending_event = Some(event);
-                                            }
-                                            Some(Err(_)) | None => {
-                                                if let Some(turn) = active_turn.take() {
-                                                    turn.abort();
-                                                }
-                                                keep_running = false;
-                                            }
-                                        }
-                                    }
-                                    permit = out_tx.reserve() => {
-                                        match permit {
-                                            Ok(permit) => {
-                                                sequence = sequence.saturating_add(1);
-                                                permit.send(Ok(SessionServerEvent {
-                                                    sequence,
-                                                    event: Some(event),
-                                                }));
-                                            }
-                                            Err(_) => {
-                                                if let Some(turn) = active_turn.take() {
-                                                    turn.abort();
-                                                }
-                                                keep_running = false;
-                                            }
-                                        }
-                                    }
+                            pending_turn = Some(output);
+                            if !try_flush_pending_outbound(
+                                &out_tx,
+                                &mut sequence,
+                                &mut active_turn,
+                                &mut pending_error,
+                                &mut pending_turn,
+                            ) {
+                                if let Some(turn) = active_turn.take() {
+                                    turn.abort();
                                 }
-                            }
-                            if !keep_running {
                                 break;
-                            }
-                            if terminal {
-                                active_turn = None;
                             }
                         }
                         None => {
@@ -1586,13 +1686,21 @@ async fn run_session_loop(
                 maybe_client = inbound.next() => {
                     match maybe_client {
                         Some(Ok(msg)) => {
-                            if !handle_session_client_event(
-                                &state,
+                            apply_session_client_event(
                                 msg,
+                                &mut active_turn,
+                                &mut pending_turn,
+                                &mut pending_error,
+                                &mut spawn_turn,
+                            )
+                            .await;
+                            if !try_flush_pending_outbound(
                                 &out_tx,
                                 &mut sequence,
                                 &mut active_turn,
-                            ).await {
+                                &mut pending_error,
+                                &mut pending_turn,
+                            ) {
                                 if let Some(turn) = active_turn.take() {
                                     turn.abort();
                                 }
@@ -1619,13 +1727,21 @@ async fn run_session_loop(
                 maybe_client = inbound.next() => {
                     match maybe_client {
                         Some(Ok(msg)) => {
-                            if !handle_session_client_event(
-                                &state,
+                            apply_session_client_event(
                                 msg,
+                                &mut active_turn,
+                                &mut pending_turn,
+                                &mut pending_error,
+                                &mut spawn_turn,
+                            )
+                            .await;
+                            if !try_flush_pending_outbound(
                                 &out_tx,
                                 &mut sequence,
                                 &mut active_turn,
-                            ).await {
+                                &mut pending_error,
+                                &mut pending_turn,
+                            ) {
                                 if let Some(turn) = active_turn.take() {
                                     turn.abort();
                                 }
@@ -1636,56 +1752,6 @@ async fn run_session_loop(
                     }
                 }
             }
-        }
-    }
-}
-
-async fn handle_session_client_event(
-    state: &Arc<HttpState>,
-    msg: SessionClientEvent,
-    out_tx: &mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
-    sequence: &mut u64,
-    active_turn: &mut Option<ActiveTurnTask>,
-) -> bool {
-    match msg.event {
-        Some(session_client_event::Event::Cancel(_)) => {
-            if let Some(turn) = active_turn.take() {
-                // Aborting and awaiting the turn task drops the active `Generation` handle and
-                // releases its ingress permit before returning control to the session loop.
-                turn.cancel().await;
-            }
-            true
-        }
-        Some(session_client_event::Event::Start(start)) => {
-            if active_turn.is_some() {
-                return send_session_event(
-                    out_tx,
-                    sequence,
-                    make_session_error(
-                        "failed_precondition",
-                        "a turn is already in progress in this session",
-                    ),
-                )
-                .await;
-            }
-            let (turn_tx, turn_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
-            let turn_state = state.clone();
-            let handle = tokio::spawn(async move {
-                run_session_turn(turn_state, start, turn_tx).await;
-            });
-            *active_turn = Some(ActiveTurnTask {
-                handle,
-                rx: turn_rx,
-            });
-            true
-        }
-        None => {
-            send_session_event(
-                out_tx,
-                sequence,
-                make_session_error("invalid_argument", "empty SessionClientEvent"),
-            )
-            .await
         }
     }
 }
@@ -2807,5 +2873,313 @@ mod tests {
             common_conditioned_prefix_len(&tokens, &[img_a, img_late], &tokens_short, &[img_a]),
             5
         );
+    }
+
+    fn channel_stream(
+        mut rx: mpsc::Receiver<std::result::Result<SessionClientEvent, Status>>,
+    ) -> impl futures_util::Stream<Item = std::result::Result<SessionClientEvent, Status>> + Unpin
+    {
+        Box::pin(async_stream::stream! {
+            while let Some(item) = rx.recv().await {
+                yield item;
+            }
+        })
+    }
+
+    fn fill_outbound_channel(
+        tx: &mpsc::Sender<std::result::Result<SessionServerEvent, Status>>,
+    ) {
+        for seq in 0..SESSION_EVENT_BUFFER {
+            tx.try_send(Ok(SessionServerEvent {
+                sequence: seq as u64,
+                event: Some(make_session_error("prefill", "fill")),
+            }))
+            .expect("buffer should accept prefill");
+        }
+    }
+
+    #[tokio::test]
+    async fn session_loop_shutdown_unblocks_when_backpressured_after_duplicate_start() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, _out_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
+        fill_outbound_channel(&out_tx);
+
+        let turn_dropped = Arc::new(AtomicBool::new(false));
+        let turn_started = Arc::new(tokio::sync::Notify::new());
+        let drop_for_turn = Arc::clone(&turn_dropped);
+        let started_for_turn = Arc::clone(&turn_started);
+
+        let loop_task = tokio::spawn(run_session_loop_with_stream(
+            shutdown_rx,
+            channel_stream(in_rx),
+            out_tx,
+            move |_start, turn_tx| {
+                let drop_flag = DropFlag(Arc::clone(&drop_for_turn));
+                let notify = Arc::clone(&started_for_turn);
+                tokio::spawn(async move {
+                    let _guard = drop_flag;
+                    notify.notify_one();
+                    // Emit one event so the session loop enters the backpressured path.
+                    let _ = emit_turn(
+                        &turn_tx,
+                        session_server_event::Event::TextDelta(TextDelta {
+                            text: "delta".into(),
+                        }),
+                        false,
+                    )
+                    .await;
+                    std::future::pending::<()>().await;
+                })
+            },
+        ));
+
+        in_tx
+            .send(Ok(SessionClientEvent {
+                event: Some(session_client_event::Event::Start(StartTurn::default())),
+            }))
+            .await
+            .unwrap();
+        turn_started.notified().await;
+        // Give the session loop a tick to pull the turn output and park on full `out_tx`.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Send a duplicate Start and an empty event while `out_tx` is completely full.
+        // Previously `handle_session_client_event` blocked forever on `out_tx.send().await`.
+        in_tx
+            .send(Ok(SessionClientEvent {
+                event: Some(session_client_event::Event::Start(StartTurn::default())),
+            }))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(SessionClientEvent { event: None }))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("session loop must exit promptly on shutdown under backpressure")
+            .unwrap();
+
+        // Wait briefly for the aborted turn task's destructor to run.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !turn_dropped.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            turn_dropped.load(Ordering::Acquire),
+            "active turn must be aborted and dropped on shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_loop_cancel_aborts_turn_when_backpressured_after_duplicate_start() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
+        fill_outbound_channel(&out_tx);
+
+        let turn_dropped = Arc::new(AtomicBool::new(false));
+        let turn_started = Arc::new(tokio::sync::Notify::new());
+        let drop_for_turn = Arc::clone(&turn_dropped);
+        let started_for_turn = Arc::clone(&turn_started);
+
+        let loop_task = tokio::spawn(run_session_loop_with_stream(
+            shutdown_rx,
+            channel_stream(in_rx),
+            out_tx,
+            move |_start, turn_tx| {
+                let drop_flag = DropFlag(Arc::clone(&drop_for_turn));
+                let notify = Arc::clone(&started_for_turn);
+                tokio::spawn(async move {
+                    let _guard = drop_flag;
+                    notify.notify_one();
+                    let _ = emit_turn(
+                        &turn_tx,
+                        session_server_event::Event::TextDelta(TextDelta {
+                            text: "delta".into(),
+                        }),
+                        false,
+                    )
+                    .await;
+                    std::future::pending::<()>().await;
+                })
+            },
+        ));
+
+        in_tx
+            .send(Ok(SessionClientEvent {
+                event: Some(session_client_event::Event::Start(StartTurn::default())),
+            }))
+            .await
+            .unwrap();
+        turn_started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Duplicate Start under full backpressure followed by Cancel.
+        in_tx
+            .send(Ok(SessionClientEvent {
+                event: Some(session_client_event::Event::Start(StartTurn::default())),
+            }))
+            .await
+            .unwrap();
+        in_tx
+            .send(Ok(SessionClientEvent {
+                event: Some(session_client_event::Event::Cancel(proto::CancelTurn {})),
+            }))
+            .await
+            .unwrap();
+
+        // Active turn must be cancelled and dropped even while `out_rx` stays completely full.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !turn_dropped.load(Ordering::Acquire) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            turn_dropped.load(Ordering::Acquire),
+            "Cancel must abort active turn even when outbound channel is full"
+        );
+
+        // Draining outbound delivers the failed_precondition error; closing inbound exits cleanly.
+        for _ in 0..SESSION_EVENT_BUFFER {
+            let _ = out_rx.recv().await.unwrap();
+        }
+        let err_event = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .expect("queued session error should flush once outbound drains")
+            .unwrap()
+            .unwrap();
+        match err_event.event {
+            Some(session_server_event::Event::Error(e)) => {
+                assert_eq!(e.code, "failed_precondition");
+            }
+            other => panic!("expected failed_precondition error, got {other:?}"),
+        }
+
+        drop(in_tx);
+        tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("session loop should exit when inbound closes")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_loop_idle_backpressured_error_exits_on_inbound_close() {
+        use std::time::Duration;
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, _out_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
+        fill_outbound_channel(&out_tx);
+
+        let loop_task = tokio::spawn(run_session_loop_with_stream(
+            shutdown_rx,
+            channel_stream(in_rx),
+            out_tx,
+            |_start, _turn_tx| tokio::spawn(async {}),
+        ));
+
+        in_tx
+            .send(Ok(SessionClientEvent { event: None }))
+            .await
+            .unwrap();
+        drop(in_tx);
+
+        tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("idle backpressured session loop must exit when client disconnects")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_loop_detects_closed_outbound_while_inbound_stays_ready() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+            time::Duration,
+        };
+
+        struct AlwaysReadyInbound {
+            out_rx: Option<mpsc::Receiver<std::result::Result<SessionServerEvent, Status>>>,
+            polls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl futures_util::Stream for AlwaysReadyInbound {
+            type Item = std::result::Result<SessionClientEvent, Status>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                let count = self.polls.fetch_add(1, Ordering::AcqRel) + 1;
+                if count == 2 {
+                    // Drop the outbound receiver once the loop has entered the pending-outbound
+                    // select branch while inbound continues returning Ready on every poll.
+                    self.out_rx.take();
+                }
+                Poll::Ready(Some(Ok(SessionClientEvent { event: None })))
+            }
+        }
+
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (out_tx, out_rx) = mpsc::channel(SESSION_EVENT_BUFFER);
+        fill_outbound_channel(&out_tx);
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inbound = AlwaysReadyInbound {
+            out_rx: Some(out_rx),
+            polls: Arc::clone(&polls),
+        };
+
+        let loop_task = tokio::spawn(run_session_loop_with_stream(
+            shutdown_rx,
+            inbound,
+            out_tx,
+            |_start, _turn_tx| tokio::spawn(async {}),
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), loop_task)
+            .await
+            .expect("closed outbound receiver must not be starved by ready inbound frames")
+            .unwrap();
+        assert_eq!(
+            polls.load(Ordering::Acquire),
+            2,
+            "session loop should observe closed outbound immediately after out_rx drops"
+        );
+    }
+
+    #[test]
+    fn xml_function_elements_advertises_name_and_strict_tools_capability() {
+        assert_eq!(
+            tool_parser_kind_name(ToolParserKind::XmlFunctionElements),
+            "xml_function_elements"
+        );
+        assert!(supports_strict_tools_dialect(
+            ToolParserKind::XmlFunctionElements
+        ));
+        assert!(!supports_strict_tools_dialect(ToolParserKind::TaggedJson));
     }
 }

@@ -412,7 +412,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   (default: `[paths].video_dir`, else `~/.cache/flare/videos`).
   `--audio-voices-dir PATH` sets the directory storing `/v1/audio/voices`
   uploaded reference metadata and WAV files (default: `[paths].audio_voices_dir`,
-  else `~/.cache/flare/voices`). Non-loopback listeners
+  else `~/.cache/flare/voices`). `--adapter-dir PATH` (repeatable; additive with
+  `[paths].adapter_dirs` and `<core_cache>/adapters`) adds extra non-cache-managed
+  directories of prepared adapter cores scanned alongside `<core_cache>/adapters`,
+  with explicit CLI directories checked before configured directories and the
+  managed cache. Non-loopback listeners
   advertise `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server]
   advertise = false` ([mDNS advertisement](api.md#mdns-advertisement)).
 - **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
@@ -482,13 +486,14 @@ classes outside the serving policy engine:
   to `memory`.
 - `unified_shared`: unified-DRAM workstations shared with an interactive
   desktop (Windows integrated SM121, such as RTX Spark). When `--memory-limit`
-  is omitted, automatic serving caps combined GPU and host serving allocations
-  at `min(50% of CUDA-visible total memory, available unified DRAM after
-  reserves, obtainable Windows commit)`, caps automatic concurrency at
-  `min(max_active, 4)`, and resolves `--kv-cache-limit auto` to `shared`
+  is omitted, the combined GPU and host budget starts at half of installed
+  RAM, capped at 80% of initially free unified memory. Available unified
+  DRAM after reserves and obtainable Windows commit bound every budget. Flare caps
+  automatic concurrency at `min(max_active, 4)` and resolves
+  `--kv-cache-limit auto` to `shared`
   (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)`
-  tokens plus private draft pages) so small models do not pin the entire 50%
-  ceiling at startup. Passing `--memory-limit greedy` or a numeric
+  tokens plus private draft pages) so small models do not pin the entire
+  budget at startup. Passing `--memory-limit greedy` or a numeric
   `--memory-limit` promotes concurrency and `--kv-cache-limit auto` resolution
   to `unified_dedicated` (`min(max_active, 8)` and `memory`).
 
@@ -543,14 +548,31 @@ retry. Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 On RTX Spark workstations running Windows (`unified_shared`, integrated SM121),
-Flare defaults to 50% of CUDA-visible unified memory. A GPU reporting 64 GiB
-gives Flare at most 32 GiB, whether other applications start before or after
-Flare. Available memory after the usual reserves and the Windows commit limit
-can reduce the budget further. The ceiling applies once across all integrated
-ranks on a host.
+the initial budget is `min(50% of installed RAM, 80% of free unified memory)`.
+Flare measures free memory before CUDA context creation and bounds it by
+CUDA-visible capacity and available Windows commit. All integrated ranks on
+the host share this budget. If Windows cannot report installed RAM, Flare
+starts at 50% of free unified memory.
+
+With 32 GiB installed, the initial budget stays at 16 GiB while at least
+20 GiB is free. With 16 GiB free, the 80% ceiling limits Flare to 12.8 GiB.
+
+Automatic single-host selection retries at the next multiple of 5% of free
+memory above the initial budget, then in five-point steps through 80%.
+If the initial choice offloads weights, Flare keeps that plan unless a
+resident deployment meets the preferred KV target without a single-request
+retry. For an explicit token target, the preferred fit includes up to 1 GiB
+for the automatic disk embedding row cache. The minimum fit still allows a
+smaller cache. Explicit embedding cache sizes take precedence.
+
+If nothing fits initially, Flare tries both resident and offload
+deployments. It keeps the first usable budget for each deployment while
+looking for a multi-request fit at the preferred context. A resident plan
+meeting that target ends the search. Pinning a deployment with
+`--deployment` skips the comparison.
 
 `--memory-limit greedy` uses available memory after the usual reserves without
-the 50% shared-workstation ceiling and promotes automatic concurrency and KV
+the shared-workstation ceiling and promotes automatic concurrency and KV
 policy to `unified_dedicated`. This is the default on discrete GPUs and
 dedicated Linux unified-memory hosts, including DGX Spark. Set
 `limit = "greedy"` under `[memory]` to persist that choice. The command line
@@ -695,9 +717,12 @@ flare run ORG/MODEL@gb202 --filename model.safetensors --gpus 0,1,2,3
 ```
 Repositories hold prepared cores on GPU platform revisions such as `ad102`,
 `ga100` and `gb202`. Auto-detection queries PCI IDs via NVML in a short-lived
-process without initializing CUDA. It falls back to CUDA compute capability for
-`ga10b` and `gb10b`. Select GPUs of one platform or pass `--revision`, which
-also works without GPUs.
+process without initializing CUDA, and treats empty, whitespace, or
+leading-negative `CUDA_VISIBLE_DEVICES` masks as hiding all GPUs. When NVML
+omits PCI or capability data, is unavailable, or reports zero devices,
+detection falls back to CUDA driver compute capability for `ga10b` and
+`gb10b`. Select GPUs of one platform or pass `--revision`, which also works
+without GPUs.
 
 If the Hub returns HTTP 404 for an exact platform name in
 [`PLATFORMS`](../helios/src/core/naming.rs), Flare tries `<platform>-tp<K>`
@@ -813,7 +838,7 @@ below; additional optional keys are accepted when added manually:
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca`, `pool_cert`, `pool_key`, `pool_token_file` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `adapter_dirs` (list of additional non-cache-managed adapter directories scanned alongside `<core_cache>/adapters`), `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 | `[updates]` | *(omitted)* | `auto` (`true` or `false`; overrides standalone background auto-updates for installations carrying `install.json`; `deny_unknown_fields` in native Flare) |
 
@@ -822,7 +847,7 @@ keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `embedding_table_storage`), `[models.<name>]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
-`audio_voices_dir`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
+`audio_voices_dir`, `adapter_dirs`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
 and `[updates]`, ignoring unused keys
 everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
@@ -971,10 +996,11 @@ compatible GPU.
 Shared with `flare models inspect`. Existing, absolute, `./`, or `../` paths
 take precedence over `MODEL[@VERSION]` even with `@`. Verifies signed index and
 companion layout offline without weights, executables, CUDA, or consent prompts.
-Multi-deployment cores need `--deployment ID` or unique `--tensor-parallel N`
-(`flare run`, `flare orbit run`, and `flare orbit push` also accept
-`--deployment ID` on payload cores, omitting it to select automatically from
-hardware memory and serving flags); `--rank N` inspects one rank. Additive
+Multi-deployment cores need `--deployment ID` or a unique `--tensor-parallel N`.
+If both are supplied, `flare inspect` rejects a size that conflicts with the named
+deployment. `flare run`, `flare orbit run`, and `flare orbit push` also accept
+`--deployment ID` on payload cores and otherwise select automatically from
+hardware memory and serving flags. `--rank N` inspects one rank. Additive
 flags: `--memory-map`, `--graphs`, `--frontend`, `--all`, `--json`, `--plain`,
 `--unverified` (primary metadata only; conflicts with `--publisher-keys` /
 `--trust-store`). Declaring `DEVICE_POOL`, `async_transfers`, `external_extents`,
@@ -992,7 +1018,7 @@ fits the selected verification token capacity.
 
 ### 5.4 `flare doctor`
 
-Checks Linux TP readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
+Checks Linux host preflight readiness (`flare doctor [--gpus N[,N...]] [--json | --plain]`)
 via NVML without creating a CUDA context:
 
 - **Linux PCIe `TP > 1`** (`not_applicable` if all selected pairs have NVLink):
@@ -1012,6 +1038,21 @@ via NVML without creating a CUDA context:
   direct vs 1500 ring/switched). Applies the host's `[roce] devices` as serving
   does, naming the active devices it excludes and warning on a listed device
   serving cannot use, and states the `[roce] traffic_class` of the queue pairs.
+- **Linux Transparent Hugepages (`host.thp`)** (runs on all Linux hosts,
+  independent of GPU count or interconnect; omitted when
+  `/sys/kernel/mm/transparent_hugepage` is absent): reads `enabled`, `defrag`,
+  and `hpage_pmd_size` (validated against the kernel base page size with
+  2/32/512 MiB fallback for 4/16/64 KiB pages when `hpage_pmd_size` is absent)
+  and, on large-PMD hosts (`> 2 MiB`), `hugepages-2048kB/enabled` and
+  `hugepages-{pmd_kb}kB/enabled`. Reports `unverified` when `enabled`/`defrag`
+  cannot be read or `hpage_pmd_size` is invalid; `warn` (never `fail`) when
+  THP is disabled or unrecognized, when synchronous defrag prevents parallel
+  non-blocking `MappedHost` pre-faulting, when a large-PMD host uses `defer` or
+  `defer+madvise` (waking `kcompactd`), or when a large-PMD host with per-size
+  mTHP sysfs has `hugepages-2048kB` inactive for the active `MADV_HUGEPAGE`
+  policy; and `pass` otherwise. Warnings include a host-wide
+  `/etc/tmpfiles.d/flare-thp.conf` remediation (including `hugepages-2048kB`
+  only when per-size mTHP sysfs is present on a large-PMD host).
 - **Output.** JSON statuses `pass`, `fail`, `warn`, `unverified`,
   `not_applicable`; only `fail` exits nonzero. Non-Linux hosts report
   `not_applicable` and exit 0.
@@ -1074,6 +1115,20 @@ and any present component indexes/shards pre-download, and verify all declared
 component directories and weight-bearing shards on local or post-download
 completeness checks (overlays and MXFP4-CSF containers never fall back to
 `model_index.json`).
+For local directories and declared Hub snapshots, when none of MXFP4-CSF
+`manifest.json`, Diffusers `model_index.json`, an indexed safetensors manifest,
+or a single-file safetensors payload matches, resolution consults
+`Recipe.shard_names(snapshot)` if declared (falling back to the declared
+`stored_bytes` when absent or returning `None`). Returned shard lists must be
+non-empty sequences of at most `4096` unique canonical relative `.safetensors`
+filenames; pre-download verification (`complete=False`) skips the hook when a
+declared Hub snapshot directory is absent, treats a hook `FileNotFoundError` as
+not applicable, rejects present empty shards while permitting absent shards,
+and local or post-download checks (`complete=True`) require every declared
+shard to be present and non-empty.
+Unregistered Hub `org/name[@rev]` lookups still require
+`model.safetensors.index.json` (matching single-file and consolidated
+safetensors handling).
 Core Ignition passes the checkpoint root to preparation for sidecars, provides
 `read_overlay_manifest` for speculative probing, and exposes fail-closed
 carrier/frontend asset lookup through `ResolvedModel.assets(hub_cache)`,
