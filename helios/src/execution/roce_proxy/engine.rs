@@ -3288,6 +3288,20 @@ impl<B: VerbsBackend> RoceProxy<B> {
         })
     }
 
+    /// Replace an idle proxy core with a finished panicking worker handle to test panic recovery.
+    #[cfg(test)]
+    pub(super) fn inject_panicked_worker_for_test(&self) {
+        let mut guard = self.state.lock().unwrap();
+        assert!(matches!(*guard, ProxyRunState::Idle(_)));
+        let handle: JoinHandle<Box<ProxyCore<B>>> = std::thread::spawn(|| {
+            panic!("simulated flare-roce worker panic");
+        });
+        while !handle.is_finished() {
+            std::thread::yield_now();
+        }
+        *guard = ProxyRunState::Running(handle);
+    }
+
     pub fn set_hairpin_peers(&self, peers: &[u8]) -> Result<(), String> {
         self.with_idle_mut(|c| {
             if c.started || c.ring.is_some() {
@@ -3322,14 +3336,49 @@ impl<B: VerbsBackend> RoceProxy<B> {
         })
     }
 
+    fn latch_worker_panic(&self) -> String {
+        self.status.running.store(false, Ordering::Release);
+        let msg = "RoCE proxy worker thread panicked".to_string();
+        self.status.set_error(msg.clone());
+        self.status.failed.store(true, Ordering::Release);
+        msg
+    }
+
     pub fn start(&self) -> Result<(), String> {
         let mut guard = self.state.lock().map_err(|_| "RoCE proxy mutex poisoned".to_string())?;
-        if matches!(*guard, ProxyRunState::Running(_)) {
-            return Ok(());
-        }
-        let ProxyRunState::Idle(mut core) = std::mem::replace(&mut *guard, ProxyRunState::Empty)
-        else {
-            return Err("RoCE proxy state unavailable".into());
+        let mut core = match std::mem::replace(&mut *guard, ProxyRunState::Empty) {
+            ProxyRunState::Running(handle) => {
+                if !handle.is_finished() && !self.status.failed.load(Ordering::Acquire) {
+                    *guard = ProxyRunState::Running(handle);
+                    return Ok(());
+                }
+                match handle.join() {
+                    Ok(core) => {
+                        if self.status.failed.load(Ordering::Acquire) {
+                            self.status.running.store(false, Ordering::Release);
+                            *guard = ProxyRunState::Idle(core);
+                            return Err(self.error());
+                        }
+                        core
+                    }
+                    Err(_) => return Err(self.latch_worker_panic()),
+                }
+            }
+            ProxyRunState::Idle(core) => {
+                if self.status.failed.load(Ordering::Acquire) {
+                    self.status.running.store(false, Ordering::Release);
+                    *guard = ProxyRunState::Idle(core);
+                    return Err(self.error());
+                }
+                core
+            }
+            ProxyRunState::Empty => {
+                if self.status.failed.load(Ordering::Acquire) {
+                    self.status.running.store(false, Ordering::Release);
+                    return Err(self.error());
+                }
+                return Err("RoCE proxy state unavailable".into());
+            }
         };
         if !core.started {
             core.last_seq = core.load_ctrl_seq();
@@ -3337,7 +3386,6 @@ impl<B: VerbsBackend> RoceProxy<B> {
             core.started = true;
         }
         core.paused_for_reset = false;
-        self.status.failed.store(false, Ordering::Release);
         self.status.running.store(true, Ordering::Release);
         // Move `core` through a shared slot so if thread spawn fails we recover it cleanly.
         let slot = Arc::new(Mutex::new(Some(core)));
@@ -3370,24 +3418,29 @@ impl<B: VerbsBackend> RoceProxy<B> {
     }
 
     pub fn stop(&self) {
+        // Acquire `self.state` BEFORE clearing `running` and hold it across `handle.join()`
+        // so concurrent `stop()`, `start()`, and `pause_and_drain()` callers serialize cleanly
+        // without observing `ProxyRunState::Empty`, returning while `flare-roce` is still
+        // running, or racing a fresh `start()` against an unacquired `stop()` (`run_loop`
+        // never locks `state`).
+        let Ok(mut guard) = self.state.lock() else {
+            self.status.running.store(false, Ordering::Release);
+            return;
+        };
         self.status.running.store(false, Ordering::Release);
-        let handle = {
-            let Ok(mut guard) = self.state.lock() else {
+        let handle = match std::mem::replace(&mut *guard, ProxyRunState::Empty) {
+            ProxyRunState::Running(h) => h,
+            other => {
+                *guard = other;
                 return;
-            };
-            match std::mem::replace(&mut *guard, ProxyRunState::Empty) {
-                ProxyRunState::Running(h) => Some(h),
-                other => {
-                    *guard = other;
-                    None
-                }
             }
         };
-        if let Some(handle) = handle {
-            if let Ok(core) = handle.join() {
-                if let Ok(mut guard) = self.state.lock() {
-                    *guard = ProxyRunState::Idle(core);
-                }
+        match handle.join() {
+            Ok(core) => {
+                *guard = ProxyRunState::Idle(core);
+            }
+            Err(_) => {
+                let _ = self.latch_worker_panic();
             }
         }
     }

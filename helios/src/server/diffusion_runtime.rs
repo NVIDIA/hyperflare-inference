@@ -3129,6 +3129,8 @@ impl DiffusionRuntime {
     }
 
     pub fn close(&self) -> Shutdown {
+        // Join serialization precedes the cached result lock; request callbacks never use either.
+        let mut thread = self.thread.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(shutdown) = self
             .shutdown
             .lock()
@@ -3138,23 +3140,24 @@ impl DiffusionRuntime {
             return shutdown;
         }
         self.stop.store(true, Ordering::Release);
-        let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let shutdown = match thread {
-            Some(thread) => match thread.join() {
-                Ok(shutdown) => shutdown,
-                Err(_) => Shutdown {
+        let shutdown = thread
+            .take()
+            .map(|thread| {
+                thread.join().unwrap_or_else(|_| Shutdown {
                     drained: false,
                     error: Some(Error::execution(
                         ExecutionError::Worker,
                         "diffusion worker panicked during shutdown",
                     )),
-                },
-            },
-            None => Shutdown {
-                drained: true,
-                error: None,
-            },
-        };
+                })
+            })
+            .unwrap_or(Shutdown {
+                drained: false,
+                error: Some(Error::execution(
+                    ExecutionError::Closed,
+                    "missing diffusion worker shutdown state",
+                )),
+            });
         *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(shutdown.clone());
         shutdown
     }
@@ -7406,5 +7409,85 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(pause_epoch.load(Ordering::Acquire) & 1, 0);
+    }
+
+    #[test]
+    fn concurrent_close_waits_for_worker_and_returns_actual_shutdown_status() {
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let exec_manifest = manifest.clone();
+        let runtime = Arc::new(
+            DiffusionRuntime::start_with_executor(
+                &manifest,
+                config,
+                4,
+                16,
+                DiffusionPolicyConfig::default(),
+                move || {
+                    Ok(MockDiffusionExecutor::new(
+                        exec_manifest,
+                        Arc::new(|w, h, _| vec![0u8; (w * h * 3) as usize]),
+                    ))
+                },
+            )
+            .unwrap(),
+        );
+
+        let worker_alive = Arc::new(AtomicBool::new(true));
+        let release_worker = Arc::new(std::sync::Barrier::new(2));
+        let old_handle = runtime.thread.lock().unwrap().take();
+        runtime.stop.store(true, Ordering::Release);
+        if let Some(h) = old_handle {
+            let _ = h.join();
+        }
+        *runtime.shutdown.lock().unwrap() = None;
+        runtime.stop.store(false, Ordering::Release);
+        let (wa, rw) = (Arc::clone(&worker_alive), Arc::clone(&release_worker));
+        *runtime.thread.lock().unwrap() = Some(std::thread::spawn(move || {
+            rw.wait();
+            wa.store(false, Ordering::Release);
+            Shutdown {
+                drained: false,
+                error: Some(Error::execution(ExecutionError::Drain, "drain failed")),
+            }
+        }));
+
+        let rt1 = Arc::clone(&runtime);
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let t1 = std::thread::spawn(move || {
+            let _ = tx1.send(rt1.close());
+        });
+        while !runtime.stop.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+
+        let rt2 = Arc::clone(&runtime);
+        let t2_started = Arc::new(AtomicBool::new(false));
+        let t2s = Arc::clone(&t2_started);
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let t2 = std::thread::spawn(move || {
+            t2s.store(true, Ordering::Release);
+            let _ = tx2.send(rt2.close());
+        });
+        while !t2_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let early = rx2.recv_timeout(Duration::from_millis(100));
+        release_worker.wait();
+        let s1 = rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+        t1.join().unwrap();
+        assert!(
+            early.is_err(),
+            "concurrent DiffusionRuntime::close() returned early while worker was still running: {early:?}"
+        );
+        let s2 = rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+        t2.join().unwrap();
+        assert!(!worker_alive.load(Ordering::Acquire));
+        assert!(!s1.drained);
+        assert!(
+            !s2.drained,
+            "concurrent DiffusionRuntime::close() returned false drained=true before worker exited"
+        );
     }
 }
