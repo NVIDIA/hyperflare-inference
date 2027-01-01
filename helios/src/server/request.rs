@@ -1148,6 +1148,31 @@ pub(super) fn template_inputs<'a>(
     if !preserve_prefix_choice {
         match &opts.constraint {
             Some(Constraint::Json(schema)) => {
+                if let Some(existing) = options.get("json_schema").filter(|v| !v.is_null())
+                    && existing != schema
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "response_format json_schema conflicts with chat_template_kwargs json_schema",
+                    ));
+                }
+                if let Some(existing) = options.get("response_format").filter(|v| !v.is_null()) {
+                    let rf_type = existing
+                        .as_str()
+                        .or_else(|| existing.get("type").and_then(Value::as_str));
+                    let nested_schema = existing
+                        .get("json_schema")
+                        .and_then(|j| j.get("schema"))
+                        .or_else(|| existing.get("schema"));
+                    if rf_type != Some("json_schema")
+                        || nested_schema.is_some_and(|s| s != schema)
+                    {
+                        return Err(Error::admission(
+                            AdmissionError::Invalid,
+                            "response_format json_schema conflicts with chat_template_kwargs response_format",
+                        ));
+                    }
+                }
                 if frontend.renders_json_schema() {
                     options.insert("json_schema".into(), schema.clone());
                 } else if schema.is_object() && frontend.renders_response_format_json_schema() {
@@ -1165,10 +1190,37 @@ pub(super) fn template_inputs<'a>(
                 }
             }
             Some(Constraint::JsonObject) => {
+                if options.get("json_schema").is_some_and(|v| !v.is_null()) {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "response_format json_object conflicts with chat_template_kwargs json_schema",
+                    ));
+                }
+                if let Some(existing) =
+                    options.get("response_format").filter(|v| !v.is_null())
+                    && existing != "json_object"
+                    && existing.get("type").and_then(Value::as_str) != Some("json_object")
+                {
+                    return Err(Error::admission(
+                        AdmissionError::Invalid,
+                        "response_format json_object conflicts with chat_template_kwargs response_format",
+                    ));
+                }
                 if frontend.renders_json_object_format() || !shared_lowering {
                     options.insert("response_format".into(), "json_object".into());
                 } else {
                     system_schema = Some(serde_json::json!({"type":"object"}));
+                }
+            }
+            None if opts.explicit_text_format => {
+                if frontend.renders_json_object_format()
+                    || frontend.renders_response_format_json_schema()
+                    || !shared_lowering
+                {
+                    options.insert("response_format".into(), "text".into());
+                }
+                if shared_lowering && frontend.renders_json_schema() {
+                    options.insert("json_schema".into(), Value::Null);
                 }
             }
             _ => {}

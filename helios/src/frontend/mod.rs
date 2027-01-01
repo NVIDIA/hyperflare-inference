@@ -1154,7 +1154,7 @@ fn encode_with_budget(
     Ok((ids, offsets))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct JsonTemplateSupport {
     json_schema: bool,
     json_object: bool,
@@ -1553,14 +1553,18 @@ impl Frontend {
     }
 
     fn json_template_support(&self) -> JsonTemplateSupport {
-        if self.prompt_encoder != PromptEncoder::Jinja {
-            return JsonTemplateSupport {
-                json_schema: false,
-                json_object: false,
-                response_format_json_schema: false,
-                json_schema_alters_suffix: false,
-                response_format_alters_suffix: false,
-            };
+        match self.prompt_encoder {
+            PromptEncoder::DeepseekV4 | PromptEncoder::DeepseekV41 => {
+                return JsonTemplateSupport {
+                    json_schema: true,
+                    json_object: true,
+                    ..Default::default()
+                };
+            }
+            PromptEncoder::Jinja => {}
+            PromptEncoder::TmlV0 | PromptEncoder::RawText => {
+                return JsonTemplateSupport::default();
+            }
         }
         *self.json_template_support.get_or_init(|| {
             fn probe_bracketed<const N: usize>(
@@ -1727,7 +1731,7 @@ impl Frontend {
         })
     }
 
-    /// Whether a Jinja chat template natively renders a `json_schema` template variable.
+    /// Whether the prompt encoder natively renders a `json_schema` option.
     pub fn renders_json_schema(&self) -> bool {
         self.json_template_support().json_schema
     }
@@ -1737,7 +1741,7 @@ impl Frontend {
         self.json_template_support().response_format_json_schema
     }
 
-    /// Whether a Jinja chat template natively reacts to `response_format = "json_object"`.
+    /// Whether the prompt encoder natively reacts to `response_format = "json_object"`.
     pub fn renders_json_object_format(&self) -> bool {
         self.json_template_support().json_object
     }
@@ -4016,7 +4020,7 @@ mod tests {
         }
     }
 
-    fn role_frontend(guard: &str) -> Frontend {
+    pub(super) fn role_frontend(guard: &str) -> Frontend {
         template_frontend(format!(
             "{{% for message in messages %}}{guard}{{{{ message.role }}}}:{{{{ message.content }}}}\n{{% endfor %}}"
         ))
@@ -4360,12 +4364,19 @@ mod tests {
         assert!(vocabulary.default_value.is_empty());
         assert!(raw.resolve_effort(&["low", "high"]).is_err());
 
-        // Native encoders reject declared string values they cannot encode, while accepting `none`.
+        // Native encoders reject declared string values they cannot encode, while accepting `none`
+        // (and legacy `"xhigh"` declarations on DeepSeek V4.1 for permanent core compatibility).
         for encoder in [PromptEncoder::DeepseekV4, PromptEncoder::DeepseekV41] {
             let mut frontend = role_frontend("- ");
             frontend.prompt_encoder = encoder;
             let valid = frontend.with_reasoning_effort(Some(crate::model::contract::EnumValues {
-                values: vec!["none".into(), "low".into(), "high".into(), "xhigh".into(), "max".into()],
+                values: vec![
+                    "none".into(),
+                    "low".into(),
+                    "high".into(),
+                    "xhigh".into(),
+                    "max".into(),
+                ],
                 default_value: "high".into(),
             }));
             valid.validate_declared_reasoning_effort().unwrap();

@@ -342,9 +342,50 @@ fn json_object_uses_the_official_prompt_and_schema_instructions_remain_explicit(
             "name":"answer","strict":true,"schema":{"type":"object","properties":{"ok":{"const":true}},"required":["ok"],"additionalProperties":false}
         }}});
         let request = f.prepare(schema.clone()).unwrap();
-        assert!(request.rendered_prompt.contains("JSON schema:"));
+        assert!(request.rendered_prompt.contains(
+            "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n"
+        ));
+        assert!(!request.rendered_prompt.contains("JSON schema:"));
+        assert_eq!(request.rendered_prompt.matches("## Response Format:").count(), 1);
         assert!(f.accepts(schema.clone(), "{\"ok\":true}"));
-        assert!(!f.accepts(schema, "{\"ok\":false}"));
+        assert!(!f.accepts(schema.clone(), "{\"ok\":false}"));
+
+        // Tools + json_schema without explicit leading system message renders natively once.
+        let with_tools = json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "enable_thinking": false,
+            "tools": [{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}],
+            "response_format": schema["response_format"].clone()
+        });
+        let with_tools_req = f.prepare(with_tools).unwrap();
+        assert_eq!(with_tools_req.rendered_prompt.matches("## Response Format:").count(), 1);
+        assert!(!with_tools_req.rendered_prompt.contains("JSON schema:"));
+        assert!(!with_tools_req.rendered_prompt.contains("Policy"));
+
+        // Conflicting chat_template_kwargs.json_schema is rejected instead of silently overwritten.
+        let mut conflict = schema.clone();
+        conflict["chat_template_kwargs"] = json!({"json_schema": {"type": "array"}});
+        assert!(f.prepare(conflict).is_err());
+
+        // Conflicting json_object + chat_template_kwargs.json_schema is rejected.
+        assert!(f.prepare(json!({
+            "enable_thinking": false,
+            "response_format": {"type": "json_object"},
+            "chat_template_kwargs": {"json_schema": {"type": "array"}}
+        })).is_err());
+
+        // Conflicting explicit text + chat_template_kwargs.json_schema is rejected.
+        assert!(f.prepare(json!({
+            "enable_thinking": false,
+            "response_format": {"type": "text"},
+            "chat_template_kwargs": {"json_schema": {"type": "object"}}
+        })).is_err());
+
+        // Identical chat_template_kwargs.json_schema deduplicates cleanly.
+        let mut same = schema.clone();
+        same["chat_template_kwargs"] = json!({"json_schema": schema["response_format"]["json_schema"]["schema"].clone()});
+        let same_req = f.prepare(same).unwrap();
+        assert_eq!(same_req.rendered_prompt, request.rendered_prompt);
     }
 }
 

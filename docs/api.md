@@ -1367,9 +1367,9 @@ supported.
   permitting reasoning and tool calls (conversational JSON forwards
   `json_schema`, an OpenAI `response_format` JSON-schema mapping for object
   schemas, or `response_format = "json_object"` natively when a Jinja template
-  renders it—or `response_format = "json_object"` on native DeepSeek
-  encoders—and otherwise injects schema + JSON-only instruction into the system
-  prompt). Schema nodes may be booleans or objects whose keys belong to the
+  renders it—or `json_schema` / `response_format = "json_object"` on native
+  DeepSeek encoders—and otherwise injects schema + JSON-only instruction into
+  the system prompt). Schema nodes may be booleans or objects whose keys belong to the
   closed allowlist in `helios/src/grammar.rs` (`validate_schema_nodes`), with
   same-document `#` `$ref` only, `<= 262,144` bytes, depth `<= 64`, and
   `<= 8,192` nodes (HTTP 400 on violation). Accepted object keywords are:
