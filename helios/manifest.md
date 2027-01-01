@@ -255,8 +255,12 @@ channel.
 Each channel allows up to 16 in-flight storage reads and 16 in-flight H2D
 transfers, with at most 4 background operations of each kind, plus 2 in-flight
 D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel.
-The worker reserves 18 CUDA events so that every in-flight transfer can use
-its own event even when a batch falls back to individual copies.
+The worker reserves 18 CUDA transfer events so that every in-flight transfer
+can use its own event even when a batch falls back to individual copies, plus
+1 reusable cross-stream sync event when `cuStreamWriteValue64_v2` is active,
+or 8 chunk-retirement events alongside a 4 KiB pinned completion-staging
+buffer when falling back to `cuMemcpyHtoDAsync_v2` for device completion
+writes.
 
 On Windows, `AsyncTransfer` H2D batching is disabled and the worker always
 submits individual `cuMemcpyHtoDAsync_v2` copies. On non-Windows hosts, while

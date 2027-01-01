@@ -54,6 +54,20 @@ const DEFAULT_MAX_BG_IO: usize = 4;
 const DEFAULT_MAX_TOTAL_DMA: usize = 16;
 const DEFAULT_MAX_BG_DMA: usize = 4;
 const DEFAULT_MAX_D2H: usize = 2;
+/// Pinned host staging geometry for `!use_write_value64` 8-byte completion uploads:
+/// 3 immutable read-only fatal-sentinel words (`IoFailure`, `CudaFailure`, `RingOverrun`) plus
+/// `8 * 63 = 504` ring words (507 `u64` words total, fitting in one 4 KiB pinned page),
+/// partitioned into chunks retired by CUDA events so an in-flight `cuMemcpyHtoDAsync_v2` source
+/// word is never overwritten before completion.
+const COMPLETION_STAGE_FATAL_SLOTS: usize = 3;
+const COMPLETION_STAGE_CHUNKS: usize = 8;
+const COMPLETION_STAGE_WORDS_PER_CHUNK: usize = 63;
+const COMPLETION_STAGE_BYTES: usize = 4096;
+const _: () = assert!(
+    (COMPLETION_STAGE_FATAL_SLOTS + COMPLETION_STAGE_CHUNKS * COMPLETION_STAGE_WORDS_PER_CHUNK)
+        * std::mem::size_of::<u64>()
+        <= COMPLETION_STAGE_BYTES
+);
 const DEFAULT_BOUNCE_SLOTS: usize = 16;
 const MAX_BOUNCE_SLOTS: usize = 32;
 pub(crate) const MAX_BOUNCE_SLOT_BYTES: u64 = 32 << 20;
@@ -582,6 +596,200 @@ enum WorkerExit {
     Drained(bool, Option<Box<dyn IoBackend>>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageUploadOutcome {
+    Staged,
+    RingFull,
+    Leaked,
+    CudaError(std::ffi::c_int),
+}
+
+/// Chunked pinned staging ring for `!use_write_value64` 8-byte completion uploads.
+///
+/// The first [`COMPLETION_STAGE_FATAL_SLOTS`] words hold immutable fatal error sentinels
+/// (`IoFailure`, `CudaFailure`, `RingOverrun`) initialized once so fail-stop broadcasts never
+/// wait on or consume ring chunks. Each remaining staged `u64` word stays immutable until its
+/// chunk's CUDA event retires on `copy_stream`, preventing a follow-up completion write on the
+/// same slot from mutating a live DMA source word.
+struct CompletionStagingRing {
+    base: *mut u64,
+    chunks: usize,
+    words_per_chunk: usize,
+    events: Vec<Handle>,
+    chunk_in_flight: Vec<bool>,
+    chunk_leaked: Vec<bool>,
+    chunk: usize,
+    word_in_chunk: usize,
+    last_staged: Option<(usize, u64)>,
+}
+
+impl CompletionStagingRing {
+    const fn required_bytes(chunks: usize, words_per_chunk: usize) -> usize {
+        (COMPLETION_STAGE_FATAL_SLOTS + chunks * words_per_chunk) * std::mem::size_of::<u64>()
+    }
+
+    fn fatal_slot_index(value: u64) -> Option<usize> {
+        if value == completion_error_sentinel(ErrorCode::IoFailure) {
+            Some(0)
+        } else if value == completion_error_sentinel(ErrorCode::CudaFailure) {
+            Some(1)
+        } else if value == completion_error_sentinel(ErrorCode::RingOverrun) {
+            Some(2)
+        } else {
+            None
+        }
+    }
+
+    fn new(
+        base_ptr: usize,
+        byte_len: usize,
+        chunks: usize,
+        words_per_chunk: usize,
+        cuda: WorkerCudaOps,
+        check_cuda: &dyn Fn(&str, std::ffi::c_int) -> Result<()>,
+    ) -> Result<Self> {
+        let required_bytes = Self::required_bytes(chunks, words_per_chunk);
+        if base_ptr == 0
+            || byte_len < required_bytes
+            || (base_ptr % std::mem::align_of::<u64>()) != 0
+        {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                format!(
+                    "async transfer completion staging buffer invalid (ptr=0x{base_ptr:x}, len={byte_len}, required={required_bytes})"
+                ),
+            ));
+        }
+        let base = base_ptr as *mut u64;
+        // SAFETY: Caller supplies a live 8-byte-aligned pinned buffer of at least `required_bytes`.
+        unsafe {
+            base.add(0)
+                .write(completion_error_sentinel(ErrorCode::IoFailure));
+            base.add(1)
+                .write(completion_error_sentinel(ErrorCode::CudaFailure));
+            base.add(2)
+                .write(completion_error_sentinel(ErrorCode::RingOverrun));
+        }
+        let mut events = Vec::with_capacity(chunks);
+        for _ in 0..chunks {
+            let mut ev = null_mut();
+            let status = unsafe { (cuda.event_create)(&mut ev, 0x2) };
+            if let Err(err) = check_cuda("cuEventCreate(async_transfer_comp_stage)", status) {
+                for created in events.drain(..) {
+                    unsafe {
+                        let _ = (cuda.event_destroy)(created);
+                    }
+                }
+                return Err(err);
+            }
+            events.push(ev);
+        }
+        Ok(Self {
+            base,
+            chunks,
+            words_per_chunk,
+            events,
+            chunk_in_flight: vec![false; chunks],
+            chunk_leaked: vec![false; chunks],
+            chunk: 0,
+            word_in_chunk: 0,
+            last_staged: None,
+        })
+    }
+
+    fn upload_value(
+        &mut self,
+        cuda: WorkerCudaOps,
+        copy_stream: Handle,
+        dev_addr: u64,
+        value: u64,
+    ) -> StageUploadOutcome {
+        // Fatal sentinels always read from their dedicated immutable words so fail-stop
+        // broadcasts never consume ring chunks, wait on back-pressure, or fail on leaked chunks.
+        if let Some(fatal_idx) = Self::fatal_slot_index(value) {
+            let src_ptr = unsafe { self.base.add(fatal_idx) } as *const std::ffi::c_void;
+            let status = unsafe { (cuda.upload_async)(dev_addr, src_ptr, 8, copy_stream) };
+            return if status == 0 {
+                StageUploadOutcome::Staged
+            } else {
+                StageUploadOutcome::CudaError(status)
+            };
+        }
+        // Reuse the previous read-only staged word within the current unclosed chunk when
+        // consecutive uploads publish the same value.
+        if self.word_in_chunk > 0
+            && let Some((prev_idx, prev_val)) = self.last_staged
+            && prev_val == value
+        {
+            let src_ptr = unsafe { self.base.add(prev_idx) } as *const std::ffi::c_void;
+            let status = unsafe { (cuda.upload_async)(dev_addr, src_ptr, 8, copy_stream) };
+            return if status == 0 {
+                StageUploadOutcome::Staged
+            } else {
+                StageUploadOutcome::CudaError(status)
+            };
+        }
+        if self.chunk_leaked[self.chunk] {
+            return StageUploadOutcome::Leaked;
+        }
+        if self.chunk_in_flight[self.chunk] {
+            let status = unsafe { (cuda.event_query)(self.events[self.chunk]) };
+            if status == 0 {
+                self.chunk_in_flight[self.chunk] = false;
+            } else if status == CUDA_ERROR_NOT_READY {
+                return StageUploadOutcome::RingFull;
+            } else {
+                return StageUploadOutcome::CudaError(status);
+            }
+        }
+        let idx = COMPLETION_STAGE_FATAL_SLOTS + self.chunk * self.words_per_chunk + self.word_in_chunk;
+        // SAFETY: `self.chunk` is neither leaked nor in-flight and `idx` is within the validated
+        // staging buffer.
+        unsafe {
+            self.base.add(idx).write(value);
+        }
+        let src_ptr = unsafe { self.base.add(idx) } as *const std::ffi::c_void;
+        let status = unsafe { (cuda.upload_async)(dev_addr, src_ptr, 8, copy_stream) };
+        if status != 0 {
+            return StageUploadOutcome::CudaError(status);
+        }
+        self.last_staged = Some((idx, value));
+        self.word_in_chunk += 1;
+        if self.word_in_chunk == self.words_per_chunk {
+            let finished_chunk = self.chunk;
+            let rec_status = unsafe { (cuda.event_record)(self.events[finished_chunk], copy_stream) };
+            self.chunk = (self.chunk + 1) % self.chunks;
+            self.word_in_chunk = 0;
+            self.last_staged = None;
+            if rec_status != 0 {
+                // Keep `finished_chunk` unreusable until a full stream drain confirms completion.
+                self.chunk_leaked[finished_chunk] = true;
+                return StageUploadOutcome::CudaError(rec_status);
+            }
+            self.chunk_in_flight[finished_chunk] = true;
+        }
+        StageUploadOutcome::Staged
+    }
+
+    fn reset_after_stream_drain(&mut self) {
+        self.chunk_in_flight.fill(false);
+        self.chunk_leaked.fill(false);
+        self.chunk = 0;
+        self.word_in_chunk = 0;
+        self.last_staged = None;
+    }
+
+    fn finish(mut self, cuda: WorkerCudaOps, stream_drained: bool) {
+        if stream_drained {
+            for ev in self.events.drain(..) {
+                unsafe {
+                    let _ = (cuda.event_destroy)(ev);
+                }
+            }
+        }
+    }
+}
+
 struct WorkerStateInner {
     state: ChannelState,
     drain_mode: Arc<AtomicU8>,
@@ -595,6 +803,7 @@ struct WorkerStateInner {
     d2h_tail_fence: u64,
     host_pool: PinnedHostRegion,
     bounce_pool: PinnedHostRegion,
+    comp_stage_pool: PinnedHostRegion,
     bounce_slot_bytes: u64,
     bounce_slots: usize,
     use_write_value64: bool,
@@ -709,6 +918,35 @@ impl AsyncTransferRuntime {
         };
         config.host_pool_bytes = registered;
 
+        let comp_stage_pool = if !use_write_value64 && config.device_completions_base != 0 {
+            match unsafe {
+                PinnedHostRegion::allocate(&driver, context, COMPLETION_STAGE_BYTES)
+            } {
+                Ok(region) => region,
+                Err(failure) => {
+                    let mut hp = host_pool;
+                    let mut bp = bounce_pool;
+                    unsafe {
+                        bp.release(&driver, context);
+                        hp.release(&driver, context);
+                    }
+                    let detail = format!(
+                        "allocate {COMPLETION_STAGE_BYTES} bytes of pinned completion staging: {}",
+                        failure.error
+                    );
+                    return Err(Error::Execution(ExecutionError::State(
+                        crate::Failure::caused_by(detail, failure.error),
+                    )));
+                }
+            }
+        } else {
+            PinnedHostRegion {
+                ptr: null_mut(),
+                nbytes: 0,
+                cuda_registered: false,
+            }
+        };
+
         let mut cuda = WorkerCudaOps::from_driver(&driver);
         let mut copy_stream = null_mut();
         let mut d2h_stream = null_mut();
@@ -801,7 +1039,9 @@ impl AsyncTransferRuntime {
         if let Err(err) = stream_result {
             let mut hp = host_pool;
             let mut bp = bounce_pool;
+            let mut csp = comp_stage_pool;
             unsafe {
+                csp.release(&driver, context);
                 bp.release(&driver, context);
                 hp.release(&driver, context);
             }
@@ -853,6 +1093,7 @@ impl AsyncTransferRuntime {
                 d2h_tail_fence,
                 host_pool,
                 bounce_pool,
+                comp_stage_pool,
                 bounce_slot_bytes,
                 bounce_slots,
                 use_write_value64,
@@ -1010,6 +1251,8 @@ impl AsyncTransferRuntime {
             host_pool_len: inner.host_pool.nbytes,
             bounce_pool_ptr: inner.bounce_pool.ptr as usize,
             bounce_pool_len: inner.bounce_pool.nbytes,
+            comp_stage_ptr: inner.comp_stage_pool.ptr as usize,
+            comp_stage_len: inner.comp_stage_pool.nbytes,
             bounce_slot_bytes: inner.bounce_slot_bytes,
             bounce_slots: inner.bounce_slots,
             use_write_value64: inner.use_write_value64,
@@ -1242,6 +1485,7 @@ impl AsyncTransferRuntime {
                 if had_prev && prev != self.context {
                     let _ = (driver.context_set)(prev);
                 }
+                inner.comp_stage_pool.release(driver, self.context);
                 inner.bounce_pool.release(driver, self.context);
                 inner.host_pool.release(driver, self.context);
             }
@@ -1356,6 +1600,8 @@ struct WorkerThreadArgs {
     host_pool_len: usize,
     bounce_pool_ptr: usize,
     bounce_pool_len: usize,
+    comp_stage_ptr: usize,
+    comp_stage_len: usize,
     bounce_slot_bytes: u64,
     bounce_slots: usize,
     use_write_value64: bool,
@@ -1450,6 +1696,57 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
         free_events.push(ev);
     }
+
+    // Dedicated reusable event recorded lazily on `copy_stream` whenever `d2h_stream` reuses a
+    // completion slot written by `signal_completion_slot` under `cuStreamWriteValue64_v2`,
+    // avoiding event-pool exhaustion under bursts of `DiskToHost` / `CancelEpoch` completions.
+    let copy_slot_sync_event = if args.use_write_value64 {
+        let mut ev = null_mut();
+        if let Err(err) = check_cuda(
+            "cuEventCreate(async_transfer_copy_sync)",
+            unsafe { (cuda.event_create)(&mut ev, 0x2) },
+        ) {
+            for created in free_events.drain(..) {
+                unsafe {
+                    let _ = (cuda.event_destroy)(created);
+                }
+            }
+            let _ = args.ready_tx.send(Err(err));
+            return WorkerExit::StartupFailed(args.io_backend);
+        }
+        Some(ev)
+    } else {
+        None
+    };
+
+    let comp_stage_ring = if !args.use_write_value64 && args.config.device_completions_base != 0 {
+        match CompletionStagingRing::new(
+            args.comp_stage_ptr,
+            args.comp_stage_len,
+            COMPLETION_STAGE_CHUNKS,
+            COMPLETION_STAGE_WORDS_PER_CHUNK,
+            cuda,
+            &check_cuda,
+        ) {
+            Ok(ring) => std::cell::RefCell::new(Some(ring)),
+            Err(err) => {
+                if let Some(ev) = copy_slot_sync_event {
+                    unsafe {
+                        let _ = (cuda.event_destroy)(ev);
+                    }
+                }
+                for created in free_events.drain(..) {
+                    unsafe {
+                        let _ = (cuda.event_destroy)(created);
+                    }
+                }
+                let _ = args.ready_tx.send(Err(err));
+                return WorkerExit::StartupFailed(args.io_backend);
+            }
+        }
+    } else {
+        std::cell::RefCell::new(None)
+    };
 
     // Bind the I/O backend to this dedicated worker thread (enabling single-issuer deferred
     // taskrun on Linux) and register pinned pools as fixed io_uring buffers before signaling ready.
@@ -1567,12 +1864,52 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     // slot that still has an in-flight write on the other CUDA stream (`copy_stream` vs
     // `d2h_stream`, zero overhead on distinct slots).
     let wait_other_stream_on_slot =
-        |target_stream: Handle, slot: u32, other: &VecDeque<PendingEventDma>| {
+        |target_stream: Handle, slot: u32, other: &VecDeque<PendingEventDma>| -> std::ffi::c_int {
             for pending in other {
                 if pending.has_completion_slot(slot) {
-                    let _ = unsafe { (cuda.stream_wait_event)(target_stream, pending.event, 0) };
+                    let status =
+                        unsafe { (cuda.stream_wait_event)(target_stream, pending.event, 0) };
+                    if status != 0 {
+                        return status;
+                    }
                 }
             }
+            0
+        };
+
+    // Track `copy_stream` writes queued by `signal_completion_slot` (which do not occupy a
+    // `pending_dma_events` entry) so a subsequent `d2h_stream` write to the same completion slot
+    // records `copy_slot_sync_event` on `copy_stream` and waits on it before writing.
+    let copy_signal_seq = std::cell::Cell::new(0u64);
+    let copy_slot_signal_seq: Vec<std::cell::Cell<u64>> = (0..args.config.completion_slots as usize)
+        .map(|_| std::cell::Cell::new(0))
+        .collect();
+    let d2h_synced_copy_seq = std::cell::Cell::new(0u64);
+    let d2h_wait_failed_during_broadcast = std::cell::Cell::new(false);
+    let fatal_broadcast_incomplete = std::cell::Cell::new(false);
+    let pending_comp_uploads: std::cell::RefCell<VecDeque<(u32, u64)>> =
+        std::cell::RefCell::new(VecDeque::new());
+
+    let wait_copy_stream_on_slot_for_d2h =
+        |slot: u32, dma_q: &VecDeque<PendingEventDma>| -> std::ffi::c_int {
+            let status = wait_other_stream_on_slot(d2h_stream, slot, dma_q);
+            if status != 0 {
+                return status;
+            }
+            if copy_slot_signal_seq[slot as usize].get() > d2h_synced_copy_seq.get() {
+                let sync_ev = copy_slot_sync_event
+                    .expect("copy_slot_sync_event created when use_write_value64 is true");
+                let rec_status = unsafe { (cuda.event_record)(sync_ev, copy_stream) };
+                if rec_status != 0 {
+                    return rec_status;
+                }
+                let wait_status = unsafe { (cuda.stream_wait_event)(d2h_stream, sync_ev, 0) };
+                if wait_status != 0 {
+                    return wait_status;
+                }
+                d2h_synced_copy_seq.set(copy_signal_seq.get());
+            }
+            0
         };
 
     // Wait on any in-flight `d2h_stream` event reusing `slot` and, if that event carries a
@@ -1711,27 +2048,64 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             if !should_write_stream_comp(slot, value) {
                 return true;
             }
-            wait_other_stream_on_slot(copy_stream, slot, d2h_q);
-            let dev_addr = args.config.device_completions_base + u64::from(slot) * 8;
-            let status = if args.use_write_value64 {
-                let write_fn = cuda.stream_write_value64.unwrap();
-                unsafe { write_fn(copy_stream, dev_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) }
+            if !args.use_write_value64
+                && value < COMPLETION_ERROR_BIT
+                && !pending_comp_uploads.borrow().is_empty()
+            {
+                // Preserve strict FIFO ordering behind earlier back-pressured completion uploads.
+                pending_comp_uploads.borrow_mut().push_back((slot, value));
+                return true;
+            }
+            let wait_status = wait_other_stream_on_slot(copy_stream, slot, d2h_q);
+            let outcome = if wait_status != 0 && value < COMPLETION_ERROR_BIT {
+                StageUploadOutcome::CudaError(wait_status)
             } else {
-                let host_ptr = unsafe { host_comp_base.add(slot as usize) } as *const std::ffi::c_void;
-                unsafe { (cuda.upload_async)(dev_addr, host_ptr, 8, copy_stream) }
-            };
-            if status == 0 {
-                record_stream_comp(slot, value);
-                true
-            } else {
-                record_fatal_error(ErrorCode::CudaFailure);
-                let host_sentinel = if value >= COMPLETION_ERROR_BIT {
-                    value
+                if wait_status != 0 {
+                    d2h_wait_failed_during_broadcast.set(true);
+                }
+                let dev_addr = args.config.device_completions_base + u64::from(slot) * 8;
+                if args.use_write_value64 {
+                    let write_fn = cuda.stream_write_value64.unwrap();
+                    let status = unsafe {
+                        write_fn(copy_stream, dev_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT)
+                    };
+                    if status == 0 {
+                        StageUploadOutcome::Staged
+                    } else {
+                        StageUploadOutcome::CudaError(status)
+                    }
                 } else {
-                    completion_error_sentinel(ErrorCode::CudaFailure)
-                };
-                update_host_comp(slot, host_sentinel);
-                false
+                    comp_stage_ring
+                        .borrow_mut()
+                        .as_mut()
+                        .expect("completion staging ring initialized for !use_write_value64")
+                        .upload_value(cuda, copy_stream, dev_addr, value)
+                }
+            };
+            match outcome {
+                StageUploadOutcome::Staged => {
+                    record_stream_comp(slot, value);
+                    let seq = copy_signal_seq.get() + 1;
+                    copy_signal_seq.set(seq);
+                    copy_slot_signal_seq[slot as usize].set(seq);
+                    true
+                }
+                StageUploadOutcome::RingFull if value < COMPLETION_ERROR_BIT => {
+                    pending_comp_uploads.borrow_mut().push_back((slot, value));
+                    true
+                }
+                StageUploadOutcome::RingFull
+                | StageUploadOutcome::Leaked
+                | StageUploadOutcome::CudaError(_) => {
+                    record_fatal_error(ErrorCode::CudaFailure);
+                    let host_sentinel = if value >= COMPLETION_ERROR_BIT {
+                        value
+                    } else {
+                        completion_error_sentinel(ErrorCode::CudaFailure)
+                    };
+                    update_host_comp(slot, host_sentinel);
+                    false
+                }
             }
         } else if host_comp_gpu_base != 0 {
             // When `device_completions_base == 0` with `cuStreamWriteValue64_v2`, route all
@@ -1740,13 +2114,22 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             if !should_write_stream_comp(slot, value) {
                 return true;
             }
-            wait_other_stream_on_slot(copy_stream, slot, d2h_q);
-            let write_fn = cuda.stream_write_value64.unwrap();
-            let target_addr = host_comp_gpu_base + u64::from(slot) * 8;
-            let status =
-                unsafe { write_fn(copy_stream, target_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) };
+            let wait_status = wait_other_stream_on_slot(copy_stream, slot, d2h_q);
+            let status = if wait_status != 0 && value < COMPLETION_ERROR_BIT {
+                wait_status
+            } else {
+                if wait_status != 0 {
+                    d2h_wait_failed_during_broadcast.set(true);
+                }
+                let write_fn = cuda.stream_write_value64.unwrap();
+                let target_addr = host_comp_gpu_base + u64::from(slot) * 8;
+                unsafe { write_fn(copy_stream, target_addr, value, CU_STREAM_WRITE_VALUE_DEFAULT) }
+            };
             if status == 0 {
                 record_stream_comp(slot, value);
+                let seq = copy_signal_seq.get() + 1;
+                copy_signal_seq.set(seq);
+                copy_slot_signal_seq[slot as usize].set(seq);
                 true
             } else {
                 record_fatal_error(ErrorCode::CudaFailure);
@@ -1764,20 +2147,71 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
         }
     };
 
-    let broadcast_fatal_sentinel =
-        |code: ErrorCode, d2h_q: &VecDeque<PendingEventDma>, already_broadcast: &mut bool| -> bool {
-            if *already_broadcast {
-                return false;
+    let flush_pending_comp_uploads = |d2h_q: &VecDeque<PendingEventDma>| -> bool {
+        if args.use_write_value64 || args.config.device_completions_base == 0 {
+            return false;
+        }
+        let mut enqueued = false;
+        while !has_fatal_error() {
+            let Some(&(slot, value)) = pending_comp_uploads.borrow().front() else {
+                break;
+            };
+            if !should_write_stream_comp(slot, value) {
+                pending_comp_uploads.borrow_mut().pop_front();
+                continue;
             }
-            *already_broadcast = true;
+            let wait_status = wait_other_stream_on_slot(copy_stream, slot, d2h_q);
+            if wait_status != 0 {
+                pending_comp_uploads.borrow_mut().pop_front();
+                record_fatal_error(ErrorCode::CudaFailure);
+                update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                break;
+            }
+            let dev_addr = args.config.device_completions_base + u64::from(slot) * 8;
+            let outcome = comp_stage_ring
+                .borrow_mut()
+                .as_mut()
+                .expect("completion staging ring initialized for !use_write_value64")
+                .upload_value(cuda, copy_stream, dev_addr, value);
+            match outcome {
+                StageUploadOutcome::Staged => {
+                    pending_comp_uploads.borrow_mut().pop_front();
+                    record_stream_comp(slot, value);
+                    let seq = copy_signal_seq.get() + 1;
+                    copy_signal_seq.set(seq);
+                    copy_slot_signal_seq[slot as usize].set(seq);
+                    enqueued = true;
+                }
+                StageUploadOutcome::RingFull => break,
+                StageUploadOutcome::Leaked | StageUploadOutcome::CudaError(_) => {
+                    pending_comp_uploads.borrow_mut().pop_front();
+                    record_fatal_error(ErrorCode::CudaFailure);
+                    update_host_comp(slot, completion_error_sentinel(ErrorCode::CudaFailure));
+                    break;
+                }
+            }
+        }
+        enqueued
+    };
+
+    let write_fatal_sentinel_to_slots =
+        |code: ErrorCode, d2h_q: &VecDeque<PendingEventDma>, force_overwrite: bool| -> bool {
             let sentinel = completion_error_sentinel(code);
+            let needs_gpu_word = args.config.device_completions_base != 0 || host_comp_gpu_base != 0;
             let mut cuda_ok = true;
             let mut enqueued_stream_work = false;
             for slot in 0..args.config.completion_slots {
-                if cuda_ok && stream_comp_max[slot as usize].get() < COMPLETION_ERROR_BIT {
-                    let wrote = signal_completion_slot(slot, sentinel, d2h_q);
-                    if wrote && (args.config.device_completions_base != 0 || host_comp_gpu_base != 0)
-                    {
+                if cuda_ok
+                    && (force_overwrite
+                        || stream_comp_max[slot as usize].get() < COMPLETION_ERROR_BIT)
+                {
+                    let effective = if force_overwrite {
+                        sentinel.max(stream_comp_max[slot as usize].get())
+                    } else {
+                        sentinel
+                    };
+                    let wrote = signal_completion_slot(slot, effective, d2h_q);
+                    if wrote && needs_gpu_word {
                         enqueued_stream_work = true;
                     }
                     cuda_ok = wrote;
@@ -1785,7 +2219,17 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     update_host_comp(slot, sentinel);
                 }
             }
+            fatal_broadcast_incomplete.set(needs_gpu_word && !cuda_ok);
             enqueued_stream_work
+        };
+
+    let broadcast_fatal_sentinel =
+        |code: ErrorCode, d2h_q: &VecDeque<PendingEventDma>, already_broadcast: &mut bool| -> bool {
+            if *already_broadcast {
+                return false;
+            }
+            *already_broadcast = true;
+            write_fatal_sentinel_to_slots(code, d2h_q, false)
         };
 
     let publish_notice = |notice: CompletionNotice,
@@ -1943,6 +2387,14 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
 
     while args.drain_mode.load(Ordering::Acquire) == DRAIN_NONE && !has_fatal_error() {
         let mut did_work = false;
+
+        // 0. Drain any `!use_write_value64` completion uploads deferred by staging back-pressure.
+        if flush_pending_comp_uploads(&pending_d2h_events) {
+            did_work = true;
+        }
+        if has_fatal_error() {
+            break;
+        }
 
         // 1. Observe out-of-band GPU epoch advancement before dispatching queued work.
         let gpu_epoch = header.active_epoch.load(Ordering::Acquire);
@@ -2274,6 +2726,9 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
             untracked_faulted_dmas = still_pending;
         }
+        if flush_pending_comp_uploads(&pending_d2h_events) {
+            did_work = true;
+        }
         if has_fatal_error() {
             break;
         }
@@ -2548,7 +3003,6 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 };
             } else if let Some(slot) = d2h.completion_slot {
                 if should_write_stream_comp(slot, d2h.signal_value) {
-                    wait_other_stream_on_slot(d2h_stream, slot, &pending_dma_events);
                     if args.use_write_value64 {
                         let writes_device_word = args.config.device_completions_base != 0;
                         let target_addr = if writes_device_word {
@@ -2560,21 +3014,25 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                                 .unwrap_or(0)
                         };
                         if target_addr != 0 {
-                            let write_fn = cuda.stream_write_value64.unwrap();
-                            signal_status = unsafe {
-                                write_fn(
-                                    d2h_stream,
-                                    target_addr,
-                                    d2h.signal_value,
-                                    CU_STREAM_WRITE_VALUE_DEFAULT,
-                                )
-                            };
+                            signal_status =
+                                wait_copy_stream_on_slot_for_d2h(slot, &pending_dma_events);
                             if signal_status == 0 {
-                                record_stream_comp(slot, d2h.signal_value);
-                                hardware_signaled = true;
-                                if writes_device_word {
-                                    completion_action =
-                                        EventCompletionAction::HostOnly(slot, d2h.signal_value);
+                                let write_fn = cuda.stream_write_value64.unwrap();
+                                signal_status = unsafe {
+                                    write_fn(
+                                        d2h_stream,
+                                        target_addr,
+                                        d2h.signal_value,
+                                        CU_STREAM_WRITE_VALUE_DEFAULT,
+                                    )
+                                };
+                                if signal_status == 0 {
+                                    record_stream_comp(slot, d2h.signal_value);
+                                    hardware_signaled = true;
+                                    if writes_device_word {
+                                        completion_action =
+                                            EventCompletionAction::HostOnly(slot, d2h.signal_value);
+                                    }
                                 }
                             }
                         } else {
@@ -2709,7 +3167,8 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             let has_inflight = scheduler.inflight_io_count() > 0
                 || scheduler.inflight_dma_count() > 0
                 || scheduler.inflight_d2h_count() > 0
-                || !deferred_slot_signals.borrow().is_empty();
+                || !deferred_slot_signals.borrow().is_empty()
+                || !pending_comp_uploads.borrow().is_empty();
             // Active-spin during serving bursts so per-layer demand doorbells avoid OS sleep
             // latency, then back off cleanly when idle between requests.
             if has_inflight || last_active.elapsed() < ACTIVE_SPIN_WINDOW {
@@ -2802,8 +3261,32 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
     }
 
     if stream_drained {
+        if let Some(ring) = comp_stage_ring.borrow_mut().as_mut() {
+            ring.reset_after_stream_drain();
+        }
         let empty_d2h: VecDeque<PendingEventDma> = VecDeque::new();
         let mut enqueued_copy_stream_work = false;
+        let drain_pending_comp_uploads = |stream_drained: &mut bool,
+                                          enqueued: &mut bool| {
+            while *stream_drained
+                && latched_fatal_error().is_none()
+                && !pending_comp_uploads.borrow().is_empty()
+            {
+                if flush_pending_comp_uploads(&empty_d2h) {
+                    *enqueued = true;
+                }
+                if !pending_comp_uploads.borrow().is_empty() && latched_fatal_error().is_none() {
+                    *stream_drained = drain_streams();
+                    *enqueued = false;
+                    if *stream_drained
+                        && let Some(ring) = comp_stage_ring.borrow_mut().as_mut()
+                    {
+                        ring.reset_after_stream_drain();
+                    }
+                }
+            }
+        };
+        drain_pending_comp_uploads(&mut stream_drained, &mut enqueued_copy_stream_work);
         let mut deferred_d2h_fences: Vec<(OpId, Option<u32>, EventCompletionAction)> = Vec::new();
         while let Some(done) = pending_dma_events.pop_front() {
             free_events.push(done.event);
@@ -2934,12 +3417,35 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 }
             }
         }
-        if let Some(code) = latched_fatal_error() {
-            enqueued_copy_stream_work |=
-                broadcast_fatal_sentinel(code, &empty_d2h, &mut fatal_sentinel_broadcast);
+        drain_pending_comp_uploads(&mut stream_drained, &mut enqueued_copy_stream_work);
+        if stream_drained && let Some(code) = latched_fatal_error() {
+            // If an untracked `d2h_stream` op (for example after `cuEventRecord` failure), a
+            // failed cross-stream wait, or an incomplete pre-drain broadcast could have left
+            // device completion slots without bit-63 sentinels, re-broadcast now that `d2h_stream`
+            // is confirmed idle and any staging ring has been reset.
+            let needs_post_drain_rebroadcast = fatal_sentinel_broadcast
+                && (untracked_faulted_dmas
+                    .iter()
+                    .any(|item| item.kind == FaultedStreamKind::D2h)
+                    || d2h_wait_failed_during_broadcast.get()
+                    || fatal_broadcast_incomplete.get());
+            if needs_post_drain_rebroadcast {
+                d2h_wait_failed_during_broadcast.set(false);
+                fatal_broadcast_incomplete.set(false);
+                enqueued_copy_stream_work |=
+                    write_fatal_sentinel_to_slots(code, &empty_d2h, true);
+            } else {
+                enqueued_copy_stream_work |=
+                    broadcast_fatal_sentinel(code, &empty_d2h, &mut fatal_sentinel_broadcast);
+            }
         }
-        if enqueued_copy_stream_work {
+        if stream_drained && enqueued_copy_stream_work {
             stream_drained = drain_streams();
+            if stream_drained
+                && let Some(ring) = comp_stage_ring.borrow_mut().as_mut()
+            {
+                ring.reset_after_stream_drain();
+            }
         }
         if stream_drained
             && (!deferred_d2h_fences.is_empty() || !deferred_slot_signals.borrow().is_empty())
@@ -2988,11 +3494,12 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     }
                 }
             }
-            if let Some(code) = latched_fatal_error() {
+            drain_pending_comp_uploads(&mut stream_drained, &mut post_fence_copy_work);
+            if stream_drained && let Some(code) = latched_fatal_error() {
                 post_fence_copy_work |=
                     broadcast_fatal_sentinel(code, &empty_d2h, &mut fatal_sentinel_broadcast);
             }
-            if post_fence_copy_work {
+            if stream_drained && post_fence_copy_work {
                 stream_drained = drain_streams();
             }
         }
@@ -3012,12 +3519,19 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
             }
         }
         if stream_drained {
-            for ev in free_events.drain(..).chain(leaked_events.drain(..)) {
+            for ev in free_events
+                .drain(..)
+                .chain(leaked_events.drain(..))
+                .chain(copy_slot_sync_event.into_iter())
+            {
                 unsafe {
                     let _ = (cuda.event_destroy)(ev);
                 }
             }
         }
+    }
+    if let Some(ring) = comp_stage_ring.into_inner() {
+        ring.finish(cuda, stream_drained);
     }
     // Ensure host completion words hold the latched fatal fault sentinel even if Copy Engine
     // drain failed or host completions were routed through `host_comp_gpu_base`.
@@ -4711,6 +5225,7 @@ mod unit_tests {
             dev_pool: Vec<u8>,
             host_pool: Vec<u8>,
             bounce_pool: Vec<u8>,
+            comp_stage_pool: Vec<u64>,
             dev_comp: Vec<AtomicU64>,
             cuda_state: Box<FakeCudaState>,
             ring_capacity: u32,
@@ -4722,7 +5237,14 @@ mod unit_tests {
 
         impl TestRig {
             fn new(completion_slots: u32, bounce_slots: usize) -> Self {
-                let ring_capacity = 16u32;
+                Self::with_ring_capacity(16, completion_slots, bounce_slots)
+            }
+
+            fn with_ring_capacity(
+                ring_capacity: u32,
+                completion_slots: u32,
+                bounce_slots: usize,
+            ) -> Self {
                 let ctrl_bytes =
                     required_control_bytes(ring_capacity, completion_slots).unwrap() as usize;
                 let control = vec![AlignedLine([0u8; 64]); ctrl_bytes.div_ceil(64)];
@@ -4732,6 +5254,7 @@ mod unit_tests {
                     dev_pool: vec![0u8; 64 * 4096],
                     host_pool: vec![0u8; 64 * 4096],
                     bounce_pool: vec![0u8; bounce_slots.max(1) * 4096],
+                    comp_stage_pool: vec![0u64; COMPLETION_STAGE_BYTES / std::mem::size_of::<u64>()],
                     dev_comp,
                     cuda_state: FakeCudaState::new(),
                     ring_capacity,
@@ -4740,6 +5263,14 @@ mod unit_tests {
                     atomic_state: Arc::new(AtomicU32::new(ChannelState::Idle as u32)),
                     fatal_error: Arc::new(AtomicU32::new(ErrorCode::Ok as u32)),
                 }
+            }
+
+            fn comp_stage_ptr(&self) -> usize {
+                self.comp_stage_pool.as_ptr() as usize
+            }
+
+            fn comp_stage_len(&self) -> usize {
+                self.comp_stage_pool.len() * std::mem::size_of::<u64>()
             }
 
             fn control_addr(&self) -> usize {
@@ -4812,6 +5343,8 @@ mod unit_tests {
                     host_pool_len: self.host_pool.len(),
                     bounce_pool_ptr: self.bounce_pool.as_ptr() as usize,
                     bounce_pool_len: self.bounce_pool.len(),
+                    comp_stage_ptr: if use_write_value64 { 0 } else { self.comp_stage_ptr() },
+                    comp_stage_len: if use_write_value64 { 0 } else { self.comp_stage_len() },
                     bounce_slot_bytes: 4096,
                     bounce_slots,
                     use_write_value64,
@@ -4881,6 +5414,19 @@ mod unit_tests {
                         bounce_pool: PinnedHostRegion {
                             ptr: self.bounce_pool.as_ptr() as *mut u8,
                             nbytes: self.bounce_pool.len(),
+                            cuda_registered: false,
+                        },
+                        comp_stage_pool: PinnedHostRegion {
+                            ptr: if use_write_value64 {
+                                null_mut()
+                            } else {
+                                self.comp_stage_pool.as_ptr() as *mut u8
+                            },
+                            nbytes: if use_write_value64 {
+                                0
+                            } else {
+                                self.comp_stage_len()
+                            },
                             cuda_registered: false,
                         },
                         bounce_slot_bytes: 4096,
@@ -5505,6 +6051,8 @@ mod unit_tests {
                     host_pool_len: rig.host_pool.len(),
                     bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                     bounce_pool_len: rig.bounce_pool.len(),
+                    comp_stage_ptr: 0,
+                    comp_stage_len: 0,
                     bounce_slot_bytes: 4096,
                     bounce_slots: 4,
                     use_write_value64: true,
@@ -5614,6 +6162,8 @@ mod unit_tests {
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                 bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: 0,
+                comp_stage_len: 0,
                 bounce_slot_bytes: 4096,
                 bounce_slots: 4,
                 use_write_value64: true,
@@ -5703,6 +6253,8 @@ mod unit_tests {
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                 bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: 0,
+                comp_stage_len: 0,
                 bounce_slot_bytes: 4096,
                 bounce_slots: 4,
                 use_write_value64: true,
@@ -5798,6 +6350,8 @@ mod unit_tests {
                     host_pool_len: rig.host_pool.len(),
                     bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                     bounce_pool_len: rig.bounce_pool.len(),
+                    comp_stage_ptr: 0,
+                    comp_stage_len: 0,
                     bounce_slot_bytes: 4096,
                     bounce_slots: 4,
                     use_write_value64: true,
@@ -5880,6 +6434,8 @@ mod unit_tests {
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                 bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: 0,
+                comp_stage_len: 0,
                 bounce_slot_bytes: 4096,
                 bounce_slots: 4,
                 use_write_value64: true,
@@ -5998,6 +6554,8 @@ mod unit_tests {
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                 bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: 0,
+                comp_stage_len: 0,
                 bounce_slot_bytes: 4096,
                 bounce_slots: 4,
                 use_write_value64: true,
@@ -6273,6 +6831,8 @@ mod unit_tests {
                     host_pool_len: rig.host_pool.len(),
                     bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                     bounce_pool_len: rig.bounce_pool.len(),
+                    comp_stage_ptr: 0,
+                    comp_stage_len: 0,
                     bounce_slot_bytes: 4096,
                     bounce_slots: 2,
                     use_write_value64: true,
@@ -6399,6 +6959,8 @@ mod unit_tests {
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                 bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: 0,
+                comp_stage_len: 0,
                 bounce_slot_bytes: 4096,
                 bounce_slots: 2,
                 use_write_value64: true,
@@ -6497,6 +7059,8 @@ mod unit_tests {
                 host_pool_len: rig.host_pool.len(),
                 bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                 bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: 0,
+                comp_stage_len: 0,
                 bounce_slot_bytes: 4096,
                 bounce_slots: 2,
                 use_write_value64: true,
@@ -6606,6 +7170,8 @@ mod unit_tests {
                     host_pool_len: rig.host_pool.len(),
                     bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                     bounce_pool_len: rig.bounce_pool.len(),
+                    comp_stage_ptr: 0,
+                    comp_stage_len: 0,
                     bounce_slot_bytes: 4096,
                     bounce_slots: 2,
                     use_write_value64: true,
@@ -6741,6 +7307,8 @@ mod unit_tests {
                     host_pool_len: rig.host_pool.len(),
                     bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
                     bounce_pool_len: rig.bounce_pool.len(),
+                    comp_stage_ptr: 0,
+                    comp_stage_len: 0,
                     bounce_slot_bytes: 4096,
                     bounce_slots: 2,
                     use_write_value64: true,
@@ -6814,6 +7382,919 @@ mod unit_tests {
                         "copy:write_value64",
                     ]
                 );
+            }
+        }
+
+        #[test]
+        fn copy_stream_signal_orders_subsequent_d2h_write_on_same_slot() {
+            struct DualStreamState {
+                copy_held_writes: Vec<(u64, u64)>,
+                d2h_blocked_writes: Vec<(u64, u64)>,
+                observed_writes: Vec<u64>,
+                copy_events_recorded: usize,
+                d2h_waited_on_copy: bool,
+                d2h_events_recorded: usize,
+            }
+            struct DualStreamHandle {
+                state: *const Mutex<DualStreamState>,
+                is_copy: bool,
+            }
+            struct DualEvent {
+                recorded_on_copy: AtomicBool,
+            }
+
+            unsafe extern "C" fn dual_event_create(out: *mut Handle, _flags: c_uint) -> c_int {
+                let ev = Box::into_raw(Box::new(DualEvent {
+                    recorded_on_copy: AtomicBool::new(false),
+                }));
+                unsafe { *out = ev.cast() };
+                0
+            }
+            unsafe extern "C" fn dual_event_destroy(ev: Handle) -> c_int {
+                if !ev.is_null() {
+                    drop(unsafe { Box::from_raw(ev as *mut DualEvent) });
+                }
+                0
+            }
+            unsafe extern "C" fn dual_event_record(ev: Handle, stream: Handle) -> c_int {
+                let sh = unsafe { &*(stream as *const DualStreamHandle) };
+                let ev = unsafe { &*(ev as *const DualEvent) };
+                ev.recorded_on_copy.store(sh.is_copy, Ordering::Release);
+                let mut st = unsafe { &*sh.state }.lock().unwrap();
+                if sh.is_copy {
+                    st.copy_events_recorded += 1;
+                } else {
+                    st.d2h_events_recorded += 1;
+                }
+                0
+            }
+            unsafe extern "C" fn dual_event_query(_ev: Handle) -> c_int {
+                0
+            }
+            unsafe extern "C" fn dual_stream_wait_event(
+                stream: Handle,
+                ev: Handle,
+                _flags: c_uint,
+            ) -> c_int {
+                let sh = unsafe { &*(stream as *const DualStreamHandle) };
+                let ev = unsafe { &*(ev as *const DualEvent) };
+                if !sh.is_copy && ev.recorded_on_copy.load(Ordering::Acquire) {
+                    let mut st = unsafe { &*sh.state }.lock().unwrap();
+                    st.d2h_waited_on_copy = true;
+                }
+                0
+            }
+            unsafe extern "C" fn dual_write_value64(
+                stream: Handle,
+                addr: u64,
+                value: u64,
+                _flags: c_uint,
+            ) -> c_int {
+                let sh = unsafe { &*(stream as *const DualStreamHandle) };
+                let mut st = unsafe { &*sh.state }.lock().unwrap();
+                if sh.is_copy {
+                    // Hold copy_stream writes behind a slow earlier H2D until drain.
+                    st.copy_held_writes.push((addr, value));
+                } else if st.d2h_waited_on_copy {
+                    // Respect cross-stream wait: cannot run until copy_stream flushes.
+                    st.d2h_blocked_writes.push((addr, value));
+                } else {
+                    // Unordered d2h_stream races ahead of delayed copy_stream.
+                    unsafe { (&*(addr as *const AtomicU64)).store(value, Ordering::Release) };
+                    st.observed_writes.push(value);
+                }
+                0
+            }
+            unsafe extern "C" fn dual_stream_query(stream: Handle) -> c_int {
+                let sh = unsafe { &*(stream as *const DualStreamHandle) };
+                let mut st = unsafe { &*sh.state }.lock().unwrap();
+                if sh.is_copy {
+                    let copy_ops: Vec<(u64, u64)> = st.copy_held_writes.drain(..).collect();
+                    for (addr, value) in copy_ops {
+                        unsafe { (&*(addr as *const AtomicU64)).store(value, Ordering::Release) };
+                        st.observed_writes.push(value);
+                    }
+                    let d2h_ops: Vec<(u64, u64)> = st.d2h_blocked_writes.drain(..).collect();
+                    for (addr, value) in d2h_ops {
+                        unsafe { (&*(addr as *const AtomicU64)).store(value, Ordering::Release) };
+                        st.observed_writes.push(value);
+                    }
+                }
+                0
+            }
+            unsafe extern "C" fn dual_download_async(
+                dst: *mut c_void,
+                src: u64,
+                nbytes: usize,
+                _stream: Handle,
+            ) -> c_int {
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst.cast::<u8>(), nbytes) };
+                0
+            }
+            unsafe extern "C" fn dual_upload_async(
+                dst: u64,
+                src: *const c_void,
+                nbytes: usize,
+                _stream: Handle,
+            ) -> c_int {
+                unsafe { std::ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, nbytes) };
+                0
+            }
+
+            for use_device_comp in [true, false] {
+                let rig = TestRig::new(16, 4);
+                let state = Box::new(Mutex::new(DualStreamState {
+                    copy_held_writes: Vec::new(),
+                    d2h_blocked_writes: Vec::new(),
+                    observed_writes: Vec::new(),
+                    copy_events_recorded: 0,
+                    d2h_waited_on_copy: false,
+                    d2h_events_recorded: 0,
+                }));
+                let copy_h = Box::new(DualStreamHandle {
+                    state: &*state as *const Mutex<DualStreamState>,
+                    is_copy: true,
+                });
+                let d2h_h = Box::new(DualStreamHandle {
+                    state: &*state as *const Mutex<DualStreamState>,
+                    is_copy: false,
+                });
+                let ops = WorkerCudaOps {
+                    context_set: fake_ctx_set,
+                    event_create: dual_event_create,
+                    event_record: dual_event_record,
+                    event_query: dual_event_query,
+                    event_destroy: dual_event_destroy,
+                    host_device: fake_host_device,
+                    stream_wait_event: dual_stream_wait_event,
+                    stream_query: dual_stream_query,
+                    upload_async: dual_upload_async,
+                    download_async: dual_download_async,
+                    stream_write_value64: Some(dual_write_value64),
+                    memcpy_batch: None,
+                };
+                let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+                let cfg = ChannelConfig {
+                    name: "cross-stream-order".into(),
+                    rank: 0,
+                    device_pool_base: rig.dev_pool.as_ptr() as u64,
+                    device_pool_bytes: rig.dev_pool.len() as u64,
+                    host_pool_bytes: rig.host_pool.len() as u64,
+                    control_address: rig.control_addr(),
+                    control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                        .unwrap() as usize,
+                    device_completions_base: if use_device_comp {
+                        rig.dev_comp.as_ptr() as u64
+                    } else {
+                        0
+                    },
+                    completion_slots: rig.completion_slots,
+                    ring_capacity: rig.ring_capacity,
+                    alignment: 4096,
+                    extents: vec![ExtentEntry {
+                        file_index: 0,
+                        offset: 0,
+                        nbytes: 4096,
+                    }],
+                };
+                let args = WorkerThreadArgs {
+                    config: cfg,
+                    cuda: ops,
+                    driver: None,
+                    context: 1,
+                    copy_stream: (&*copy_h as *const DualStreamHandle) as usize,
+                    d2h_stream: (&*d2h_h as *const DualStreamHandle) as usize,
+                    d2h_tail_fence: 0,
+                    host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                    host_pool_len: rig.host_pool.len(),
+                    bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                    bounce_pool_len: rig.bounce_pool.len(),
+                    comp_stage_ptr: 0,
+                    comp_stage_len: 0,
+                    bounce_slot_bytes: 4096,
+                    bounce_slots: 2,
+                    use_write_value64: true,
+                    drain_mode: rig.drain_mode.clone(),
+                    atomic_state: rig.atomic_state.clone(),
+                    fatal_error: rig.fatal_error.clone(),
+                    io_backend: Box::new(ScriptedIoBackend::new()),
+                    ready_tx,
+                };
+                let handle = thread::spawn(move || worker_main(args));
+                ready_rx.recv().unwrap().unwrap();
+
+                // Op 1: host-initiated completion on slot 0 (val=10) queued onto copy_stream.
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::CancelEpoch as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 0,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: 0,
+                    epoch: 1,
+                    signal_value: 10,
+                    _reserved: 0,
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rig.header().cmd_head.load(Ordering::Acquire) < 1
+                    && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_micros(50));
+                }
+
+                // Op 2: DevToHost on the same slot 0 (val=20) queued onto d2h_stream.
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::DevToHost as u32,
+                    priority: Priority::Warm as u32,
+                    extent_id: 0,
+                    completion_slot: 0,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: 4096,
+                    epoch: 1,
+                    signal_value: 20,
+                    _reserved: 0,
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while state.lock().unwrap().d2h_events_recorded < 1 && Instant::now() < deadline {
+                    thread::sleep(Duration::from_micros(50));
+                }
+
+                rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+                let exit = handle.join().unwrap();
+                assert!(matches!(exit, WorkerExit::Drained(true, _)));
+
+                let st = state.lock().unwrap();
+                assert!(
+                    st.d2h_waited_on_copy,
+                    "d2h_stream must wait on a copy_stream event before writing slot 0 (use_device_comp={use_device_comp})"
+                );
+                assert_eq!(
+                    st.observed_writes,
+                    vec![10, 20],
+                    "completion writes must execute monotonically without regression (use_device_comp={use_device_comp})"
+                );
+                let final_word = if use_device_comp {
+                    rig.dev_comp(0)
+                } else {
+                    rig.host_comp(0)
+                };
+                assert_eq!(final_word, 20);
+            }
+        }
+
+        #[test]
+        fn upload_async_completion_fallback_does_not_alias_live_host_comp_slot() {
+            struct DeferredUpload {
+                dst: u64,
+                src: usize,
+                nbytes: usize,
+            }
+            struct DeferredUploadState {
+                uploads: Mutex<VecDeque<DeferredUpload>>,
+                hold_events: AtomicBool,
+            }
+
+            unsafe extern "C" fn def_event_query(ev: Handle) -> c_int {
+                let ev = unsafe { &*(ev as *const FakeEvent) };
+                let ptr = ev.state.load(Ordering::Acquire) as *const DeferredUploadState;
+                if !ptr.is_null() && unsafe { &*ptr }.hold_events.load(Ordering::Acquire) {
+                    CUDA_ERROR_NOT_READY
+                } else {
+                    0
+                }
+            }
+            unsafe extern "C" fn def_event_record(ev: Handle, stream: Handle) -> c_int {
+                let ev = unsafe { &*(ev as *const FakeEvent) };
+                ev.state.store(stream as usize, Ordering::Release);
+                0
+            }
+            unsafe extern "C" fn def_upload_async(
+                dst: u64,
+                src: *const c_void,
+                nbytes: usize,
+                stream: Handle,
+            ) -> c_int {
+                let st = unsafe { &*(stream as *const DeferredUploadState) };
+                st.uploads.lock().unwrap().push_back(DeferredUpload {
+                    dst,
+                    src: src as usize,
+                    nbytes,
+                });
+                0
+            }
+            unsafe extern "C" fn def_stream_query(stream: Handle) -> c_int {
+                let st = unsafe { &*(stream as *const DeferredUploadState) };
+                let mut q = st.uploads.lock().unwrap();
+                while let Some(op) = q.pop_front() {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            op.src as *const u8,
+                            op.dst as *mut u8,
+                            op.nbytes,
+                        );
+                    }
+                }
+                0
+            }
+
+            let mut rig = TestRig::new(16, 4);
+            rig.host_pool[0..4096].fill(0xaa);
+            let st = Box::new(DeferredUploadState {
+                uploads: Mutex::new(VecDeque::new()),
+                hold_events: AtomicBool::new(true),
+            });
+            let stream_ptr = (&*st as *const DeferredUploadState) as usize;
+            let ops = WorkerCudaOps {
+                context_set: fake_ctx_set,
+                event_create: fake_event_create,
+                event_record: def_event_record,
+                event_query: def_event_query,
+                event_destroy: fake_event_destroy,
+                host_device: fake_host_device,
+                stream_wait_event: fake_stream_wait_event,
+                stream_query: def_stream_query,
+                upload_async: def_upload_async,
+                download_async: fake_download_async,
+                stream_write_value64: None,
+                memcpy_batch: None,
+            };
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "upload-fallback-stage".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: ops,
+                driver: None,
+                context: 1,
+                copy_stream: stream_ptr,
+                d2h_stream: stream_ptr,
+                d2h_tail_fence: 0,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: rig.comp_stage_ptr(),
+                comp_stage_len: rig.comp_stage_len(),
+                bounce_slot_bytes: 4096,
+                bounce_slots: 2,
+                use_write_value64: false,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+
+            // Op 1: signal slot 0 = 10 (queued upload_async).
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::CancelEpoch as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 0,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 0,
+                epoch: 1,
+                signal_value: 10,
+                _reserved: 0,
+            });
+            // Op 2: HostToDev payload on slot 0 (val=20), queued behind Op 1.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::HostToDev as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 0,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 20,
+                _reserved: 0,
+            });
+            // Op 3: signal slot 0 = 30, mutating host_comp[0] to 30 while Op 1's upload_async
+            // has not executed yet.
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::CancelEpoch as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 0,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 0,
+                epoch: 2,
+                signal_value: 30,
+                _reserved: 0,
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while (rig.header().cmd_head.load(Ordering::Acquire) < 3
+                || st.uploads.lock().unwrap().len() < 3)
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            let queued_len = st.uploads.lock().unwrap().len();
+            let host_comp_before_first = rig.host_comp(0);
+
+            // Execute ONLY Op 1's queued 8-byte upload_async BEFORE Op 2's 4096-byte payload copy.
+            let first = st.uploads.lock().unwrap().pop_front();
+            let (first_nbytes, dev_comp_after_first, dev_byte_after_first) = if let Some(first) =
+                first
+            {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        first.src as *const u8,
+                        first.dst as *mut u8,
+                        first.nbytes,
+                    );
+                }
+                (first.nbytes, rig.dev_comp(0), rig.dev_pool[0])
+            } else {
+                (0, 0, 0)
+            };
+
+            // Drain remaining uploads (Op 2 payload + Op 3 signal=30) and join worker BEFORE
+            // asserting so a failing assertion never drops `rig` or `st` under the live worker.
+            st.hold_events.store(false, Ordering::Release);
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(queued_len, 3);
+            assert_eq!(host_comp_before_first, 30);
+            assert_eq!(first_nbytes, 8);
+            assert_eq!(
+                dev_comp_after_first,
+                10,
+                "Op 1 upload_async must publish 10, not Op 3's mutated host_comp value 30"
+            );
+            assert_eq!(dev_byte_after_first, 0);
+            assert!(rig.dev_pool[0..4096].iter().all(|&b| b == 0xaa));
+            assert_eq!(rig.dev_comp(0), 30);
+        }
+
+        #[test]
+        fn fatal_sentinel_survives_untracked_d2h_write_after_event_record_failure() {
+            struct DeferredD2hWriteState {
+                cuda: FakeCudaState,
+                deferred_addr: AtomicU64,
+                deferred_val: AtomicU64,
+            }
+
+            unsafe extern "C" fn deferring_write_value64(
+                stream: Handle,
+                addr: u64,
+                value: u64,
+                flags: c_uint,
+            ) -> c_int {
+                let st = unsafe { &*(stream as *const DeferredD2hWriteState) };
+                if (value & crate::async_transfer::ring::COMPLETION_ERROR_BIT) == 0 && value == 100
+                {
+                    st.deferred_addr.store(addr, Ordering::Release);
+                    st.deferred_val.store(value, Ordering::Release);
+                    return 0;
+                }
+                unsafe { fake_write_value64((&st.cuda as *const FakeCudaState) as Handle, addr, value, flags) }
+            }
+            unsafe extern "C" fn deferring_event_record(ev: Handle, stream: Handle) -> c_int {
+                let st = unsafe { &*(stream as *const DeferredD2hWriteState) };
+                unsafe {
+                    fake_event_record(ev, (&st.cuda as *const FakeCudaState) as Handle)
+                }
+            }
+            unsafe extern "C" fn deferring_download_async(
+                dst: *mut c_void,
+                src: u64,
+                nbytes: usize,
+                stream: Handle,
+            ) -> c_int {
+                let st = unsafe { &*(stream as *const DeferredD2hWriteState) };
+                unsafe {
+                    fake_download_async(
+                        dst,
+                        src,
+                        nbytes,
+                        (&st.cuda as *const FakeCudaState) as Handle,
+                    )
+                }
+            }
+            unsafe extern "C" fn flushing_stream_query(stream: Handle) -> c_int {
+                let st = unsafe { &*(stream as *const DeferredD2hWriteState) };
+                let addr = st.deferred_addr.swap(0, Ordering::AcqRel);
+                if addr != 0 {
+                    let val = st.deferred_val.load(Ordering::Acquire);
+                    unsafe { (&*(addr as *const AtomicU64)).store(val, Ordering::Release) };
+                }
+                unsafe { fake_stream_query((&st.cuda as *const FakeCudaState) as Handle) }
+            }
+
+            let rig = TestRig::new(16, 4);
+            let st = Box::new(DeferredD2hWriteState {
+                cuda: *FakeCudaState::new(),
+                deferred_addr: AtomicU64::new(0),
+                deferred_val: AtomicU64::new(0),
+            });
+            st.cuda
+                .fail_event_record_on_call
+                .store(1, Ordering::Release);
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DevToHost as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 0,
+                completion_slot: 0,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 0,
+                signal_value: 100,
+                _reserved: 0,
+            });
+
+            let mut ops = fake_cuda_ops();
+            ops.stream_write_value64 = Some(deferring_write_value64);
+            ops.event_record = deferring_event_record;
+            ops.download_async = deferring_download_async;
+            ops.stream_query = flushing_stream_query;
+            let stream_ptr = (&*st as *const DeferredD2hWriteState) as usize;
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let cfg = ChannelConfig {
+                name: "sentinel-clobber-test".into(),
+                rank: 0,
+                device_pool_base: rig.dev_pool.as_ptr() as u64,
+                device_pool_bytes: rig.dev_pool.len() as u64,
+                host_pool_bytes: rig.host_pool.len() as u64,
+                control_address: rig.control_addr(),
+                control_bytes: required_control_bytes(rig.ring_capacity, rig.completion_slots)
+                    .unwrap() as usize,
+                device_completions_base: rig.dev_comp.as_ptr() as u64,
+                completion_slots: rig.completion_slots,
+                ring_capacity: rig.ring_capacity,
+                alignment: 4096,
+                extents: vec![ExtentEntry {
+                    file_index: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                }],
+            };
+            let args = WorkerThreadArgs {
+                config: cfg,
+                cuda: ops,
+                driver: None,
+                context: 1,
+                copy_stream: stream_ptr,
+                d2h_stream: stream_ptr,
+                d2h_tail_fence: 0,
+                host_pool_ptr: rig.host_pool.as_ptr() as usize,
+                host_pool_len: rig.host_pool.len(),
+                bounce_pool_ptr: rig.bounce_pool.as_ptr() as usize,
+                bounce_pool_len: rig.bounce_pool.len(),
+                comp_stage_ptr: 0,
+                comp_stage_len: 0,
+                bounce_slot_bytes: 4096,
+                bounce_slots: 4,
+                use_write_value64: true,
+                drain_mode: rig.drain_mode.clone(),
+                atomic_state: rig.atomic_state.clone(),
+                fatal_error: rig.fatal_error.clone(),
+                io_backend: Box::new(ScriptedIoBackend::new()),
+                ready_tx,
+            };
+            let handle = thread::spawn(move || worker_main(args));
+            ready_rx.recv().unwrap().unwrap();
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+
+            let expected = completion_error_sentinel(ErrorCode::CudaFailure);
+            assert_eq!(
+                rig.dev_comp(0),
+                expected,
+                "fatal sentinel was overwritten to {}",
+                rig.dev_comp(0)
+            );
+            assert_eq!(rig.host_comp(0), expected);
+            assert!(
+                st.cuda.stream_queries.load(Ordering::Acquire) >= 4,
+                "post-drain fatal sentinel re-broadcast must trigger a follow-up stream drain"
+            );
+        }
+
+        #[test]
+        fn completion_staging_ring_wraps_waits_coalesces_and_fails_closed() {
+            struct RingTestState {
+                cuda: FakeCudaState,
+                event_query_status: AtomicUsize,
+                recorded_srcs: Mutex<Vec<usize>>,
+            }
+
+            unsafe extern "C" fn ring_event_record(ev: Handle, stream: Handle) -> c_int {
+                let st = unsafe { &*(stream as *const RingTestState) };
+                let res =
+                    unsafe { fake_event_record(ev, (&st.cuda as *const FakeCudaState) as Handle) };
+                if res == 0 {
+                    let ev = unsafe { &*(ev as *const FakeEvent) };
+                    ev.state.store(stream as usize, Ordering::Release);
+                }
+                res
+            }
+            unsafe extern "C" fn ring_event_query(ev: Handle) -> c_int {
+                let ev = unsafe { &*(ev as *const FakeEvent) };
+                let st = unsafe { &*(ev.state.load(Ordering::Acquire) as *const RingTestState) };
+                st.event_query_status.load(Ordering::Acquire) as c_int
+            }
+            unsafe extern "C" fn ring_upload_async(
+                dst: u64,
+                src: *const c_void,
+                nbytes: usize,
+                stream: Handle,
+            ) -> c_int {
+                let st = unsafe { &*(stream as *const RingTestState) };
+                st.recorded_srcs.lock().unwrap().push(src as usize);
+                unsafe {
+                    fake_upload_async(
+                        dst,
+                        src,
+                        nbytes,
+                        (&st.cuda as *const FakeCudaState) as Handle,
+                    )
+                }
+            }
+
+            let st = Box::new(RingTestState {
+                cuda: *FakeCudaState::new(),
+                event_query_status: AtomicUsize::new(CUDA_ERROR_NOT_READY as usize),
+                recorded_srcs: Mutex::new(Vec::new()),
+            });
+            let stream = (&*st as *const RingTestState) as Handle;
+            let mut ops = fake_cuda_ops();
+            ops.event_record = ring_event_record;
+            ops.event_query = ring_event_query;
+            ops.upload_async = ring_upload_async;
+            let check_ok = |_op: &str, status: c_int| -> Result<()> {
+                if status == 0 {
+                    Ok(())
+                } else {
+                    Err(Error::execution(ExecutionError::Worker, "cuda err"))
+                }
+            };
+
+            let mut dev_word = 0u64;
+            let dev_addr = (&mut dev_word as *mut u64) as u64;
+
+            // Missing or undersized caller-provided staging buffers must be rejected explicitly.
+            assert!(CompletionStagingRing::new(0, 0, 2, 2, ops, &check_ok).is_err());
+            let mut backing = vec![0u64; COMPLETION_STAGE_FATAL_SLOTS + 4];
+            let backing_bytes = backing.len() * std::mem::size_of::<u64>();
+            assert!(
+                CompletionStagingRing::new(
+                    backing.as_mut_ptr() as usize,
+                    backing_bytes - 8,
+                    2,
+                    2,
+                    ops,
+                    &check_ok
+                )
+                .is_err()
+            );
+            let mut ring = CompletionStagingRing::new(
+                backing.as_mut_ptr() as usize,
+                backing_bytes,
+                2,
+                2,
+                ops,
+                &check_ok,
+            )
+            .expect("create ring");
+
+            // 1. Fill both 2-word chunks (4 distinct values) while events stay NOT_READY.
+            for v in 1..=4u64 {
+                assert_eq!(
+                    ring.upload_value(ops, stream, dev_addr, v),
+                    StageUploadOutcome::Staged
+                );
+            }
+            assert_eq!(st.cuda.event_record_calls.load(Ordering::Acquire), 2);
+            let first_four_srcs: Vec<usize> = st.recorded_srcs.lock().unwrap().clone();
+            assert_eq!(first_four_srcs.len(), 4);
+            let unique: HashSet<usize> = first_four_srcs.iter().copied().collect();
+            assert_eq!(unique.len(), 4);
+            for (i, &ptr) in first_four_srcs.iter().enumerate() {
+                assert_eq!(unsafe { *(ptr as *const u64) }, (i + 1) as u64);
+            }
+
+            // 2. Next non-fatal upload wraps to chunk 0 while chunk 0's event is NOT_READY: must
+            //    return `RingFull` immediately without blocking or overwriting chunk 0's live word.
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, 5),
+                StageUploadOutcome::RingFull
+            );
+            assert_eq!(unsafe { *(first_four_srcs[0] as *const u64) }, 1);
+
+            // 3. Dedicated immutable fatal-sentinel slots succeed immediately EVEN while every
+            //    ring chunk is in flight (`RingFull`), with zero chunk consumption or events.
+            for code in [
+                ErrorCode::IoFailure,
+                ErrorCode::CudaFailure,
+                ErrorCode::RingOverrun,
+            ] {
+                let sentinel = completion_error_sentinel(code);
+                assert_eq!(
+                    ring.upload_value(ops, stream, dev_addr, sentinel),
+                    StageUploadOutcome::Staged
+                );
+                assert_eq!(dev_word, sentinel);
+            }
+            assert_eq!(st.cuda.event_record_calls.load(Ordering::Acquire), 2);
+
+            // 4. Once chunk 0 retires (event_query == 0), wrap succeeds and publishes 5.
+            st.event_query_status.store(0, Ordering::Release);
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, 5),
+                StageUploadOutcome::Staged
+            );
+            assert_eq!(dev_word, 5);
+
+            // 5. Identical-value coalescing reuses the active chunk's previous read-only slot
+            //    with zero extra events.
+            let rec_before = st.cuda.event_record_calls.load(Ordering::Acquire);
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, 50),
+                StageUploadOutcome::Staged
+            );
+            assert_eq!(
+                st.cuda.event_record_calls.load(Ordering::Acquire),
+                rec_before + 1
+            );
+            st.recorded_srcs.lock().unwrap().clear();
+            for _ in 0..32 {
+                assert_eq!(
+                    ring.upload_value(ops, stream, dev_addr, 77),
+                    StageUploadOutcome::Staged
+                );
+            }
+            assert_eq!(
+                st.cuda.event_record_calls.load(Ordering::Acquire),
+                rec_before + 1,
+                "repeated identical values must coalesce into one read-only staged word"
+            );
+            let coalesced_srcs: HashSet<usize> =
+                st.recorded_srcs.lock().unwrap().iter().copied().collect();
+            assert_eq!(coalesced_srcs.len(), 1);
+            assert_eq!(dev_word, 77);
+
+            // 6. Event-record failure on chunk close marks that chunk leaked until full stream
+            //    drain, while immutable fatal sentinels still succeed without touching chunks.
+            let next_call = st.cuda.event_record_calls.load(Ordering::Acquire) + 1;
+            st.cuda
+                .fail_event_record_on_call
+                .store(next_call, Ordering::Release);
+            assert!(matches!(
+                ring.upload_value(ops, stream, dev_addr, 99),
+                StageUploadOutcome::CudaError(_)
+            ));
+            st.cuda.fail_event_record_on_call.store(0, Ordering::Release);
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, 100),
+                StageUploadOutcome::Staged
+            );
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, 101),
+                StageUploadOutcome::Staged
+            );
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, 102),
+                StageUploadOutcome::Leaked
+            );
+            // Immutable fatal sentinel still succeeds even when the active chunk is leaked.
+            let cuda_sentinel = completion_error_sentinel(ErrorCode::CudaFailure);
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, cuda_sentinel),
+                StageUploadOutcome::Staged
+            );
+            assert_eq!(dev_word, cuda_sentinel);
+
+            ring.reset_after_stream_drain();
+            assert_eq!(
+                ring.upload_value(ops, stream, dev_addr, 102),
+                StageUploadOutcome::Staged
+            );
+            assert_eq!(dev_word, 102);
+
+            ring.finish(ops, true);
+        }
+
+        #[test]
+        fn upload_async_ring_backpressure_defers_without_blocking_or_faulting_and_drains_cleanly() {
+            let rig = TestRig::with_ring_capacity(1024, 16, 4);
+            // Hold chunk-retirement events so > 504 distinct signals hit `RingFull` back-pressure.
+            rig.cuda_state.hold_events.store(true, Ordering::Release);
+            let handle = rig.spawn(Box::new(ScriptedIoBackend::new()), 2, false);
+
+            let total_signals =
+                (COMPLETION_STAGE_CHUNKS * COMPLETION_STAGE_WORDS_PER_CHUNK + 96) as u64;
+            for i in 1..=total_signals {
+                rig.push_cmd(TransferCommand {
+                    opcode: Opcode::CancelEpoch as u32,
+                    priority: Priority::Demand as u32,
+                    extent_id: 0,
+                    completion_slot: 0,
+                    host_offset: 0,
+                    device_offset: 0,
+                    nbytes: 0,
+                    epoch: i,
+                    signal_value: i,
+                    _reserved: 0,
+                });
+            }
+
+            // Worker must stay non-blocking, advance `cmd_head` across all 600 commands, and NOT
+            // latch a fatal error while chunk events are held.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.header().cmd_head.load(Ordering::Acquire) < total_signals
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_micros(50));
+            }
+            let head_while_held = rig.header().cmd_head.load(Ordering::Acquire);
+            let fatal_while_held = rig.fatal_error.load(Ordering::Acquire);
+            let dev_while_held = rig.dev_comp(0);
+
+            // Release chunk events and wait for deferred uploads to flush before stopping.
+            rig.cuda_state.hold_events.store(false, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while rig.dev_comp(0) < total_signals && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(50));
+            }
+            rig.drain_mode.store(DRAIN_STOP, Ordering::Release);
+            let exit = handle.join().unwrap();
+
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            assert_eq!(head_while_held, total_signals);
+            assert_eq!(fatal_while_held, ErrorCode::Ok as u32);
+            assert_eq!(
+                dev_while_held,
+                (COMPLETION_STAGE_CHUNKS * COMPLETION_STAGE_WORDS_PER_CHUNK) as u64,
+                "first 504 signals should upload immediately while remaining 96 defer without stalling"
+            );
+            assert_eq!(rig.fatal_error.load(Ordering::Acquire), ErrorCode::Ok as u32);
+            assert_eq!(rig.dev_comp(0), total_signals);
+            assert_eq!(rig.host_comp(0), total_signals);
+        }
+
+        #[test]
+        fn fatal_sentinel_rebroadcasts_post_drain_after_incomplete_pre_drain_broadcast() {
+            let rig = TestRig::new(4, 2);
+            // Fail the 2nd upload_async call (slot 1 during pre-drain fatal sentinel broadcast) so
+            // slots 1..4 are skipped pre-drain; post-drain re-broadcast must populate all 4 slots.
+            rig.cuda_state
+                .fail_upload_on_call
+                .store(2, Ordering::Release);
+            let mut io = ScriptedIoBackend::new();
+            io.fail_offsets.insert(8192);
+            let handle = rig.spawn(Box::new(io), 2, false);
+
+            rig.push_cmd(TransferCommand {
+                opcode: Opcode::DiskToHost as u32,
+                priority: Priority::Demand as u32,
+                extent_id: 2,
+                completion_slot: 0,
+                host_offset: 0,
+                device_offset: 0,
+                nbytes: 4096,
+                epoch: 1,
+                signal_value: 42,
+                _reserved: 0,
+            });
+
+            let exit = handle.join().unwrap();
+            assert!(matches!(exit, WorkerExit::Drained(true, _)));
+            let expected = completion_error_sentinel(ErrorCode::IoFailure);
+            for slot in 0..4u32 {
+                assert_eq!(
+                    rig.dev_comp(slot),
+                    expected,
+                    "post-drain re-broadcast must recover slot {slot} after incomplete pre-drain broadcast"
+                );
+                assert_eq!(rig.host_comp(slot), expected);
             }
         }
     }
