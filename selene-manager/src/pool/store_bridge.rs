@@ -10,7 +10,7 @@
 
 use super::{
     Checked, Violation,
-    claims::{Channel, ClaimKey, Owner, Participant, Party, activate, attest, participants},
+    claims::{Channel, ClaimKey, Owner, Participant, Party, attest, participants},
     core::{ChanOwner, Core, Event, Nonce, ProcKey, ScopeId},
     index::{Entry, InstanceId, SourceId},
     key_from, key_to,
@@ -623,7 +623,7 @@ impl Core {
         parties.retain(|p| p.memory);
         for p in parties
             .iter_mut()
-            .filter(|p| p.owner == Owner::Proc(process))
+            .filter(|p| matches!(p.owner, Owner::Proc(_)))
         {
             p.state = Party::Idle;
         }
@@ -686,6 +686,9 @@ impl Core {
         };
         match answer {
             Ok(PutAnswer::Accept(accept)) => {
+                if rec.phase != PutPhase::Open {
+                    return;
+                }
                 rec.accepted = Some((accept.parent, accept.first_page));
                 rec.packed = accept.packed;
                 rec.remaining = accept.windows;
@@ -719,7 +722,14 @@ impl Core {
                 );
             }
             Ok(PutAnswer::Grant(grant)) => {
-                activate(&mut rec.parties, None);
+                if rec.phase != PutPhase::Open {
+                    return;
+                }
+                for p in rec.parties.iter_mut().filter(|p| p.memory) {
+                    if p.state == Party::Idle && matches!(p.owner, Owner::Proc(_)) {
+                        p.state = Party::Pending;
+                    }
+                }
                 rec.pending_windows = rec.pending_windows.saturating_sub(1);
                 rec.windows.insert(grant.index, grant.hold);
                 let region = u8::try_from(grant.region)
@@ -873,6 +883,7 @@ impl Core {
     fn puts_finish(&mut self, key: PutKey) {
         if let Some(rec) = self.puts.get_mut(&key) {
             rec.phase = PutPhase::Finished;
+            rec.pending_windows = 0;
         }
         self.puts_settle(key);
     }
@@ -1203,6 +1214,7 @@ impl Core {
             return Ok(());
         };
         rec.phase = PutPhase::Committed;
+        rec.pending_windows = 0;
         let link = rec.link;
         let transfer = rec.transfer;
         let result = self.store_call(|reply| StoreCommand::PutCommit {
@@ -1230,6 +1242,7 @@ impl Core {
             return Ok(());
         }
         rec.phase = PutPhase::Finished;
+        rec.pending_windows = 0;
         rec.refused = true;
         let link = rec.link;
         let transfer = rec.transfer;
@@ -1266,6 +1279,7 @@ impl Core {
         );
         if party == Party::Drained {
             rec.phase = PutPhase::Finished;
+            rec.pending_windows = 0;
         } else if party == Party::Quarantined {
             self.log_put_quarantines(key, None);
         }
@@ -2432,5 +2446,582 @@ mod tests {
         core.puts_settle(key);
         core.tick();
         assert!(core.quarantine_logs.is_empty());
+    }
+
+    fn open_test_put_session(
+        core: &mut Core,
+        instance: InstanceId,
+        nonce: Nonce,
+        world: usize,
+    ) -> (
+        u64,
+        mpsc::Receiver<v2::ServerMessage>,
+        std::sync::Arc<flare_selene::shared::SliceLayout>,
+    ) {
+        use super::super::core::OpenPeer;
+        use flare_selene::shared::{Geometry, RankPlanes, SliceLayout};
+        use std::sync::Arc;
+
+        let record_bytes = (world * 4096) as u64;
+        let (tx, mut rx) = mpsc::channel(16);
+        let sid = core
+            .open(
+                OpenPeer {
+                    unix: true,
+                    pid: std::process::id(),
+                    uid: core.euid,
+                    gid: core.egid,
+                    pidfd: None,
+                },
+                v2::OpenSession {
+                    manager_incarnation: core.incarnation,
+                    instance_id: instance.to_vec(),
+                    process_nonce: nonce.to_vec(),
+                    scope: Some(v2::Scope {
+                        model_identity: vec![3; 32],
+                        layout_fingerprint: vec![4; 16],
+                        geometry: Some(v2::Geometry {
+                            page_tokens: 64,
+                            ranks: vec![
+                                v2::RankPlanes {
+                                    plane_bytes: vec![4096],
+                                    row_bytes: 4096,
+                                };
+                                world
+                            ],
+                            page_record_bytes: record_bytes,
+                            row_record_bytes: record_bytes,
+                        }),
+                    }),
+                    export_slots: 2,
+                    claim_slots: 2,
+                    ..Default::default()
+                },
+                tx,
+            )
+            .unwrap();
+        while rx.try_recv().is_ok() {}
+        let layout = Arc::new(
+            SliceLayout::new(&Geometry {
+                page_tokens: 64,
+                ranks: vec![
+                    RankPlanes {
+                        plane_bytes: vec![4096],
+                        row_bytes: 4096,
+                    };
+                    world
+                ],
+                page_record_bytes: record_bytes,
+                row_record_bytes: record_bytes,
+            })
+            .unwrap(),
+        );
+        (sid, rx, layout)
+    }
+
+    fn make_test_put_rec(
+        phase: PutPhase,
+        link: Link,
+        transfer: u64,
+        pending_windows: u32,
+        parties: Vec<Participant>,
+        accepted: Option<(Option<Key>, u32)>,
+        layout: std::sync::Arc<flare_selene::shared::SliceLayout>,
+        peers: Vec<super::super::mp::MpPeer>,
+    ) -> PutRec {
+        use std::collections::BTreeMap;
+        PutRec {
+            phase,
+            link,
+            transfer,
+            pending_windows,
+            remaining: usize::from(pending_windows > 0),
+            windows: Default::default(),
+            parties,
+            refused: phase == PutPhase::Finished,
+            key: Key {
+                consumed_tokens: 64,
+                digest: [5; 16],
+            },
+            chain_pages: 2,
+            row: false,
+            packed: false,
+            accepted,
+            legs: Vec::new(),
+            deferred_commit: None,
+            mp: PutMp {
+                layout,
+                peers,
+                windows: BTreeMap::new(),
+                passes: 0,
+                whole: Vec::new(),
+                row: None,
+            },
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_put_grant_on_finished_and_open_peer_drained_puts_never_reactivates_drained_peer()
+    {
+        use super::super::{core::Proc, mp::MpPeer};
+        use crate::store::{WindowGrant, WindowHold};
+        use std::sync::Arc;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+        let (mut core, _handle, _events) = Core::new(
+            Default::default(),
+            Default::default(),
+            crate::arena::Arena::new(1 << 20).unwrap(),
+            Some(cmd_tx),
+        );
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    StoreCommand::Hello { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    StoreCommand::Catalog { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let instance = [21u8; 16];
+        let nonce = [22u8; 16];
+        let process = (instance, nonce);
+        let peer_proc = (instance, [23u8; 16]);
+        let (sid, mut rx, layout) = open_test_put_session(&mut core, instance, nonce, 2);
+        core.procs.insert(
+            peer_proc,
+            Proc {
+                pid: None,
+                pidfd: None,
+                start_time: None,
+                exited: false,
+                claim_hw: 0,
+                put_hw: 0,
+                idle_since: None,
+                link: None,
+            },
+        );
+        let link = core.procs[&process].link.unwrap();
+
+        // 1. Late PutAnswer::Grant after PutCancel (PutPhase::Finished) must leave a drained peer
+        //    Drained, drop its WindowHold immediately, send no PutGrant, and settle on rank-0 fence.
+        let put_key = (instance, nonce, 1);
+        let mut rec = make_test_put_rec(
+            PutPhase::Open,
+            link,
+            99,
+            1,
+            vec![
+                Participant {
+                    owner: Owner::Proc(process),
+                    source: true,
+                    memory: true,
+                    state: Party::Pending,
+                    quarantine_logged: false,
+                },
+                Participant {
+                    owner: Owner::Proc(peer_proc),
+                    source: true,
+                    memory: true,
+                    state: Party::Drained,
+                    quarantine_logged: false,
+                },
+            ],
+            Some((None, 0)),
+            layout.clone(),
+            vec![MpPeer {
+                rank: 1,
+                proc: peer_proc,
+                shared: true,
+            }],
+        );
+        rec.windows
+            .insert(0, WindowHold::new(Arc::new(core.staging.allocate(8192).unwrap())));
+        core.puts.insert(put_key, rec);
+
+        core.put_cancel(sid, v2::PutCancel { put_id: 1 }).unwrap();
+        assert_eq!(core.puts[&put_key].phase, PutPhase::Finished);
+        assert_eq!(core.puts[&put_key].pending_windows, 0);
+        while rx.try_recv().is_ok() {}
+
+        let late_extent = Arc::new(core.staging.allocate(8192).unwrap());
+        let late_offset = late_extent.offset() as u64;
+        let weak_extent = Arc::downgrade(&late_extent);
+        core.put_answer(
+            process,
+            1,
+            Ok(PutAnswer::Grant(WindowGrant {
+                transfer: 99,
+                index: 1,
+                region: v2::Region::Staging as i32,
+                offset: late_offset,
+                record_offset: 8192,
+                length: 8192,
+                record: 0,
+                page_first: 1,
+                page_count: 1,
+                row: false,
+                hold: WindowHold::new(late_extent),
+                packed: None,
+            })),
+        );
+        assert_eq!(core.puts[&put_key].parties[1].state, Party::Drained);
+        assert!(!core.puts[&put_key].windows.contains_key(&1));
+        assert!(!core.puts[&put_key].mp.windows.contains_key(&1));
+        assert!(
+            weak_extent.upgrade().is_none(),
+            "ignored PutAnswer::Grant must drop its WindowHold immediately"
+        );
+        assert!(rx.try_recv().is_err());
+        core.put_fence(instance, nonce, 1, Party::Drained);
+        assert!(!core.puts.contains_key(&put_key));
+
+        // 2. Open-phase peer RankFence(Drained) arriving ahead of PutCancel: a subsequent
+        //    PutAnswer::Grant while PutPhase::Open must NOT flip the drained peer back to Pending
+        //    (activating only Idle participants), so PutRec still settles after PutCancel + rank-0 fence.
+        let open_key = (instance, nonce, 2);
+        core.puts.insert(
+            open_key,
+            make_test_put_rec(
+                PutPhase::Open,
+                link,
+                100,
+                1,
+                vec![
+                    Participant {
+                        owner: Owner::Proc(process),
+                        source: true,
+                        memory: true,
+                        state: Party::Idle,
+                        quarantine_logged: false,
+                    },
+                    Participant {
+                        owner: Owner::Proc(peer_proc),
+                        source: true,
+                        memory: true,
+                        state: Party::Idle,
+                        quarantine_logged: false,
+                    },
+                ],
+                Some((None, 0)),
+                layout,
+                vec![MpPeer {
+                    rank: 1,
+                    proc: peer_proc,
+                    shared: true,
+                }],
+            ),
+        );
+        core.put_agent_fence(open_key, peer_proc, Party::Drained);
+        assert_eq!(core.puts[&open_key].parties[1].state, Party::Drained);
+
+        let open_extent = Arc::new(core.staging.allocate(8192).unwrap());
+        let open_offset = open_extent.offset() as u64;
+        core.put_answer(
+            process,
+            2,
+            Ok(PutAnswer::Grant(WindowGrant {
+                transfer: 100,
+                index: 0,
+                region: v2::Region::Staging as i32,
+                offset: open_offset,
+                record_offset: 0,
+                length: 8192,
+                record: 0,
+                page_first: 0,
+                page_count: 1,
+                row: false,
+                hold: WindowHold::new(open_extent),
+                packed: None,
+            })),
+        );
+        assert_eq!(
+            core.puts[&open_key].parties[0].state,
+            Party::Pending,
+            "Idle rank 0 must still activate to Pending on an Open Grant"
+        );
+        assert_eq!(
+            core.puts[&open_key].parties[1].state,
+            Party::Drained,
+            "already-Drained peer rank must not be reactivated to Pending by an Open Grant"
+        );
+
+        core.put_cancel(sid, v2::PutCancel { put_id: 2 }).unwrap();
+        core.put_fence(instance, nonce, 2, Party::Drained);
+        assert!(
+            !core.puts.contains_key(&open_key),
+            "put must settle once rank 0 fences when peer rank had already drained during Open"
+        );
+
+        drop(core);
+        responder.await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn late_put_accept_grant_and_pending_windows_resets_across_non_open_transitions() {
+        use crate::store::{PutAccept, WindowGrant, WindowHold};
+        use std::sync::Arc;
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+        let (mut core, _handle, _events) = Core::new(
+            Default::default(),
+            Default::default(),
+            crate::arena::Arena::new(1 << 20).unwrap(),
+            Some(cmd_tx),
+        );
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    StoreCommand::Hello { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    StoreCommand::Catalog { reply, .. } => {
+                        let _ = reply.send(Ok(Vec::new()));
+                    }
+                    StoreCommand::PutCommit { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let instance = [31u8; 16];
+        let nonce = [32u8; 16];
+        let process = (instance, nonce);
+        let (sid, mut rx, layout) = open_test_put_session(&mut core, instance, nonce, 1);
+        let link = core.procs[&process].link.unwrap();
+
+        // 1. Late PutAnswer::Accept on a Finished put must be ignored.
+        let finished_key = (instance, nonce, 10);
+        core.puts.insert(
+            finished_key,
+            make_test_put_rec(
+                PutPhase::Finished,
+                link,
+                10,
+                0,
+                vec![Participant {
+                    owner: Owner::Proc(process),
+                    source: true,
+                    memory: true,
+                    state: Party::Pending,
+                    quarantine_logged: false,
+                }],
+                None,
+                layout.clone(),
+                Vec::new(),
+            ),
+        );
+        core.put_answer(
+            process,
+            10,
+            Ok(PutAnswer::Accept(PutAccept {
+                transfer: 10,
+                parent: None,
+                first_page: 0,
+                record_bytes: 4096,
+                windows: 2,
+                capture_role: Default::default(),
+                packed: true,
+            })),
+        );
+        assert!(core.puts[&finished_key].accepted.is_none());
+        assert_eq!(core.puts[&finished_key].remaining, 0);
+        assert!(!core.puts[&finished_key].packed);
+        assert!(rx.try_recv().is_err());
+
+        // 2. Late PutAnswer::Grant on a Committed put must be ignored and drop WindowHold.
+        let committed_key = (instance, nonce, 11);
+        core.puts.insert(
+            committed_key,
+            make_test_put_rec(
+                PutPhase::Committed,
+                link,
+                11,
+                0,
+                vec![Participant {
+                    owner: Owner::Proc(process),
+                    source: true,
+                    memory: true,
+                    state: Party::Drained,
+                    quarantine_logged: false,
+                }],
+                Some((None, 0)),
+                layout.clone(),
+                Vec::new(),
+            ),
+        );
+        let ext = Arc::new(core.staging.allocate(4096).unwrap());
+        let off = ext.offset() as u64;
+        let weak_ext = Arc::downgrade(&ext);
+        core.put_answer(
+            process,
+            11,
+            Ok(PutAnswer::Grant(WindowGrant {
+                transfer: 11,
+                index: 0,
+                region: v2::Region::Staging as i32,
+                offset: off,
+                record_offset: 0,
+                length: 4096,
+                record: 0,
+                page_first: 0,
+                page_count: 1,
+                row: false,
+                hold: WindowHold::new(ext),
+                packed: None,
+            })),
+        );
+        assert_eq!(core.puts[&committed_key].parties[0].state, Party::Drained);
+        assert!(core.puts[&committed_key].windows.is_empty());
+        assert!(weak_ext.upgrade().is_none());
+        assert!(rx.try_recv().is_err());
+
+        // 3. Verify `pending_windows` resets to 0 across `puts_finish`, `put_fence(Drained)`,
+        //    and `put_commit`.
+        let finish_key = (instance, nonce, 12);
+        core.puts.insert(
+            finish_key,
+            make_test_put_rec(
+                PutPhase::Open,
+                link,
+                12,
+                2,
+                vec![Participant {
+                    owner: Owner::Proc(process),
+                    source: true,
+                    memory: true,
+                    state: Party::Pending,
+                    quarantine_logged: false,
+                }],
+                Some((None, 0)),
+                layout.clone(),
+                Vec::new(),
+            ),
+        );
+        core.puts_finish(finish_key);
+        assert_eq!(core.puts[&finish_key].phase, PutPhase::Finished);
+        assert_eq!(core.puts[&finish_key].pending_windows, 0);
+
+        let fence_key = (instance, nonce, 13);
+        let other_peer = (instance, [33u8; 16]);
+        core.procs.insert(
+            other_peer,
+            super::super::core::Proc {
+                pid: None,
+                pidfd: None,
+                start_time: None,
+                exited: false,
+                claim_hw: 0,
+                put_hw: 0,
+                idle_since: None,
+                link: None,
+            },
+        );
+        core.puts.insert(
+            fence_key,
+            make_test_put_rec(
+                PutPhase::Open,
+                link,
+                13,
+                2,
+                vec![
+                    Participant {
+                        owner: Owner::Proc(process),
+                        source: true,
+                        memory: true,
+                        state: Party::Pending,
+                        quarantine_logged: false,
+                    },
+                    Participant {
+                        owner: Owner::Proc(other_peer),
+                        source: true,
+                        memory: true,
+                        state: Party::Pending,
+                        quarantine_logged: false,
+                    },
+                ],
+                Some((None, 0)),
+                layout.clone(),
+                Vec::new(),
+            ),
+        );
+        core.put_fence(instance, nonce, 13, Party::Drained);
+        assert_eq!(core.puts[&fence_key].phase, PutPhase::Finished);
+        assert_eq!(core.puts[&fence_key].pending_windows, 0);
+
+        let commit_key = (instance, nonce, 14);
+        let mut commit_rec = make_test_put_rec(
+            PutPhase::Open,
+            link,
+            14,
+            1,
+            vec![Participant {
+                owner: Owner::Proc(process),
+                source: true,
+                memory: true,
+                state: Party::Pending,
+                quarantine_logged: false,
+            }],
+            Some((None, 0)),
+            layout,
+            Vec::new(),
+        );
+        commit_rec.chain_pages = 1;
+        let rec_key = commit_rec.key;
+        core.puts.insert(commit_key, commit_rec);
+        let scope = core.sessions[&sid].scope;
+        let desc = core.scopes[&scope].valid.descriptor.clone();
+        let rank_geom = flare_selene::CacheGeometry {
+            page_tokens: desc.page_tokens,
+            page_capacity: 16,
+            row_capacity: 4,
+            row: flare_selene::Plane {
+                name: "state".into(),
+                address: 0x1000_0000,
+                unit_bytes: 4096,
+            },
+            planes: vec![flare_selene::Plane {
+                name: "k".into(),
+                address: 0x2000_0000,
+                unit_bytes: 4096,
+            }],
+            placement: Default::default(),
+            codec_fields: Vec::new(),
+            snapshot_pages: Vec::new(),
+        };
+        let header = Header::new(
+            &[rank_geom],
+            desc.identity,
+            desc.fingerprint,
+            rec_key,
+            None,
+            [0; 16],
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        let mut metadata = header.encode().unwrap().to_vec();
+        metadata.extend(vec![0u8; header.checksum_bytes() as usize]);
+        core.put_commit(
+            sid,
+            v2::PutCommit {
+                put_id: 14,
+                metadata_offset: 0,
+                metadata,
+            },
+        )
+        .unwrap();
+        assert_eq!(core.puts[&commit_key].phase, PutPhase::Committed);
+        assert_eq!(core.puts[&commit_key].pending_windows, 0);
+
+        drop(core);
+        responder.await.unwrap();
     }
 }
