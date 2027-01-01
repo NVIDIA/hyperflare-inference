@@ -185,13 +185,51 @@ pub(super) fn prepare_inference_cached(
     count_only: bool,
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
+    prepare_inference_with_images(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_inference_with_images(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    image_cache: Option<&mut DecisionImageCache<'_>>,
+) -> Result<PreparedInference> {
     compile_strict_validators(compiler, request)?;
     for tool in &request.tools {
         if let Some(tool_grammar) = &tool.grammar {
             compiler.compile_text(&tool_grammar.syntax, &tool_grammar.source)?;
         }
     }
-    prepare_validated_inference(frontend, processor, compiler, config, request, index, count_only, input_store)
+    prepare_inference_inner(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        None,
+        false,
+        false,
+        image_cache,
+    )
 }
 
 pub(super) fn prepare_validated_inference(
@@ -232,7 +270,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
     prepare_inference_inner(frontend, processor, compiler, config, request, index, count_only,
-        input_store, previous_prefix, capture_prefix, false)
+        input_store, previous_prefix, capture_prefix, false, None)
 }
 
 pub(super) fn prepare_for_tokenization(
@@ -244,7 +282,7 @@ pub(super) fn prepare_for_tokenization(
     input_store: Option<&flare_selene::input::InputStore>,
 ) -> Result<PreparedInference> {
     prepare_inference_inner(frontend, processor, compiler, config, request, 0, true,
-        input_store, None, false, true)
+        input_store, None, false, true, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,6 +298,7 @@ fn prepare_inference_inner(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
     allow_over_context: bool,
+    image_cache: Option<&mut DecisionImageCache<'_>>,
 ) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
@@ -376,7 +415,8 @@ fn prepare_inference_inner(
         } else {
             (None, None)
         };
-    let images = describe_images(&rendered.image_sources, processor, input_store)?;
+    let images =
+        describe_images_cached(&rendered.image_sources, processor, input_store, image_cache)?;
     let output = if raw.is_some() {
         None
     } else {
@@ -4047,7 +4087,9 @@ fn parse_data_url(url: &str) -> Option<(&str, &str)> {
 
 /// Parses an RFC 2397 base64 image data URL (`data:<mime>[;<name>=<value>]*;base64,<payload>`)
 /// case-insensitively and maps supported MIME types (including the `image/jpg` alias).
-fn parse_image_data_url(url: &str) -> Option<(&str, crate::frontend::images::ImageEncoding)> {
+pub(super) fn parse_image_data_url(
+    url: &str,
+) -> Option<(&str, crate::frontend::images::ImageEncoding)> {
     use crate::frontend::images::ImageEncoding;
     let (mime, data) = parse_data_url(url)?;
     let encoding = if mime.eq_ignore_ascii_case("image/png") {
@@ -4394,10 +4436,132 @@ fn decode_bounded_base64(
     Ok(bytes)
 }
 
+const DECISION_IMAGE_INTERN_PREFIX: &str = "data:image/png;base64,";
+
+pub(super) struct DecisionImageCache<'a> {
+    urls: Vec<&'a str>,
+    keys: Vec<String>,
+    real_json_lens: Vec<usize>,
+    key_json_lens: Vec<usize>,
+    url_to_index: std::collections::HashMap<&'a str, usize>,
+    decoded: Vec<Option<crate::frontend::images::ImageInput>>,
+}
+
+impl<'a> DecisionImageCache<'a> {
+    pub(super) fn new() -> Self {
+        Self {
+            urls: Vec::new(),
+            keys: Vec::new(),
+            real_json_lens: Vec::new(),
+            key_json_lens: Vec::new(),
+            url_to_index: std::collections::HashMap::new(),
+            decoded: Vec::new(),
+        }
+    }
+
+    pub(super) fn intern(&mut self, url: &'a str) -> usize {
+        if let Some(&index) = self.url_to_index.get(url) {
+            return index;
+        }
+        let index = self.urls.len();
+        let key = format!("{DECISION_IMAGE_INTERN_PREFIX}{index}");
+        let real_json_len = json_string_encoded_len(url);
+        let key_json_len = json_string_encoded_len(&key);
+        self.urls.push(url);
+        self.keys.push(key);
+        self.real_json_lens.push(real_json_len);
+        self.key_json_lens.push(key_json_len);
+        self.decoded.push(None);
+        self.url_to_index.insert(url, index);
+        index
+    }
+
+    pub(super) fn key(&self, index: usize) -> &str {
+        &self.keys[index]
+    }
+
+    pub(super) fn raw_len(&self, index: usize) -> usize {
+        self.urls[index].len()
+    }
+
+    pub(super) fn json_len_delta(&self, index: usize) -> (usize, usize) {
+        let real = self.real_json_lens[index];
+        let key = self.key_json_lens[index];
+        if real >= key {
+            (real - key, 0)
+        } else {
+            (0, key - real)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolve(&self, key: &str) -> Option<&'a str> {
+        self.parse_key(key).map(|index| self.urls[index])
+    }
+
+    fn parse_key(&self, key: &str) -> Option<usize> {
+        key.strip_prefix(DECISION_IMAGE_INTERN_PREFIX)
+            .and_then(|suffix| suffix.parse::<usize>().ok())
+            .filter(|&index| index < self.urls.len())
+    }
+}
+
+fn json_string_encoded_len(value: &str) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+fn accumulate_image_patches(
+    processor: &ImageProcessor,
+    image_patches: &mut usize,
+    total_sources: usize,
+    index: usize,
+    description: &crate::frontend::images::ImageDescription,
+    geometry: crate::frontend::images::ImageGeometry,
+) -> Result<()> {
+    *image_patches = image_patches
+        .checked_add(geometry.patches)
+        .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
+    if *image_patches > processor.limits().max_total_patches {
+        let overrun = crate::frontend::images::ImageOverrun {
+            ordinal: index + 1,
+            width: description.width,
+            height: description.height,
+            tokens: geometry.tokens,
+        };
+        return Err(processor
+            .check_budget(total_sources, *image_patches, Some(overrun))
+            .unwrap_err()
+            .admission_context(AdmissionError::Image));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn describe_images(
     sources: &[String],
     processor: Option<&ImageProcessor>,
     input_store: Option<&flare_selene::input::InputStore>,
+) -> Result<Vec<crate::frontend::images::ImageInput>> {
+    describe_images_cached(sources, processor, input_store, None)
+}
+
+fn describe_images_cached(
+    sources: &[String],
+    processor: Option<&ImageProcessor>,
+    input_store: Option<&flare_selene::input::InputStore>,
+    mut image_cache: Option<&mut DecisionImageCache<'_>>,
 ) -> Result<Vec<crate::frontend::images::ImageInput>> {
     use crate::frontend::images::{ImageDescription, ImageInput};
     use std::sync::Arc;
@@ -4422,7 +4586,25 @@ fn describe_images(
     let mut images = Vec::with_capacity(sources.len());
     let mut image_patches = 0usize;
     for (index, url) in sources.iter().enumerate() {
-        if let Some(video_b64) = parse_video_data_url(url) {
+        let intern_index = image_cache.as_deref().and_then(|cache| cache.parse_key(url));
+        if let Some(cached) = intern_index
+            .and_then(|idx| image_cache.as_deref().and_then(|cache| cache.decoded[idx].as_ref()))
+        {
+            accumulate_image_patches(
+                processor,
+                &mut image_patches,
+                sources.len(),
+                index,
+                &cached.description,
+                cached.description.geometry,
+            )?;
+            images.push(cached.clone());
+            continue;
+        }
+        let resolved = intern_index
+            .and_then(|idx| image_cache.as_deref().map(|cache| cache.urls[idx]))
+            .unwrap_or(url.as_str());
+        if let Some(video_b64) = parse_video_data_url(resolved) {
             let processor = require_video_processor(Some(processor))?;
             let bytes = decode_bounded_base64(
                 video_b64,
@@ -4433,29 +4615,19 @@ fn describe_images(
             let input = processor
                 .describe_video_mp4(bytes.into())
                 .map_err(map_video_admission_error)?;
-            let geometry = input.description.geometry;
-            image_patches = image_patches
-                .checked_add(geometry.patches)
-                .ok_or_else(|| {
-                    Error::admission(AdmissionError::Image, "image patch count overflow")
-                })?;
-            if image_patches > processor.limits().max_total_patches {
-                let overrun = crate::frontend::images::ImageOverrun {
-                    ordinal: index + 1,
-                    width: input.description.width,
-                    height: input.description.height,
-                    tokens: geometry.tokens,
-                };
-                return Err(processor
-                    .check_budget(sources.len(), image_patches, Some(overrun))
-                    .unwrap_err()
-                    .admission_context(AdmissionError::Image));
-            }
+            accumulate_image_patches(
+                processor,
+                &mut image_patches,
+                sources.len(),
+                index,
+                &input.description,
+                input.description.geometry,
+            )?;
             images.push(input);
             continue;
         }
 
-        let (data, encoding) = parse_image_data_url(url).ok_or_else(|| {
+        let (data, encoding) = parse_image_data_url(resolved).ok_or_else(|| {
             Error::admission(
                 AdmissionError::Image,
                 "image input requires a base64 PNG, JPEG, WebP, or GIF data URL",
@@ -4504,28 +4676,25 @@ fn describe_images(
         let geometry = processor
             .geometry(description.width, description.height)
             .map_err(|error| error.admission_context(AdmissionError::Image))?;
-        image_patches = image_patches
-            .checked_add(geometry.patches)
-            .ok_or_else(|| Error::admission(AdmissionError::Image, "image patch count overflow"))?;
-        if image_patches > processor.limits().max_total_patches {
-            let overrun = crate::frontend::images::ImageOverrun {
-                ordinal: index + 1,
-                width: description.width,
-                height: description.height,
-                tokens: geometry.tokens,
-            };
-            return Err(processor
-                .check_budget(sources.len(), image_patches, Some(overrun))
-                .unwrap_err()
-                .admission_context(AdmissionError::Image));
-        }
+        accumulate_image_patches(
+            processor,
+            &mut image_patches,
+            sources.len(),
+            index,
+            &description,
+            geometry,
+        )?;
         if let (Some(store), Some(record)) = (input_store, fresh_record) {
             store.insert(source_key, record);
         }
-        images.push(ImageInput {
+        let input = ImageInput {
             description,
             source: processor.encoded_source(encoding, bytes.into(), decoded),
-        });
+        };
+        if let (Some(idx), Some(cache)) = (intern_index, image_cache.as_deref_mut()) {
+            cache.decoded[idx] = Some(input.clone());
+        }
+        images.push(input);
     }
     processor
         .check_budget(sources.len(), image_patches, None)

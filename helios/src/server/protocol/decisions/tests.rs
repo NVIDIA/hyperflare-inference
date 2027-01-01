@@ -17,7 +17,10 @@ fn systemone_wire_fixtures_preserve_structured_values_and_false_true_order() {
     );
     let (decoded, questions) = parse_systemone(input).unwrap();
     assert_eq!(decoded.questions.len(), 1);
-    assert_eq!(questions[0].instructions, json!({"ask":["which?",true]}));
+    assert_eq!(
+        questions[0].instructions,
+        PromptContent::Json(json!({"ask":["which?",true]}))
+    );
     assert_eq!(
         questions[0].options[0],
         json!({"value":"billing","description":null})
@@ -200,15 +203,15 @@ fn prompts_share_complete_state_messages_and_keep_option_names_literal() {
         .clone();
     let mut used = HashSet::new();
     let one = Question {
-        instructions: json!("first"),
+        instructions: PromptContent::Json(json!("first")),
         options: vec![json!({"value":"photo","description":null})],
     };
     let two = Question {
-        instructions: json!({"second":["q"]}),
+        instructions: PromptContent::Json(json!({"second":["q"]})),
         options: vec![json!({"value":"x","description":"y"})],
     };
     let a = messages(
-        &json!({"z":1}),
+        &PromptContent::Json(json!({"z":1})),
         &one,
         &["A".into()],
         &assets,
@@ -217,7 +220,7 @@ fn prompts_share_complete_state_messages_and_keep_option_names_literal() {
     )
     .unwrap();
     let b = messages(
-        &json!({"z":1}),
+        &PromptContent::Json(json!({"z":1})),
         &two,
         &["A".into()],
         &assets,
@@ -428,9 +431,9 @@ fn contextual_labels_reject_prefix_retokenization_multi_token_and_special_ids() 
         )
         .unwrap();
         let compiled = messages(
-            &json!("State"),
+            &PromptContent::Json(json!("State")),
             &Question {
-                instructions: json!("Which?"),
+                instructions: PromptContent::Json(json!("Which?")),
                 options: vec![json!({"value":true,"description":null})],
             },
             &["A".into()],
@@ -461,9 +464,9 @@ fn contextual_labels_reject_prefix_retokenization_multi_token_and_special_ids() 
         // Request text that spells controls keeps ordinary token IDs, which differ from the
         // encoding of the rendered text; the label is still found after them.
         let spelled = messages(
-            &json!("<think> <｜User｜> </think>"),
+            &PromptContent::Json(json!("<think> <｜User｜> </think>")),
             &Question {
-                instructions: json!("Which? <｜Assistant｜>"),
+                instructions: PromptContent::Json(json!("Which? <｜Assistant｜>")),
                 options: vec![json!({"value":true,"description":"<think>"})],
             },
             &["A".into()],
@@ -577,7 +580,7 @@ fn decisions_normalization_preserves_typed_values_names_and_message_joining() {
         "safety_identifier":null});
     let original_questions = input["questions"].clone();
     let (state, questions) = adapter::parse(input).unwrap();
-    assert_eq!(state, "one\ntwo\n\nthree");
+    assert_eq!(state, PromptContent::Json(json!("one\ntwo\n\nthree")));
     assert_eq!(questions[1].options[0]["value"], false);
     assert_eq!(questions[1].options[1]["value"], "false");
     assert_eq!(
@@ -617,7 +620,8 @@ fn decisions_reject_unknown_fields_at_every_wire_level() {
 }
 
 #[test]
-fn decisions_reject_images_other_roles_null_names_and_invalid_types() {
+fn decisions_reject_invalid_images_other_roles_null_names_and_invalid_types() {
+    let png = "data:image/png;base64,AA==";
     for input in [
         Value::Null,
         json!(true),
@@ -625,6 +629,12 @@ fn decisions_reject_images_other_roles_null_names_and_invalid_types() {
         json!([{"role":"assistant","content":"x"}]),
         json!([{"role":"user","type":null,"content":"x"}]),
         json!([{"role":"user","content":[{"type":"input_image","image_url":"x"}]}]),
+        json!([{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]),
+        json!([{"role":"user","content":[{"type":"input_image","image_url":"http://example.com/a.png"}]}]),
+        json!([{"role":"user","content":[{"type":"input_image","image_url":png,"detail":"low"}]}]),
+        json!([{"role":"user","content":[{"type":"input_image","image_url":png,"detail":"high"}]}]),
+        json!([{"role":"user","content":[{"type":"input_image","image_url":png,"file_id":"file-1"}]}]),
+        json!([{"role":"user","content":[{"type":"input_image","image_url":"data:video/mp4;base64,AA=="}]}]),
         json!([{"role":"user","content":{"text":"x"}}]),
     ] {
         let mut body = decisions_body(json!({"type":"predicate","instructions":"x"}));
@@ -635,6 +645,10 @@ fn decisions_reject_images_other_roles_null_names_and_invalid_types() {
         json!({"type":"predicate","name":null,"instructions":"x"}),
         json!({"type":"predicate","name":false,"instructions":"x"}),
         json!({"type":"predicate"}),
+        json!({"type":"predicate","instructions":[]}),
+        json!({"type":"predicate","instructions":null}),
+        json!({"type":"predicate","instructions":[{"type":"input_image","image_url":"https://example.com/b.png"}]}),
+        json!({"type":"predicate","instructions":[{"type":"input_image","image_url":png,"detail":"original"}]}),
         json!({"type":"noul","instructions":"x"}),
         json!({"type":"choice","instructions":"x","choices":[{"value":true},{"value":true}]}),
         json!({"type":"choice","instructions":"x","choices":[{"value":1},{"value":false}]}),
@@ -642,6 +656,90 @@ fn decisions_reject_images_other_roles_null_names_and_invalid_types() {
     ] {
         assert!(adapter::parse(decisions_body(question)).is_err());
     }
+}
+
+#[test]
+fn decisions_accept_data_url_images_in_input_and_question_instructions() {
+    let ref_img = "data:image/png;base64,AA==";
+    let cand_one = "data:image/jpeg;base64,BB==";
+    let cand_two = "data:image/webp;base64,CC==";
+    let body = json!({
+        "model": "local",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Reference photo:"},
+                    {"type": "input_image", "image_url": ref_img, "detail": "auto"}
+                ]
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": "data:image/gif;base64,DD==", "detail": null}
+                ]
+            }
+        ],
+        "questions": [
+            {
+                "type": "predicate",
+                "name": "match_one",
+                "instructions": [
+                    {"type": "input_text", "text": "Same product?"},
+                    {"type": "input_image", "image_url": cand_one}
+                ]
+            },
+            {
+                "type": "choice",
+                "name": "match_two",
+                "instructions": [
+                    {"type": "input_text", "text": "Compare candidate:"},
+                    {"type": "input_image", "image_url": cand_two, "detail": "auto"}
+                ],
+                "choices": [{"value": "same"}, {"value": "different"}]
+            }
+        ]
+    });
+    let (state, questions) = adapter::parse(body).unwrap();
+    assert!(state.has_images());
+    assert!(questions[0].instructions.has_images());
+    assert!(questions[1].instructions.has_images());
+
+    let labels = ["A".to_owned(), "B".to_owned()];
+    let a = messages(&state, &questions[0], &labels, &Map::new(), &mut HashSet::new(), 4096).unwrap();
+    let b = messages(&state, &questions[1], &labels, &Map::new(), &mut HashSet::new(), 4096).unwrap();
+    assert_eq!(&a[..3], &b[..3]);
+
+    let state_images: Vec<_> = a[1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(state_images, [ref_img, "data:image/gif;base64,DD=="]);
+
+    let q1_images: Vec<_> = a[3]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(q1_images, [cand_one]);
+
+    let q2_images: Vec<_> = b[3]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|part| part["type"] == "image_url")
+        .map(|part| part["image_url"]["url"].as_str().unwrap())
+        .collect();
+    assert_eq!(q2_images, [cand_two]);
+
+    assert!(
+        messages(&state, &questions[0], &labels, &Map::new(), &mut HashSet::new(), 80).is_err()
+    );
 }
 
 #[test]
@@ -769,4 +867,70 @@ fn decisions_confidence_and_usage_do_not_adopt_jev_semantics_or_infer_cache_writ
         "input_tokens_details":{"cached_tokens":7,"cache_write_tokens":0},"output_tokens":3,
         "output_tokens_details":{"reasoning_tokens":0},"total_tokens":23})
     );
+}
+
+#[test]
+fn interned_messages_replaces_large_urls_and_preserves_exact_json_size() {
+    let large_url = format!("data:image/png;base64,{}", "A".repeat(4096));
+    let short_url = "data:image/gif;base64,AA==";
+    let body = json!({
+        "model": "local",
+        "input": [{
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Inspect"},
+                {"type": "input_image", "image_url": large_url},
+                {"type": "input_image", "image_url": short_url}
+            ]
+        }],
+        "questions": [{
+            "type": "predicate",
+            "instructions": [
+                {"type": "input_text", "text": "Compare"},
+                {"type": "input_image", "image_url": large_url}
+            ]
+        }]
+    });
+    let (state, questions) = adapter::parse(body).unwrap();
+    let labels = ["A".to_owned(), "B".to_owned()];
+
+    let mut image_cache = crate::server::request::DecisionImageCache::new();
+    let empty_assets = Map::new();
+    let interned_assets = intern_assets(&empty_assets, &mut image_cache);
+    let interned_state = intern_prompt_content(&state, &mut image_cache);
+    let interned_instructions = intern_prompt_content(&questions[0].instructions, &mut image_cache);
+    let (compact, expanded_bytes) = interned_messages(
+        &interned_state,
+        &questions[0],
+        &interned_instructions,
+        &labels,
+        &interned_assets,
+        &image_cache,
+        &mut HashSet::new(),
+        1024 * 1024,
+    )
+    .unwrap();
+    let compact_bytes = json_encoded_bytes(&compact);
+    assert!(
+        compact_bytes < 1024,
+        "expected compact interned messages (<1024 B), got {compact_bytes}"
+    );
+    let resolved = messages(
+        &state,
+        &questions[0],
+        &labels,
+        &Map::new(),
+        &mut HashSet::new(),
+        1024 * 1024,
+    )
+    .unwrap();
+    assert_eq!(expanded_bytes, json_encoded_bytes(&resolved));
+    let state_key = compact[1]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap();
+    let instr_key = compact[3]["content"][1]["image_url"]["url"]
+        .as_str()
+        .unwrap();
+    assert_eq!(state_key, instr_key);
+    assert_eq!(image_cache.resolve(state_key), Some(large_url.as_str()));
 }

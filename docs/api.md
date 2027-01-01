@@ -1680,14 +1680,18 @@ uniquely named image parts each referenced once; `part` takes precedence over
 
 ## Decisions
 
-`POST /v1/decisions` adapts the shared System One scorer to the text-only vLLM
-Decisions protocol (`model`, text `input` or user text/`input_text` messages,
-nullable `safety_identifier` `<= 128` chars, 1–64 ordered `questions`:
-`predicate`, `choice` with 2–128 distinct string/boolean values, `score` with
-2–10 labeled levels; optional non-null `name`; 400 on unknown fields, images,
-non-user roles, or multipart). Choice/Score `confidence` is the winning label's
-full-vocabulary probability (uncalibrated). Usage sums logical prompt and
-generated read tokens (`input_tokens_details.cached_tokens`,
+`POST /v1/decisions` adapts the shared System One scorer to the Decisions
+protocol (`model`, text `input` or user text/`input_text`/`input_image`
+messages, nullable `safety_identifier` `<= 128` chars, 1–64 ordered
+`questions`: `predicate`, `choice` with 2–128 distinct string/boolean values,
+`score` with 2–10 labeled levels; `instructions` as text or a nonempty array of
+`input_text`/`input_image` parts; optional non-null `name`; 400 on unknown
+fields, non-user roles, remote image URLs, non-`auto` `detail`, or multipart).
+`input_image` accepts base64 PNG, JPEG, static WebP, and non-animated GIF data
+URLs (`data:image/<format>;base64,...`) with optional `detail: "auto"` or
+`null`, and requires a vision core. Choice/Score `confidence` is the winning
+label's full-vocabulary probability (uncalibrated). Usage sums logical prompt
+and generated read tokens (`input_tokens_details.cached_tokens`,
 `output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
 text spelling control tokens tokenizes as ordinary text, and every label is
 verified against the rendered prompt suffix to encode as one additional

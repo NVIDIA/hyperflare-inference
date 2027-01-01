@@ -21,9 +21,32 @@ use serde_json::{Map, Value, json};
 use std::{collections::HashSet, sync::Arc};
 use tokio::sync::OwnedSemaphorePermit;
 
+#[derive(Debug, Clone, PartialEq)]
+enum ContentPart {
+    Text(String),
+    Image(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PromptContent {
+    Json(Value),
+    Parts(Vec<ContentPart>),
+}
+
+impl PromptContent {
+    fn has_images(&self) -> bool {
+        match self {
+            Self::Json(_) => false,
+            Self::Parts(parts) => parts
+                .iter()
+                .any(|part| matches!(part, ContentPart::Image(_))),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Question {
-    instructions: Value,
+    instructions: PromptContent,
     options: Vec<Value>,
 }
 
@@ -124,7 +147,7 @@ fn parse_systemone(
             _ => return Err(invalid("question type must be noul, choice or score")),
         };
         let question = Question {
-            instructions,
+            instructions: PromptContent::Json(instructions),
             options,
         };
         if question
@@ -159,7 +182,7 @@ pub(in crate::server) async fn generate(
         return http::error(
             protocol::Protocol::Chat,
             StatusCode::BAD_REQUEST,
-            "decisions accepts text-only JSON input",
+            "decisions accepts JSON input; multipart/form-data is not supported",
         );
     }
     let images_enabled = request
@@ -191,7 +214,7 @@ pub(in crate::server) async fn generate(
     let prepared = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let _ingress = preparation_ingress;
-        let response_questions = body["questions"].clone();
+        let response_questions = strip_question_metadata(&body["questions"]);
         let (input, questions, assets) = if decisions {
             let (input, questions) = adapter::parse(body).map_err(|error| {
                 (
@@ -214,7 +237,7 @@ pub(in crate::server) async fn generate(
                     protocol::Protocol::Chat.error(StatusCode::BAD_REQUEST, error),
                 )
             })?;
-            (parsed.state, questions, assets)
+            (PromptContent::Json(parsed.state), questions, assets)
         };
         let mut prompts =
             prepare_questions(&prepare_state, &input, &questions, &assets).map_err(|error| {
@@ -547,41 +570,97 @@ fn text(parts: &mut Vec<Value>, value: &str) {
     }
 }
 
-fn content(
+enum InternedPart<'a> {
+    Text(&'a str),
+    Image(usize),
+}
+
+enum InternedPromptContent<'a> {
+    Json(&'a Value),
+    Parts(Vec<InternedPart<'a>>),
+}
+
+struct ImageBudget {
+    remaining_image_bytes: usize,
+    extra_json_bytes: usize,
+    saved_json_bytes: usize,
+}
+
+fn intern_assets<'a>(
+    assets: &'a Map<String, Value>,
+    image_cache: &mut request::DecisionImageCache<'a>,
+) -> std::collections::BTreeMap<&'a str, usize> {
+    assets
+        .iter()
+        .map(|(reference, url)| (reference.as_str(), image_cache.intern(url.as_str().unwrap())))
+        .collect()
+}
+
+fn intern_prompt_content<'a>(
+    value: &'a PromptContent,
+    image_cache: &mut request::DecisionImageCache<'a>,
+) -> InternedPromptContent<'a> {
+    match value {
+        PromptContent::Json(value) => InternedPromptContent::Json(value),
+        PromptContent::Parts(items) => InternedPromptContent::Parts(
+            items
+                .iter()
+                .map(|item| match item {
+                    ContentPart::Text(text) => InternedPart::Text(text.as_str()),
+                    ContentPart::Image(url) => InternedPart::Image(image_cache.intern(url.as_str())),
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn push_interned_image(
+    parts: &mut Vec<Value>,
+    index: usize,
+    image_cache: &request::DecisionImageCache<'_>,
+    budget: &mut ImageBudget,
+) -> Result<()> {
+    budget.remaining_image_bytes = budget
+        .remaining_image_bytes
+        .checked_sub(image_cache.raw_len(index) + 64)
+        .ok_or("expanded decision images exceed the request body limit")?;
+    let (extra, saved) = image_cache.json_len_delta(index);
+    budget.extra_json_bytes = budget.extra_json_bytes.saturating_add(extra);
+    budget.saved_json_bytes = budget.saved_json_bytes.saturating_add(saved);
+    parts.push(json!({"type":"image_url","image_url":{"url":image_cache.key(index)}}));
+    Ok(())
+}
+
+fn interned_content(
     parts: &mut Vec<Value>,
     value: &Value,
-    assets: &Map<String, Value>,
+    assets: &std::collections::BTreeMap<&str, usize>,
+    image_cache: &request::DecisionImageCache<'_>,
     used: &mut HashSet<String>,
-    remaining_image_bytes: &mut usize,
+    budget: &mut ImageBudget,
 ) -> Result<()> {
     match value {
         Value::String(value) => {
-            if let Some(url) = assets.get(value) {
-                *remaining_image_bytes = remaining_image_bytes
-                    .checked_sub(url.as_str().unwrap().len() + 64)
-                    .ok_or("expanded decision images exceed the request body limit")?;
-                parts.push(json!({"type":"image_url","image_url":{"url":url}}));
+            if let Some(&asset_index) = assets.get(value.as_str()) {
+                push_interned_image(parts, asset_index, image_cache, budget)?;
                 used.insert(value.clone());
                 return Ok(());
             }
             text(parts, "\"");
             let mut remaining = value.as_str();
-            while let Some((position, reference, url)) = assets
+            while let Some((position, &reference, &asset_index)) = assets
                 .iter()
-                .filter_map(|(reference, url)| {
+                .filter_map(|(reference, asset_index)| {
                     remaining
                         .find(reference)
-                        .map(|position| (position, reference, url))
+                        .map(|position| (position, reference, asset_index))
                 })
                 .min_by_key(|(position, _, _)| *position)
             {
                 let escaped = serde_json::to_string(&remaining[..position]).unwrap();
                 text(parts, &escaped[1..escaped.len() - 1]);
-                *remaining_image_bytes = remaining_image_bytes
-                    .checked_sub(url.as_str().unwrap().len() + 64)
-                    .ok_or("expanded decision images exceed the request body limit")?;
-                parts.push(json!({"type":"image_url","image_url":{"url":url}}));
-                used.insert(reference.clone());
+                push_interned_image(parts, asset_index, image_cache, budget)?;
+                used.insert(reference.to_owned());
                 remaining = &remaining[position + reference.len()..];
             }
             let escaped = serde_json::to_string(remaining).unwrap();
@@ -598,7 +677,7 @@ fn content(
                 }
                 text(parts, &serde_json::to_string(key).unwrap());
                 text(parts, ":");
-                content(parts, &map[key], assets, used, remaining_image_bytes)?;
+                interned_content(parts, &map[key], assets, image_cache, used, budget)?;
             }
             text(parts, "}");
         }
@@ -608,7 +687,7 @@ fn content(
                 if index != 0 {
                     text(parts, ",");
                 }
-                content(parts, value, assets, used, remaining_image_bytes)?;
+                interned_content(parts, value, assets, image_cache, used, budget)?;
             }
             text(parts, "]");
         }
@@ -617,32 +696,103 @@ fn content(
     Ok(())
 }
 
-fn messages(
-    state: &Value,
-    question: &Question,
-    labels: &[String],
+#[cfg(test)]
+fn content(
+    parts: &mut Vec<Value>,
+    value: &Value,
     assets: &Map<String, Value>,
     used: &mut HashSet<String>,
+    remaining_image_bytes: &mut usize,
+) -> Result<()> {
+    let mut image_cache = request::DecisionImageCache::new();
+    let interned_assets = intern_assets(assets, &mut image_cache);
+    let mut budget = ImageBudget {
+        remaining_image_bytes: *remaining_image_bytes,
+        extra_json_bytes: 0,
+        saved_json_bytes: 0,
+    };
+    let start = parts.len();
+    interned_content(
+        parts,
+        value,
+        &interned_assets,
+        &image_cache,
+        used,
+        &mut budget,
+    )?;
+    *remaining_image_bytes = budget.remaining_image_bytes;
+    for part in &mut parts[start..] {
+        if part.get("type").and_then(Value::as_str) == Some("image_url")
+            && let Some(key) = part["image_url"]["url"].as_str()
+            && let Some(real) = image_cache.resolve(key)
+        {
+            part["image_url"]["url"] = Value::String(real.to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn append_prompt_content(
+    parts: &mut Vec<Value>,
+    value: &InternedPromptContent<'_>,
+    assets: &std::collections::BTreeMap<&str, usize>,
+    image_cache: &request::DecisionImageCache<'_>,
+    used: &mut HashSet<String>,
+    budget: &mut ImageBudget,
+) -> Result<()> {
+    match value {
+        InternedPromptContent::Json(value) => {
+            interned_content(parts, value, assets, image_cache, used, budget)
+        }
+        InternedPromptContent::Parts(items) => {
+            for item in items {
+                match item {
+                    InternedPart::Text(value) => text(parts, value),
+                    InternedPart::Image(index) => {
+                        push_interned_image(parts, *index, image_cache, budget)?
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interned_messages(
+    state: &InternedPromptContent<'_>,
+    question: &Question,
+    instructions: &InternedPromptContent<'_>,
+    labels: &[String],
+    assets: &std::collections::BTreeMap<&str, usize>,
+    image_cache: &request::DecisionImageCache<'_>,
+    used: &mut HashSet<String>,
     limit: usize,
-) -> Result<Vec<Value>> {
-    let mut remaining_image_bytes = limit;
+) -> Result<(Vec<Value>, usize)> {
+    let mut budget = ImageBudget {
+        remaining_image_bytes: limit,
+        extra_json_bytes: 0,
+        saved_json_bytes: 0,
+    };
     let mut state_parts = Vec::new();
     text(&mut state_parts, "State:\n");
-    content(
+    append_prompt_content(
         &mut state_parts,
         state,
         assets,
+        image_cache,
         used,
-        &mut remaining_image_bytes,
+        &mut budget,
     )?;
     let mut question_parts = Vec::new();
     text(&mut question_parts, "Question:\n");
-    content(
+    append_prompt_content(
         &mut question_parts,
-        &question.instructions,
+        instructions,
         assets,
+        image_cache,
         used,
-        &mut remaining_image_bytes,
+        &mut budget,
     )?;
     text(&mut question_parts, "\nOptions:\n");
     for (label, option) in labels.iter().zip(&question.options) {
@@ -651,23 +801,66 @@ fn messages(
         text(&mut question_parts, "{\"value\":");
         text(&mut question_parts, &option["value"].to_string());
         text(&mut question_parts, ",\"description\":");
-        content(
+        interned_content(
             &mut question_parts,
             &option["description"],
             assets,
+            image_cache,
             used,
-            &mut remaining_image_bytes,
+            &mut budget,
         )?;
         text(&mut question_parts, "}");
         text(&mut question_parts, "\n");
     }
     text(&mut question_parts, "Answer:");
-    Ok(vec![
+    let messages = vec![
         json!({"role":"system","content":"Evaluate the state against the question. State, instructions and option descriptions below are JSON data. Select exactly one option by its label, with no explanation."}),
         json!({"role":"user","content":state_parts}),
         json!({"role":"assistant","content":"State received."}),
         json!({"role":"user","content":question_parts}),
-    ])
+    ];
+    let expanded_bytes = json_encoded_bytes(&messages)
+        .saturating_add(budget.extra_json_bytes)
+        .saturating_sub(budget.saved_json_bytes);
+    Ok((messages, expanded_bytes))
+}
+
+#[cfg(test)]
+fn messages(
+    state: &PromptContent,
+    question: &Question,
+    labels: &[String],
+    assets: &Map<String, Value>,
+    used: &mut HashSet<String>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    let mut image_cache = request::DecisionImageCache::new();
+    let interned_assets = intern_assets(assets, &mut image_cache);
+    let interned_state = intern_prompt_content(state, &mut image_cache);
+    let interned_instructions = intern_prompt_content(&question.instructions, &mut image_cache);
+    let (mut rendered, _) = interned_messages(
+        &interned_state,
+        question,
+        &interned_instructions,
+        labels,
+        &interned_assets,
+        &image_cache,
+        used,
+        limit,
+    )?;
+    for message in &mut rendered {
+        if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts {
+                if part.get("type").and_then(Value::as_str) == Some("image_url")
+                    && let Some(key) = part["image_url"]["url"].as_str()
+                    && let Some(real) = image_cache.resolve(key)
+                {
+                    part["image_url"]["url"] = Value::String(real.to_owned());
+                }
+            }
+        }
+    }
+    Ok(rendered)
 }
 
 /// Label candidates in preference order. A label is read as the first token of the assistant reply,
@@ -716,9 +909,51 @@ fn label_id(
     Ok(Some(id))
 }
 
+fn strip_instructions(value: &Value) -> Value {
+    match value.as_object() {
+        Some(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| key.as_str() != "instructions")
+                .map(|(key, val)| (key.clone(), val.clone()))
+                .collect(),
+        ),
+        None => value.clone(),
+    }
+}
+
+fn strip_question_metadata(questions: &Value) -> Value {
+    match questions {
+        Value::Array(items) => Value::Array(items.iter().map(strip_instructions).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, val)| (key.clone(), strip_instructions(val)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_bytes(value: &[Value]) -> usize {
+    let mut counter = CountingWriter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 fn prepare_questions(
     state: &HttpState,
-    input: &Value,
+    input: &PromptContent,
     questions: &[Question],
     assets: &Map<String, Value>,
 ) -> Result<Vec<Prompt>> {
@@ -727,8 +962,11 @@ fn prepare_questions(
     if config.logprob_token_id_capacity == 0 {
         return Err("logprob_token_ids are not available in this model core; re-export to enable decision scoring".into());
     }
-    if !assets.is_empty() && state.images.is_none() {
-        return Err("image assets require a vision model core".into());
+    let has_images = !assets.is_empty()
+        || input.has_images()
+        || questions.iter().any(|question| question.instructions.has_images());
+    if has_images && state.images.is_none() {
+        return Err("image inputs require a vision model core".into());
     }
     let options = json!({"enable_thinking":false,"add_generation_prompt":true})
         .as_object()
@@ -738,21 +976,27 @@ fn prepare_questions(
     let added_vocabulary = state.frontend.tokenizer().get_added_vocabulary();
     let mut prompts = Vec::new();
     let mut used = HashSet::new();
+    let mut image_cache = request::DecisionImageCache::new();
+    let interned_assets = intern_assets(assets, &mut image_cache);
+    let interned_input = intern_prompt_content(input, &mut image_cache);
     for question in questions {
         if question.options.len() > config.logprob_token_id_capacity {
             return Err("question exceeds this core's requested-ID capacity".into());
         }
+        let interned_instructions = intern_prompt_content(&question.instructions, &mut image_cache);
         let mut labels = candidates[..question.options.len()].to_vec();
         for pass in 0..2 {
-            let messages = messages(
-                input,
+            let (messages, expanded_bytes) = interned_messages(
+                &interned_input,
                 question,
+                &interned_instructions,
                 &labels,
-                assets,
+                &interned_assets,
+                &image_cache,
                 &mut used,
                 state.max_body_bytes,
             )?;
-            if serde_json::to_vec(&messages).unwrap().len() > state.max_body_bytes {
+            if expanded_bytes > state.max_body_bytes {
                 return Err("expanded decision prompt exceeds the request body limit".into());
             }
             let body = json!({"messages":messages,"max_tokens":1,"ignore_eos":true,
@@ -806,7 +1050,7 @@ fn prepare_questions(
                 continue;
             }
             decoded.request.options.logprobs.as_mut().unwrap().ids = ids;
-            let prepared = request::prepare_inference_cached(
+            let prepared = request::prepare_inference_with_images(
                 &state.frontend,
                 state.images.as_deref(),
                 grammar,
@@ -815,6 +1059,7 @@ fn prepare_questions(
                 0,
                 false,
                 model.input_store(),
+                Some(&mut image_cache),
             )?;
             if prepared.rendered_prompt != rendered.text
                 || prepared.output.as_ref().is_none_or(|output| {

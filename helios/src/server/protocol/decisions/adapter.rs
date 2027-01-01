@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Text-only Decisions wire adapter; execution and normalization stay in the scorer.
+//! OpenAI Decisions wire adapter; execution and normalization stay in the scorer.
 
 use super::*;
 
@@ -23,18 +23,18 @@ enum Decision {
     Predicate {
         #[serde(rename = "name")]
         _name: Option<String>,
-        instructions: String,
+        instructions: Value,
     },
     Choice {
         #[serde(rename = "name")]
         _name: Option<String>,
-        instructions: String,
+        instructions: Value,
         choices: Vec<Choice>,
     },
     Score {
         #[serde(rename = "name")]
         _name: Option<String>,
-        instructions: String,
+        instructions: Value,
         levels: Vec<Level>,
     },
 }
@@ -63,14 +63,102 @@ struct InputMessage {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TextPart {
-    #[serde(rename = "type")]
-    kind: String,
-    text: String,
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum InputPart {
+    InputText {
+        text: String,
+    },
+    InputImage {
+        image_url: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
 }
 
-pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
+fn validate_image_part(image_url: String, detail: Option<String>) -> Result<ContentPart> {
+    if let Some(detail) = detail.as_deref()
+        && detail != "auto"
+    {
+        return Err("decision input_image detail only supports \"auto\" or null".into());
+    }
+    let trimmed = image_url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err(
+            "decision input_image requires a base64 PNG, JPEG, WebP, or GIF data URL; remote URLs are not supported"
+                .into(),
+        );
+    }
+    if crate::server::request::parse_image_data_url(trimmed).is_none() {
+        return Err(
+            "decision input_image requires a base64 PNG, JPEG, WebP, or GIF data URL".into(),
+        );
+    }
+    Ok(ContentPart::Image(trimmed.to_owned()))
+}
+
+fn push_text(parts: &mut Vec<ContentPart>, value: &str) {
+    if let Some(ContentPart::Text(previous)) = parts.last_mut() {
+        previous.push_str(value);
+    } else {
+        parts.push(ContentPart::Text(value.to_owned()));
+    }
+}
+
+fn parse_parts(raw_parts: Vec<Value>) -> Result<Vec<ContentPart>> {
+    let mut parts = Vec::new();
+    for (index, raw) in raw_parts.into_iter().enumerate() {
+        let part: InputPart =
+            serde_json::from_value(raw).map_err(|error| Error::from(error.to_string()))?;
+        if index != 0 {
+            push_text(&mut parts, "\n");
+        }
+        match part {
+            InputPart::InputText { text } => push_text(&mut parts, &text),
+            InputPart::InputImage { image_url, detail } => {
+                parts.push(validate_image_part(image_url, detail)?);
+            }
+        }
+    }
+    Ok(parts)
+}
+
+fn finalize_parts(parts: Vec<ContentPart>) -> PromptContent {
+    if parts
+        .iter()
+        .any(|part| matches!(part, ContentPart::Image(_)))
+    {
+        PromptContent::Parts(parts)
+    } else {
+        let mut combined = String::new();
+        for part in parts {
+            if let ContentPart::Text(text) = part {
+                combined.push_str(&text);
+            }
+        }
+        PromptContent::Json(json!(combined))
+    }
+}
+
+fn parse_instructions(value: Value) -> Result<PromptContent> {
+    match value {
+        Value::String(text) => Ok(PromptContent::Json(json!(text))),
+        Value::Array(parts) => {
+            if parts.is_empty() {
+                return Err(
+                    "question instructions must be a string or a nonempty array of input_text or input_image parts"
+                        .into(),
+                );
+            }
+            Ok(finalize_parts(parse_parts(parts)?))
+        }
+        _ => Err(
+            "question instructions must be a string or a nonempty array of input_text or input_image parts"
+                .into(),
+        ),
+    }
+}
+
+pub(super) fn parse(body: Value) -> Result<(PromptContent, Vec<Question>)> {
     if body["questions"].as_array().is_some_and(|questions| {
         questions
             .iter()
@@ -91,10 +179,10 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
         return Err("provide 1 through 64 decision questions".into());
     }
     let input = match body.input {
-        Value::String(text) => text,
+        Value::String(text) => PromptContent::Json(json!(text)),
         Value::Array(messages) => {
-            let mut text = Vec::new();
-            for value in messages {
+            let mut parts = Vec::new();
+            for (msg_index, value) in messages.into_iter().enumerate() {
                 if value.get("type").is_some_and(|kind| kind != "message") {
                     return Err("decision input type must be message".into());
                 }
@@ -103,29 +191,28 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                 if message.role != "user" {
                     return Err("decision input supports only user messages".into());
                 }
-                let content = match message.content {
-                    Value::String(text) => text,
-                    Value::Array(parts) => {
-                        let mut text = Vec::new();
-                        for part in parts {
-                            let part: TextPart = serde_json::from_value(part)
-                                .map_err(|error| Error::from(error.to_string()))?;
-                            if part.kind != "input_text" {
-                                return Err("decision input supports only input_text parts".into());
+                if msg_index != 0 {
+                    push_text(&mut parts, "\n\n");
+                }
+                match message.content {
+                    Value::String(text) => push_text(&mut parts, &text),
+                    Value::Array(raw_parts) => {
+                        for part in parse_parts(raw_parts)? {
+                            match part {
+                                ContentPart::Text(text) => push_text(&mut parts, &text),
+                                ContentPart::Image(url) => parts.push(ContentPart::Image(url)),
                             }
-                            text.push(part.text);
                         }
-                        text.join("\n")
                     }
                     _ => {
                         return Err(
-                            "decision message content must be text or input_text parts".into()
+                            "decision message content must be text or input_text/input_image parts"
+                                .into(),
                         );
                     }
-                };
-                text.push(content);
+                }
             }
-            text.join("\n\n")
+            finalize_parts(parts)
         }
         _ => return Err("decision input must be text or user messages".into()),
     };
@@ -133,7 +220,7 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
     for question in body.questions {
         let (instructions, options) = match question {
             Decision::Predicate { instructions, .. } => (
-                instructions,
+                parse_instructions(instructions)?,
                 vec![
                     json!({"value":false,"description":null}),
                     json!({"value":true,"description":null}),
@@ -160,7 +247,7 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                     .into_iter()
                     .map(|choice| json!({"value":choice.value,"description":choice.description}))
                     .collect();
-                (instructions, options)
+                (parse_instructions(instructions)?, options)
             }
             Decision::Score {
                 instructions,
@@ -171,7 +258,7 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
                     return Err("score requires 2 through 10 levels".into());
                 }
                 (
-                    instructions,
+                    parse_instructions(instructions)?,
                     levels
                         .into_iter()
                         .enumerate()
@@ -189,11 +276,11 @@ pub(super) fn parse(body: Value) -> Result<(Value, Vec<Question>)> {
             }
         };
         questions.push(Question {
-            instructions: json!(instructions),
+            instructions,
             options,
         });
     }
-    Ok((json!(input), questions))
+    Ok((input, questions))
 }
 
 pub(super) fn answer(question: &Value, probabilities: &[f64], mass: f64) -> Value {
