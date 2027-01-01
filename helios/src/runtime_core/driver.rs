@@ -352,7 +352,7 @@ macro_rules! driver {
     ($($field:ident: $symbol:literal($($arg:ty),*) );* $(;)?) => {
         #[derive(Clone, Copy)]
         pub struct Driver {
-            _library: &'static Library,
+            _library: Option<&'static Library>,
             pub green_ctx: Option<GreenCtxDriver>,
             pub stream_write_value64:
                 Option<unsafe extern "C" fn(Handle, u64, u64, c_uint) -> c_int>,
@@ -405,7 +405,7 @@ macro_rules! driver {
                         .ok()
                         .map(|symbol| *symbol);
                     Ok::<Self, crate::Error>(Self {
-                        _library: library,
+                        _library: Some(library),
                         green_ctx,
                         stream_write_value64,
                         memcpy_batch,
@@ -418,6 +418,51 @@ macro_rules! driver {
                         }
                     })
                     .copied()
+            }
+
+            #[cfg(test)]
+            pub(super) fn test_stub() -> Self {
+                $(
+                    unsafe extern "C" fn $field($(_: $arg),*) -> c_int {
+                        0
+                    }
+                )*
+                let mut stub = Self {
+                    _library: None,
+                    green_ctx: None,
+                    stream_write_value64: None,
+                    memcpy_batch: None,
+                    stream_get_green_ctx: None,
+                    parameter_count: None,
+                    occupancy_max_potential_cluster_size: None,
+                    occupancy_max_active_clusters: None,
+                    $($field,)*
+                };
+                unsafe extern "C" fn stub_error_name(
+                    _code: c_int,
+                    out: *mut *const c_char,
+                ) -> c_int {
+                    if !out.is_null() {
+                        unsafe {
+                            *out = c"CUDA_ERROR_TEST".as_ptr();
+                        }
+                    }
+                    0
+                }
+                unsafe extern "C" fn stub_error_string(
+                    _code: c_int,
+                    out: *mut *const c_char,
+                ) -> c_int {
+                    if !out.is_null() {
+                        unsafe {
+                            *out = c"stub driver error".as_ptr();
+                        }
+                    }
+                    0
+                }
+                stub.error_name = stub_error_name;
+                stub.error_string = stub_error_string;
+                stub
             }
         }
     };
@@ -731,7 +776,7 @@ mod tests {
         let first_lib = crate::os::cuda_library().expect("load CUDA library");
         for _ in 0..4 {
             let driver = Driver::load().expect("load runtime-core Driver");
-            assert!(std::ptr::eq(driver._library, first_lib));
+            assert!(std::ptr::eq(driver._library.expect("loaded CUDA library"), first_lib));
             unsafe {
                 driver.check("cuInit", (driver.init)(0)).unwrap();
                 let mut device = 0;

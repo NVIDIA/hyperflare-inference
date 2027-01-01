@@ -506,7 +506,7 @@ pub(super) fn parse_request_adapters(
     Ok(specs)
 }
 
-pub(super) fn resolve_request_cohort(
+pub(super) async fn resolve_request_cohort(
     controller: Option<&Arc<dyn crate::execution::AdapterController>>,
     specs: &[AdapterSpec],
 ) -> Result<AdapterCohort> {
@@ -519,7 +519,16 @@ pub(super) fn resolve_request_cohort(
             "dynamic adapters are not configured for this server",
         ));
     };
-    ctrl.resolve_cohort(specs)
+    let ctrl = Arc::clone(ctrl);
+    let owned_specs = specs.to_vec();
+    tokio::task::spawn_blocking(move || ctrl.resolve_cohort(&owned_specs))
+        .await
+        .map_err(|error| {
+            Error::execution(
+                crate::ExecutionError::Worker,
+                format!("adapter cohort resolution task failed: {error}"),
+            )
+        })?
 }
 
 pub(super) async fn list_adapters(State(state): State<Arc<super::HttpState>>) -> Response {
@@ -531,9 +540,21 @@ pub(super) async fn list_adapters(State(state): State<Arc<super::HttpState>>) ->
         }))
         .into_response();
     };
-    let active = ctrl.active_cohort();
-    match ctrl.list_adapters() {
-        Ok(adapters) => {
+    let result = tokio::task::spawn_blocking(move || -> Result<(AdapterCohort, Vec<crate::execution::AdapterDescriptor>)> {
+        let active = ctrl.active_cohort();
+        let adapters = ctrl.list_adapters()?;
+        Ok((active, adapters))
+    })
+    .await;
+    let listed = match result {
+        Ok(res) => res,
+        Err(error) => Err(Error::execution(
+            crate::ExecutionError::Worker,
+            format!("adapter listing task failed: {error}"),
+        )),
+    };
+    match listed {
+        Ok((active, adapters)) => {
             let active_cohort: Vec<Value> = active
                 .entries()
                 .iter()

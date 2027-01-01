@@ -1541,16 +1541,6 @@ pub struct Run {
     )]
     pub adapter_dirs: Vec<PathBuf>,
 
-    /// Number of leading `adapter_dirs` entries supplied explicitly on the command line (validated
-    /// as existing directories at startup before appending `[paths].adapter_dirs`).
-    #[arg(skip)]
-    pub cli_adapter_dir_count: usize,
-
-    /// Whether `--core-cache` was supplied explicitly on the command line rather than filled from
-    /// host configuration.
-    #[arg(skip)]
-    pub core_cache_from_cli: bool,
-
     /// Skip Linux PCIe TP>1 host performance checks (NVIDIA driver params and IOMMU) after GPU init.
     #[arg(long, help_heading = "Serving options")]
     pub bypass_performance_check: bool,
@@ -2029,8 +2019,6 @@ impl Run {
             video_dir: None,
             audio_voices_dir: None,
             adapter_dirs: Vec::new(),
-            cli_adapter_dir_count: 0,
-            core_cache_from_cli: false,
             scheduler: SchedulerOptions::default(),
             bypass_performance_check: false,
             serving: ServingOptions::default(),

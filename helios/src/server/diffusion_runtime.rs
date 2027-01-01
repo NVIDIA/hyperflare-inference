@@ -2121,7 +2121,7 @@ impl DiffusionWorker {
                 Ok(true)
             }
             Err(err) => {
-                if matches!(err, Error::Admission(_)) && !controller.has_undrained_work() {
+                if !controller.has_undrained_work() && !controller.is_poisoned() {
                     self.active_cohort = controller.active_cohort();
                     self.fail_waiting_cohort(&target, &err);
                     Ok(true)
@@ -2760,7 +2760,7 @@ impl DiffusionRuntime {
             || self
                 .adapter_controller
                 .get()
-                .is_some_and(|ctrl| ctrl.has_undrained_work())
+                .is_some_and(|ctrl| ctrl.has_undrained_work() || ctrl.is_poisoned())
         {
             return false;
         }
@@ -6849,6 +6849,9 @@ pub(crate) mod tests {
             active: Mutex<AdapterCohort>,
             switches: Mutex<Vec<AdapterCohort>>,
             fail_core_id: Option<[u8; 32]>,
+            fail_execution_recoverable_core_id: Option<[u8; 32]>,
+            fail_poison_core_id: Option<[u8; 32]>,
+            poisoned: AtomicBool,
             base_restored_notes: AtomicU64,
         }
 
@@ -6872,6 +6875,25 @@ pub(crate) mod tests {
                     return Err(Error::admission(
                         AdmissionError::Invalid,
                         "simulated adapter digest mismatch",
+                    ));
+                }
+                if let Some(exec_id) = self.fail_execution_recoverable_core_id
+                    && target.entries().iter().any(|e| e.core_id == exec_id)
+                {
+                    // Simulate clean rollback to Base after a transient VRAM OOM / VA error.
+                    *self.active.lock().unwrap() = AdapterCohort::base();
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        "simulated transient adapter VRAM OOM rolled back to base",
+                    ));
+                }
+                if let Some(poison_id) = self.fail_poison_core_id
+                    && target.entries().iter().any(|e| e.core_id == poison_id)
+                {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(Error::execution(
+                        ExecutionError::Drain,
+                        "simulated unrecoverable poisoned adapter switch",
                     ));
                 }
                 let mut active = self.active.lock().unwrap();
@@ -6904,6 +6926,10 @@ pub(crate) mod tests {
             fn has_undrained_work(&self) -> bool {
                 false
             }
+
+            fn is_poisoned(&self) -> bool {
+                self.poisoned.load(Ordering::Acquire)
+            }
         }
 
         let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
@@ -6914,6 +6940,9 @@ pub(crate) mod tests {
             active: Mutex::new(AdapterCohort::base()),
             switches: Mutex::new(Vec::new()),
             fail_core_id: Some([0xee; 32]),
+            fail_execution_recoverable_core_id: Some([0xdd; 32]),
+            fail_poison_core_id: Some([0xcc; 32]),
+            poisoned: AtomicBool::new(false),
             base_restored_notes: AtomicU64::new(0),
         });
         let ctrl_for_exec = controller.clone();
@@ -6957,6 +6986,20 @@ pub(crate) mod tests {
             id: "bad".into(),
             adapter_name: "bad".into(),
             core_id: [0xee; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_oom = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "oom".into(),
+            adapter_name: "oom".into(),
+            core_id: [0xdd; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        let cohort_poison = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "poison".into(),
+            adapter_name: "poison".into(),
+            core_id: [0xcc; 32],
             scale: 1.0,
         }])
         .unwrap();
@@ -7023,20 +7066,40 @@ pub(crate) mod tests {
         assert!(collect_first_byte(&mut g_bad).await.is_err());
         assert!(runtime.healthy());
 
-        // Switching back to Base restores clean weights.
-        let mut g_base2 = runtime
-            .generate(vec![make_req(5, AdapterCohort::base())])
+        // Recoverable Execution error (rolled back to Base, !poisoned, !undrained) must fail only
+        // cohort_oom, sync active_cohort to Base, and keep the diffusion server alive and healthy.
+        let mut g_oom = runtime
+            .generate(vec![make_req(5, cohort_oom)])
             .unwrap()
             .pop()
             .unwrap();
-        assert_eq!(collect_first_byte(&mut g_base2).await.unwrap(), 5 ^ 0x00);
-        assert_eq!(
-            *controller.switches.lock().unwrap(),
-            vec![cohort_a, AdapterCohort::base()]
-        );
+        assert!(matches!(
+            collect_first_byte(&mut g_oom).await,
+            Err(Error::Execution(_))
+        ));
+        assert!(runtime.healthy());
+
+        // Switching back to Base succeeds (already at Base after rollback, so no new switch needed).
+        let mut g_base2 = runtime
+            .generate(vec![make_req(6, AdapterCohort::base())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(collect_first_byte(&mut g_base2).await.unwrap(), 6 ^ 0x00);
+        assert_eq!(*controller.switches.lock().unwrap(), vec![cohort_a]);
+
+        // Unrecoverable poisoned failure terminates the worker and marks runtime unhealthy.
+        let mut g_poison = runtime
+            .generate(vec![make_req(7, cohort_poison)])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(collect_first_byte(&mut g_poison).await.is_err());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!runtime.healthy());
 
         let shutdown = runtime.close();
         assert!(shutdown.drained);
-        assert!(shutdown.error.is_none());
+        assert!(shutdown.error.is_some());
     }
 }

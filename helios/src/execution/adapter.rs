@@ -230,6 +230,11 @@ pub trait AdapterController: Send + Sync {
     fn has_undrained_work(&self) -> bool {
         false
     }
+
+    /// True when an unrecoverable error left base weights or controller state unusable.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

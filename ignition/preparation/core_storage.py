@@ -1613,7 +1613,7 @@ class AliasedFixedVaGuard:
                         C.c_uint64(self._physical),
                         C.c_uint64(0),
                     )
-                self._mapped.append((va_start, length))
+                    self._mapped.append((va_start + off, granule))
                 self._cuda.call(
                     "cuMemSetAccess",
                     C.c_uint64(va_start),

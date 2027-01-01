@@ -106,6 +106,48 @@ def test_cli_extra_commands_registration():
     assert args.flag == "ok"
 
 
+def test_aliased_fixed_va_guard_unmaps_partial_granules_on_mid_loop_failure(monkeypatch):
+    import ignition.preparation.core_storage as cs
+
+    granule = 2 << 20
+    calls = []
+
+    class _FakeCuda:
+        def __init__(self):
+            self.map_count = 0
+
+        def call(self, name, *args):
+            if name == "cuMemGetAllocationGranularity":
+                args[0]._obj.value = granule
+                calls.append((name,))
+            elif name == "cuMemCreate":
+                args[0]._obj.value = 0xCAFE
+                calls.append((name,))
+            elif name == "cuMemAddressReserve":
+                args[0]._obj.value = args[3].value
+                calls.append((name, args[3].value, args[1].value))
+            elif name == "cuMemMap":
+                self.map_count += 1
+                calls.append((name, args[0].value, args[1].value))
+                if self.map_count == 2:
+                    raise RuntimeError("simulated mid-loop cuMemMap failure")
+            elif name in ("cuMemUnmap", "cuMemAddressFree"):
+                calls.append((name, args[0].value, args[1].value))
+            else:
+                calls.append((name,))
+
+    monkeypatch.setattr(cs, "_Cuda", _FakeCuda)
+    base_va = 0x800_0000_0000
+    with pytest.raises(RuntimeError, match="simulated mid-loop cuMemMap failure"):
+        AliasedFixedVaGuard(0, [(base_va, base_va + 2 * granule)])
+
+    unmaps = [c for c in calls if c[0] == "cuMemUnmap"]
+    frees = [c for c in calls if c[0] == "cuMemAddressFree"]
+    assert unmaps == [("cuMemUnmap", base_va, granule)]
+    assert len(frees) == 1
+    assert calls.index(unmaps[0]) < calls.index(frees[0])
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
 def test_aliased_fixed_va_guard_and_isolated_zero_buffer():
     torch.cuda.set_device(0)

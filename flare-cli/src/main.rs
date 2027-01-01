@@ -216,6 +216,20 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .unwrap_or_else(|| home.join(".config/flare/config.toml"));
     let configuration = config::Configuration::load(&config_path, parsed.config.is_some())
         .map_err(|error| error.to_string())?;
+    let (cli_adapter_dirs, core_cache_from_cli) = match &parsed.command {
+        cli::Command::Run(run) => {
+            let cli_dirs: Vec<std::path::PathBuf> = run
+                .adapter_dirs
+                .iter()
+                .map(|dir| config::expand(&home, dir))
+                .collect();
+            let core_cache_from_cli = matches.subcommand_matches("run").is_some_and(|m| {
+                m.value_source("core_cache") == Some(clap::parser::ValueSource::CommandLine)
+            });
+            (cli_dirs, core_cache_from_cli)
+        }
+        _ => (Vec::new(), false),
+    };
     configuration
         .apply(&mut parsed, &matches, &home)
         .map_err(|error| error.to_string())?;
@@ -467,15 +481,10 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         .api_key_with_home(args.api_key_file.as_deref(), Some(&home))
         .map_err(|error| error.to_string())?;
     args.validate_disaggregated()?;
-    for dir in &args.adapter_dirs[..args.cli_adapter_dir_count] {
-        if !dir.is_dir() {
-            return Err(format!(
-                "--adapter-dir {} does not exist or is not a directory",
-                dir.display()
-            )
-            .into());
-        }
-    }
+    validate_cli_adapter_dirs(
+        &cli_adapter_dirs,
+        !args.hosts.is_empty() || args.rank.is_some() || args.rendezvous.is_some(),
+    )?;
     let prefill_key = if !args.prefill_server.is_empty() {
         configuration
             .prefill_api_key_with_home(args.prefill_api_key_file.as_deref(), Some(&home))
@@ -524,7 +533,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     } else {
         let (root, authorized, publisher, lease, rank0_capability, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
-        let adapter_cfg = build_adapter_config(&root, &args, &publisher);
+        let adapter_cfg = build_adapter_config(&root, &args, core_cache_from_cli, &publisher);
         if let Some(expected_hex) = args.expected_envelope.as_deref() {
             let expected = cli::parse_expected_envelope(expected_hex)?;
             if authorized.envelope_digest() != expected {
@@ -542,6 +551,12 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         configure_core_devices(&mut args, &authorized, probed_topology.as_ref(), &mut progress)?;
         _lease = lease;
         if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized) {
+            if !cli_adapter_dirs.is_empty() {
+                return Err(
+                    "--adapter-dir supports single-host serving only (multi-host cores are not supported)"
+                        .into(),
+                );
+            }
             if !args.prefill_server.is_empty() {
                 return Err(
                     "--prefill-server supports single-host serving only (multi-host cores are not supported)"
@@ -655,7 +670,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     ) = {
         let (root, authorized, publisher, lease, _, probed_topology) =
             load_core_with_config(&mut args, &configuration, &mut progress)?;
-        let adapter_cfg = build_adapter_config(&root, &args, &publisher);
+        let adapter_cfg = build_adapter_config(&root, &args, core_cache_from_cli, &publisher);
         if let Some(expected_hex) = args.expected_envelope.as_deref() {
             let expected = cli::parse_expected_envelope(expected_hex)?;
             if authorized.envelope_digest() != expected {
@@ -1486,11 +1501,38 @@ fn serve_peer(
     }
 }
 
+/// Validate explicit CLI `--adapter-dir` entries: reject them on multi-host runs and verify each
+/// path exists as a directory at startup.
+fn validate_cli_adapter_dirs(
+    cli_adapter_dirs: &[std::path::PathBuf],
+    is_multi_host: bool,
+) -> Result<(), String> {
+    if cli_adapter_dirs.is_empty() {
+        return Ok(());
+    }
+    if is_multi_host {
+        return Err(
+            "--adapter-dir supports single-host serving only (multi-host serving is not supported)"
+                .into(),
+        );
+    }
+    for dir in cli_adapter_dirs {
+        if !dir.is_dir() {
+            return Err(format!(
+                "--adapter-dir {} does not exist or is not a directory",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve adapter search roots (explicit `--adapter-dir` flags, configured `[paths].adapter_dirs`,
 /// and managed `<core_cache>/adapters`) and the trusted publisher policy for live adapter loading.
 fn build_adapter_config(
     core_dir: &std::path::Path,
     args: &cli::Run,
+    core_cache_from_cli: bool,
     base_publisher: &flare_helios::runtime_core::Publisher,
 ) -> Option<(
     Vec<std::path::PathBuf>,
@@ -1500,7 +1542,7 @@ fn build_adapter_config(
     // Managed `<core_cache>/adapters` is always scanned after any additional `--adapter-dir` /
     // `[paths].adapter_dirs` roots. Prefer an explicit CLI `--core-cache`, else the core cache
     // enclosing `core_dir` (`<cache>/models/<key>/<entry>`), else the configured or default root.
-    let cache_root = if args.core_cache_from_cli {
+    let cache_root = if core_cache_from_cli {
         crate::cache_support::model_root(args.hub.core_cache.as_deref()).ok()
     } else {
         core_dir
@@ -2453,6 +2495,19 @@ mod tests {
         assert!(!super::command_update_policy(&push_offline).background_update);
         let push_online = parse(&["flare", "orbit", "push", "org/model", "--to", "node1"]);
         assert!(super::command_update_policy(&push_online).background_update);
+    }
+
+    #[test]
+    fn validate_cli_adapter_dirs_rejects_multihost_and_missing_dirs() {
+        let existing = std::env::temp_dir();
+        let missing = existing.join(format!("flare-missing-adapter-dir-{}", std::process::id()));
+        assert!(super::validate_cli_adapter_dirs(&[], true).is_ok());
+        assert!(super::validate_cli_adapter_dirs(&[existing.clone()], false).is_ok());
+        let multihost_err =
+            super::validate_cli_adapter_dirs(&[existing.clone()], true).unwrap_err();
+        assert!(multihost_err.contains("single-host"), "{multihost_err}");
+        let missing_err = super::validate_cli_adapter_dirs(&[missing], false).unwrap_err();
+        assert!(missing_err.contains("does not exist"), "{missing_err}");
     }
 }
 

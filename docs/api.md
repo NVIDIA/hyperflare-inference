@@ -1423,7 +1423,8 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   `<core_cache>/adapters` in priority order. `GET /v1/adapters` returns the
   compatible signed adapters (`id`, `adapter_name`, `core_id`,
   `base_model_identity`, `default_scale`, `phases`, `touched_bytes`,
-  `weight_bytes`) together with the active cohort (`active`). Both
+  `weight_bytes`, `loaded`, `active`, `active_scale`) together with the active
+  cohort (`active_cohort`). Both
   `POST /v1/images/generations` and `POST /v1/images/edits` (JSON array or
   multipart JSON-encoded `adapters` field) accept an optional `adapters` list of
   `{"id": "<id-or-name-or-core-id>", "scale": <finite float>}` objects (omitted

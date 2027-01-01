@@ -1285,6 +1285,89 @@ pub fn rank_signed_initializers(rank: &wire::RankBody) -> Result<Vec<SignedIniti
     Ok(spans)
 }
 
+/// Resolve and coalesce contiguous payload runs covering `[byte_offset, byte_offset + byte_length)`
+/// from matching `(destination_offset, nbytes, payload_id, source_offset)` initializer intervals
+/// into caller-provided `scratch` and `runs_out` buffers (each at least `matching_initializers.len()`).
+///
+/// Adjacent slices contiguous within the same content-addressed `payload_id` are coalesced so
+/// chunk-splitting differences over identical weight blobs produce the same run sequence. Returns
+/// `None` on overflow, zero-length span, uncovered gaps, or trailing uncovered bytes.
+fn resolve_base_span_runs_into<P: Copy + PartialEq>(
+    matching_initializers: &[(u64, u64, P, u64)],
+    byte_offset: u64,
+    byte_length: u64,
+    scratch: &mut [(u64, u64, P, u64)],
+    runs_out: &mut [(P, u64, u64)],
+) -> Option<usize> {
+    if byte_length == 0
+        || scratch.len() < matching_initializers.len()
+        || runs_out.len() < matching_initializers.len()
+    {
+        return None;
+    }
+    let span_end = byte_offset.checked_add(byte_length)?;
+    let mut ov_len = 0usize;
+    for &(destination_offset, nbytes, payload_id, source_offset) in matching_initializers {
+        if nbytes == 0 {
+            continue;
+        }
+        let init_end = destination_offset.checked_add(nbytes)?;
+        if init_end <= byte_offset || destination_offset >= span_end {
+            continue;
+        }
+        let ov_start = destination_offset.max(byte_offset);
+        let ov_end = init_end.min(span_end);
+        let src_off = source_offset.checked_add(ov_start - destination_offset)?;
+        scratch[ov_len] = (ov_start, ov_end, payload_id, src_off);
+        ov_len += 1;
+    }
+    let overlapping = &mut scratch[..ov_len];
+    if matching_initializers.len() <= 16 {
+        let mut i = 1usize;
+        while i < ov_len {
+            let mut j = i;
+            while j > 0 && overlapping[j - 1].0 > overlapping[j].0 {
+                overlapping.swap(j - 1, j);
+                j -= 1;
+            }
+            i += 1;
+        }
+    } else {
+        overlapping.sort_by_key(|&(s, _, _, _)| s);
+    }
+    let mut cursor = byte_offset;
+    let mut run_len = 0usize;
+    for &(ov_start, ov_end, payload_id, mut src_off) in overlapping.iter() {
+        if ov_start > cursor {
+            return None;
+        }
+        if ov_end <= cursor {
+            continue;
+        }
+        let skip = cursor - ov_start;
+        src_off = src_off.checked_add(skip)?;
+        let slice_len = ov_end - cursor;
+        if run_len > 0 {
+            let last = &mut runs_out[run_len - 1];
+            if last.0 == payload_id && last.1.checked_add(last.2) == Some(src_off) {
+                let next_len = last.2.checked_add(slice_len)?;
+                last.1.checked_add(next_len)?;
+                last.2 = next_len;
+                cursor = ov_end;
+                continue;
+            }
+        }
+        src_off.checked_add(slice_len)?;
+        runs_out[run_len] = (payload_id, src_off, slice_len);
+        run_len += 1;
+        cursor = ov_end;
+    }
+    if cursor != span_end {
+        return None;
+    }
+    Some(run_len)
+}
+
 /// Compute a deterministic SHA-256 commitment over the signed payload slices covering
 /// `[byte_offset, byte_offset + byte_length)` of `allocation`, using only signed metadata
 /// (zero weight-payload disk I/O).
@@ -1298,71 +1381,31 @@ pub fn base_span_metadata_commitment(
     byte_offset: u64,
     byte_length: u64,
 ) -> Result<[u8; 32]> {
-    if byte_length == 0 {
-        return Err(invalid("adapter base span byte_length must be positive"));
-    }
-    let span_end = byte_offset
-        .checked_add(byte_length)
-        .ok_or_else(|| invalid("adapter base span offset overflow"))?;
-    let mut overlapping: Vec<(u64, u64, [u8; 32], u64)> = Vec::new();
-    for init in initializers {
-        if init.allocation != allocation || init.nbytes == 0 {
-            continue;
-        }
-        let init_end = init
-            .destination_offset
-            .checked_add(init.nbytes)
-            .ok_or_else(|| invalid("initializer destination overflow"))?;
-        if init_end <= byte_offset || init.destination_offset >= span_end {
-            continue;
-        }
-        let ov_start = init.destination_offset.max(byte_offset);
-        let ov_end = init_end.min(span_end);
-        let src_off = init
-            .source_offset
-            .checked_add(ov_start - init.destination_offset)
-            .ok_or_else(|| invalid("initializer source offset overflow"))?;
-        overlapping.push((ov_start, ov_end, init.payload_id, src_off));
-    }
-    overlapping.sort_by_key(|&(s, _, _, _)| s);
-    let mut cursor = byte_offset;
-    let mut runs: Vec<([u8; 32], u64, u64)> = Vec::new();
-    for (ov_start, ov_end, payload_id, mut src_off) in overlapping {
-        if ov_start > cursor {
-            return Err(invalid(format!(
-                "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) has uncovered gap at 0x{cursor:x}"
-            )));
-        }
-        if ov_end <= cursor {
-            continue;
-        }
-        let skip = cursor - ov_start;
-        src_off = src_off
-            .checked_add(skip)
-            .ok_or_else(|| invalid("initializer source offset overflow"))?;
-        let slice_len = ov_end - cursor;
-        if let Some(last) = runs.last_mut()
-            && last.0 == payload_id
-            && last.1.checked_add(last.2) == Some(src_off)
-        {
-            last.2 = last
-                .2
-                .checked_add(slice_len)
-                .ok_or_else(|| invalid("adapter base span run length overflow"))?;
-        } else {
-            runs.push((payload_id, src_off, slice_len));
-        }
-        cursor = ov_end;
-    }
-    if cursor != span_end {
-        return Err(invalid(format!(
-            "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) ends beyond signed initializers at 0x{cursor:x}"
-        )));
-    }
+    let matching: Vec<(u64, u64, [u8; 32], u64)> = initializers
+        .iter()
+        .filter(|init| init.allocation == allocation)
+        .map(|init| {
+            (
+                init.destination_offset,
+                init.nbytes,
+                init.payload_id,
+                init.source_offset,
+            )
+        })
+        .collect();
+    let mut scratch = vec![(0u64, 0u64, [0u8; 32], 0u64); matching.len()];
+    let mut runs = vec![([0u8; 32], 0u64, 0u64); matching.len()];
+    let run_count =
+        resolve_base_span_runs_into(&matching, byte_offset, byte_length, &mut scratch, &mut runs)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "adapter base span {allocation:?}+0x{byte_offset:x} ({byte_length} bytes) is invalid or not covered by signed initializers"
+                ))
+            })?;
     let mut hasher = ring::digest::Context::new(&ring::digest::SHA256);
     hasher.update(b"flare.adapter.base_span_meta.v1");
     hasher.update(&byte_length.to_le_bytes());
-    for (payload_id, src_off, slice_len) in runs {
+    for &(payload_id, src_off, slice_len) in &runs[..run_count] {
         hasher.update(&payload_id);
         hasher.update(&src_off.to_le_bytes());
         hasher.update(&slice_len.to_le_bytes());
@@ -1370,6 +1413,27 @@ pub fn base_span_metadata_commitment(
     let mut out = [0u8; 32];
     out.copy_from_slice(hasher.finish().as_ref());
     Ok(out)
+}
+
+/// Validate one adapter base span's virtual-address bounds and disjointness from adapter rank
+/// allocations, returning its checked half-open `[span_start, span_end)` interval.
+fn validate_adapter_base_span_range(
+    fixed_va: u64,
+    byte_offset: u64,
+    byte_length: u64,
+    alloc_ranges: &[(u64, u64)],
+) -> Option<(u64, u64)> {
+    if fixed_va == 0 || byte_length == 0 {
+        return None;
+    }
+    let span_start = fixed_va.checked_add(byte_offset)?;
+    let span_end = span_start.checked_add(byte_length)?;
+    for &(alloc_start, alloc_end) in alloc_ranges {
+        if alloc_start < span_end && span_start < alloc_end {
+            return None;
+        }
+    }
+    Some((span_start, span_end))
 }
 
 fn validate_adapter_base_spans(
@@ -1387,26 +1451,16 @@ fn validate_adapter_base_spans(
     }
     for span in &body.adapter_base_spans {
         bounded_name(&span.allocation, 128, "adapter base allocation name")?;
-        if span.fixed_va == 0 || span.byte_length == 0 {
-            return Err(invalid(
-                "adapter base span requires nonzero fixed_va and byte_length",
-            ));
-        }
-        let span_start = span
-            .fixed_va
-            .checked_add(span.byte_offset)
-            .ok_or_else(|| invalid("adapter base span address overflow"))?;
-        let span_end = span_start
-            .checked_add(span.byte_length)
-            .ok_or_else(|| invalid("adapter base span end overflow"))?;
+        validate_adapter_base_span_range(
+            span.fixed_va,
+            span.byte_offset,
+            span.byte_length,
+            &alloc_ranges,
+        )
+        .ok_or_else(|| {
+            invalid("adapter base span has invalid bounds or overlaps an adapter rank allocation")
+        })?;
         digest(&span.base_payload_sha256, "adapter base payload digest")?;
-        for &(alloc_start, alloc_end) in &alloc_ranges {
-            if alloc_start < span_end && span_start < alloc_end {
-                return Err(invalid(
-                    "adapter rank allocation overlaps a patched base-core VA span",
-                ));
-            }
-        }
     }
     Ok(())
 }
@@ -4649,7 +4703,8 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::{
-        align_up_product, checked_strided_span, collapse_periodic_cluster, validate_strided_field,
+        align_up_product, checked_strided_span, collapse_periodic_cluster,
+        resolve_base_span_runs_into, validate_adapter_base_span_range, validate_strided_field,
         validate_strided_field_3d, validate_strided_source,
     };
 
@@ -5040,5 +5095,155 @@ mod kani_proofs {
         let members = [(base, 4u64), (base + 4, 4u64), (base + 8, 4u64)];
         let got = collapse_periodic_cluster(&members, 0, repeat_count, 16, Some(repeat_count * 16));
         assert_eq!(got, Some((3, base, (repeat_count - 1) * 16 + 12)));
+    }
+
+    /// Prove `validate_adapter_base_span_range` exact against a `u128` oracle across unconstrained
+    /// `u64` base VAs, offsets, lengths, and up to two allocation intervals.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn adapter_base_span_range_matches_u128_oracle() {
+        let fixed_va: u64 = kani::any();
+        let byte_offset: u64 = kani::any();
+        let byte_length: u64 = kani::any();
+        let r0 = (kani::any::<u64>(), kani::any::<u64>());
+        let r1 = (kani::any::<u64>(), kani::any::<u64>());
+        let all_ranges = [r0, r1];
+        let alloc_ranges: &[(u64, u64)] = match kani::any::<u8>() % 3 {
+            0 => &all_ranges[..0],
+            1 => &all_ranges[..1],
+            _ => &all_ranges[..2],
+        };
+
+        let got = validate_adapter_base_span_range(fixed_va, byte_offset, byte_length, alloc_ranges);
+
+        let start = (fixed_va as u128) + (byte_offset as u128);
+        let end = start + (byte_length as u128);
+        let mut overlaps = false;
+        for &(a_start, a_end) in alloc_ranges {
+            if (a_start as u128) < end && start < (a_end as u128) {
+                overlaps = true;
+            }
+        }
+        let expected = fixed_va > 0
+            && byte_length > 0
+            && start <= u64::MAX as u128
+            && end <= u64::MAX as u128
+            && !overlaps;
+
+        match got {
+            Some((got_start, got_end)) => {
+                assert!(expected);
+                assert_eq!(got_start as u128, start);
+                assert_eq!(got_end as u128, end);
+            }
+            None => {
+                assert!(!expected);
+            }
+        }
+    }
+
+    /// Prove `resolve_base_span_runs_into` is overflow-safe, covers every byte of `[byte_offset,
+    /// byte_offset + byte_length)` when returning `Some`, rejects any uncovered gap, and maximally
+    /// coalesces contiguous runs sharing one payload identifier.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn base_span_runs_coverage_coalescing_and_gap_sound() {
+        let byte_offset: u64 = kani::any();
+        let byte_length: u64 = kani::any();
+        let p0: u8 = kani::any::<u8>() & 1;
+        let p1: u8 = kani::any::<u8>() & 1;
+        let i0 = (kani::any::<u64>(), kani::any::<u64>(), p0, kani::any::<u64>());
+        let i1 = (kani::any::<u64>(), kani::any::<u64>(), p1, kani::any::<u64>());
+        let check = |slice: &[(u64, u64, u8, u64)]| {
+            let mut scratch = [(0u64, 0u64, 0u8, 0u64); 2];
+            let mut runs = [(0u8, 0u64, 0u64); 2];
+
+            let got = resolve_base_span_runs_into(
+                slice,
+                byte_offset,
+                byte_length,
+                &mut scratch,
+                &mut runs,
+            );
+
+            let span_end = (byte_offset as u128) + (byte_length as u128);
+            if let Some(run_count) = got {
+                assert!(byte_length > 0);
+                assert!(span_end <= u64::MAX as u128);
+                assert!(run_count >= 1 && run_count <= slice.len());
+                let mut total: u128 = 0;
+                for idx in 0..run_count {
+                    let (pid, src_off, slice_len) = runs[idx];
+                    assert!(slice_len > 0);
+                    assert!((src_off as u128) + (slice_len as u128) <= u64::MAX as u128);
+                    total += slice_len as u128;
+                    if idx + 1 < run_count {
+                        let (next_pid, next_src, _) = runs[idx + 1];
+                        assert!(
+                            pid != next_pid
+                                || (src_off as u128) + (slice_len as u128) != (next_src as u128)
+                        );
+                    }
+                }
+                assert_eq!(total, byte_length as u128);
+
+                // Every arbitrary byte inside the span must be covered by at least one initializer.
+                let probe: u64 = kani::any();
+                kani::assume(probe >= byte_offset && (probe as u128) < span_end);
+                let mut covered = false;
+                for &(dst, nbytes, _, _) in slice {
+                    if nbytes > 0 {
+                        let end = (dst as u128) + (nbytes as u128);
+                        if (probe as u128) >= (dst as u128) && (probe as u128) < end {
+                            covered = true;
+                        }
+                    }
+                }
+                assert!(covered);
+            }
+        };
+        if kani::any::<bool>() {
+            check(&[i0]);
+        } else {
+            check(&[i0, i1]);
+        }
+    }
+
+    /// Prove that splitting one contiguous initializer into two adjacent pieces within the same
+    /// payload identifier produces identical coalesced runs (and therefore identical SHA-256
+    /// commitment).
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn base_span_runs_chunk_split_invariant() {
+        let base_dst = u64::from(kani::any::<u32>());
+        let base_src = u64::from(kani::any::<u32>());
+        let left_len = u64::from(kani::any::<u16>()) + 1;
+        let right_len = u64::from(kani::any::<u16>()) + 1;
+        let total_len = left_len + right_len;
+        let pid = 0x5au8;
+
+        let whole = [(base_dst, total_len, pid, base_src)];
+        let split = [
+            (base_dst + left_len, right_len, pid, base_src + left_len),
+            (base_dst, left_len, pid, base_src),
+        ];
+        let sub_off = base_dst + u64::from(kani::any::<u16>()) % total_len;
+        let max_len = (base_dst + total_len) - sub_off;
+        let sub_len = (u64::from(kani::any::<u16>()) % max_len) + 1;
+
+        let mut scratch_a = [(0u64, 0u64, 0u8, 0u64); 2];
+        let mut runs_a = [(0u8, 0u64, 0u64); 2];
+        let count_a =
+            resolve_base_span_runs_into(&whole, sub_off, sub_len, &mut scratch_a, &mut runs_a)
+                .unwrap();
+
+        let mut scratch_b = [(0u64, 0u64, 0u8, 0u64); 2];
+        let mut runs_b = [(0u8, 0u64, 0u64); 2];
+        let count_b =
+            resolve_base_span_runs_into(&split, sub_off, sub_len, &mut scratch_b, &mut runs_b)
+                .unwrap();
+
+        assert_eq!(count_a, count_b);
+        assert_eq!(&runs_a[..count_a], &runs_b[..count_b]);
     }
 }

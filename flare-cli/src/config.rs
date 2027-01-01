@@ -82,14 +82,11 @@ impl Configuration {
                         .audio_voices_dir(home)
                         .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home)),
                 });
-                run.core_cache_from_cli =
-                    run_matches.value_source("core_cache") == Some(ValueSource::CommandLine);
                 let mut merged_adapter_dirs: Vec<PathBuf> = run
                     .adapter_dirs
                     .drain(..)
                     .map(|dir| expand(home, &dir))
                     .collect();
-                run.cli_adapter_dir_count = merged_adapter_dirs.len();
                 for dir in self.adapter_dirs(home)? {
                     if !merged_adapter_dirs.contains(&dir) {
                         merged_adapter_dirs.push(dir);
@@ -748,8 +745,6 @@ namespace = "publisher"
             Some(Path::new("/home/test/.cache/flare/videos"))
         );
         assert!(default_run.adapter_dirs.is_empty());
-        assert_eq!(default_run.cli_adapter_dir_count, 0);
-        assert!(!default_run.core_cache_from_cli);
 
         // CLI `--adapter-dir` entries precede configured `[paths].adapter_dirs`, expand `~`,
         // deduplicate, and leave managed `<core_cache>/adapters` additive.
@@ -775,15 +770,12 @@ namespace = "publisher"
                 PathBuf::from("/home/test/cfg-adapters"),
             ]
         );
-        assert_eq!(adapter_run.cli_adapter_dir_count, 2);
-        assert!(!adapter_run.core_cache_from_cli);
 
         let (_, explicit_cache_run) = configured(
             adapter_cfg,
             &["flare", "run", "model", "--core-cache", "/custom/cache"],
             &["org/model"],
         );
-        assert!(explicit_cache_run.core_cache_from_cli);
         assert_eq!(
             explicit_cache_run.adapter_dirs,
             vec![
@@ -791,7 +783,6 @@ namespace = "publisher"
                 PathBuf::from("/shared/loras"),
             ]
         );
-        assert_eq!(explicit_cache_run.cli_adapter_dir_count, 0);
 
         assert!(
             Configuration::parse("[paths]\nadapter_dirs = ['   ']\n")

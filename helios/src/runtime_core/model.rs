@@ -3882,7 +3882,8 @@ impl NativeModel {
                     .as_ref()
                     .map(|lock| {
                         let vmm = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        vmm.fixed_allocations()
+                        vmm.adapter_view()
+                            .fixed_allocations
                             .iter()
                             .map(|a| (a.name.clone(), (a.address, a.nbytes)))
                             .collect()

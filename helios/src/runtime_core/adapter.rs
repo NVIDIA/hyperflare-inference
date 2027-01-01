@@ -10,11 +10,14 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     ptr::null_mut,
     sync::{Arc, Mutex, Weak},
-    time::Instant,
+    time::{Instant, SystemTime},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use super::{
     ResolvedAllocation,
@@ -114,6 +117,7 @@ impl StagedTargetGraphs {
 }
 
 struct LoadedAdapterRank {
+    rank_vmm: Weak<Mutex<RankVmmState>>,
     driver: Arc<Driver>,
     context: Handle,
     execution_context: Handle,
@@ -137,7 +141,8 @@ struct LoadedAdapterRank {
 }
 
 // SAFETY: CUDA handles are accessed strictly while holding `NativeAdapterController`'s state mutex
-// with `cuCtxSetCurrent` issued before every driver call.
+// (or the base rank's `RankVmmState` mutex during teardown/drop) with `cuCtxSetCurrent` issued
+// before every driver call.
 unsafe impl Send for LoadedAdapterRank {}
 
 impl Drop for LoadedAdapterRank {
@@ -146,24 +151,38 @@ impl Drop for LoadedAdapterRank {
             // Unconfirmed GPU work may still reference modules or graphs; leak until process exit.
             return;
         }
-        unsafe {
-            if (self.driver.context_set)(self.context) != 0 {
-                return;
+        let Some(rank_lock) = self.rank_vmm.upgrade() else {
+            // Base rank VMM state and CUDA contexts have already been torn down.
+            return;
+        };
+        let vmm = rank_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if vmm.adapter_view().poisoned {
+            // Teardown or an unconfirmed drain has invalidated the rank's CUDA contexts.
+            return;
+        }
+        let mut executables = Vec::new();
+        for phase in self.direct_phases.values_mut() {
+            if let Some(exec) = phase.executable.take() {
+                executables.push(exec);
             }
-            for phase in self.direct_phases.values_mut() {
+        }
+        for target in self.staged_targets.values_mut() {
+            for phase in [&mut target.begin, &mut target.accumulate, &mut target.commit] {
                 if let Some(exec) = phase.executable.take() {
+                    executables.push(exec);
+                }
+            }
+        }
+        unsafe {
+            if !executables.is_empty() && (self.driver.context_set)(self.execution_context) == 0 {
+                for exec in executables {
                     let _ = (self.driver.executable_destroy)(exec);
                 }
             }
-            for target in self.staged_targets.values_mut() {
-                for phase in [&mut target.begin, &mut target.accumulate, &mut target.commit] {
-                    if let Some(exec) = phase.executable.take() {
-                        let _ = (self.driver.executable_destroy)(exec);
-                    }
+            if !self.modules.is_empty() && (self.driver.context_set)(self.context) == 0 {
+                for (_, module) in self.modules.drain(..) {
+                    let _ = (self.driver.module_unload)(module);
                 }
-            }
-            for (_, module) in self.modules.drain(..) {
-                let _ = (self.driver.module_unload)(module);
             }
         }
     }
@@ -202,6 +221,8 @@ struct CohortRankSession<'a> {
     owned_handles: Vec<u64>,
     /// Merged 1 GiB fixed VA reservations covering all cohort adapters on this rank.
     reservations: Vec<(u64, usize)>,
+    /// True while asynchronous uploads/memsets on `self.context` await `cuCtxSynchronize`.
+    needs_context_sync: bool,
     undrained: bool,
 }
 
@@ -210,6 +231,7 @@ impl<'a> CohortRankSession<'a> {
         driver: &'a Driver,
         ranks: &[&LoadedAdapterRank],
         scales: &[f32],
+        undrained_out: &mut bool,
     ) -> Result<Self> {
         let first = ranks
             .first()
@@ -259,6 +281,7 @@ impl<'a> CohortRankSession<'a> {
             bindings: Vec::with_capacity(ranks.len()),
             owned_handles: Vec::new(),
             reservations: Vec::new(),
+            needs_context_sync: false,
             undrained: false,
         };
 
@@ -406,34 +429,53 @@ impl<'a> CohortRankSession<'a> {
                             (driver.access)(va, mapped_len, &session.access, 1),
                         )?;
                     }
-                    for &(va, mapped_len, _, has_payload) in &private_to_load {
-                        if !has_payload {
-                            driver.check(
-                                "cuMemsetD8_v2(adapter_private_zero)",
-                                (driver.zero)(va, 0, mapped_len),
+                    session.needs_context_sync = true;
+                    let upload_result: Result<()> = (|| {
+                        for &(va, mapped_len, _, has_payload) in &private_to_load {
+                            if !has_payload {
+                                driver.check(
+                                    "cuMemsetD8_v2(adapter_private_zero)",
+                                    (driver.zero)(va, 0, mapped_len),
+                                )?;
+                            }
+                        }
+                        payload::load_device_plan_direct(
+                            driver,
+                            &rank.source_path,
+                            &rank.device_plan,
+                        )?;
+                        for reloc in &rank.relocations {
+                            super::apply_adapter_relocation(
+                                driver,
+                                reloc.target_address,
+                                reloc.destination_address,
+                                reloc.kind,
                             )?;
                         }
+                        if let Some(scale_addr) = rank.scale_address {
+                            let bytes = scale.to_le_bytes();
+                            driver.check(
+                                "cuMemcpyHtoD_v2(adapter_scale)",
+                                (driver.upload)(scale_addr, bytes.as_ptr().cast(), 4),
+                            )?;
+                        }
+                        Ok(())
+                    })();
+                    let sync_rc = if (driver.context_set)(context) != 0 {
+                        -1
+                    } else {
+                        (driver.context_sync)()
+                    };
+                    if sync_rc != 0 {
+                        session.undrained = true;
+                        *undrained_out = true;
+                        if let Err(err) = upload_result {
+                            return Err(err);
+                        }
+                        driver.check("cuCtxSynchronize(adapter_load)", sync_rc)?;
                     }
-                    payload::load_device_plan_direct(driver, &rank.source_path, &rank.device_plan)?;
-                    for reloc in &rank.relocations {
-                        super::apply_adapter_relocation(
-                            driver,
-                            reloc.target_address,
-                            reloc.destination_address,
-                            reloc.kind,
-                        )?;
-                    }
-                    if let Some(scale_addr) = rank.scale_address {
-                        let bytes = scale.to_le_bytes();
-                        driver.check(
-                            "cuMemcpyHtoD_v2(adapter_scale)",
-                            (driver.upload)(scale_addr, bytes.as_ptr().cast(), 4),
-                        )?;
-                    }
-                    driver.check(
-                        "cuCtxSynchronize(adapter_load)",
-                        (driver.context_sync)(),
-                    )?;
+                    session.needs_context_sync = false;
+                    upload_result?;
                     while let Some(&(va, mapped_len, _)) = session.active_mapped.last() {
                         driver.check(
                             "cuMemUnmap(adapter_load)",
@@ -587,6 +629,15 @@ impl Drop for CohortRankSession<'_> {
             return;
         }
         unsafe {
+            if self.needs_context_sync {
+                if (self.driver.context_set)(self.context) != 0 || (self.driver.context_sync)() != 0
+                {
+                    // Emergency drain failed; leak handles so GPU work never touches freed memory.
+                    self.undrained = true;
+                    return;
+                }
+                self.needs_context_sync = false;
+            }
             if !self.stream.is_null() {
                 if (self.driver.context_set)(self.execution_context) != 0
                     || (self.driver.stream_sync)(self.stream) != 0
@@ -612,6 +663,37 @@ impl Drop for CohortRankSession<'_> {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CandidateStamp {
+    hint_id: Option<String>,
+    path: PathBuf,
+    len: Option<u64>,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: Option<u64>,
+    #[cfg(unix)]
+    ctime: Option<(i64, i64)>,
+}
+
+struct DiscoveryCache {
+    fingerprint: Vec<CandidateStamp>,
+    discovered: Vec<DiscoveredAdapter>,
+}
+
+fn candidate_stamp(hint_id: Option<String>, path: PathBuf) -> CandidateStamp {
+    let meta = fs::metadata(path.join("model.safetensors")).ok();
+    CandidateStamp {
+        hint_id,
+        path,
+        len: meta.as_ref().map(fs::Metadata::len),
+        modified: meta.as_ref().and_then(|m| m.modified().ok()),
+        #[cfg(unix)]
+        ino: meta.as_ref().map(MetadataExt::ino),
+        #[cfg(unix)]
+        ctime: meta.as_ref().map(|m| (m.ctime(), m.ctime_nsec())),
+    }
+}
+
 struct AdapterControllerState {
     active: AdapterCohort,
     loaded: HashMap<[u8; 32], LoadedAdapter>,
@@ -634,6 +716,7 @@ pub struct NativeAdapterController {
     base_initializers: Vec<Vec<SignedInitializerSpan>>,
     adapter_roots: Vec<PathBuf>,
     trust: AdapterTrustPolicy,
+    discovery_cache: Mutex<Option<DiscoveryCache>>,
     state: Mutex<AdapterControllerState>,
 }
 
@@ -661,6 +744,7 @@ impl NativeAdapterController {
             base_initializers,
             adapter_roots: deduplicate_adapter_roots(adapter_roots),
             trust,
+            discovery_cache: Mutex::new(None),
             state: Mutex::new(AdapterControllerState {
                 active: AdapterCohort::base(),
                 loaded: HashMap::new(),
@@ -886,10 +970,23 @@ impl NativeAdapterController {
     }
 
     fn discover_compatible(&self) -> Vec<DiscoveredAdapter> {
+        let candidates = self.candidate_entries();
+        let fingerprint: Vec<CandidateStamp> = candidates
+            .iter()
+            .map(|(hint_id, path)| candidate_stamp(hint_id.clone(), path.clone()))
+            .collect();
+        {
+            let guard = self.discovery_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = guard.as_ref()
+                && cache.fingerprint == fingerprint
+            {
+                return cache.discovered.clone();
+            }
+        }
         let mut seen_cores = HashSet::new();
         let mut seen_ids = HashSet::new();
         let mut out = Vec::new();
-        for (hint_id, path) in self.candidate_entries() {
+        for (hint_id, path) in candidates {
             if let Some(ref id) = hint_id
                 && seen_ids.contains(id)
             {
@@ -904,6 +1001,11 @@ impl NativeAdapterController {
             }
         }
         out.sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.core_id.cmp(&b.core_id)));
+        let mut guard = self.discovery_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(DiscoveryCache {
+            fingerprint,
+            discovered: out.clone(),
+        });
         out
     }
 
@@ -1000,20 +1102,21 @@ impl NativeAdapterController {
             rank_cores.into_iter().zip(rank_base_spans).enumerate()
         {
             let vmm = rank_locks[rank_idx].lock().unwrap_or_else(|e| e.into_inner());
-            if vmm.is_poisoned() {
+            let view = vmm.adapter_view();
+            if view.poisoned {
                 return Err(Error::execution(
                     ExecutionError::Drain,
                     "cannot load adapter on a poisoned base rank",
                 ));
             }
             // 1. Build base fixed-allocation map & forbidden VA intervals for this rank.
-            let base_allocs: HashMap<&str, (u64, usize)> = vmm
-                .fixed_allocations()
+            let base_allocs: HashMap<&str, (u64, usize)> = view
+                .fixed_allocations
                 .iter()
                 .map(|a| (a.name.as_str(), (a.address, a.nbytes)))
                 .collect();
-            let mut forbidden_va: Vec<(u64, u64)> = vmm
-                .fixed_allocations()
+            let mut forbidden_va: Vec<(u64, u64)> = view
+                .fixed_allocations
                 .iter()
                 .filter_map(|a| a.address.checked_add(a.nbytes as u64).map(|e| (a.address, e)))
                 .collect();
@@ -1033,7 +1136,7 @@ impl NativeAdapterController {
             let mut ref_allocs: HashMap<String, ResolvedAllocation> = HashMap::new();
             // Include base fixed allocations in `ref_allocs` so graph relocations referencing
             // base weight allocations (if any) resolve cleanly.
-            for base_alloc in vmm.fixed_allocations() {
+            for base_alloc in view.fixed_allocations {
                 ref_allocs.insert(
                     base_alloc.name.clone(),
                     ResolvedAllocation {
@@ -1100,7 +1203,7 @@ impl NativeAdapterController {
                 &source,
                 &rank_core,
                 rank_locks.len(),
-                vmm.is_unified(),
+                view.integrated,
             )?;
             device_plan.rebind_to_direct()?;
             let mut relocations = Vec::new();
@@ -1133,43 +1236,11 @@ impl NativeAdapterController {
                 .as_ref()
                 .ok_or_else(|| invalid("adapter rank lacks execution metadata"))?;
 
-            // 5. Resolve optional `adapter_scale` scalar f32[1] input buffer address and mark
-            // its owning allocation private so its uploaded scalar stays resident across remaps.
-            let scale_buffer_name = model_graphs.iter().find_map(|g| {
-                g.inputs.iter().find_map(|b| {
-                    (b.source == super::protobuf::wire::ValueSource::AdapterScale as i32)
-                        .then(|| b.buffer.clone())
-                })
-            });
-            let mut scale_alloc_name: Option<String> = None;
-            let scale_address = if let Some(buf_name) = scale_buffer_name {
-                let buf = exec
-                    .buffers
-                    .iter()
-                    .find(|b| b.name == buf_name)
-                    .ok_or_else(|| invalid(format!("adapter missing buffer {buf_name:?}")))?;
-                let reference = buf
-                    .reference
-                    .as_ref()
-                    .ok_or_else(|| invalid("adapter_scale buffer lacks allocation reference"))?;
-                let alloc = ref_allocs
-                    .get(&reference.allocation)
-                    .ok_or_else(|| invalid("adapter_scale references unknown allocation"))?;
-                scale_alloc_name = Some(reference.allocation.clone());
-                Some(
-                    alloc
-                        .address
-                        .checked_add(reference.offset)
-                        .ok_or_else(|| invalid("adapter_scale address overflow"))?,
-                )
-            } else {
-                None
-            };
-            if let Some(ref alloc_name) = scale_alloc_name
-                && let Some(spec) = adapter_allocs.iter_mut().find(|a| &a.name == alloc_name)
-            {
-                spec.is_private = true;
-            }
+            // 5. Resolve and strictly confine optional `adapter_scale` scalar f32[1] input buffer
+            // to an adapter-owned private allocation, rejecting base or staging allocations,
+            // mismatched dtypes/shapes/bounds, or distinct `AdapterScale` bindings across graphs.
+            let scale_address =
+                resolve_adapter_scale_address(&model_graphs, &exec.buffers, &mut adapter_allocs)?;
 
             // 5b. Validate optional shared staging buffer binding when declared by `AdapterInfo`.
             let staging_buffer_name = staging_buffer_name.as_str();
@@ -1326,11 +1397,11 @@ impl NativeAdapterController {
 
             // 7. Load cubins, module globals, and functions persistently into the base rank's
             // CUDA context (adapter device VMM weights remain unmapped until execution).
-            let driver = vmm.driver();
-            let context = vmm.context();
-            let execution_context = vmm.execution_context();
-            let device = vmm.device();
-            let rank = vmm.rank();
+            let driver = Arc::clone(view.driver);
+            let context = view.context;
+            let execution_context = view.execution_context;
+            let device = view.device;
+            let rank = view.rank;
             let (modules, functions, function_symbols) = unsafe {
                 super::load_adapter_rank_modules(
                     &driver,
@@ -1343,6 +1414,7 @@ impl NativeAdapterController {
             drop(vmm);
 
             loaded_ranks.push(LoadedAdapterRank {
+                rank_vmm: Arc::downgrade(&rank_locks[rank_idx]),
                 driver,
                 context,
                 execution_context,
@@ -1489,7 +1561,20 @@ fn execute_cohort_rank(
     }
 
     let mut phases_executed = 0usize;
-    let mut session = unsafe { CohortRankSession::prepare(&driver, &rank_refs, scales)? };
+    let mut prepare_undrained = false;
+    let mut session = match unsafe {
+        CohortRankSession::prepare(&driver, &rank_refs, scales, &mut prepare_undrained)
+    } {
+        Ok(session) => session,
+        Err(err) => {
+            if prepare_undrained {
+                for rank in ranks.iter_mut() {
+                    rank.undrained = true;
+                }
+            }
+            return Err(err);
+        }
+    };
     drop(rank_refs);
 
     let run_result: Result<()> = (|| unsafe {
@@ -1710,10 +1795,24 @@ impl AdapterController for NativeAdapterController {
             });
         }
 
-        let rank_locks = self.upgrade_ranks()?;
+        let rank_locks = match self.upgrade_ranks() {
+            Ok(locks) => locks,
+            Err(err) => {
+                state.poisoned = true;
+                return Err(err);
+            }
+        };
         for rank in &rank_locks {
             let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-            if vmm.is_sleeping() {
+            let view = vmm.adapter_view();
+            if view.poisoned {
+                state.poisoned = true;
+                return Err(Error::execution(
+                    ExecutionError::Drain,
+                    "cannot switch adapters on a poisoned base rank",
+                ));
+            }
+            if view.sleeping {
                 return Err(Error::admission(
                     AdmissionError::Conflict,
                     "cannot switch adapters while the model is sleeping",
@@ -1723,7 +1822,13 @@ impl AdapterController for NativeAdapterController {
 
         // Pre-load and verify every target adapter BEFORE mutating base weights so invalid
         // adapters reject cleanly without leaving base weights dirty or paying a reload cost.
-        if !target.is_base() {
+        // Skip discovery completely when every target adapter is already loaded (warm switch).
+        if !target.is_base()
+            && target
+                .entries()
+                .iter()
+                .any(|entry| !state.loaded.contains_key(&entry.core_id))
+        {
             let discovered = self.discover_compatible();
             let by_core_id: BTreeMap<[u8; 32], &DiscoveredAdapter> =
                 discovered.iter().map(|d| (d.core_id, d)).collect();
@@ -1756,7 +1861,14 @@ impl AdapterController for NativeAdapterController {
                     .dirty_va_ranges
                     .get(rank_idx)
                     .and_then(Option::as_deref);
-                match vmm.reload_base_weights_in_place(dirty_slice) {
+                let reload_res = match vmm.reload_base_weights_in_place(dirty_slice) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(_selective_err) if dirty_slice.is_some() => {
+                        vmm.reload_base_weights_in_place(None)
+                    }
+                    Err(err) => Err(err),
+                };
+                match reload_res {
                     Ok(bytes) => {
                         reloaded_bytes = reloaded_bytes.saturating_add(bytes);
                         if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
@@ -1882,6 +1994,116 @@ impl AdapterController for NativeAdapterController {
             .unwrap_or_else(|e| e.into_inner())
             .undrained
     }
+
+    fn is_poisoned(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poisoned
+    }
+}
+
+/// Validate and resolve the optional `ValueSource::AdapterScale` buffer across all patch graphs.
+///
+/// Enforces that every `AdapterScale` input targets one scalar `float32` `[1]` (4-byte) buffer
+/// confined strictly within an adapter-owned non-staging allocation, and marks that allocation
+/// private so its uploaded scalar stays resident across cohort remaps.
+fn resolve_adapter_scale_address(
+    model_graphs: &[super::protobuf::wire::GraphContract],
+    exec_buffers: &[super::protobuf::wire::Buffer],
+    adapter_allocs: &mut [AdapterAllocationSpec],
+) -> Result<Option<u64>> {
+    let mut scale_buffer_name: Option<&str> = None;
+    for graph in model_graphs {
+        for binding in &graph.inputs {
+            if binding.source != super::protobuf::wire::ValueSource::AdapterScale as i32 {
+                continue;
+            }
+            if binding.indexing != super::protobuf::wire::InputIndexing::Scalar as i32
+                || binding.value_offset != 0
+                || binding.padding != 0
+                || !binding.tensor.is_empty()
+                || !binding.parameter.is_empty()
+            {
+                return Err(invalid(
+                    "adapter_scale requires a scalar binding with zero offset, zero padding, and no tensor or parameter name",
+                ));
+            }
+            if binding.buffer.is_empty() {
+                return Err(invalid("adapter_scale binding requires a non-empty buffer name"));
+            }
+            if let Some(prev) = scale_buffer_name {
+                if prev != binding.buffer.as_str() {
+                    return Err(invalid(format!(
+                        "adapter graphs declare distinct adapter_scale buffers {prev:?} and {:?}",
+                        binding.buffer
+                    )));
+                }
+            } else {
+                scale_buffer_name = Some(binding.buffer.as_str());
+            }
+        }
+    }
+    let Some(buf_name) = scale_buffer_name else {
+        return Ok(None);
+    };
+    let buf = exec_buffers
+        .iter()
+        .find(|b| b.name == buf_name)
+        .ok_or_else(|| invalid(format!("adapter missing buffer {buf_name:?}")))?;
+    if buf.dtype != "float32" || buf.nbytes != 4 || buf.shape.as_slice() != [1] {
+        return Err(invalid(format!(
+            "adapter_scale buffer {buf_name:?} must be float32[1] (4 bytes), got dtype={:?} nbytes={} shape={:?}",
+            buf.dtype, buf.nbytes, buf.shape
+        )));
+    }
+    let reference = buf
+        .reference
+        .as_ref()
+        .ok_or_else(|| invalid("adapter_scale buffer lacks allocation reference"))?;
+    let spec = adapter_allocs
+        .iter_mut()
+        .find(|a| a.name == reference.allocation)
+        .ok_or_else(|| {
+            invalid(format!(
+                "adapter_scale references non-adapter or unknown allocation {:?}",
+                reference.allocation
+            ))
+        })?;
+    if spec.is_staging {
+        return Err(invalid(
+            "adapter_scale cannot reside inside the shared staging allocation",
+        ));
+    }
+    let end_off = reference
+        .offset
+        .checked_add(4)
+        .ok_or_else(|| invalid("adapter_scale offset overflow"))?;
+    if end_off > spec.nbytes as u64 {
+        return Err(invalid(format!(
+            "adapter_scale slice [{}..{}) exceeds adapter allocation {:?} ({} bytes)",
+            reference.offset, end_off, spec.name, spec.nbytes
+        )));
+    }
+    let addr = spec
+        .fixed_va
+        .checked_add(reference.offset)
+        .ok_or_else(|| invalid("adapter_scale address overflow"))?;
+    addr.checked_add(4)
+        .ok_or_else(|| invalid("adapter_scale address end overflow"))?;
+    spec.is_private = true;
+    Ok(Some(addr))
+}
+
+fn is_safe_ref_component(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut components = Path::new(name).components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
 }
 
 /// Deduplicate adapter search roots while preserving priority order, matching by canonical path
@@ -1942,7 +2164,7 @@ fn collect_candidate_entries_for_root(root: &Path, results: &mut Vec<(Option<Str
             fs::read_to_string(refs_dir.join(name))
                 .ok()
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .filter(|s| is_safe_ref_component(s))
                 .map(|entry_name| dir.join(entry_name))
                 .filter(|p| p.join("model.safetensors").is_file())
         } else {
@@ -2159,5 +2381,682 @@ mod tests {
             flat.join("."),
         ]);
         assert_eq!(deduped, vec![flat, managed]);
+    }
+
+    #[test]
+    fn candidate_collection_rejects_unsafe_ref_traversal() {
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = format!(
+            "flare-adapter-ref-traversal-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root_path = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&root_path).unwrap();
+        let tmp = TempRoot(root_path);
+        let touch_core = |dir: &Path| {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("model.safetensors"), b"stub").unwrap();
+        };
+
+        let managed = tmp.0.join("managed");
+        let escape_core = tmp.0.join("escaped");
+        touch_core(&escape_core);
+        touch_core(&managed.join("style-a/valid-build"));
+        fs::create_dir_all(managed.join("refs")).unwrap();
+
+        for unsafe_ref in [
+            "../../escaped",
+            "../escaped",
+            "a/b",
+            "a\\b",
+            ".",
+            "..",
+            "/tmp/escaped",
+        ] {
+            assert!(!is_safe_ref_component(unsafe_ref), "must reject {unsafe_ref:?}");
+            fs::write(managed.join("refs/style-a"), format!("{unsafe_ref}\n")).unwrap();
+            let mut out = Vec::new();
+            collect_candidate_entries_for_root(&managed, &mut out);
+            assert_eq!(
+                out,
+                vec![(Some("style-a".into()), managed.join("style-a/valid-build"))],
+                "unsafe ref {unsafe_ref:?} must not resolve outside entry directory"
+            );
+        }
+        assert!(is_safe_ref_component("valid-build"));
+    }
+
+    #[test]
+    fn resolve_adapter_scale_address_enforces_adapter_allocation_type_and_bounds() {
+        use super::super::protobuf::wire;
+
+        let make_binding = |buf: &str| wire::ValueBinding {
+            buffer: buf.to_string(),
+            source: wire::ValueSource::AdapterScale as i32,
+            indexing: wire::InputIndexing::Scalar as i32,
+            value_offset: 0,
+            padding: 0,
+            tensor: String::new(),
+            parameter: String::new(),
+        };
+        let make_graph = |name: &str, inputs: Vec<wire::ValueBinding>| wire::GraphContract {
+            graph: name.to_string(),
+            kind: wire::GraphOperation::PatchAccumulate as i32,
+            inputs,
+            ..Default::default()
+        };
+        let make_buf = |name: &str, dtype: &str, nbytes: u64, shape: Vec<u64>, alloc: &str, off: u64| {
+            wire::Buffer {
+                name: name.to_string(),
+                nbytes,
+                dtype: dtype.to_string(),
+                shape,
+                strides: vec![1],
+                reference: Some(wire::Reference {
+                    allocation: alloc.to_string(),
+                    offset: off,
+                }),
+            }
+        };
+        let make_allocs = || {
+            vec![
+                AdapterAllocationSpec {
+                    name: "adapter_state".into(),
+                    fixed_va: 0xA00_0000_0000,
+                    nbytes: 64,
+                    has_payload: false,
+                    is_staging: false,
+                    is_private: false,
+                },
+                AdapterAllocationSpec {
+                    name: "adapter_staging".into(),
+                    fixed_va: 0xA00_1000_0000,
+                    nbytes: 4096,
+                    has_payload: false,
+                    is_staging: true,
+                    is_private: false,
+                },
+            ]
+        };
+
+        // 1. Valid multi-graph consistent scalar float32[1] binding inside adapter allocation.
+        let graphs = vec![
+            make_graph("g1", vec![make_binding("adapter_scale")]),
+            make_graph("g2", vec![make_binding("adapter_scale")]),
+        ];
+        let bufs = vec![make_buf(
+            "adapter_scale",
+            "float32",
+            4,
+            vec![1],
+            "adapter_state",
+            16,
+        )];
+        let mut allocs = make_allocs();
+        let addr = resolve_adapter_scale_address(&graphs, &bufs, &mut allocs).unwrap();
+        assert_eq!(addr, Some(0xA00_0000_0010));
+        assert!(allocs[0].is_private);
+
+        // 2. Rejects base-core (non-adapter) allocation.
+        let base_bufs = vec![make_buf("adapter_scale", "float32", 4, vec![1], "base_weights", 0)];
+        let mut allocs = make_allocs();
+        assert!(resolve_adapter_scale_address(&graphs, &base_bufs, &mut allocs).is_err());
+
+        // 3. Rejects staging allocation.
+        let staging_bufs = vec![make_buf("adapter_scale", "float32", 4, vec![1], "adapter_staging", 0)];
+        let mut allocs = make_allocs();
+        assert!(resolve_adapter_scale_address(&graphs, &staging_bufs, &mut allocs).is_err());
+
+        // 4. Rejects wrong dtype, wrong nbytes, wrong shape, out-of-bounds offset, and overflow.
+        for bad_buf in [
+            make_buf("adapter_scale", "float16", 4, vec![1], "adapter_state", 0),
+            make_buf("adapter_scale", "float32", 8, vec![1], "adapter_state", 0),
+            make_buf("adapter_scale", "float32", 4, vec![2], "adapter_state", 0),
+            make_buf("adapter_scale", "float32", 4, vec![1], "adapter_state", 61),
+            make_buf("adapter_scale", "float32", 4, vec![1], "adapter_state", u64::MAX),
+        ] {
+            let mut allocs = make_allocs();
+            assert!(resolve_adapter_scale_address(&graphs, &[bad_buf], &mut allocs).is_err());
+        }
+
+        // 5. Rejects distinct AdapterScale buffers across graphs.
+        let conflict_graphs = vec![
+            make_graph("g1", vec![make_binding("scale_a")]),
+            make_graph("g2", vec![make_binding("scale_b")]),
+        ];
+        let mut allocs = make_allocs();
+        assert!(resolve_adapter_scale_address(&conflict_graphs, &bufs, &mut allocs).is_err());
+
+        // 6. Rejects non-scalar indexing or non-zero value_offset/padding.
+        let mut bad_binding = make_binding("adapter_scale");
+        bad_binding.value_offset = 1;
+        let bad_graphs = vec![make_graph("g1", vec![bad_binding])];
+        let mut allocs = make_allocs();
+        assert!(resolve_adapter_scale_address(&bad_graphs, &bufs, &mut allocs).is_err());
+    }
+
+    #[test]
+    fn loaded_adapter_rank_drop_guards_liveness_and_binds_contexts() {
+        use std::ffi::c_int;
+        use std::sync::Mutex as StdMutex;
+
+        static EVENTS: StdMutex<Vec<(&'static str, usize, usize)>> = StdMutex::new(Vec::new());
+        static CURRENT_CTX: StdMutex<usize> = StdMutex::new(0);
+
+        unsafe extern "C" fn rec_ctx_set(ctx: Handle) -> c_int {
+            *CURRENT_CTX.lock().unwrap() = ctx as usize;
+            EVENTS.lock().unwrap().push(("ctx_set", ctx as usize, 0));
+            0
+        }
+        unsafe extern "C" fn rec_exec_destroy(exec: Handle) -> c_int {
+            let ctx = *CURRENT_CTX.lock().unwrap();
+            EVENTS
+                .lock()
+                .unwrap()
+                .push(("exec_destroy", ctx, exec as usize));
+            0
+        }
+        unsafe extern "C" fn rec_mod_unload(module: Handle) -> c_int {
+            let ctx = *CURRENT_CTX.lock().unwrap();
+            EVENTS
+                .lock()
+                .unwrap()
+                .push(("mod_unload", ctx, module as usize));
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.context_set = rec_ctx_set;
+        stub.executable_destroy = rec_exec_destroy;
+        stub.module_unload = rec_mod_unload;
+        let driver = Arc::new(stub);
+
+        let primary_ctx = 0x1000usize as Handle;
+        let exec_ctx = 0x2000usize as Handle;
+        let make_rank = |weak: Weak<Mutex<RankVmmState>>, undrained: bool| {
+            let mut direct = HashMap::new();
+            direct.insert(
+                PatchPhase::Accumulate,
+                PhaseGraphState {
+                    graph_header: Graph {
+                        name: "g".into(),
+                        resource: String::new(),
+                        node_count: 0,
+                        edge_count: 0,
+                        flags: 0,
+                        functions: Vec::new(),
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
+                    },
+                    graph_bytes: Vec::new(),
+                    executable: Some(0x3001usize as Handle),
+                },
+            );
+            LoadedAdapterRank {
+                rank_vmm: weak,
+                driver: Arc::clone(&driver),
+                context: primary_ctx,
+                execution_context: exec_ctx,
+                device: 0,
+                rank: 0,
+                host_vmm: false,
+                source_path: PathBuf::new(),
+                base_va_spans: Vec::new(),
+                allocations: Vec::new(),
+                reference_allocations: HashMap::new(),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                scale_address: None,
+                modules: vec![("m".into(), 0x4001usize as Handle)],
+                functions: HashMap::new(),
+                function_symbols: HashMap::new(),
+                direct_phases: direct,
+                staged_targets: BTreeMap::new(),
+                _retained_files: Vec::new(),
+                undrained,
+            }
+        };
+
+        // 1. Live non-poisoned rank: destroys executables on execution_context, unloads modules on context.
+        EVENTS.lock().unwrap().clear();
+        let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            primary_ctx,
+            exec_ctx,
+            0,
+            Vec::new(),
+            None,
+        )));
+        drop(make_rank(Arc::downgrade(&rank_vmm), false));
+        let recorded = EVENTS.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("ctx_set", 0x2000, 0),
+                ("exec_destroy", 0x2000, 0x3001),
+                ("ctx_set", 0x1000, 0),
+                ("mod_unload", 0x1000, 0x4001),
+            ]
+        );
+
+        // 2. Poisoned rank: zero CUDA calls on drop.
+        EVENTS.lock().unwrap().clear();
+        rank_vmm.lock().unwrap().test_set_poisoned(true);
+        drop(make_rank(Arc::downgrade(&rank_vmm), false));
+        assert!(EVENTS.lock().unwrap().is_empty());
+
+        // 3. Dropped rank (after NativeModel::teardown): zero CUDA calls on drop.
+        EVENTS.lock().unwrap().clear();
+        let weak_dead = Arc::downgrade(&rank_vmm);
+        drop(rank_vmm);
+        drop(make_rank(weak_dead, false));
+        assert!(EVENTS.lock().unwrap().is_empty());
+
+        // 4. Undrained adapter rank: zero CUDA calls on drop.
+        EVENTS.lock().unwrap().clear();
+        let live_again = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            primary_ctx,
+            exec_ctx,
+            0,
+            Vec::new(),
+            None,
+        )));
+        drop(make_rank(Arc::downgrade(&live_again), true));
+        assert!(EVENTS.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cohort_rank_session_prepare_marks_undrained_on_context_sync_failure() {
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static UNMAP_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RELEASE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FREE_ADDR_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn stub_gran(
+            out: *mut usize,
+            _: *const AllocationProperties,
+            _: c_int,
+        ) -> c_int {
+            unsafe { *out = 2 << 20 };
+            0
+        }
+        unsafe extern "C" fn stub_reserve(
+            out: *mut u64,
+            _: usize,
+            _: usize,
+            addr: u64,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = addr };
+            0
+        }
+        unsafe extern "C" fn stub_phys_create(
+            out: *mut u64,
+            _: usize,
+            _: *const AllocationProperties,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = 0x5555 };
+            0
+        }
+        unsafe extern "C" fn fail_ctx_sync() -> c_int {
+            700 // CUDA_ERROR_ILLEGAL_ADDRESS
+        }
+        unsafe extern "C" fn rec_unmap(_: u64, _: usize) -> c_int {
+            UNMAP_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn rec_release(_: u64) -> c_int {
+            RELEASE_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn rec_free_addr(_: u64, _: usize) -> c_int {
+            FREE_ADDR_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.granularity = stub_gran;
+        stub.reserve = stub_reserve;
+        stub.physical_create = stub_phys_create;
+        stub.context_sync = fail_ctx_sync;
+        stub.unmap = rec_unmap;
+        stub.physical_release = rec_release;
+        stub.release_address = rec_free_addr;
+        let driver = Arc::new(stub);
+
+        let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            0x1000usize as Handle,
+            0x2000usize as Handle,
+            0,
+            Vec::new(),
+            None,
+        )));
+        let loaded_rank = LoadedAdapterRank {
+            rank_vmm: Arc::downgrade(&rank_vmm),
+            driver: Arc::clone(&driver),
+            context: 0x1000usize as Handle,
+            execution_context: 0x2000usize as Handle,
+            device: 0,
+            rank: 0,
+            host_vmm: false,
+            source_path: PathBuf::new(),
+            base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
+            allocations: vec![AdapterAllocationSpec {
+                name: "adapter_private".into(),
+                fixed_va: 0xA00_0000_0000,
+                nbytes: 4096,
+                has_payload: false,
+                is_staging: false,
+                is_private: true,
+            }],
+            reference_allocations: HashMap::new(),
+            device_plan: DeviceLoadPlan::empty(),
+            relocations: Vec::new(),
+            scale_address: Some(0xA00_0000_0000),
+            modules: Vec::new(),
+            functions: HashMap::new(),
+            function_symbols: HashMap::new(),
+            direct_phases: HashMap::new(),
+            staged_targets: BTreeMap::new(),
+            _retained_files: Vec::new(),
+            undrained: false,
+        };
+
+        let before_unmap = UNMAP_CALLS.load(Ordering::SeqCst);
+        let before_release = RELEASE_CALLS.load(Ordering::SeqCst);
+        let before_free = FREE_ADDR_CALLS.load(Ordering::SeqCst);
+        let mut undrained_out = false;
+        let res = unsafe {
+            CohortRankSession::prepare(&driver, &[&loaded_rank], &[1.0], &mut undrained_out)
+        };
+        assert!(res.is_err());
+        assert!(undrained_out, "context_sync failure must mark undrained");
+        assert_eq!(UNMAP_CALLS.load(Ordering::SeqCst), before_unmap);
+        assert_eq!(RELEASE_CALLS.load(Ordering::SeqCst), before_release);
+        assert_eq!(FREE_ADDR_CALLS.load(Ordering::SeqCst), before_free);
+    }
+
+    #[test]
+    fn native_adapter_controller_fallback_rollback_poisoning_and_warm_switch() {
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use super::super::sleep::DeviceReloadPlan;
+
+        static FAIL_PHYS_CREATE: AtomicBool = AtomicBool::new(false);
+        static FAIL_CTX_SYNC: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn stub_gran(
+            out: *mut usize,
+            _: *const AllocationProperties,
+            _: c_int,
+        ) -> c_int {
+            unsafe { *out = 2 << 20 };
+            0
+        }
+        unsafe extern "C" fn stub_reserve(
+            out: *mut u64,
+            _: usize,
+            _: usize,
+            addr: u64,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = addr };
+            0
+        }
+        unsafe extern "C" fn stub_phys_create(
+            out: *mut u64,
+            _: usize,
+            _: *const AllocationProperties,
+            _: u64,
+        ) -> c_int {
+            if FAIL_PHYS_CREATE.load(Ordering::SeqCst) {
+                return 2; // CUDA_ERROR_OUT_OF_MEMORY
+            }
+            unsafe { *out = 0x7777 };
+            0
+        }
+        unsafe extern "C" fn stub_stream_create(
+            out: *mut Handle,
+            _: std::ffi::c_uint,
+        ) -> c_int {
+            unsafe { *out = 0x8888usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_ctx_sync() -> c_int {
+            if FAIL_CTX_SYNC.load(Ordering::SeqCst) {
+                return 700;
+            }
+            0
+        }
+
+        let mut stub = Driver::test_stub();
+        stub.granularity = stub_gran;
+        stub.reserve = stub_reserve;
+        stub.physical_create = stub_phys_create;
+        stub.stream_create = stub_stream_create;
+        stub.context_sync = stub_ctx_sync;
+        let driver = Arc::new(stub);
+
+        let make_rank_vmm = |with_reload: bool| {
+            Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+                Arc::clone(&driver),
+                0x1000usize as Handle,
+                0x2000usize as Handle,
+                0,
+                Vec::new(),
+                with_reload.then(|| DeviceReloadPlan {
+                    source_path: PathBuf::from("/nonexistent"),
+                    device_plan: DeviceLoadPlan::empty(),
+                    relocations: Vec::new(),
+                    capacity_target: None,
+                    tuning_output_spans: Vec::new(),
+                    cold_wake: None,
+                }),
+            )))
+        };
+
+        let make_loaded_adapter = |rank_vmm: &Arc<Mutex<RankVmmState>>| LoadedAdapter {
+            ranks: vec![LoadedAdapterRank {
+                rank_vmm: Arc::downgrade(rank_vmm),
+                driver: Arc::clone(&driver),
+                context: 0x1000usize as Handle,
+                execution_context: 0x2000usize as Handle,
+                device: 0,
+                rank: 0,
+                host_vmm: false,
+                source_path: PathBuf::new(),
+                base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
+                allocations: vec![AdapterAllocationSpec {
+                    name: "adapter_private".into(),
+                    fixed_va: 0xA00_0000_0000,
+                    nbytes: 4096,
+                    has_payload: false,
+                    is_staging: false,
+                    is_private: true,
+                }],
+                reference_allocations: HashMap::new(),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                scale_address: None,
+                modules: Vec::new(),
+                functions: HashMap::new(),
+                function_symbols: HashMap::new(),
+                direct_phases: HashMap::new(),
+                staged_targets: BTreeMap::new(),
+                _retained_files: Vec::new(),
+                undrained: false,
+            }],
+        };
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x11; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        // 1. Warm switch skips discovery even when adapter_roots is empty; selective reload failure
+        //    on uncovered dirty VA range falls back to full base restore cleanly without poisoning.
+        FAIL_PHYS_CREATE.store(false, Ordering::SeqCst);
+        FAIL_CTX_SYNC.store(false, Ordering::SeqCst);
+        let rank_vmm = make_rank_vmm(true);
+        let ctrl = NativeAdapterController::new(
+            "test-model".into(),
+            [12, 0],
+            1,
+            vec![Arc::downgrade(&rank_vmm)],
+            vec![HashMap::new()],
+            vec![Vec::new()],
+            vec![Vec::new()],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        );
+        ctrl.state
+            .lock()
+            .unwrap()
+            .loaded
+            .insert([0x11; 32], make_loaded_adapter(&rank_vmm));
+
+        // Sleeping rank returns Conflict without poisoning.
+        rank_vmm
+            .lock()
+            .unwrap()
+            .test_set_sleeping(Some(crate::execution::SleepLevel::Level1));
+        let sleep_err = ctrl.apply_cohort(&cohort_a).unwrap_err();
+        assert!(matches!(sleep_err, Error::Admission(AdmissionError::Conflict(_))));
+        assert!(!ctrl.is_poisoned());
+        rank_vmm.lock().unwrap().test_set_sleeping(None);
+
+        // Apply loaded cohort_a (no on-disk roots -> proves warm switch skips discovery).
+        let out = ctrl.apply_cohort(&cohort_a).unwrap();
+        assert!(out.switched);
+        assert_eq!(ctrl.active_cohort(), cohort_a);
+
+        // Switching back to Base triggers selective reload on dirty VA (0x800_0000_0000..0x800_0000_1000)
+        // which is uncovered by `DeviceLoadPlan::empty()`, so selective reload fails and MUST fall
+        // back to `reload_base_weights_in_place(None)` cleanly without poisoning.
+        let back = ctrl.apply_cohort(&AdapterCohort::base()).unwrap();
+        assert!(back.switched && back.restored_base);
+        assert_eq!(ctrl.active_cohort(), AdapterCohort::base());
+        assert!(!ctrl.is_poisoned());
+        assert!(!ctrl.has_undrained_work());
+
+        // 2. Patch execution failure (cuMemCreate OOM) rolls back cleanly to Base and stays recoverable.
+        FAIL_PHYS_CREATE.store(true, Ordering::SeqCst);
+        let oom_err = ctrl.apply_cohort(&cohort_a).unwrap_err();
+        assert!(matches!(oom_err, Error::Execution(_)));
+        assert_eq!(ctrl.active_cohort(), AdapterCohort::base());
+        assert!(!ctrl.is_poisoned());
+        assert!(!ctrl.has_undrained_work());
+        FAIL_PHYS_CREATE.store(false, Ordering::SeqCst);
+
+        // 3. Patch execution failure with undrained context_sync sets both undrained and poisoned.
+        FAIL_CTX_SYNC.store(true, Ordering::SeqCst);
+        let undrained_err = ctrl.apply_cohort(&cohort_a).unwrap_err();
+        assert!(matches!(undrained_err, Error::Execution(_)));
+        assert!(ctrl.has_undrained_work());
+        assert!(ctrl.is_poisoned());
+        FAIL_CTX_SYNC.store(false, Ordering::SeqCst);
+
+        // 4. Full base restore failure (no reload_plan) poisons the controller permanently.
+        let rank_no_reload = make_rank_vmm(false);
+        let ctrl_no_reload = NativeAdapterController::new(
+            "test-model".into(),
+            [12, 0],
+            1,
+            vec![Arc::downgrade(&rank_no_reload)],
+            vec![HashMap::new()],
+            vec![Vec::new()],
+            vec![Vec::new()],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        );
+        {
+            let mut st = ctrl_no_reload.state.lock().unwrap();
+            st.active = cohort_a.clone();
+            st.dirty_va_ranges = vec![Some(vec![(0x800_0000_0000, 0x800_0000_1000)])];
+        }
+        assert!(ctrl_no_reload.apply_cohort(&AdapterCohort::base()).is_err());
+        assert!(ctrl_no_reload.is_poisoned());
+        // Poisoned controller rejects subsequent calls immediately.
+        let err = ctrl_no_reload.apply_cohort(&AdapterCohort::base()).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Drain(_))));
+    }
+
+    #[test]
+    fn discovery_cache_reuses_entries_and_invalidates_on_change() {
+        struct TempRoot(PathBuf);
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = format!(
+            "flare-adapter-cache-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root_path = std::env::temp_dir().join(unique);
+        fs::create_dir_all(root_path.join("a")).unwrap();
+        fs::write(root_path.join("a/model.safetensors"), b"stub").unwrap();
+        let tmp = TempRoot(root_path);
+
+        let ctrl = NativeAdapterController::new(
+            "test-model".into(),
+            [12, 0],
+            1,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![tmp.0.clone()],
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        );
+
+        // Seed cache via first scan, then inject a synthetic cached entry under the same fingerprint.
+        assert!(ctrl.discover_compatible().is_empty());
+        {
+            let mut guard = ctrl.discovery_cache.lock().unwrap();
+            let cache = guard.as_mut().expect("cache populated");
+            cache.discovered.push(DiscoveredAdapter {
+                id: "cached-sentinel".into(),
+                adapter_name: "cached-sentinel".into(),
+                core_id: [0x42; 32],
+                base_model_identity: "test-model".into(),
+                default_scale: 1.0,
+                phases: vec![PatchPhase::Accumulate],
+                touched_bytes: 4096,
+                weight_bytes: 4096,
+                path: tmp.0.join("a"),
+            });
+        }
+        // Unchanged directory returns cached entry without re-inspecting disk.
+        let hit = ctrl.discover_compatible();
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].id, "cached-sentinel");
+
+        // Adding a new candidate invalidates the fingerprint and refreshes the cache.
+        fs::create_dir_all(tmp.0.join("b")).unwrap();
+        fs::write(tmp.0.join("b/model.safetensors"), b"stub2").unwrap();
+        let refreshed = ctrl.discover_compatible();
+        assert!(refreshed.is_empty());
     }
 }

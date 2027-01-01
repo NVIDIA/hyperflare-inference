@@ -801,7 +801,9 @@ pub(super) async fn generate(
     let cohort = match super::models::resolve_request_cohort(
         adapter_controller.as_ref(),
         &decoded.adapters,
-    ) {
+    )
+    .await
+    {
         Ok(cohort) => cohort,
         Err(failure) => return rejection(&state, &id, "decode", failure),
     };
@@ -1738,7 +1740,9 @@ pub(super) async fn edit(
     let cohort = match super::models::resolve_request_cohort(
         adapter_controller.as_ref(),
         &decoded.adapters,
-    ) {
+    )
+    .await
+    {
         Ok(cohort) => cohort,
         Err(failure) => return rejection(&state, &id, "decode", failure),
     };
