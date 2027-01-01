@@ -741,6 +741,8 @@ def validate_vision_capacity(vision) -> dict:
     ):
         if not _is_int(value) or int(value) <= 0:
             raise ValueError(f"enabled vision requires positive integer {label}")
+    if int(feature_slots) > 128:
+        raise ValueError("enabled vision feature_slots exceeds REQUEST_LANES (128)")
     if not _is_int(patch_features) or int(patch_features) < 0 or int(patch_features) % 3 != 0:
         raise ValueError("enabled vision requires non-negative patch_features divisible by 3")
     if not isinstance(patch_capacities, (list, tuple)) or len(patch_capacities) == 0:

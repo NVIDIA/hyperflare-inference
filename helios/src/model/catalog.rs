@@ -76,22 +76,14 @@ fn validate_encode_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> 
     {
         return Err("stateless encode core must declare only encode and vision graphs".into());
     }
+    if config.contract.frontend.position_dimensions != 0 {
+        return Err("stateless encode core requires 1D positions (position_dimensions == 0)".into());
+    }
     let has_vision = manifest.graphs.iter().any(|graph| graph.kind == GraphKind::Vision);
     if has_vision != config.contract.vision.enabled() {
         return Err("encode core vision graphs and enabled vision capabilities must agree".into());
     }
     if has_vision {
-        if matches!(
-            config.contract.frontend.image_layout,
-            Some(
-                crate::model::contract::ImageLayoutKind::Deepseek
-                    | crate::model::contract::ImageLayoutKind::DeepseekRowMajor
-                    | crate::model::contract::ImageLayoutKind::Qwen
-                    | crate::model::contract::ImageLayoutKind::Glm
-            )
-        ) {
-            return Err("encode core does not support 3D-position or vocabulary-coupled image layouts".into());
-        }
         for graph in &manifest.graphs {
             if graph.kind == GraphKind::Vision {
                 let semantics = config.contract.graph(&graph.name)?;

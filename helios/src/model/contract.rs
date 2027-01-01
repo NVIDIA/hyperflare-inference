@@ -1366,10 +1366,11 @@ impl PreparedContract {
                 || self.cache.page_tokens != 0
                 || !self.cache.regions.is_empty()
                 || !self.cache.page_tables.is_empty()
-                || self.audio_input.enabled())
+                || self.audio_input.enabled()
+                || self.frontend.position_dimensions != 0)
         {
             return Err(
-                "stateless encode model contract requires zero vocabulary, cache, and audio input"
+                "stateless encode model contract requires zero vocabulary, cache, audio input, and 1D positions"
                     .into(),
             );
         }

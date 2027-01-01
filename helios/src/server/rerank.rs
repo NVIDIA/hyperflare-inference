@@ -398,23 +398,20 @@ pub(super) async fn create(
             prefix_tokens.extend_from_slice(&instruct_tokens);
             prefix_tokens.extend_from_slice(&encode_frontend.pair_query_prefix_tokens);
 
-            // Preserve shared_prefix_len when the query has no images.
+            // Preserve shared_prefix_len when the query has no images (coalescing adjacent Text parts).
             let shared_prefix_len = if !query.has_images() {
-                let mut q_len = prefix_tokens.len();
-                for part in &query.parts {
-                    match part {
-                        super::embeddings::MultimodalPart::Text(s) if !s.is_empty() => {
-                            q_len += state_for_tok.frontend.encode_ordinary_fast(s)?.len();
-                        }
-                        super::embeddings::MultimodalPart::Tokens(toks) => q_len += toks.len(),
-                        _ => {}
-                    }
-                }
-                q_len + encode_frontend.pair_doc_prefix_tokens.len()
+                let (q_tokens, _) = super::embeddings::encode_multimodal_parts(
+                    &state_for_tok,
+                    &query.parts,
+                    &prefix_tokens,
+                    &encode_frontend.pair_doc_prefix_tokens,
+                )?;
+                q_tokens.len()
             } else {
                 0
             };
 
+            let mut decoded_cache = std::collections::HashMap::new();
             let mut items = Vec::with_capacity(doc_items.len());
             let mut item_images = Vec::with_capacity(doc_items.len());
             let mut total_tokens = 0usize;
@@ -427,11 +424,12 @@ pub(super) async fn create(
                     ));
                 }
                 combined.extend(doc.parts.iter().cloned());
-                let (tokens, processed) = super::embeddings::encode_multimodal_parts(
+                let (tokens, processed) = super::embeddings::encode_multimodal_parts_with_cache(
                     &state_for_tok,
                     &combined,
                     &prefix_tokens,
                     &encode_frontend.pair_suffix_tokens,
+                    &mut decoded_cache,
                 )?;
                 validate_tokens(&tokens)?;
                 total_tokens = total_tokens

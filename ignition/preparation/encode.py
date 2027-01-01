@@ -42,8 +42,10 @@ def encode_server_config(
 
     Stateless encoder cores carry no paged KV cache (``pages=0``, ``page_tokens=0``,
     ``snapshots=0``), no continuation state rows (``state_rows=0``), no text sampling
-    defaults, and no speculative proposal source. Multi-document batch requests default
-    to a 32 MiB HTTP body ceiling.
+    defaults, and no speculative proposal source. Optional zero-state, output-free
+    ``GraphOperation::VISION`` graphs may be paired with ``GraphOperation::ENCODE``
+    graphs when ``model_contract["vision"]`` is enabled. Multi-document batch requests
+    default to a 32 MiB HTTP body ceiling.
     """
     if not isinstance(model_id, str) or not model_id:
         raise ValueError("encode server_config requires a nonempty model_id")

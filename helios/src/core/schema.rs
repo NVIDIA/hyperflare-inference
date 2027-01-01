@@ -439,9 +439,9 @@ pub enum ContractMode {
 
 /// Validate graph-operation modality and output-kind compatibility on a protobuf `ModelContract`.
 ///
-/// Rejects contracts that mix `GraphOperation::Encode` with any non-encode graph operation,
-/// non-encode graphs declaring `EMBEDDING_F32` / `SCORE_F32` outputs, and `ENCODE` graphs
-/// declaring non-encode outputs.
+/// Rejects contracts that mix `GraphOperation::Encode` with any graph operation other than
+/// output-free `GraphOperation::Vision`, non-encode graphs declaring `EMBEDDING_F32` /
+/// `SCORE_F32` outputs, and `ENCODE` graphs declaring non-encode outputs.
 pub fn validate_contract_mode(
     model: &crate::runtime_core::wire::ModelContract,
 ) -> Result<ContractMode> {

@@ -281,11 +281,54 @@ fn parse_multimodal_item_inner(
     }
 }
 
+fn append_coalesced_parts(
+    frontend: &crate::frontend::Frontend,
+    parts: &[MultimodalPart],
+    out: &mut Vec<u32>,
+    image_token_id: Option<u32>,
+) -> Result<()> {
+    let mut text_buf = String::new();
+    let flush_text = |buf: &mut String, out: &mut Vec<u32>| -> Result<()> {
+        if !buf.is_empty() {
+            out.extend_from_slice(&frontend.encode_ordinary_fast(buf)?);
+            buf.clear();
+        }
+        Ok(())
+    };
+    for part in parts {
+        match part {
+            MultimodalPart::Text(text) => text_buf.push_str(text),
+            MultimodalPart::Tokens(toks) => {
+                flush_text(&mut text_buf, out)?;
+                out.extend_from_slice(toks);
+            }
+            MultimodalPart::ImageUrl(_) => {
+                flush_text(&mut text_buf, out)?;
+                if let Some(tok) = image_token_id {
+                    out.push(tok);
+                }
+            }
+        }
+    }
+    flush_text(&mut text_buf, out)
+}
+
 pub(super) fn encode_multimodal_parts(
     state: &HttpState,
     parts: &[MultimodalPart],
     prefix: &[u32],
     suffix: &[u32],
+) -> Result<(Vec<u32>, Option<Arc<crate::frontend::images::ProcessedImages>>)> {
+    let mut cache = std::collections::HashMap::new();
+    encode_multimodal_parts_with_cache(state, parts, prefix, suffix, &mut cache)
+}
+
+pub(super) fn encode_multimodal_parts_with_cache(
+    state: &HttpState,
+    parts: &[MultimodalPart],
+    prefix: &[u32],
+    suffix: &[u32],
+    decoded_cache: &mut std::collections::HashMap<String, crate::frontend::images::RgbImage>,
 ) -> Result<(Vec<u32>, Option<Arc<crate::frontend::images::ProcessedImages>>)> {
     let config = state.runtime.config();
     let input_vocab = config.contract.input_vocabulary;
@@ -315,17 +358,7 @@ pub(super) fn encode_multimodal_parts(
     if image_urls.is_empty() {
         let mut tokens = Vec::with_capacity(prefix.len() + suffix.len());
         tokens.extend_from_slice(prefix);
-        for part in parts {
-            match part {
-                MultimodalPart::Text(text) if !text.is_empty() => {
-                    tokens.extend_from_slice(&state.frontend.encode_ordinary_fast(text)?);
-                }
-                MultimodalPart::Tokens(toks) => {
-                    tokens.extend_from_slice(toks);
-                }
-                MultimodalPart::Text(_) | MultimodalPart::ImageUrl(_) => {}
-            }
-        }
+        append_coalesced_parts(&state.frontend, parts, &mut tokens, None)?;
         tokens.extend_from_slice(suffix);
         validate_tokens(&tokens)?;
         return Ok((tokens, None));
@@ -355,7 +388,13 @@ pub(super) fn encode_multimodal_parts(
 
     let mut rgb_images = Vec::with_capacity(image_urls.len());
     for url in &image_urls {
-        rgb_images.push(super::request::decode_image_data_url_rgb(url, processor)?);
+        if let Some(cached) = decoded_cache.get(*url) {
+            rgb_images.push(cached.clone());
+        } else {
+            let decoded = super::request::decode_image_data_url_rgb(url, processor)?;
+            decoded_cache.insert((*url).to_owned(), decoded.clone());
+            rgb_images.push(decoded);
+        }
     }
     let processed = processor
         .process(&rgb_images)
@@ -376,20 +415,7 @@ pub(super) fn encode_multimodal_parts(
 
     let mut raw_tokens = Vec::with_capacity(prefix.len() + suffix.len() + image_urls.len());
     raw_tokens.extend_from_slice(prefix);
-    for part in parts {
-        match part {
-            MultimodalPart::Text(text) if !text.is_empty() => {
-                raw_tokens.extend_from_slice(&state.frontend.encode_ordinary_fast(text)?);
-            }
-            MultimodalPart::Tokens(toks) => {
-                raw_tokens.extend_from_slice(toks);
-            }
-            MultimodalPart::Text(_) => {}
-            MultimodalPart::ImageUrl(_) => {
-                raw_tokens.push(image_token_id);
-            }
-        }
-    }
+    append_coalesced_parts(&state.frontend, parts, &mut raw_tokens, Some(image_token_id))?;
     raw_tokens.extend_from_slice(suffix);
 
     let rendered = crate::frontend::RenderedPrompt {

@@ -246,9 +246,9 @@ identically across every active item in a packed cross-encoder batch, or `0`
 when items do not share a prefix), and optional `IMAGE_FEATURE_SLOT`
 (`ValueSource` 38, `SubmissionRow`/`RequestRow`/`ActiveRow`/`Scalar`, padding
 `-1`, carrying the vision feature arena slot populated by `VISION` for each
-image-bearing batch row, or `-1` for text-only rows). Encode cores with
-enabled vision reject incompatible 3D-position or vocabulary-dependent image
-layouts (`Deepseek`, `DeepseekRowMajor`, `Qwen`, `Glm`).
+image-bearing batch row, or `-1` for text-only rows). Stateless encode cores
+structurally require 1D positions (`position_dimensions == 0`) and zero output
+vocabulary (`vocabulary == 0`).
 
 `FrontendContract.encode` (`EncodeFrontendContract`, field 13) declares
 recipe-owned framing token slices (`single_prefix_tokens`,

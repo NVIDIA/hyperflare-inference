@@ -529,13 +529,17 @@ def test_encode_contract_and_server_config_with_vision_graphs():
         patch_capacities=[64],
         patch_features=588,
     )
+    mm_frontend = contract.encode_frontend()
+    mm_frontend["image_preparation"] = pb.MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION
+    mm_frontend["image_layout"] = pb.ROW_BROKEN_IMAGE_LAYOUT
+    mm_frontend["image_tokens"] = dict(feature_token=10)
     mc = contract.model_contract(
         vocabulary=0,
         input_vocabulary=1000,
         page_tokens=0,
         vision=valid_vision,
         graphs=graphs,
-        frontend=contract.encode_frontend(),
+        frontend=mm_frontend,
     )
     assert mc["vision"] == valid_vision
     cfg = encode_server_config(

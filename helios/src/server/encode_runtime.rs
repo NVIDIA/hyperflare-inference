@@ -870,6 +870,13 @@ impl EncodeInputs {
             match binding.indexing {
                 InputIndexing::Scalar => {
                     self.integers.clear();
+                    if binding.source == ValueSource::ImageFeatureSlot
+                        && lanes[0].image_feature_slot.is_none()
+                    {
+                        self.integers.resize(input.width, binding.padding);
+                        write_raw(&mut self.staging, input, 0, &self.integers)?;
+                        continue;
+                    }
                     let scalar = match binding.source {
                         ValueSource::Constant => 0i64,
                         ValueSource::LiveRows => lanes.len() as i64,
@@ -877,10 +884,9 @@ impl EncodeInputs {
                         ValueSource::RequestSlot => 0i64,
                         ValueSource::RequestGeneration => lanes[0].generation as i64,
                         ValueSource::QueryLength => lanes[0].tokens.len() as i64,
-                        ValueSource::ImageFeatureSlot => match lanes[0].image_feature_slot {
-                            Some(s) => s as i64,
-                            None => binding.padding,
-                        },
+                        ValueSource::ImageFeatureSlot => {
+                            lanes[0].image_feature_slot.expect("checked above") as i64
+                        }
                         other => {
                             return Err(format!(
                                 "unsupported scalar encode value source {other:?}"
@@ -2550,6 +2556,12 @@ impl EncodeRuntime {
             ));
         }
         for imgs in item_images.iter().flatten() {
+            if imgs.geometry.is_empty() {
+                return Err(Error::admission(
+                    AdmissionError::Image,
+                    "image payload must contain at least one image",
+                ));
+            }
             if imgs.geometry.len() > vision.max_images {
                 return Err(Error::admission(
                     AdmissionError::Image,
@@ -2562,6 +2574,12 @@ impl EncodeRuntime {
             }
             let mut total_features = 0usize;
             for geom in &imgs.geometry {
+                if geom.tokens == 0 {
+                    return Err(Error::admission(
+                        AdmissionError::Image,
+                        "image geometry must produce at least one vision feature token",
+                    ));
+                }
                 if self.catalog.select_vision_bucket(geom.patches).is_none() {
                     return Err(Error::admission(
                         AdmissionError::Image,
@@ -4801,11 +4819,10 @@ pub(crate) mod tests {
         crate::model::catalog::validate(&config, &manifest).unwrap();
         EncodeInputs::new(&config, &manifest).unwrap();
 
-        // 2. Incompatible image layout (Qwen) is rejected by catalog validation.
-        let mut bad_layout = config.clone();
-        bad_layout.contract.frontend.image_layout =
-            Some(crate::model::contract::ImageLayoutKind::Qwen);
-        assert!(crate::model::catalog::validate(&bad_layout, &manifest).is_err());
+        // 2. 3D position_dimensions is rejected structurally by contract & catalog validation.
+        let mut bad_pos = config.clone();
+        bad_pos.contract.frontend.position_dimensions = 3;
+        assert!(crate::model::catalog::validate(&bad_pos, &manifest).is_err());
 
         // 3. Enabled vision without VISION graph is rejected by catalog validation.
         let (mut no_v_cfg, no_v_manifest) =
@@ -4860,6 +4877,31 @@ pub(crate) mod tests {
                     core_parameters: Default::default(),
                 },
                 vec![Some(overflow)],
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Image(_))), "{err}");
+        assert!(runtime.healthy());
+
+        // Empty ProcessedImages geometry and zero-token geometry are rejected cleanly.
+        let empty_imgs = Arc::new(crate::frontend::images::ProcessedImages {
+            pixel_values: Vec::new(),
+            geometry: Vec::new(),
+            position_ids: Vec::new(),
+            interpolation_indices: Vec::new(),
+            interpolation_weights: Vec::new(),
+            cu_seqlens: vec![0],
+        });
+        let err = runtime
+            .submit_with_images(
+                EncodeRequest {
+                    items: vec![EncodeItem {
+                        tokens: vec![1, 2],
+                        shared_prefix_len: 0,
+                    }],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                },
+                vec![Some(empty_imgs)],
             )
             .unwrap_err();
         assert!(matches!(err, Error::Admission(AdmissionError::Image(_))), "{err}");
