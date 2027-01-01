@@ -9,7 +9,10 @@
 use crate::{
     Result,
     execution::ExecutionManifest,
-    model::contract::{GraphOperation, IterationBounds, OutputKind, PreparedContract, ValueSource},
+    model::contract::{
+        GraphOperation, IterationBounds, OutputKind, PreparedContract, StepAudioCapabilities,
+        ValueSource,
+    },
 };
 
 /// Input or output media modality supported by a prepared core.
@@ -102,6 +105,7 @@ pub struct SpeechCapabilities {
     pub audio_input_channels: u8,
     pub audio_input_max_samples: usize,
     pub supports_ref_text: bool,
+    pub dedicated: bool,
 }
 
 /// Structural audio transcription capabilities derived from `FrontendContract.transcription`
@@ -130,6 +134,7 @@ pub struct CoreCapabilities {
     pub score_dim: Option<usize>,
     pub speech: Option<SpeechCapabilities>,
     pub transcription: Option<TranscriptionCapabilities>,
+    pub step_audio_input: Option<StepAudioCapabilities>,
     pub iteration_bounds: Option<IterationBounds>,
 }
 
@@ -142,7 +147,8 @@ impl CoreCapabilities {
         let legacy_implicit_outputs = contract.graphs.iter().all(|graph| graph.outputs.is_empty());
         let mut has_text_input = false;
         let mut has_image_input = contract.vision.enabled();
-        let has_audio_input = contract.audio_input.enabled();
+        let has_audio_input =
+            contract.audio_input.enabled() || contract.step_audio_input.enabled();
         let mut has_text_output = false;
         let mut has_image_output = false;
         let mut has_video_output = false;
@@ -524,6 +530,7 @@ impl CoreCapabilities {
                 audio_input_channels: contract.audio_input.channels,
                 audio_input_max_samples: contract.audio_input.max_samples,
                 supports_ref_text: contract.audio_input.supports_ref_text,
+                dedicated: contract.is_dedicated_audio_generation(),
             })
         } else {
             None
@@ -562,6 +569,10 @@ impl CoreCapabilities {
             score_dim,
             speech,
             transcription,
+            step_audio_input: contract
+                .step_audio_input
+                .enabled()
+                .then_some(contract.step_audio_input),
             iteration_bounds: contract.iteration_bounds,
         })
     }
@@ -611,6 +622,25 @@ impl CoreCapabilities {
     /// `assistant_marker`).
     pub fn is_dedicated_audio_transcription(&self) -> bool {
         self.transcription.is_some_and(|t| t.dedicated)
+    }
+
+    /// Whether this core is a dedicated non-chat autoregressive audio-generation or full-duplex
+    /// speech core (standalone autoregressive `AUDIO_PCM_F32` declared with an empty
+    /// `assistant_marker`).
+    pub fn is_dedicated_audio_generation(&self) -> bool {
+        self.speech.as_ref().is_some_and(|s| s.dedicated)
+    }
+
+    /// Whether this core is a dedicated non-chat audio core (either dedicated transcription or
+    /// dedicated autoregressive audio generation / full-duplex speech) whose empty
+    /// `assistant_marker` disables chat and text-completion routes.
+    pub fn is_dedicated_non_chat(&self) -> bool {
+        self.is_dedicated_audio_transcription() || self.is_dedicated_audio_generation()
+    }
+
+    /// Whether this core serves full-duplex bidirectional audio over `GET /v1/realtime`.
+    pub fn serves_realtime(&self) -> bool {
+        self.step_audio_input.is_some() && self.default_streaming_audio_output().is_some()
     }
 
     /// Default streaming autoregressive `AUDIO_PCM_F32` output variant, if any.
@@ -919,6 +949,7 @@ mod tests {
                 max_steps: 16,
             }),
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
         };
         (contract, manifest)
     }

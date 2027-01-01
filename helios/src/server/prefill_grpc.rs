@@ -422,6 +422,7 @@ impl PrefillService for PrefillGrpc {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt,
+            step_audio: None,
         };
 
         let waiter = model

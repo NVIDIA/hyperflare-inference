@@ -126,6 +126,7 @@ class UtilityScheduler:
         self._references: dict[str, float] = {}
         self._token_normalizers: set[str] = set()
         self._delivery_normalizers: set[str] = set()
+        self._paused_step_paced: set[str] = set()
         self._coalesce_token: dict[str, float] = {}
         self._first_output_value: dict[str, float] = {}
         self._initial_prefill: dict[str, int] = {}
@@ -144,6 +145,7 @@ class UtilityScheduler:
         self._references = {name: ref for name, ref in self._references.items() if name in names}
         self._token_normalizers.clear()
         self._delivery_normalizers.clear()
+        self._paused_step_paced.clear()
         self._coalesce_token.clear()
         self._first_output_value.clear()
         self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
@@ -162,7 +164,16 @@ class UtilityScheduler:
             and g.prefill_batch_capacity == 1 and g.duration_ms > 0
         }
         self._prefill_cover_cache.clear()
-        decoding = sum(not view.remaining_prefill for view in views)
+        ready_views = [
+            view
+            for view in views
+            if view.remaining_prefill or not view.step_paced or view.step_input_ready
+        ]
+        active_share = max(1, len(ready_views))
+        decoding = sum(
+            not view.remaining_prefill and (not view.step_paced or view.step_input_ready)
+            for view in views
+        )
         reference = min(
             ((graph.duration_ms / min(decoding, graph.decode_capacity), -min(decoding, graph.decode_capacity))
              for graph in measured if decoding and graph.decode_capacity),
@@ -181,21 +192,30 @@ class UtilityScheduler:
             _, neg_served, duration_ms = pure_decode_ref
             incumbent_decode_batch_ms = (-neg_served) * duration_ms
         for view in views:
-            actions = candidates([view], catalog, self.value)
+            paused = (
+                view.step_paced
+                and not view.remaining_prefill
+                and not view.step_input_ready
+            )
+            probe = replace(view, step_input_ready=True) if paused else view
+            actions = candidates([probe], catalog, self.value)
             if not actions:
                 raise ValueError("the prepared catalog cannot advance a live request")
+            if view.name not in self.prices:
+                self.prices[view.name] = RequestPrices(None, None, view.weight)
+            if paused:
+                self._paused_step_paced.add(view.name)
+                continue
             observed = [a for a in actions if known_graphs is None or a.graph.name in known_graphs]
             token_rate = max(((a.lanes[0].prefill + a.lanes[0].expected_output) / a.graph.duration_ms
                               for a in observed), default=0.0)
             has_delivery = (not view.remaining_prefill and any(a.graph.duration_ms > 0 for a in observed))
-            if view.name not in self.prices:
-                self.prices[view.name] = RequestPrices(None, None, view.weight)
             prices = self.prices[view.name]
             if token_rate:
                 self._token_normalizers.add(view.name)
                 if prices.tokens is None:
                     prices.tokens = ServicePrice.initial(
-                        self.config.token_fairness * view.weight, token_rate, len(views))
+                        self.config.token_fairness * view.weight, token_rate, active_share)
                 prices.tokens.rebase(token_rate)
             if has_delivery and reference is not None:
                 per_delivery_ms, neg_served = reference
@@ -214,7 +234,11 @@ class UtilityScheduler:
                 self.ages[view.name] = (now_ms - view.last_service_ms,
                                        reference_wait, view.weight)
         raw_coalesce: dict[str, float] = {}
-        decoders = [v for v in views if not v.remaining_prefill]
+        decoders = [
+            v
+            for v in views
+            if not v.remaining_prefill and (not v.step_paced or v.step_input_ready)
+        ]
         prefillers = [v for v in views if v.remaining_prefill and v.output_budget > 1]
         if decoders and prefillers and self.config.coalescing_horizon_tokens > 0:
             decode_graphs = [g for g in measured if g.decode_capacity > 0 and not g.prefill_capacity]
@@ -224,11 +248,17 @@ class UtilityScheduler:
                 def best_decode_rate(n_streams: int) -> float:
                     best = 0.0
                     for graph in decode_graphs:
-                        served = min(n_streams, graph.decode_capacity)
+                        eligible = [
+                            v for v in decoders if not (v.step_paced and graph.width > 1)
+                        ]
+                        if not eligible:
+                            continue
+                        extra = max(0, n_streams - k)
+                        served = min(len(eligible) + extra, graph.decode_capacity)
                         mean_out = sum(
                             expected_output(v.acceptance, min(graph.width, v.output_budget))
-                            for v in decoders
-                        ) / k
+                            for v in eligible
+                        ) / len(eligible)
                         best = max(best, served * mean_out / graph.duration_ms)
                     return best
 
@@ -392,6 +422,8 @@ class UtilityScheduler:
         self.prepare(views, catalog, now_ms)
         clocks = {v.name: v.last_service_ms for v in views}
         actions = candidates(views, catalog, self.value, lane_value=self.action_lane_value)
+        if not actions:
+            raise ValueError("the prepared catalog cannot advance a live request")
         return min(actions, key=lambda a: (
             -self.score(a), a.graph.duration_ms, min(clocks[lane.name] for lane in a.lanes),
             (a.graph.packed_token_capacity or a.graph.prefill_capacity)
@@ -401,6 +433,8 @@ class UtilityScheduler:
     def observe(self, duration_ms: float, committed: list[dict]):
         delivered = {row["request"]: row for row in committed}
         for name, prices in self.prices.items():
+            if name in self._paused_step_paced and name not in delivered:
+                continue
             row = delivered.get(name, {})
             output = row.get("emitted", 0)
             if prices.tokens is not None and (not self._mask_unknown_prices or name in self._token_normalizers):

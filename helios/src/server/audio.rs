@@ -1926,6 +1926,7 @@ async fn handle_ar_speech(
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        step_audio: None,
     };
 
     let mut generation = runtime.generate(prompt)?;
@@ -2716,6 +2717,7 @@ fn build_transcription_prompt_for_config(
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        step_audio: None,
     })
 }
 
@@ -3339,6 +3341,7 @@ mod tests {
             default_max_tokens_per_input_token: 0,
             default_max_tokens_offset: 0,
             supports_ref_text: false,
+            dedicated: false,
             voice_cloning: true,
             audio_input_sample_rate: 24_000,
             audio_input_channels: 1,
@@ -3394,6 +3397,7 @@ mod tests {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+            step_audio: None,
         };
 
         // Ordinary non-speech salt borrows without allocation.

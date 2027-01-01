@@ -851,6 +851,7 @@ fn prepare_inference_inner(
             tokens,
             message_boundaries,
             data,
+            step_audio: None,
             conditioned_inputs,
             conditioning,
             sampling,
@@ -2553,6 +2554,7 @@ mod tests {
                 handoff_put: None,
                 prefix_handoff: None,
                 prederived_cache_salt: None,
+                step_audio: None,
             },
             output: None,
             rendered_prompt: String::new(),
@@ -4100,7 +4102,7 @@ fn map_video_admission_error(error: Error) -> Error {
     }
 }
 
-fn supports_chat_audio(config: &ModelConfig, frontend: &Frontend) -> bool {
+pub(super) fn supports_chat_audio(config: &ModelConfig, frontend: &Frontend) -> bool {
     use crate::model::contract::{GraphOperation, ValueSource};
     frontend.supports_chat_audio_template()
         && config.contract.audio_input.enabled()

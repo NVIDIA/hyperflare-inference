@@ -79,6 +79,24 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
     parse_core_parameter_declarations(contract).map(|_| ())
 }
 
+pub(super) fn validate_step_audio_input(contract: &wire::ModelContract) -> Result<()> {
+    let Some(step) = contract.step_audio_input.as_ref() else {
+        return Ok(());
+    };
+    let channels = u8::try_from(step.channels)
+        .map_err(|_| invalid("invalid step_audio_input sample_rate, channels, or samples_per_step"))?;
+    let samples_per_step = usize::try_from(step.samples_per_step)
+        .map_err(|_| invalid("invalid step_audio_input sample_rate, channels, or samples_per_step"))?;
+    let parsed = crate::model::contract::StepAudioCapabilities {
+        sample_rate: step.sample_rate,
+        channels,
+        samples_per_step,
+    };
+    parsed
+        .validate()
+        .map_err(|error| invalid(error.to_string()))
+}
+
 pub(super) fn serving_contract(
     value: wire::ServingContract,
     _prepared_concurrency: u64,
@@ -90,6 +108,7 @@ pub(super) fn serving_contract(
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
     validate_core_parameter_declarations(contract)?;
+    validate_step_audio_input(contract)?;
     if let Some(bounds) = contract.iteration_bounds.as_ref() {
         let parsed = crate::model::contract::IterationBounds {
             default_steps: bounds.default_steps,
@@ -3401,5 +3420,103 @@ mod payload_tests {
         crate::core::schema::validate_deployment(&core_body, &encode_dep, &mut catalog).unwrap();
         let raw_fe = frontend_settings_for(core_body.frontend.unwrap(), true, false).unwrap();
         assert_eq!(raw_fe["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
+    }
+
+    #[test]
+    fn step_audio_capacity_and_dedicated_duplex_contract_round_trip_and_validate() {
+        use prost::Message as _;
+
+        assert_eq!(wire::ValueSource::StepAudioPcm as i32, 54);
+        assert_eq!(wire::ValueSource::StepAudioLength as i32, 55);
+        assert_eq!(crate::model::contract::ValueSource::StepAudioPcm as i32, 54);
+        assert_eq!(crate::model::contract::ValueSource::StepAudioLength as i32, 55);
+
+        let valid_model = wire::ModelContract {
+            version: 3,
+            vocabulary: 32_000,
+            input_vocabulary: 32_000,
+            cache: Some(wire::CacheContract {
+                page_tokens: 64,
+                ..Default::default()
+            }),
+            step_audio_input: Some(wire::StepAudioCapacity {
+                sample_rate: 24_000,
+                channels: 2,
+                samples_per_step: 1_920,
+            }),
+            graphs: vec![wire::GraphContract {
+                graph: "decode-1".into(),
+                kind: wire::GraphOperation::Decode as i32,
+                inputs: vec![
+                    wire::ValueBinding {
+                        buffer: "step_audio_pcm".into(),
+                        source: wire::ValueSource::StepAudioPcm as i32,
+                        indexing: wire::InputIndexing::SubmissionRow as i32,
+                        ..Default::default()
+                    },
+                    wire::ValueBinding {
+                        buffer: "step_audio_lengths".into(),
+                        source: wire::ValueSource::StepAudioLength as i32,
+                        indexing: wire::InputIndexing::SubmissionRow as i32,
+                        ..Default::default()
+                    },
+                ],
+                outputs: vec![
+                    wire::OutputBinding {
+                        buffer: "completion_records".into(),
+                        kind: wire::OutputKind::TextTokens as i32,
+                        rate_hz: 0,
+                        default_variant: false,
+                    },
+                    wire::OutputBinding {
+                        buffer: "audio_pcm".into(),
+                        kind: wire::OutputKind::AudioPcmF32 as i32,
+                        rate_hz: 24_000,
+                        default_variant: true,
+                    },
+                ],
+                ..Default::default()
+            }],
+            frontend: Some(wire::FrontendContract {
+                assistant_marker: String::new(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let serving = wire::ServingContract {
+            model_contract: Some(valid_model),
+            ..Default::default()
+        };
+        let decoded = wire::ServingContract::decode(serving.encode_to_vec().as_slice()).unwrap();
+        let json = serving_contract(decoded, 4).unwrap();
+        let step_cap: crate::model::contract::StepAudioCapabilities =
+            serde_json::from_value(json["model_contract"]["step_audio_input"].clone()).unwrap();
+        assert_eq!(
+            step_cap,
+            crate::model::contract::StepAudioCapabilities {
+                sample_rate: 24_000,
+                channels: 2,
+                samples_per_step: 1_920,
+            }
+        );
+
+        // Reject partially disabled or out-of-range StepAudioCapacity on core loading.
+        for bad_step in [
+            wire::StepAudioCapacity { sample_rate: 24_000, channels: 1, samples_per_step: 0 },
+            wire::StepAudioCapacity { sample_rate: 0, channels: 1, samples_per_step: 16 },
+            wire::StepAudioCapacity { sample_rate: 24_000, channels: 9, samples_per_step: 16 },
+            wire::StepAudioCapacity { sample_rate: 24_000, channels: 1, samples_per_step: 8 },
+        ] {
+            let bad_serving = wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    step_audio_input: Some(bad_step),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(serving_contract(bad_serving, 4).is_err());
+        }
     }
 }

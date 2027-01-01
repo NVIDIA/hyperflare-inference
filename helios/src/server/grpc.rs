@@ -859,7 +859,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         _request: Request<GetCapabilitiesRequest>,
     ) -> std::result::Result<Response<CapabilitiesResponse>, Status> {
-        if self.state.capabilities.is_dedicated_audio_transcription() {
+        if self.state.capabilities.is_dedicated_non_chat() {
             return Err(map_error_to_status(&Error::admission(
                 AdmissionError::Feature,
                 "continuations are not supported by this model core",
@@ -1034,7 +1034,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<GetContinuationRequest>,
     ) -> std::result::Result<Response<proto::ContinuationInfo>, Status> {
-        if self.state.capabilities.is_dedicated_audio_transcription() {
+        if self.state.capabilities.is_dedicated_non_chat() {
             return Err(map_error_to_status(&Error::admission(
                 AdmissionError::Feature,
                 "continuations are not supported by this model core",
@@ -1053,7 +1053,7 @@ impl ContinuationService for ContinuationsGrpc {
         &self,
         request: Request<DeleteContinuationRequest>,
     ) -> std::result::Result<Response<DeleteContinuationResponse>, Status> {
-        if self.state.capabilities.is_dedicated_audio_transcription() {
+        if self.state.capabilities.is_dedicated_non_chat() {
             return Err(map_error_to_status(&Error::admission(
                 AdmissionError::Feature,
                 "continuations are not supported by this model core",

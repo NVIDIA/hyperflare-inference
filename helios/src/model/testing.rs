@@ -250,6 +250,7 @@ pub fn metadata() -> PreparedContract {
         },
         core_parameters: vec![],
         audio_input: Default::default(),
+        step_audio_input: Default::default(),
     }
 }
 
@@ -344,6 +345,10 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 CopyTokenIds => config.speculative_widths.iter().copied().max().unwrap_or(8).saturating_sub(1).max(1),
                 CopyGrammarMask => config.speculative_widths.iter().copied().max().unwrap_or(8) * config.contract.vocabulary.div_ceil(32),
                 PromptPosition => 3,
+                StepAudioPcm => {
+                    usize::from(config.contract.step_audio_input.channels.max(1))
+                        * config.contract.step_audio_input.samples_per_step.max(1)
+                }
                 _ => 1,
             };
             let shape = match b.indexing {
@@ -355,6 +360,11 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                         vec![config.limits.prefill_chunk_size, width]
                     }
                 }
+                _ if b.source == StepAudioPcm => vec![
+                    slots,
+                    usize::from(config.contract.step_audio_input.channels.max(1)),
+                    config.contract.step_audio_input.samples_per_step.max(1),
+                ],
                 _ => {
                     if width == 1 {
                         vec![slots]
@@ -364,14 +374,15 @@ pub fn manifest(config: &ModelConfig) -> ExecutionManifest {
                 }
             };
             let dtype = match b.source {
-                SamplingParameters | CoreParameter => Dtype::Float32,
+                SamplingParameters | CoreParameter | StepAudioPcm => Dtype::Float32,
                 RequestSlot if b.buffer == "row_slot_ids" || b.buffer == "admission_slots" => {
                     Dtype::Int32
                 }
                 CopyTokenCount | CopyGrammarMask | CopyGrammarCount | QueryLength
                 | PromptLookaheadLength | LiveRows
                 | SampleEnabled | SamplingTopK | EosCount | PromptHistogram | GrammarMask
-                | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | PageTable => Dtype::Int32,
+                | GrammarEnabled | ImageFeatureIndex | ImageFeatureSlot | PageTable
+                | StepAudioLength => Dtype::Int32,
                 Constant
                     if matches!(
                         b.buffer.as_str(),

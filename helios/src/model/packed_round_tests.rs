@@ -118,6 +118,7 @@ fn packed_combined_packing_preserves_sparse_slot_keys_and_ceiling_padding() {
     for _ in 0..4 {
         let prompt = vec![7; 64];
         let h = scheduler.admit(RequestSpec { prompt_logprobs: false, prefill_only: false, message_boundaries: vec![], prompt: prompt.clone(), conditioning: vec![],
+ step_paced: false,
             max_new_tokens: 64, grammar_constrained: false, growable_output: false, preserve_message_anchor: false, cache_write_policy: Default::default() }).unwrap();
         admissions[h.slot as usize] = Some(Admission { prompt_logprobs: false, prefill_only: false, handle: h,
             sampling: SamplingParameters::default(), core_parameters: Default::default(),

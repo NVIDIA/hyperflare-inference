@@ -44,7 +44,7 @@ const WEBSOCKET_MAX_CONNECTIONS: usize = 256;
 pub(super) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const WEBSOCKET_PING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time spent waiting for a trailing `Delivery::Complete` after sending a terminal event.
-const WEBSOCKET_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const WEBSOCKET_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Concurrency and connection-local cache byte budgets shared across WebSocket sessions.
 pub(super) struct WebSocketLimits {
@@ -79,7 +79,7 @@ impl WebSocketLimits {
         Self::new(max_websockets, WEBSOCKET_GLOBAL_MAX_BYTES)
     }
 
-    fn try_acquire(&self) -> std::result::Result<OwnedSemaphorePermit, ()> {
+    pub(super) fn try_acquire(&self) -> std::result::Result<OwnedSemaphorePermit, ()> {
         self.slots.clone().try_acquire_owned().map_err(|_| ())
     }
 

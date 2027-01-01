@@ -1579,6 +1579,17 @@ pub(crate) fn serving_metadata(
         .is_some_and(helios_core::core::schema::is_dedicated_transcription_contract);
     if let Some(model_contract) = contract.model_contract.as_ref() {
         helios_core::runtime_core::validate_core_parameter_declarations(model_contract)?;
+        helios_core::runtime_core::validate_step_audio_input(model_contract)?;
+        if (diffusion_only || encode_only)
+            && model_contract
+                .step_audio_input
+                .as_ref()
+                .is_some_and(|s| s.samples_per_step > 0)
+        {
+            return Err(super::invalid(
+                "step_audio_input requires a text-forward decode contract",
+            ));
+        }
         if let Some(bounds) = model_contract.iteration_bounds.as_ref() {
             if !has_diffusion {
                 return Err(super::invalid(
@@ -3086,13 +3097,57 @@ mod asset_tests {
         assert!(err.contains("EOS token IDs must be one through eight distinct values"), "{err}");
 
         // Hybrid chat+ASR core (nonempty assistant_marker) must still reject PROMPT_RAW_TEXT.
-        let mut hybrid_asr = asr_core;
+        let mut hybrid_asr = asr_core.clone();
         hybrid_asr["model_contract"]["frontend"]["assistant_marker"] =
             serde_json::json!("<|im_start|>assistant\n");
         let err = super::serving_metadata(&mut Default::default(), &hybrid_asr)
             .unwrap_err()
             .to_string();
         assert!(err.contains("raw text prompt encoding"), "{err}");
+
+        // Full-duplex core (PromptJinja, TEXT_TOKENS + AUDIO_PCM_F32, step_audio_input) round-trips
+        // and rejects out-of-range step_audio_input dimensions.
+        let mut duplex_core = asr_core;
+        duplex_core["frontend"]["prompt_encoder"] = serde_json::json!("PROMPT_JINJA");
+        duplex_core["assets"]["chat_template"] = serde_json::json!({
+            "inline": {"data": "{{- '' -}}{%- mark 0 -%}"}
+        });
+        duplex_core["model_contract"]
+            .as_object_mut()
+            .unwrap()
+            .remove("audio_input");
+        duplex_core["model_contract"]["step_audio_input"] = serde_json::json!({
+            "sample_rate": 24000,
+            "channels": 1,
+            "samples_per_step": 1920
+        });
+        duplex_core["model_contract"]["frontend"] = serde_json::json!({"assistant_marker": ""});
+        duplex_core["model_contract"]["graphs"][0]["kind"] = serde_json::json!("DECODE");
+        duplex_core["model_contract"]["graphs"][0]["outputs"] = serde_json::json!([
+            {"buffer": "completion_records", "kind": "TEXT_TOKENS", "rate_hz": 0, "default_variant": false},
+            {"buffer": "audio_pcm", "kind": "AUDIO_PCM_F32", "rate_hz": 24000, "default_variant": true}
+        ]);
+        let mut duplex_index = super::super::wire::ModelIndex::default();
+        let duplex_assets = super::serving_metadata(&mut duplex_index, &duplex_core).unwrap();
+        assert_eq!(duplex_assets.len(), 2);
+        assert_eq!(
+            duplex_index
+                .contract
+                .as_ref()
+                .unwrap()
+                .model_contract
+                .as_ref()
+                .unwrap()
+                .step_audio_input
+                .as_ref()
+                .unwrap()
+                .samples_per_step,
+            1920
+        );
+
+        let mut bad_duplex = duplex_core;
+        bad_duplex["model_contract"]["step_audio_input"]["samples_per_step"] = serde_json::json!(8);
+        assert!(super::serving_metadata(&mut Default::default(), &bad_duplex).is_err());
 
         // Execution serialization preserves generic output_bindings across diffusion_decode and non-diffusion graphs.
         let rgb_bytes = 1024u64 * 512 * 3;

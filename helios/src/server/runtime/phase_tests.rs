@@ -257,6 +257,7 @@ impl Fixture {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+            step_audio: None,
         }
     }
 
@@ -3303,6 +3304,7 @@ fn evict_with_prompt(worker: &mut Worker<'_>, prompt: Vec<u32>) {
             prompt_logprobs: false,
             prefill_only: false,
             growable_output: true,
+            step_paced: false,
         })
         .unwrap();
     worker.scheduler.cancel(handle).unwrap();
@@ -5455,6 +5457,7 @@ fn exercise_text_preemption(
                 grammar_constrained: false,
                 prompt_logprobs: false,
                 prefill_only: false,
+                step_paced: false,
             })
             .unwrap();
         worker.scheduler.cancel(pressure).unwrap();
@@ -7461,6 +7464,7 @@ fn host_prefix_selects_whole_required_images_and_compacts_feature_indices() {
                     growable_output: true,
                     preserve_message_anchor: false,
                     cache_write_policy: Default::default(),
+                    step_paced: false,
                 })
                 .unwrap();
             worker.scheduler.set_vision_images(occupied, &[64]).unwrap();
@@ -8596,6 +8600,7 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        step_audio: None,
     };
     let _generation = runtime.generate(prompt).unwrap();
 
@@ -8988,6 +8993,7 @@ fn unpinned_checkpoint(
         growable_output: true,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(end as u64).unwrap();
@@ -9154,6 +9160,7 @@ fn publication_copy_pins_survive_ancestor_compaction() {
         growable_output: true,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
     let plan = worker.scheduler.plan_admission(&spec).unwrap();
     let key = plan.history().key_at(64).unwrap();
@@ -9335,6 +9342,7 @@ fn publication_retries_wait_for_progress_and_abandon_evicted_ids() {
             growable_output: true,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         };
         worker.scheduler.admit(spec).unwrap();
         worker.service_store().unwrap();
@@ -10124,6 +10132,7 @@ fn core_parameter_preemption_preserves_prefix_identity_and_packed_value_on_forwa
         growable_output: true,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
     let running = worker
         .active
@@ -13181,6 +13190,7 @@ fn vlm_feature_token_survives_preemption_and_thinking_budget_readmission() {
                     grammar_constrained: false,
                     prompt_logprobs: false,
                     prefill_only: false,
+                    step_paced: false,
                 })
                 .unwrap();
             worker.scheduler.cancel(pressure).unwrap();
@@ -22222,6 +22232,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         growable_output: false,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
     let h1 = admit_with_checkpoint_accounting(
         &mut worker.scheduler,
@@ -22278,6 +22289,7 @@ fn cache_salt_isolates_fanout_gpu_and_host_store_prefix_reuse() {
         growable_output: false,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
     let plan_same = worker
         .scheduler
@@ -22427,6 +22439,7 @@ fn async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_l
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let init = worker.scheduler.plan().unwrap();
@@ -22486,6 +22499,7 @@ fn async_kv_migration_promotes_and_proactively_demotes_under_continuous_active_l
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     assert_eq!(worker.scheduler.free_device_page_count(), 0);
@@ -22644,6 +22658,7 @@ fn prefix_promotion_keeps_full_generation_writable_under_shared_host_kv() {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let init = worker.scheduler.plan().unwrap();
@@ -22766,6 +22781,7 @@ fn worker_poll_kv_migration_transport_err_cleans_up_in_flight_state_and_pins() {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let init = worker.scheduler.plan().unwrap();
@@ -22894,6 +22910,7 @@ fn concurrent_sibling_prefix_hit_defers_during_shared_ancestor_promotion() {
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         while let Some(plan) = worker.scheduler.plan() {
@@ -23081,6 +23098,7 @@ fn async_kv_migration_budgets_host_store_inbound_pages_before_restore_admission(
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         while let Some(plan) = worker.scheduler.plan() {
@@ -23530,6 +23548,7 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
         handoff_put: None,
         prefix_handoff: None,
         prederived_cache_salt: None,
+        step_audio: None,
     };
 
     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();
@@ -23787,6 +23806,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
                 growable_output: false,
                 preserve_message_anchor: true,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let mut fence = 1u64;
@@ -23847,6 +23867,7 @@ fn handle_sleep_flushes_pending_publications_and_deferred_stores_before_unmappin
                 growable_output: false,
                 preserve_message_anchor: true,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let mut fence = 20u64;
@@ -24207,6 +24228,7 @@ fn host_full_two_tier_vmm_proactive_and_admission_demotion_evict_colder_host_and
                     growable_output: false,
                     preserve_message_anchor: false,
                     cache_write_policy: Default::default(),
+                    step_paced: false,
                 })
                 .unwrap();
             while let Some(plan) = worker.scheduler.plan() {
@@ -24791,6 +24813,7 @@ fn worker_live_balloon_shrink_grow_rollback_and_guards() {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let hi_h = worker
@@ -24806,6 +24829,7 @@ fn worker_live_balloon_shrink_grow_rollback_and_guards() {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     worker.scheduler.cancel(spacer_h).unwrap();
@@ -25611,6 +25635,7 @@ fn worker_balloon_shrink_retires_checkpoints_whose_snapshot_rows_alias_the_hole(
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let mut checkpoint = None;
@@ -25751,6 +25776,7 @@ fn worker_warm_index_sleep_flushes_publications_and_preserves_prefix_lineage() {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     while let Some(plan) = worker.scheduler.plan() {
@@ -26325,6 +26351,7 @@ fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_mig
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let spacer_b = worker
@@ -26340,6 +26367,7 @@ fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_mig
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let upper = worker
@@ -26355,6 +26383,7 @@ fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_mig
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     worker.scheduler.cancel(spacer_a).unwrap();
@@ -26431,6 +26460,7 @@ fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_mig
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let spacer2b = worker
@@ -26446,6 +26476,7 @@ fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_mig
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let upper2 = worker
@@ -26461,6 +26492,7 @@ fn worker_balloon_quiesces_outstanding_work_and_credits_only_committed_async_mig
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     worker.scheduler.cancel(spacer2a).unwrap();
@@ -26578,6 +26610,7 @@ fn worker_warm_index_sleep_fails_closed_on_timeout_and_excludes_unstored_checkpo
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let mut f = 1u64;
@@ -26639,6 +26672,7 @@ fn worker_warm_index_sleep_fails_closed_on_timeout_and_excludes_unstored_checkpo
                 growable_output: false,
                 preserve_message_anchor: false,
                 cache_write_policy: Default::default(),
+                step_paced: false,
             })
             .unwrap();
         let mut f = 1u64;
@@ -26706,6 +26740,7 @@ fn worker_warm_index_sleep_finishes_when_idle_deferred_stores_cannot_progress_an
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let mut f = 1u64;
@@ -27308,6 +27343,7 @@ fn worker_balloon_shrink_skips_redundant_evacuation_scans_on_unrelated_decode_co
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let mut f = 1u64;
@@ -27342,6 +27378,7 @@ fn worker_balloon_shrink_skips_redundant_evacuation_scans_on_unrelated_decode_co
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
 
@@ -27502,6 +27539,7 @@ fn worker_balloon_shrink_does_not_attribute_unrelated_pending_promotion_to_migra
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     let mut f = 1u64;
@@ -27615,6 +27653,7 @@ fn worker_warm_index_sleep_respects_live_host_store_residency_for_present_and_si
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     while let Some(plan) = worker.scheduler.plan() {
@@ -27654,6 +27693,7 @@ fn worker_warm_index_sleep_respects_live_host_store_residency_for_present_and_si
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     while let Some(plan) = worker.scheduler.plan() {

@@ -5292,6 +5292,7 @@ mod tests {
             input_vocabulary: 32_000,
             iteration_bounds: None,
             audio_input: Default::default(),
+            step_audio_input: Default::default(),
             vision: crate::model::VisionCapabilities::disabled(),
             cache: CacheContract {
                 page_tokens: PAGE_TOKENS as usize,

@@ -213,6 +213,20 @@ impl ModelCatalog {
                 }),
             );
         }
+        let step_audio_info = capabilities
+            .serves_realtime()
+            .then_some(capabilities.step_audio_input)
+            .flatten()
+            .map(|step_audio| {
+                json!({
+                    "sample_rate": step_audio.sample_rate,
+                    "channels": step_audio.channels,
+                    "samples_per_step": step_audio.samples_per_step,
+                })
+            });
+        if let Some(step_audio) = &step_audio_info {
+            flare.insert("step_audio_input".into(), step_audio.clone());
+        }
         let input_modalities: Vec<&str> = capabilities
             .input_modalities
             .iter()
@@ -259,14 +273,22 @@ impl ModelCatalog {
             "flare": flare_metadata,
         });
         let dedicated_transcription = capabilities.is_dedicated_audio_transcription();
+        let dedicated_audio_generation = capabilities.is_dedicated_audio_generation();
+        let dedicated_non_chat = capabilities.is_dedicated_non_chat();
         let mode = if dedicated_transcription {
             "audio_transcription"
-        } else if produces_text {
+        } else if dedicated_audio_generation && capabilities.serves_realtime() {
+            "realtime"
+        } else if dedicated_audio_generation && capabilities.serves_audio_speech() {
+            "audio_speech"
+        } else if produces_text && !dedicated_non_chat {
             "chat"
         } else if produces_image {
             "image_generation"
         } else if produces_video {
             "video_generation"
+        } else if capabilities.serves_realtime() {
+            "realtime"
         } else if capabilities.serves_audio_speech() {
             "audio_speech"
         } else if capabilities.serves_embeddings() {
@@ -277,7 +299,7 @@ impl ModelCatalog {
             "chat"
         };
         let mut supported_endpoints = Vec::new();
-        if produces_text && !dedicated_transcription {
+        if produces_text && !dedicated_non_chat {
             supported_endpoints.extend([
                 "/v1/chat/completions",
                 "/v1/responses",
@@ -293,6 +315,9 @@ impl ModelCatalog {
         }
         if produces_video {
             supported_endpoints.push("/v1/videos");
+        }
+        if capabilities.serves_realtime() {
+            supported_endpoints.push("/v1/realtime");
         }
         if capabilities.serves_audio_speech() {
             supported_endpoints.push("/v1/audio/speech");
@@ -347,12 +372,15 @@ impl ModelCatalog {
             info_fields.insert("supported_video_sizes".into(), json!(sizes));
             info_fields.insert("default_video_size".into(), json!(default_video_size));
         }
+        if let Some(step_audio) = step_audio_info {
+            info_fields.insert("step_audio_input".into(), step_audio);
+        }
         let model_info = json!({
             "model_name": id,
             "model_info": Value::Object(info_fields),
         });
         let mut ollama_capabilities = Vec::new();
-        if produces_text && !dedicated_transcription {
+        if produces_text && !dedicated_non_chat {
             ollama_capabilities.push("completion");
         }
         if accepts_image {
@@ -369,6 +397,9 @@ impl ModelCatalog {
         }
         if produces_video {
             ollama_capabilities.push("video_generation");
+        }
+        if capabilities.serves_realtime() {
+            ollama_capabilities.push("realtime");
         }
         if capabilities.serves_audio_speech() {
             ollama_capabilities.push("audio_speech");
@@ -1215,6 +1246,7 @@ mod tests {
             score_dim: None,
             speech: None,
             transcription: None,
+            step_audio_input: None,
             video_outputs: vec![crate::model::VideoOutputVariant {
                 graph_name: "decode_720p".into(),
                 graph_index: 2,
@@ -1315,6 +1347,7 @@ mod tests {
                 binds_language_index: false,
                 dedicated: true,
             }),
+            step_audio_input: None,
             iteration_bounds: None,
             embedding_dim: None,
             score_dim: None,
@@ -1404,5 +1437,89 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn realtime_duplex_catalog_advertises_step_audio_input_and_suppresses_chat_when_dedicated() {
+        let mut model = config();
+        model.contract.frontend.assistant_marker.clear();
+        let step_audio = crate::model::StepAudioCapabilities {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_step: 1_920,
+        };
+        let caps = CoreCapabilities {
+            input_modalities: vec![Modality::Text, Modality::Audio],
+            output_modalities: vec![Modality::Text, Modality::Audio],
+            logprobs: false,
+            prompt_logprobs: false,
+            image_editing: false,
+            preview_images: false,
+            image_outputs: Vec::new(),
+            video_outputs: Vec::new(),
+            audio_outputs: vec![crate::model::AudioOutputVariant {
+                graph_name: "decode-1".into(),
+                graph_index: 0,
+                buffer: "audio_pcm".into(),
+                sample_rate: 24_000,
+                channels: 1,
+                max_samples_per_step: 1_920,
+                streaming: true,
+                diffusion: false,
+                patch_tokens: 0,
+                default_variant: true,
+            }],
+            speech: Some(crate::model::SpeechCapabilities {
+                languages: vec!["en".into()],
+                default_language: "en".into(),
+                supports_instructions: true,
+                default_max_tokens_per_input_token: 0,
+                default_max_tokens_offset: 0,
+                voice_cloning: false,
+                audio_input_sample_rate: 0,
+                audio_input_channels: 0,
+                audio_input_max_samples: 0,
+                supports_ref_text: false,
+                dedicated: true,
+            }),
+            transcription: None,
+            step_audio_input: Some(step_audio),
+            iteration_bounds: None,
+            embedding_dim: None,
+            score_dim: None,
+        };
+
+        let dedicated = ModelCatalog::new(&model, &caps, &[], None);
+        assert_eq!(dedicated.model_info["model_info"]["mode"], "realtime");
+        assert_eq!(
+            dedicated.model_info["model_info"]["supported_endpoints"],
+            json!(["/v1/realtime", "/v1/audio/speech", "/v1/audio/voices"])
+        );
+        let expected_step_json = json!({
+            "sample_rate": 24_000,
+            "channels": 1,
+            "samples_per_step": 1_920,
+        });
+        assert_eq!(dedicated.card["flare"]["step_audio_input"], expected_step_json);
+        assert_eq!(
+            dedicated.model_info["model_info"]["step_audio_input"],
+            expected_step_json
+        );
+        let dedicated_ollama = dedicated.ollama_info["capabilities"].as_array().unwrap();
+        assert!(!dedicated_ollama.iter().any(|v| v == "completion"));
+        assert!(dedicated_ollama.iter().any(|v| v == "realtime"));
+
+        // Hybrid chat + realtime core keeps mode="chat" and advertises both chat and /v1/realtime.
+        model.contract.frontend.assistant_marker = "<assistant>".into();
+        let mut hybrid_caps = caps;
+        hybrid_caps.speech.as_mut().unwrap().dedicated = false;
+        let hybrid = ModelCatalog::new(&model, &hybrid_caps, &[], None);
+        assert_eq!(hybrid.model_info["model_info"]["mode"], "chat");
+        let endpoints = hybrid.model_info["model_info"]["supported_endpoints"]
+            .as_array()
+            .unwrap();
+        assert!(endpoints.iter().any(|v| v == "/v1/chat/completions"));
+        assert!(endpoints.iter().any(|v| v == "/v1/realtime"));
+        assert_eq!(hybrid.card["flare"]["step_audio_input"], expected_step_json);
     }
 }

@@ -83,8 +83,12 @@ def state_view(buffer, stride, *, offset=0, nbytes=None):
     return dict(buffer=buffer, offset=offset, stride=stride, nbytes=stride if nbytes is None else nbytes)
 
 
-def text_inputs(kind):
+def text_inputs(kind, *, step_audio=False):
     """Uploads for the shared admission, paged-text, and state-transfer components."""
+    if type(step_audio) is not bool:
+        raise TypeError("text_inputs step_audio must be a bool")
+    if step_audio and kind not in ("decode", "resume"):
+        raise ValueError("step_audio bindings are only valid for decode and resume text_inputs")
     b = binding
     values = [b("request_state_rows", p.LIVE_STATE_ROWS, p.REQUEST_ROW)]
     if kind not in ("init", "restore"):
@@ -98,6 +102,11 @@ def text_inputs(kind):
         if kind != "resume":
             values += [b("sample_enabled", p.SAMPLE_ENABLED)]
             values += [b("query_lengths", p.QUERY_LENGTH)]
+    if step_audio:
+        values += [
+            b("step_audio_pcm", p.STEP_AUDIO_PCM),
+            b("step_audio_lengths", p.STEP_AUDIO_LENGTH),
+        ]
     if kind in ("prefill", "terminal_prefill", "scored_prefill", "mixed"):
         values += [b("token_ids", p.PROMPT_TOKEN, p.PACKED_TOKEN),
                    b("prefill_positions", p.PROMPT_POSITION, p.PACKED_TOKEN),
@@ -681,6 +690,31 @@ def audio_input_capacity(*, sample_rate, channels=1, max_samples, feature_slots=
     )
 
 
+def step_audio_capacity(*, sample_rate, channels=1, samples_per_step):
+    """Per-step inbound audio PCM capacity for autoregressive full-duplex decode."""
+    for label, value in (
+        ("sample_rate", sample_rate),
+        ("channels", channels),
+        ("samples_per_step", samples_per_step),
+    ):
+        if not _is_int(value):
+            raise ValueError(f"step_audio_capacity {label} must be an integer")
+    sr, ch, sps = int(sample_rate), int(channels), int(samples_per_step)
+    if sr == 0 and ch == 0 and sps == 0:
+        return dict(sample_rate=0, channels=0, samples_per_step=0)
+    if not 0 < sr < 1 << 32:
+        raise ValueError("step_audio_capacity sample_rate must be a positive uint32")
+    if not 1 <= ch <= 8:
+        raise ValueError("step_audio_capacity channels must satisfy 1 <= channels <= 8")
+    if not 16 <= sps < 1 << 31:
+        raise ValueError("step_audio_capacity samples_per_step must satisfy 16 <= samples_per_step < 2^31")
+    return dict(
+        sample_rate=sr,
+        channels=ch,
+        samples_per_step=sps,
+    )
+
+
 _VISION_KEYS = frozenset({
     "feature_slots",
     "features_per_request",
@@ -695,6 +729,11 @@ _AUDIO_INPUT_KEYS = frozenset({
     "channels",
     "max_samples",
     "supports_ref_text",
+})
+_STEP_AUDIO_INPUT_KEYS = frozenset({
+    "sample_rate",
+    "channels",
+    "samples_per_step",
 })
 
 
@@ -742,8 +781,36 @@ def is_disabled_audio_input(audio_input) -> bool:
     return type(supports) is bool and not supports
 
 
-def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, page_tokens=0, page_tables=(), graphs,
-                   frontend, regions=(), codec_layout=None, core_parameters=(), iteration_bounds=None):
+def is_disabled_step_audio_input(step_audio_input) -> bool:
+    if step_audio_input is None:
+        return True
+    if not isinstance(step_audio_input, Mapping) or not set(step_audio_input.keys()) <= _STEP_AUDIO_INPUT_KEYS:
+        return False
+    for field in ("sample_rate", "channels", "samples_per_step"):
+        value = step_audio_input.get(field, 0)
+        if not _is_int(value) or int(value) != 0:
+            return False
+    return True
+
+
+def _validate_step_audio_input(step_audio_input) -> dict:
+    if not isinstance(step_audio_input, Mapping) or not set(step_audio_input.keys()) <= _STEP_AUDIO_INPUT_KEYS:
+        raise ValueError("step_audio_input must be a StepAudioCapacity mapping")
+    if is_disabled_step_audio_input(step_audio_input):
+        return dict(sample_rate=0, channels=0, samples_per_step=0)
+    missing = _STEP_AUDIO_INPUT_KEYS - set(step_audio_input.keys())
+    if missing:
+        raise ValueError(f"enabled step_audio_input is missing fields: {sorted(missing)}")
+    return step_audio_capacity(
+        sample_rate=step_audio_input["sample_rate"],
+        channels=step_audio_input["channels"],
+        samples_per_step=step_audio_input["samples_per_step"],
+    )
+
+
+def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_input=None, step_audio_input=None,
+                   page_tokens=0, page_tables=(), graphs, frontend, regions=(), codec_layout=None,
+                   core_parameters=(), iteration_bounds=None):
     """Build a version-3 `ModelContract` dict.
 
     `Bracketed` vision recipes whose per-patch float width differs from the legacy `1176`
@@ -770,6 +837,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
             raise ValueError("diffusion model_contract requires positive input_vocabulary")
         if page_tokens == 0 and page_tables:
             raise ValueError("page_tables requires positive page_tokens")
+        if not is_disabled_step_audio_input(step_audio_input):
+            raise ValueError("diffusion model_contract cannot enable step_audio_input")
     if has_encode:
         if vocabulary != 0 or page_tokens != 0 or page_tables or regions or codec_layout is not None:
             raise ValueError("encode model_contract requires vocabulary == 0 and zero-KV cache contract")
@@ -777,6 +846,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
             raise ValueError("encode model_contract cannot enable vision")
         if not is_disabled_audio_input(audio_input):
             raise ValueError("encode model_contract cannot enable audio_input")
+        if not is_disabled_step_audio_input(step_audio_input):
+            raise ValueError("encode model_contract cannot enable step_audio_input")
         if not resolved_input_vocabulary:
             raise ValueError("encode model_contract requires positive input_vocabulary")
     if has_patch:
@@ -786,8 +857,13 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
             raise ValueError("adapter model_contract cannot enable vision")
         if not is_disabled_audio_input(audio_input):
             raise ValueError("adapter model_contract cannot enable audio_input")
+        if not is_disabled_step_audio_input(step_audio_input):
+            raise ValueError("adapter model_contract cannot enable step_audio_input")
         if frontend is not None:
             raise ValueError("adapter model_contract cannot declare frontend metadata")
+    normalized_step_audio = (
+        _validate_step_audio_input(step_audio_input) if step_audio_input is not None else None
+    )
     if resolved_input_vocabulary < vocabulary:
         raise ValueError("input_vocabulary must be at least vocabulary")
     result = dict(version=3, vocabulary=vocabulary, input_vocabulary=resolved_input_vocabulary,
@@ -801,6 +877,8 @@ def model_contract(*, vocabulary=0, input_vocabulary=None, vision=None, audio_in
         result["iteration_bounds"] = iteration_bounds
     if audio_input is not None:
         result["audio_input"] = audio_input
+    if normalized_step_audio is not None:
+        result["step_audio_input"] = normalized_step_audio
     return result
 
 

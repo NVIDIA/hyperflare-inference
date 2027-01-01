@@ -251,6 +251,20 @@ pub fn validate_prompt(config: &ModelConfig, prompt: &crate::server::Prompt) -> 
             ),
         ));
     }
+    if let Some(step_audio) = &prompt.step_audio {
+        if !config.contract.step_audio_input.enabled() {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "step audio input is not supported by this model core",
+            ));
+        }
+        if prompt.prefill_only {
+            return Err("step audio input cannot be combined with prefill-only requests".into());
+        }
+        if step_audio.capabilities() != config.contract.step_audio_input {
+            return Err("step audio stream geometry does not match the prepared model contract".into());
+        }
+    }
     if prompt.tokens.is_empty()
         || prompt.message_boundaries.first() == Some(&0)
         || prompt.message_boundaries.last().is_some_and(|boundary| *boundary >= prompt.tokens.len())

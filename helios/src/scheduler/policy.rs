@@ -1350,7 +1350,9 @@ impl RequestScheduler {
             RequestPhase::AudioEncode => GraphKind::AudioEncode,
             RequestPhase::Prefill => request.prefill_kind(),
             RequestPhase::Resume => GraphKind::Resume,
-            RequestPhase::Decode if self.speculative_widths.is_empty() => GraphKind::Decode,
+            RequestPhase::Decode if request.step_paced || self.speculative_widths.is_empty() => {
+                GraphKind::Decode
+            }
             RequestPhase::Decode => GraphKind::Speculative,
             RequestPhase::Snapshot => GraphKind::Snapshot,
             _ => return None,
@@ -1361,6 +1363,12 @@ impl RequestScheduler {
         let Some(kind) = self.request_kind(request) else {
             return false;
         };
+        if request.step_paced
+            && matches!(request.phase, RequestPhase::Decode | RequestPhase::Resume)
+            && !request.step_input_ready
+        {
+            return false;
+        }
         if request.window_snapshot_ready
             || (request.phase == RequestPhase::Vision && !request.conditioned_inputs_ready)
         {
@@ -2224,10 +2232,18 @@ impl RequestScheduler {
             }
             _ => return None,
         };
+        if r.step_paced
+            && matches!(phase, RequestPhase::Resume | RequestPhase::Decode)
+            && !r.step_input_ready
+        {
+            return None;
+        }
         match phase {
             RequestPhase::Prefill => Some(r.prefill_kind()),
             RequestPhase::Resume => Some(GraphKind::Resume),
-            RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
+            RequestPhase::Decode if r.step_paced || self.speculative_widths.is_empty() => {
+                Some(GraphKind::Decode)
+            }
             RequestPhase::Decode => Some(GraphKind::Speculative),
             _ => None,
         }

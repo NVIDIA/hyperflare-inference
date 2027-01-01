@@ -310,6 +310,13 @@ message ModelContract {
   IterationBounds iteration_bounds = 9;
   // Reference audio input capacity for zero-shot voice cloning; absent otherwise.
   AudioInputCapacity audio_input = 10;
+  // Per-step inbound audio PCM capacity for autoregressive full-duplex decode; absent otherwise.
+  StepAudioCapacity step_audio_input = 11;
+}
+message StepAudioCapacity {
+  uint32 sample_rate = 1;
+  uint32 channels = 2;
+  uint32 samples_per_step = 3;
 }
 message AudioInputCapacity {
   // Zero inherits prepared execution concurrency when max_samples is nonzero.
@@ -462,6 +469,10 @@ enum ValueSource {
   SHARED_PREFIX_LENGTH = 53;
   // Per-adapter FP32 scalar multiplier consumed by PATCH_* adapter graphs.
   ADAPTER_SCALE = 54;
+  // Per-step inbound audio PCM tensor [R, C, S_in] or [R, C * S_in] for DECODE and RESUME.
+  STEP_AUDIO_PCM = 55;
+  // Valid inbound audio sample count per channel [R] or [R, 1] for STEP_AUDIO_PCM.
+  STEP_AUDIO_LENGTH = 56;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;

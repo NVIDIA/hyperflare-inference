@@ -221,6 +221,32 @@ Voice conditioning uses reference audio via
 `AUDIO_FEATURE_SLOT` (`51`). Reference voices are passed inline via `ref_audio`
 or managed through `/v1/audio/voices` and stored under `--audio-voices-dir`.
 
+### Per-step inbound PCM audio and full-duplex speech (`StepAudioCapacity`)
+
+Full-duplex autoregressive speech cores declare `ModelContract.step_audio_input`
+(`StepAudioCapacity`, field 11: `sample_rate > 0`, `1 <= channels <= 8`,
+`samples_per_step >= 16` fitting `i32`; disabled state sets all three fields to
+`0`). When `step_audio_input` is enabled, the contract must include at least one
+`DECODE` graph, and every `DECODE` graph must bind paired row-indexed
+(`SUBMISSION_ROW`, `ACTIVE_ROW`, or `REQUEST_ROW`, with `value_offset == 0`,
+`padding == 0`, and empty `tensor`/`parameter`) `STEP_AUDIO_PCM` (`ValueSource`
+55, `float32 [R, C, S_in]` or `[R, C * S_in]` with `R >= request_capacity`) and
+`STEP_AUDIO_LENGTH` (`ValueSource` 56, `int32` or `int64` `[R]` or `[R, 1]` with
+`R >= request_capacity`). `RESUME` graphs may optionally bind the same pair; all
+other graph operations and contracts without enabled `step_audio_input` reject
+both sources. Packing zero-fills inactive rows and `< S_in` per-channel tails
+while allocating zero float32 step-audio scratch on cores that do not bind
+`STEP_AUDIO_PCM`.
+
+Dedicated non-chat speech and full-duplex cores that emit standalone
+autoregressive `AUDIO_PCM_F32` (with or without co-emitted `TEXT_TOKENS`) and
+declare no chat-only or transcription frontend sections (`tools`, `reasoning`,
+`reasoning_effort`, `encode`, `prefix_boundary`, `transcription`) may set an
+empty `assistant_marker` on `PromptEncoder::PROMPT_JINJA` (`0`). Such cores
+disable chat and `ContinuationService` routes while serving `/v1/realtime`
+(when `step_audio_input` is enabled alongside a streaming `AUDIO_PCM_F32`
+output) and `/v1/audio/speech`.
+
 ### Stateless encoder graphs (`GraphOperation::ENCODE`)
 
 Stateless single-pass encoder cores declare `ENCODE` (`GraphOperation` 19)

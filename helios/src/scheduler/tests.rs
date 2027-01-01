@@ -756,6 +756,7 @@ pub(super) fn spec(tokens: usize, max_new: u32) -> RequestSpec {
         growable_output: false,
         preserve_message_anchor: false,
         cache_write_policy: Default::default(),
+        step_paced: false,
     }
 }
 pub(super) fn records(
@@ -3035,6 +3036,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             growable_output: false,
             preserve_message_anchor: false,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     assert_eq!(s.request(handle).unwrap().state_slot, StateSlotId(1));
@@ -6466,6 +6468,7 @@ fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_f
         growable_output: false,
         preserve_message_anchor: true,
         cache_write_policy: Default::default(),
+        step_paced: false,
     };
 
     // Contradictory specs (prefill_only with max_new_tokens > 0 or prompt_logprobs) must fail.
@@ -6556,6 +6559,7 @@ fn prefill_only_completes_with_zero_output_zero_age_price_and_publishes_anchor_f
             growable_output: false,
             preserve_message_anchor: true,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     assert_eq!(s.request(decode_handle).unwrap().reused_prompt_tokens(), 256);
@@ -6634,6 +6638,7 @@ fn prefill_only_promotes_endpoint_to_anchor_only_on_exact_full_prompt_hit() {
             growable_output: false,
             preserve_message_anchor: true,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     assert_eq!(s.request(partial).unwrap().reused_prompt_tokens(), 64);
@@ -6658,6 +6663,7 @@ fn prefill_only_promotes_endpoint_to_anchor_only_on_exact_full_prompt_hit() {
             growable_output: false,
             preserve_message_anchor: true,
             cache_write_policy: Default::default(),
+            step_paced: false,
         })
         .unwrap();
     assert_eq!(s.request(exact).unwrap().reused_prompt_tokens(), 64);
@@ -10336,4 +10342,124 @@ fn consecutive_balloon_shrink_enforces_pre_shrink_active_pool_in_admission_and_r
     s.rollback_balloon_shrink_range(6, 8);
     assert_eq!(s.balloon_hole(), (6, 8));
     assert_eq!(s.balloon_pre_shrink_hole_pages, 0);
+}
+
+#[test]
+fn step_paced_requests_reserve_pages_upfront_gate_decode_and_resume_and_suspend_age_pricing() {
+    let mut s = scheduler(2, 8, 4);
+    let mut policy = PolicyConfig::default();
+    policy.decode_age_price = 1.0;
+    s.configure_policy(policy).unwrap();
+    // Enable speculation so we also verify step-paced decode never selects GraphKind::Speculative.
+    s.enable_speculation(&[1, 4]).unwrap();
+
+    // Even when `growable_output: true` is passed on `RequestSpec`, `step_paced: true` forces
+    // upfront full-ceiling page reservation (`!is_growable_output()`) so active duplex streams
+    // cannot be preempted mid-conversation.
+    let mut duplex_spec = spec(60, 180); // 60 + 180 + 1 = 241 tokens -> 4 pages at 64 tokens/page (+ draft pages)
+    duplex_spec.growable_output = true;
+    duplex_spec.step_paced = true;
+    duplex_spec.cache_write_policy = crate::cache::PrefixCacheWritePolicy::NoStore;
+    let free_before = s.free_page_count();
+    let handle = s.admit(duplex_spec).unwrap();
+    let live = s.request(handle).unwrap();
+    assert!(live.is_step_paced());
+    assert!(!live.is_growable_output());
+    assert!(!live.is_step_input_ready());
+    // Must reserve more than prompt (1 page) + 1 growable page (2 pages).
+    assert!(free_before - s.free_page_count() >= 4);
+
+    // Init and Prefill proceed without waiting for step_input_ready.
+    init(&mut s, 1);
+    let pf_plan = s.plan().unwrap();
+    assert_eq!(pf_plan.kind, GraphKind::Prefill);
+    s.commit(&pf_plan, Fence(2)).unwrap();
+    let pf_out = records(handle, 2, 60, 1, 41, 1);
+    s.complete(Fence(2), &pf_out, Default::default()).unwrap();
+    assert_eq!(s.request(handle).unwrap().phase, RequestPhase::Decode);
+    assert!(!s.request(handle).unwrap().is_step_input_ready());
+
+    // While waiting for user audio (`step_input_ready == false`), the request is ineligible for
+    // planning and does NOT count as an active age-priced stream.
+    assert!(s.plan().is_none());
+    assert!(!s.has_active_age_priced_stream());
+
+    // Ready one inbound step audio frame -> age pricing activates and `plan()` selects `Decode`
+    // (never `Speculative`).
+    s.set_step_input_ready(handle, true).unwrap();
+    assert!(s.has_active_age_priced_stream());
+    let dec_plan = s.plan().unwrap();
+    assert_eq!(dec_plan.kind, GraphKind::Decode);
+
+    // `commit()` atomically clears `step_input_ready` back to `false`.
+    s.commit(&dec_plan, Fence(3)).unwrap();
+    assert!(!s.request(handle).unwrap().is_step_input_ready());
+    let out = records(handle, 3, 61, 2, 42, 1);
+    s.complete(Fence(3), &out, Default::default()).unwrap();
+
+    // Without another staged frame, `plan()` returns `None` and manual commit of `dec_plan` fails.
+    assert!(s.plan().is_none());
+    assert!(s.commit(&dec_plan, Fence(4)).is_err());
+
+    // Also verify `Restore -> Resume` gating on `step_input_ready` via prefix cache hit.
+    let mut cached_sched = scheduler(2, 16, 4);
+    let mut warm_spec = spec(64, 0);
+    warm_spec.prefill_only = true;
+    warm_spec.prompt[0] = 777;
+    let warm = cached_sched.admit(warm_spec.clone()).unwrap();
+    let mut fence = 1u64;
+    while let Some(step) = cached_sched.plan() {
+        let f = Fence(fence);
+        fence += 1;
+        cached_sched.commit(&step, f).unwrap();
+        let req = cached_sched.request(warm).unwrap();
+        let mut recs = vec![CompletionRecord::default(); 4];
+        let (consumed, status) = match step.kind {
+            GraphKind::Prefill => (64, 2),
+            _ => (req.consumed_tokens as i64, 1),
+        };
+        recs[warm.slot as usize] = CompletionRecord {
+            generation: warm.generation as i64,
+            submission_sequence: f.0 as i64,
+            consumed_tokens: consumed,
+            generated_tokens: 0,
+            token_id: -1,
+            status,
+            ..Default::default()
+        };
+        cached_sched.complete(f, &recs, Default::default()).unwrap();
+    }
+    assert!(cached_sched.finish(warm).unwrap().is_some());
+
+    // Admit a `step_paced` request hitting the 64-token prompt prefix -> enters `Restore`, then `Resume`.
+    let mut hit_spec = spec(64, 8);
+    hit_spec.prompt[0] = 777;
+    hit_spec.step_paced = true;
+    let hit = cached_sched.admit(hit_spec).unwrap();
+    assert_eq!(cached_sched.request(hit).unwrap().phase, RequestPhase::Restore);
+    let restore_plan = cached_sched.plan().unwrap();
+    assert_eq!(restore_plan.kind, GraphKind::Restore);
+    let rf = Fence(fence);
+    fence += 1;
+    cached_sched.commit(&restore_plan, rf).unwrap();
+    let mut r_recs = vec![CompletionRecord::default(); 4];
+    r_recs[hit.slot as usize] = CompletionRecord {
+        generation: hit.generation as i64,
+        submission_sequence: rf.0 as i64,
+        consumed_tokens: 64,
+        status: 1,
+        token_id: -1,
+        ..Default::default()
+    };
+    cached_sched.complete(rf, &r_recs, Default::default()).unwrap();
+    assert_eq!(cached_sched.request(hit).unwrap().phase, RequestPhase::Resume);
+
+    // `Resume` is gated until `set_step_input_ready(hit, true)`, and committing `Resume` clears it.
+    assert!(cached_sched.plan().is_none());
+    cached_sched.set_step_input_ready(hit, true).unwrap();
+    let resume_plan = cached_sched.plan().unwrap();
+    assert_eq!(resume_plan.kind, GraphKind::Resume);
+    let res_f = Fence(fence);
+    cached_sched.commit(&resume_plan, res_f).unwrap();
+    assert!(!cached_sched.request(hit).unwrap().is_step_input_ready());
 }

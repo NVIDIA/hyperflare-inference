@@ -9,7 +9,7 @@
 use crate::{
     Result,
     execution::{GraphKind, OwnedUpload, REQUEST_LANES, Upload},
-    model::{Admission, ModelConfig},
+    model::{Admission, ModelConfig, StepAudioFrame},
     scheduler::{LiveRequest, RequestScheduler, ScheduledStep},
 };
 
@@ -18,6 +18,7 @@ pub struct InputStep<'a> {
     pub scheduler: &'a RequestScheduler,
     pub step: &'a ScheduledStep,
     pub admissions: &'a [Option<Admission>],
+    pub step_audio: [Option<&'a StepAudioFrame>; REQUEST_LANES],
     pub slots: [i32; REQUEST_LANES],
     pub generations: [i64; REQUEST_LANES],
     pub lengths: [i32; REQUEST_LANES],
@@ -31,6 +32,25 @@ pub fn pack_inputs(
     scheduler: &RequestScheduler,
     step: &ScheduledStep,
     admissions: &[Option<Admission>],
+) -> Result<()> {
+    pack_inputs_with_step_audio(
+        inputs,
+        config,
+        scheduler,
+        step,
+        admissions,
+        &[None; REQUEST_LANES],
+    )
+}
+
+/// Pack a scheduled step together with optional per-lane inbound audio frames for `DECODE` or `RESUME`.
+pub fn pack_inputs_with_step_audio(
+    inputs: &mut crate::model::Inputs,
+    config: &ModelConfig,
+    scheduler: &RequestScheduler,
+    step: &ScheduledStep,
+    admissions: &[Option<Admission>],
+    step_audio: &[Option<&StepAudioFrame>; REQUEST_LANES],
 ) -> Result<()> {
     step.validate_mixed()?;
     if let Some(mixed) = &step.mixed {
@@ -51,6 +71,7 @@ pub fn pack_inputs(
         scheduler,
         step,
         admissions,
+        step_audio: *step_audio,
         slots: [-1; REQUEST_LANES],
         generations: [0; REQUEST_LANES],
         lengths: [0; REQUEST_LANES],

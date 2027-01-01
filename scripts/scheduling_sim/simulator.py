@@ -17,14 +17,33 @@ class State:
     request: Request
     remaining_prefill: int
     generated: int = 0
+    decode_steps: int = 0
     last_service_ms: float = 0.0
     deliveries: list[tuple[float, int]] = field(default_factory=list)
     completion_ms: float | None = None
 
-    def view(self) -> View:
+    def next_step_ready_ms(self) -> float:
         r = self.request
-        return View(r.name, self.remaining_prefill, r.max_new_tokens - self.generated,
-                    r.acceptance, r.weight, self.last_service_ms)
+        if not r.step_paced or r.step_interval_ms == 0.0:
+            return r.arrival_ms
+        first = r.arrival_ms + (r.step_interval_ms if r.prompt_tokens > 0 else 0.0)
+        return first + self.decode_steps * r.step_interval_ms
+
+    def is_step_input_ready(self, now_ms: float) -> bool:
+        return not self.request.step_paced or now_ms + 1e-12 >= self.next_step_ready_ms()
+
+    def view(self, now_ms: float = 0.0) -> View:
+        r = self.request
+        return View(
+            r.name,
+            self.remaining_prefill,
+            r.max_new_tokens - self.generated,
+            r.acceptance,
+            r.weight,
+            self.last_service_ms,
+            step_paced=r.step_paced,
+            step_input_ready=self.is_step_input_ready(now_ms),
+        )
 
 
 @dataclass
@@ -54,9 +73,21 @@ def run(requests: list[Request], catalog: tuple[Graph, ...], value: Value,
             arrival = min(s.request.arrival_ms for s in unfinished)
             now = min(arrival, horizon_ms)
             continue
+        runnable = [
+            s for s in active if s.remaining_prefill > 0 or s.is_step_input_ready(now)
+        ]
+        if not runnable:
+            wakeups = [s.request.arrival_ms for s in unfinished if s.request.arrival_ms > now]
+            wakeups.extend(
+                s.next_step_ready_ms()
+                for s in active
+                if s.remaining_prefill == 0 and s.request.step_paced
+            )
+            now = min(min(wakeups), horizon_ms)
+            continue
         if len(events) >= max_steps:
             raise RuntimeError("simulation exceeded the graph launch limit")
-        views = [s.view() for s in active]
+        views = [s.view(now) for s in active]
         action = scheduler.choose(views, catalog, now) if scheduler is not None else choose(views, catalog, value)
         selection_score = scheduler.score(action) if scheduler is not None else action.score(value)
         end = now + action.graph.duration_ms
@@ -69,6 +100,8 @@ def run(requests: list[Request], catalog: tuple[Graph, ...], value: Value,
                 state.remaining_prefill -= lane.prefill
                 emitted = int(state.remaining_prefill == 0)
             else:
+                if r.step_paced:
+                    state.decode_steps += 1
                 emitted = 1
                 remaining = min(r.output_tokens, r.max_new_tokens) - state.generated
                 for probability in r.acceptance[:lane.width - 1]:

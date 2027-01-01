@@ -27,6 +27,7 @@ Clients execute tools and return results in subsequent turns.
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
 | `DELETE /v1/videos/{id}` | Active or completed video ID | Cancels in-flight job and removes stored record/MP4 (`video.deleted`) |
 | `POST /v1/audio/speech` | Text `input`, registered `voice` (ID or name) or inline `ref_audio`, optional `language`, `instructions`, `ref_text`, `response_format` (`wav`, `pcm`, `flac`), `stream`, `stream_format` (`audio`, `sse`), sampling parameters, `core_parameters` | Buffered or streamed WAV/PCM/FLAC audio or SSE `speech.audio.delta` / `speech.audio.done` events |
+| `GET /v1/realtime` | WebSocket upgrade (`session.update`, `input_audio_buffer.{append,commit,clear}`, `response.{create,cancel}`) | Full-duplex `session.*`, `response.created`, `response.audio.delta`, `response.audio_transcript.delta`, and `response.done` JSON events |
 | `GET /v1/audio/voices` / `POST /v1/audio/voices` / `DELETE /v1/audio/voices/{id}` | Registered reference voice listing, multipart reference WAV upload (`name`, `audio` or `audio_sample`, optional `ref_text`), or voice deletion by ID or name | Speech capability metadata plus stored `audio.voice` records (`audio.voice.deleted` on delete) |
 | `POST /v1/audio/transcriptions` / `POST /v1/audio/translations` | Multipart WAV `file` (bounded to `audio_input.max_samples`), optional `model`, `language`, `prompt`, `response_format` (`json`, `text`, `verbose_json`), `temperature`, `stream` | JSON, plain text, `verbose_json`, or SSE `transcript.text.delta` / `transcript.text.done` events |
 | `flare.continuations.v1.ContinuationService` (HTTP/2 gRPC on the same port) | Turn-boundary continuation CRUD, streaming zero-decode `Append`, bidirectional single-branch `Session` (`StartTurn`, `CancelTurn`) | Capability negotiation, in-memory turn continuations, and streamed turn events (see [transactional-continuations.md](transactional-continuations.md)) |
@@ -87,7 +88,10 @@ admission rules, counts every request that reaches it toward
   `input_modalities`, `output_modalities`, `embedding_dim` / `score_dim` on
   stateless encoder cores, plus text-model limits/sampling
   fields or image `resolutions`, `default_resolution`, `image_editing`, and
-  `steps` (`helios/src/server/models.rs`). Generation requests always run on the
+  `steps` (`helios/src/server/models.rs`). Full-duplex step-audio cores report
+  `mode = "realtime"` when dedicated and expose `step_audio_input` geometry
+  (`sample_rate`, `channels`, `samples_per_step`) in both `model_info` and
+  `flare`. Generation requests always run on the
   loaded model and echo its advertised `id`.
 - **Ollama (`GET /api/tags`, `POST /api/show`).** Authenticated with the serving
   key (`Authorization: Bearer KEY` and/or `x-api-key: KEY`; auth errors use
@@ -100,7 +104,8 @@ admission rules, counts every request that reaches it toward
   `video_generation`, `audio_speech`, `audio_transcription`,
   `audio_translation`, `embedding`, `rerank`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
-  `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
+  `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`
+  (adding `"realtime"` to `capabilities` on full-duplex step-audio cores).
   `/api/chat` and `/api/generate` are unsupported.
 
 ## Generation log probabilities
@@ -171,17 +176,21 @@ and Messages reject `prompt_logprobs`.
 ## Transport and admission
 
 Generation uses HTTP JSON, `stream: true` SSE, or persistent WebSockets on
-`GET /v1/responses`. Non-WebSocket `GET /v1/responses` returns HTTP 400
-`invalid_request_error`; background execution, `conversation`, and hosted tools
+`GET /v1/responses` and `GET /v1/realtime`. Non-WebSocket `GET /v1/responses`
+and `GET /v1/realtime` requests return HTTP 400 `invalid_request_error`;
+background execution, `conversation`, and hosted tools
 are unsupported. Anthropic requires `anthropic-version: 2023-06-01`.
 When a serving key is configured (`--api-key-file` overrides `[server]
 api_key`), every authenticated route accepts `Authorization: Bearer KEY` and/or
-`x-api-key: KEY` (every presented credential header must be valid and match the
-serving key; non-Bearer `Authorization` values are rejected even if `x-api-key`
-matches). `/health`, `/metrics`, and `/v1/worker` are unauthenticated.
+`x-api-key: KEY`, and `GET /v1/realtime` additionally accepts browser WebSocket
+subprotocol credentials via `Sec-WebSocket-Protocol: realtime,
+openai-insecure-api-key.KEY` (every presented credential must be valid and match
+the serving key; non-Bearer `Authorization` values or empty subprotocol keys are
+rejected even if another credential matches). `/health`, `/metrics`, and
+`/v1/worker` are unauthenticated.
 
 Browser origin validation (`helios/src/server.rs`,
-`helios/src/server/websocket.rs`) rejects cross-origin browser requests with
+`helios/src/server/websocket.rs`, `helios/src/server/realtime.rs`) rejects cross-origin browser requests with
 HTTP `403` `permission_error` unless the request is same-origin (matching
 `Origin` against `Host`, or HTTP/2 `:authority` when `Host` is absent) or
 matches an exact `http://host[:port]` / `https://host[:port]` entry configured
@@ -190,8 +199,9 @@ rejected). Duplicate, coalesced, or non-UTF-8 `Origin` or `Sec-Fetch-Site`
 headers fail closed, and non-`same-origin`/`none` `Sec-Fetch-Site` values
 require an explicitly allowlisted `Origin`. On HTTP routes, this check runs on
 non-safe methods (methods other than `GET`, `HEAD`, and `OPTIONS`) when no
-serving API key is configured; on `GET /v1/responses` WebSocket upgrades, origin
-validation runs unconditionally regardless of API key configuration.
+serving API key is configured; on `GET /v1/responses` and `GET /v1/realtime`
+WebSocket upgrades, origin validation runs unconditionally regardless of API key
+configuration.
 
 The single-port listener multiplexes HTTP/1.1 (with WebSocket upgrades) and
 HTTP/2 prior knowledge (including gRPC `ContinuationService`) with a `15 s`
@@ -337,6 +347,24 @@ offload, and async-transfer series. Key invariants:
     committed generated tokens for each progressing prefill, resume, decode,
     speculative, or mixed graph; idle/failed steps and init/restore/vision/snapshot
     graphs excluded).
+  - *Full-duplex `GET /v1/realtime` (`StepAudioCapacity`):*
+    `flare_realtime_step_turnaround_seconds` (inbound `StepAudioFrame` queue
+    admission to `Decode` or `Resume` step completion for `step_paced` lanes)
+    and `flare_realtime_step_compute_seconds` (step input packing and
+    submission to `Decode` or `Resume` step completion). Companion gauges and
+    counters (`Snapshot` JSON fields `realtime_*`) export
+    `flare_realtime_active_sessions`, `flare_realtime_sessions_total`,
+    `flare_realtime_active_responses`,
+    `flare_realtime_responses_total{status="completed"|"cancelled"|"failed"}`,
+    `flare_realtime_input_frames_total`, `flare_realtime_output_frames_total`,
+    `flare_realtime_input_audio_nanoseconds_total`,
+    `flare_realtime_output_audio_nanoseconds_total`,
+    `flare_realtime_buffer_overflows_total`,
+    `flare_realtime_buffer_clears_total`,
+    `flare_realtime_step_budget_overruns_total` (completed `step_paced` steps
+    exceeding `samples_per_step / sample_rate`), and
+    `flare_realtime_step_input_starvations_total` (completed continuing
+    `step_paced` steps where the inbound `StepAudioQueue` was open and empty).
 - **Process metrics (Prometheus text only).** Linux scrapes export the standard
   `process_cpu_seconds_total`, `process_resident_memory_bytes`,
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
@@ -761,7 +789,8 @@ changes (`--no-advertise` or `[server] advertise = false` disables on
 | `protocols` | Capability-derived route tokens: `chat-completions,responses,messages,completions,count-tokens,continuations-grpc` for text-output cores, `images-generations` for image-output cores, `videos` for video-output cores, `audio-speech` for streaming speech cores, `embeddings` for `EMBEDDING_F32` encoder cores, `rerank` for scalar `SCORE_F32` encoder cores, or combinations for multimodal output cores |
 | `product` / `id` | `flare` / 16 lowercase hex digits (random 64-bit server-start ID, shared with request IDs like `chatcmpl-<id>-<n>`) |
 
-Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
+Full-duplex step-audio cores additionally include `realtime` in the `protocols`
+list. Per-protocol DNS-SD subtypes (`_responses._sub._ai-gateway._tcp`) are not
 published. Registers after listener and runtime readiness and sends mDNS
 goodbye on stop/failure (killed processes leave SRV/address cached up to 120 s
 and PTR/TXT up to 75 min). Startup failures (UDP 5353, no multicast interface,
@@ -1589,6 +1618,105 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   and `<id>.wav` (bounded by 256 voices and 1 GiB aggregate WAV bytes). `DELETE`
   accepts a voice ID or name, removes both files, and returns
   `{"id": "...", "object": "audio.voice.deleted", "deleted": true}` or HTTP 404.
+
+## Full-duplex realtime audio (`GET /v1/realtime`)
+
+Enabled in two core-determined execution modes:
+
+1. **Step-paced full-duplex audio (`CoreCapabilities::serves_realtime()`).**
+   Autoregressive cores declaring both `ModelContract.step_audio_input`
+   (`StepAudioCapacity`: `sample_rate`, `channels` in `1..=8`,
+   `samples_per_step >= 16`) with paired `STEP_AUDIO_PCM` /
+   `STEP_AUDIO_LENGTH` bindings on every `DECODE` graph and a standalone
+   streaming `AUDIO_PCM_F32` output advertise `"/v1/realtime"` in
+   `model_info.supported_endpoints`, `step_audio_input` in `/v1/models`
+   (`flare.step_audio_input`) and `/v1/model/info`, `"realtime"` in Ollama
+   `capabilities`, and `"realtime"` in mDNS `protocols`. Dedicated non-chat
+   speech and full-duplex cores (empty `assistant_marker`, no tools,
+   reasoning, `reasoning_effort`, `encode`, `prefix_boundary`, or
+   `transcription`) report `model_info.mode = "realtime"` (or `"audio_speech"`
+   when `step_audio_input` is absent), omit chat and gRPC continuation routes
+   from discovery, skip grammar compilation, and reject chat and
+   `ContinuationService` requests with `unsupported_feature`.
+2. **Omni chat-audio realtime (`?mode=omni` or `?mode=audio`).** Chat-capable
+   cores supporting `AUDIO_ENCODE` soft-token injection (`ModelContract.audio_input`,
+   an `AUDIO_ENCODE` graph, a `Prefill` `AudioFeatureSlot` binding, and a Jinja
+   chat template) accept WebSocket upgrades on `GET /v1/realtime` without
+   requiring `step_audio_input` or `AUDIO_PCM_F32`. Optional `?model=<name>`
+   matches `model_id`, `response_model`, and `served_names` (including
+   case-folded punctuation-normalized aliases and `-realtime` suffixes,
+   returning HTTP `404` `model_not_found` for unknown models), and optional
+   `?mode=omni|audio` selects visual+audio (`"omni"`) or audio-only (`"audio"`)
+   turn admission.
+
+- **Upgrade, authentication, and connection limits.** Shares the server-wide
+  WebSocket connection permit pool (`state.websockets`, returning HTTP `429`
+  `rate_limit_error` when full), enforces browser `Origin` and `Sec-Fetch-Site`
+  validation unconditionally (HTTP `403`), bounds message and frame sizes to
+  `max_body_bytes`, and negotiates `Sec-WebSocket-Protocol: map.realtime` or
+  `realtime` when offered. Authentication accepts `Authorization: Bearer KEY`,
+  `x-api-key: KEY`, or `Sec-WebSocket-Protocol` carrying
+  `openai-insecure-api-key.KEY` or `map-api-key.KEY` alongside `realtime` or
+  `map.realtime` without echoing the secret subprotocol token in the
+  `101 Switching Protocols` response.
+- **Omni `map.realtime` and OpenAI Realtime sessions.** On omni chat-audio
+  cores, negotiating `map.realtime` or connecting with `?mode=omni|audio`
+  immediately emits `{"type": "session.queue_done"}` and accepts `session.init`
+  (`fc_duplex`, `mode`, `system_prompt` / `instructions`, `tools`,
+  `enable_thinking`, `max_spoken_tokens`, `max_buffered_audio_units`), replying
+  with `session.created` (`audio_generation: false`). Inbound `input.append`
+  units buffer 16 kHz mono WAV or little-endian `f32` PCM audio (plus base64 or
+  data-URI PNG/JPEG/WebP `video_frames` when `mode == "omni"` and vision is
+  enabled; frames in `"audio"` mode close with `input_mode_error`), emit
+  `listen` acknowledgments while buffering or silent (`force_listen`), cancel
+  in-flight generation on `input.break` or barge-in, and execute native
+  `AUDIO_ENCODE` soft-token chat turns streaming `response.output.delta` +
+  `response.done` (or `fc_duplex` `response.unit.started`,
+  `response.think.*`, `response.tool_call.*`, `response.spoken.*`, and
+  `response.unit.committed`), closing cleanly on `session.close` with
+  `session.closed`. Connecting without `map.realtime` or `?mode=omni|audio`
+  emits OpenAI `session.created` (`modalities: ["text"]`) and accepts
+  `session.update`, `input_audio_buffer.append` / `commit` / `clear`,
+  `conversation.item.create`, `response.create`, and `response.cancel`.
+- **Session configuration (`session.created`, `session.update`,
+  `session.updated`).** Immediately emits `session.created` advertising
+  `input_audio_sample_rate`, `input_audio_channels`, `samples_per_step`,
+  `output_audio_sample_rate`, `output_audio_channels`, `input_audio_format`
+  (`"pcm16"` default or `"pcm_f32"`), `output_audio_format` (`"pcm16"` default
+  or `"pcm_f32"`), `modalities` (`["text", "audio"]` when the core produces
+  `TEXT_TOKENS`, otherwise `["audio"]`), `turn_detection: {"type": "full_duplex"}`,
+  `temperature`, and `max_response_output_tokens` (`"inf"` default or positive
+  integer). `session.update` validates updates atomically and replies with
+  `session.updated`; `"server_vad"` and `"semantic_vad"` in
+  `session.turn_detection` are rejected explicitly with a `status: 400`
+  `unsupported_feature` error event because `GET /v1/realtime` executes
+  continuous step-paced duplex inference rather than server-side VAD turn
+  segmentation.
+- **Inbound audio framing and backpressure (`input_audio_buffer.append`,
+  `input_audio_buffer.commit`, `input_audio_buffer.clear`).** `append` decodes
+  base64 little-endian interleaved `pcm16` or finite `pcm_f32` samples into a
+  connection-local planar staging buffer and slices `samples_per_step` frames
+  into a bounded 64-frame `StepAudioQueue`. Each frame paces exactly one
+  `DECODE` step on a continuous `ignore_eos: true` + `PrefixCacheWritePolicy::NoStore`
+  generation that reserves its full KV page ceiling upfront without preemption
+  and imposes no age-pricing penalty on concurrent requests while awaiting
+  inbound frames. Queue overflow returns a `status: 429`
+  `input_audio_buffer_overflow` error event without dropping or misaligning
+  staged samples. `commit` flushes any `1..samples_per_step` partial tail as a
+  zero-padded `StepAudioFrame` (`STEP_AUDIO_LENGTH = tail_samples`) and emits
+  `input_audio_buffer.committed` without resetting or restarting the active
+  generation. `clear` empties both the connection-local staging tail and any
+  unconsumed queued frames, emitting `input_audio_buffer.cleared`.
+- **Outbound duplex stream and cancellation (`response.created`,
+  `response.audio.delta`, `response.audio_transcript.delta`, `response.cancel`,
+  `response.done`).** The continuous response starts on the first framed audio
+  push (or explicit `response.create`), emitting `response.created`, base64
+  interleaved `response.audio.delta` chunks in `output_audio_format`,
+  UTF-8-reassembled `response.audio_transcript.delta` text chunks (suppressing
+  EOS and `rejected_tokens`), and `response.done` upon context completion or
+  `response.cancel`. Both `response.cancel` and socket disconnect drain the
+  active generation through GPU fence retirement before releasing the HTTP
+  ingress and WebSocket connection permits.
 
 ## Audio transcription and translation
 

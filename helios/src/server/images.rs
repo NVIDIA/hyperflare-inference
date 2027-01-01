@@ -3198,6 +3198,7 @@ pub(crate) mod tests {
             score_dim: None,
             speech: None,
             transcription: None,
+            step_audio_input: None,
             image_outputs: variants
                 .iter()
                 .enumerate()
@@ -4131,6 +4132,7 @@ pub(crate) mod tests {
             handoff_put: None,
             prefix_handoff: None,
             prederived_cache_salt: None,
+            step_audio: None,
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])
