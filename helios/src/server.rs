@@ -497,9 +497,11 @@ impl ServingRuntime {
         }
     }
 
-    fn cancel_cache_resize(&self) {
-        if let Self::Text { model, .. } = self {
-            model.cancel_cache_resize();
+    fn cancel_admin_drains(&self) {
+        match self {
+            Self::Text { model, .. } => model.cancel_admin_drains(),
+            Self::Diffusion(diffusion) => diffusion.cancel_admin_drains(),
+            Self::Encode(encode) => encode.cancel_admin_drains(),
         }
     }
 
@@ -1171,6 +1173,68 @@ pub(super) fn validate_encode_http_capabilities(
     }
     Ok(())
 }
+async fn serve_http_until_shutdown(
+    listener: listener::HttpListener,
+    router: Router,
+    shutdown_rx: oneshot::Receiver<()>,
+    shutdown_state: Arc<HttpState>,
+    runtime_model: ServingRuntime,
+) -> Result<()> {
+    let (drain_tx, drain_rx) = oneshot::channel();
+    let mut serving = tokio::spawn(async move {
+        listener::serve_http(listener, router, async {
+            let _ = drain_rx.await;
+        })
+        .await
+    });
+    tokio::select! {
+        result = &mut serving => {
+            runtime_model.request_stop();
+            return result
+                .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?
+                .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))));
+        }
+        _ = shutdown_rx => {}
+    }
+    shutdown_state.frontend_slots.close();
+    shutdown_state.ingress_slots.close();
+    shutdown_state.signal_shutdown();
+    let _ = drain_tx.send(());
+    let serve_result = match tokio::time::timeout(
+        listener::DEFAULT_SHUTDOWN_GRACE + Duration::from_secs(1),
+        &mut serving,
+    )
+    .await
+    {
+        Ok(result) => result
+            .map_err(|error| {
+                Error::Execution(ExecutionError::Worker(Failure::caused_by(
+                    error.to_string(),
+                    error,
+                )))
+            })
+            .and_then(|inner| {
+                inner.map_err(|error| {
+                    Error::Execution(ExecutionError::Worker(Failure::caused_by(
+                        error.to_string(),
+                        error,
+                    )))
+                })
+            }),
+        Err(_) => {
+            serving.abort();
+            let _ = serving.await;
+            Ok(())
+        }
+    };
+    // Signal native runtime stop after the HTTP grace window completes and before
+    // `block_on` exits and drops the Tokio `Runtime`, so detached `spawn_blocking`
+    // admin calls waiting on the worker unblock before `Runtime::drop` without
+    // aborting active inference requests during the grace window.
+    runtime_model.request_stop();
+    serve_result
+}
+
 impl Server {
     /// # Safety
     /// The caller owns stable, exclusive prepared resources until close confirms
@@ -1522,36 +1586,14 @@ impl Server {
                     );
                     worker_alive.store(true, Ordering::Release);
                     let _ = ready_tx.send(Ok(address));
-                    let (drain_tx, drain_rx) = oneshot::channel();
-                    let mut serving = tokio::spawn(async move {
-                        listener::serve_http(listener, router, async {
-                            let _ = drain_rx.await;
-                        })
-                        .await
-                    });
-                    tokio::select! {
-                        result=&mut serving=>{runtime_model.request_stop();return result.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?.map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))));},
-                        _=shutdown_rx=>{}
-                    }
-                    shutdown_state.frontend_slots.close();
-                    shutdown_state.ingress_slots.close();
-                    shutdown_state.signal_shutdown();
-                    let _ = drain_tx.send(());
-                    match tokio::time::timeout(
-                        listener::DEFAULT_SHUTDOWN_GRACE + Duration::from_secs(1),
-                        &mut serving,
+                    serve_http_until_shutdown(
+                        listener,
+                        router,
+                        shutdown_rx,
+                        shutdown_state,
+                        runtime_model,
                     )
                     .await
-                    {
-                        Ok(result) => result
-                            .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error))))?
-                            .map_err(|error| Error::Execution(ExecutionError::Worker(Failure::caused_by(error.to_string(), error)))),
-                        Err(_) => {
-                            serving.abort();
-                            let _ = serving.await;
-                            Ok(())
-                        }
-                    }
                 })
             }) {
             Ok(thread) => thread,
@@ -1747,7 +1789,7 @@ impl Server {
             // Closing retains admitted permits but permanently prevents resume,
             // before the HTTP worker can observe its shutdown signal.
             self.state.ingress_slots.close();
-            self.runtime.cancel_cache_resize();
+            self.runtime.cancel_admin_drains();
             self.state.signal_shutdown();
         }
         if let Some(stop) = control.stop.take() {
@@ -2174,12 +2216,15 @@ fn ingress_drain_poll(state: &HttpState) -> Option<bool> {
 async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
     let started = Instant::now();
     loop {
+        if *state.shutdown_tx.borrow() || !state.runtime.healthy() {
+            return false;
+        }
         match ingress_drain_poll(state) {
             Some(true) => return true,
             None => return false,
             Some(false) => {}
         }
-        if !state.runtime.healthy() || started.elapsed() >= timeout {
+        if started.elapsed() >= timeout {
             return false;
         }
         let remaining = timeout.saturating_sub(started.elapsed());
@@ -2340,9 +2385,21 @@ async fn sleep_handler(
         }
     }
     if !already_sleeping && !wait_for_ingress_drain(&state, params.timeout).await {
+        if *state.shutdown_tx.borrow() || !state.runtime.healthy() {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "prepared model runtime is unavailable",
+            );
+        }
         return error(
             StatusCode::CONFLICT,
             "timed out waiting for active requests to finish before sleep",
+        );
+    }
+    if *state.shutdown_tx.borrow() || !state.runtime.healthy() {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "prepared model runtime is unavailable",
         );
     }
     // Native sleep is now starting and cannot be cancelled; transfer admin_lock,

@@ -3049,10 +3049,17 @@ impl ModelRuntime {
         let state = self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
         (state.sleep, state.visible_progressive())
     }
+    /// Cancel in-flight admin drains (KV cache shrink and VMM sleep/wake entry)
+    /// so server shutdown does not wait for admin drain timeouts while active
+    /// inference requests finish within the HTTP shutdown grace window.
+    pub(super) fn cancel_admin_drains(&self) {
+        self.balloon_cancel.store(true, Ordering::Release);
+    }
+
     /// Cancel the drain for a KV cache shrink so
     /// server shutdown does not wait for the resize timeout.
     pub fn cancel_cache_resize(&self) {
-        self.balloon_cancel.store(true, Ordering::Release);
+        self.cancel_admin_drains();
     }
     /// Live KV cache capacity for `GET /v1/cache/capacity`, sampled without blocking the worker.
     pub fn cache_capacity_status(&self) -> crate::execution::CacheCapacityStatus {
@@ -3101,6 +3108,12 @@ impl ModelRuntime {
         }
         if let Some(chunk_bytes) = host_vmm_chunk_bytes {
             crate::execution::validate_host_vmm_sleep_request(level, chunk_bytes)?;
+        }
+        if self.balloon_cancel.load(Ordering::Acquire) {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "native model runtime is stopping",
+            ));
         }
         let controller = self
             .sleep_controller
@@ -4135,6 +4148,10 @@ impl<'a> Worker<'a> {
                 .is_some_and(|c| c.load(Ordering::Acquire))
     }
 
+    fn admin_drain_cancelled(&self) -> bool {
+        self.balloon_cancelled()
+    }
+
     fn resolve_cluster_balloon_geometry<E: RuntimeExecutor>(
         &mut self,
         executor: &mut E,
@@ -4888,6 +4905,12 @@ impl<'a> Worker<'a> {
         host_vmm_chunk_bytes: Option<usize>,
         warm_index: Option<bool>,
     ) -> Result<SleepReport> {
+        if self.admin_drain_cancelled() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "native model runtime is stopping",
+            ));
+        }
         let controller = self
             .sleep_controller
             .lock()
@@ -5012,7 +5035,7 @@ impl<'a> Worker<'a> {
         let started = std::time::Instant::now();
         // Drain any remaining requests or in-flight GPU frames before touching VMM mappings.
         while self.has_in_flight_work(executor) {
-            if self.stop.load(Ordering::Acquire) {
+            if self.admin_drain_cancelled() {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "native model runtime is stopping",
@@ -5097,7 +5120,7 @@ impl<'a> Worker<'a> {
                     {
                         break;
                     }
-                    if self.stop.load(Ordering::Acquire) {
+                    if self.admin_drain_cancelled() {
                         return Err(Error::admission(
                             AdmissionError::Unavailable,
                             "native model runtime is stopping",
@@ -5128,7 +5151,7 @@ impl<'a> Worker<'a> {
                     if !has_pending {
                         break;
                     }
-                    if self.stop.load(Ordering::Acquire) {
+                    if self.admin_drain_cancelled() {
                         return Err(Error::admission(
                             AdmissionError::Unavailable,
                             "native model runtime is stopping",
@@ -5181,7 +5204,7 @@ impl<'a> Worker<'a> {
                 {
                     break;
                 }
-                if self.stop.load(Ordering::Acquire) {
+                if self.admin_drain_cancelled() {
                     return Err(Error::admission(
                         AdmissionError::Unavailable,
                         "native model runtime is stopping",
@@ -5205,6 +5228,12 @@ impl<'a> Worker<'a> {
                     store.has_confirmed_host_copy(key) != Some(false)
                 });
             }
+        }
+        if self.admin_drain_cancelled() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "native model runtime is stopping",
+            ));
         }
         let reset = self.scheduler.reset_prefix_cache()?;
         self.flush_store_evictions();
@@ -5330,6 +5359,12 @@ impl<'a> Worker<'a> {
         executor: &mut E,
         mode: crate::execution::WakeMode,
     ) -> Result<WakeReport> {
+        if self.admin_drain_cancelled() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "native model runtime is stopping",
+            ));
+        }
         if let crate::execution::WakeMode::ProgressiveHostVmm { upgrade_chunk_bytes } = mode {
             crate::execution::validate_progressive_chunk_bytes(
                 "upgrade_chunk_bytes",
