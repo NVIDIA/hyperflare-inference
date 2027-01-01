@@ -292,6 +292,25 @@ impl RequestScheduler {
         }
         self.reclaim_fits(Some(id), need_pages, snapshots)
     }
+
+    /// Whether `id` may be pinned for a copy to the host store. `export_fits` decides
+    /// while `next` could be admitted with nothing pinned for an export. Otherwise `next`
+    /// waits for running requests whether or not `id` is pinned, and the pin only has to
+    /// leave room for every running decode's next step. Read-only.
+    pub fn copyout_fits(&self, id: CheckpointId, next: Option<NextAdmission>) -> bool {
+        self.export_fits(id, next)
+            || next.is_some_and(|next| {
+                !self.admission_fits(next) && self.export_fits(id, None)
+            })
+    }
+
+    /// Whether `next` fits beside every running decode's next step with nothing pinned
+    /// for an export. Read-only.
+    pub(super) fn admission_fits(&self, next: NextAdmission) -> bool {
+        let pages =
+            self.admission_pages(next.prompt_tokens, next.max_new_tokens, next.growable, 0);
+        self.reclaim_fits(None, self.decode_growth_pages() + pages, 1)
+    }
 }
 
 #[cfg(test)]

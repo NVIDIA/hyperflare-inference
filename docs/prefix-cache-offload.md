@@ -548,7 +548,11 @@ tickets.
 each step: polling completions, applying inbound/outbound results, delivering
 logical eviction notices (including compaction lineage), refreshing recency via
 `reused`, submitting `store` (taking copy-out pins before the next admission),
-and retrying capacity deferrals after progress.
+and retrying capacity deferrals after progress. `RequestScheduler::copyout_fits`
+postpones a copy-out while its pin would keep the next eligible request out and
+that request would otherwise fit. A request that cannot be admitted with nothing
+pinned waits for running requests either way, so it postpones no copy-out; the
+pin then only has to leave room for every running decode's next step.
 
 Admission prices saved prefill time via the scheduler's read-only prefill-delta
 estimator over prepared graph timings (covering terminal/scored variants,

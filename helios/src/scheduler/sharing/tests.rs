@@ -474,6 +474,35 @@ fn headroom_counts_siblings_that_stay_reclaimable_and_agrees_with_admission() {
 }
 
 #[test]
+fn admission_without_an_export_agrees_with_ensure_resources() {
+    for pages in 1..=10 {
+        let (s, _) = branched();
+        let predicted = s.admission_fits(next(pages));
+        let (mut s, _) = branched();
+        assert_eq!(predicted, s.ensure_resources(pages, 1).is_ok(), "{pages} pages");
+    }
+    // An export pin can only take room away from the next request.
+    let (s, [_, b, _]) = branched();
+    for pages in 1..=10 {
+        assert!(!s.export_fits(b, Some(next(pages))) || s.admission_fits(next(pages)));
+    }
+}
+
+#[test]
+fn a_copyout_yields_only_to_a_request_it_can_let_in() {
+    // Three pages are free, the sibling's page is reclaimable and the chain holds two.
+    let (s, [_, b, _]) = branched();
+    for pages in 1..=10 {
+        let fits = s.export_fits(b, Some(next(pages)));
+        let held_up_by_the_pin = !fits && s.admission_fits(next(pages));
+        assert_eq!(s.copyout_fits(b, Some(next(pages))), !held_up_by_the_pin, "{pages} pages");
+    }
+    assert!(!s.copyout_fits(b, Some(next(5))));
+    assert!(s.copyout_fits(b, Some(next(10))));
+    assert!(s.copyout_fits(b, None));
+}
+
+#[test]
 fn headroom_gives_back_compactable_snapshots_but_not_pinned_ones() {
     // The fourth snapshot id is taken too, so a restore ticket needs a reclaimed one.
     let build = |pin_sibling: bool| {

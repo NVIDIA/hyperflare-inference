@@ -9920,6 +9920,47 @@ fn local_copyout_discards_an_evicted_unpinned_deferral() {
 
 
 #[test]
+fn local_copyout_runs_while_the_next_request_cannot_fit_anyway() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 3;
+    fixture.config.limits.max_sequence_tokens = 192;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(flare_selene::StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    worker
+        .scheduler
+        .admit(RequestSpec {
+            prompt: vec![5; 100],
+            message_boundaries: vec![],
+            conditioning: vec![],
+            max_new_tokens: 4,
+            grammar_constrained: false,
+            prompt_logprobs: false,
+            prefill_only: false,
+            growable_output: true,
+            preserve_message_anchor: false,
+            cache_write_policy: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(worker.scheduler.free_writable_page_count(), 0);
+    // Three pages are needed and the running request holds two of them: postponing the
+    // copy would not let this request in.
+    let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
+    worker.pending.push_back(incoming);
+    worker.service_store().unwrap();
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(pins(&worker, id), 1);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(fixture.metrics.copyout_headroom_deferrals.load(Ordering::Relaxed), 0);
+    complete_store(&mut worker, id, true);
+    worker.service_store().unwrap();
+    assert_eq!(pins(&worker, id), 0);
+}
+
+#[test]
 fn local_copyout_rechecks_headroom_after_each_queued_pin() {
     let mut fixture = Fixture::new();
     fixture.config.limits.pages = 3;
