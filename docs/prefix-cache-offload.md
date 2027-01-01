@@ -11,7 +11,10 @@ storage, completed restores publish ordinary GPU checkpoints following
 retain buffers independently of waiting requests.
 
 Host offload is explicit (`flare run` retains nothing unless memory, disk, or a
-pool is configured; see [CLI design](cli-design.md)). Captured graphs always use
+pool is configured; see [CLI design](cli-design.md)). On zero-KV cores
+(stateless `ENCODE` and pure-diffusion cores without `KV_PAGES`),
+`--lossless-kv-compression` and `--prefix-cache-*` options are ignored with a
+startup warning. Captured graphs always use
 the raw layout; preparation may add an optional codec layout. This document
 names Linux mechanisms (`mmap`, `O_DIRECT`, `io_uring`, `flock`, `fallocate`,
 `SCHED_BATCH`); via `eos/` (`flare-eos`), Windows uses `VirtualAlloc`,

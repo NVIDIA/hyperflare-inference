@@ -854,6 +854,27 @@ impl LoadCatalog {
             crate::core::schema::ContractMode::DiffusionOnly
                 | crate::core::schema::ContractMode::Encode
         );
+        let physical_zero_kv = zero_kv
+            && serving.page_tokens == 0
+            && serving
+                .model_contract
+                .as_ref()
+                .and_then(|m| m.cache.as_ref())
+                .is_none_or(|c| c.page_tokens == 0)
+            && !cores.iter().any(|core| {
+                core.allocations
+                    .iter()
+                    .any(|a| a.sizing.as_ref().is_some_and(|s| s.capacity == 1))
+            });
+        if physical_zero_kv {
+            let ignored = options.strip_zero_kv_cache_options();
+            if !ignored.is_empty() {
+                eprintln!(
+                    "Ignoring {} for this load: model core has no KV cache.",
+                    ignored.join(", ")
+                );
+            }
+        }
         let dedicated_transcription = serving
             .model_contract
             .as_ref()

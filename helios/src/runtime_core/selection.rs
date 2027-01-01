@@ -85,6 +85,67 @@ impl LoadOptions {
             .unwrap_or(if cfg!(windows) { 4 } else { 1 })
     }
 
+    /// Reset KV-cache and prefix-cache options that do not apply to zero-KV (`page_tokens == 0`)
+    /// `ENCODE` and diffusion cores, returning the ignored setting names when any active setting
+    /// was cleared.
+    pub fn strip_zero_kv_cache_options(&mut self) -> Vec<&'static str> {
+        let mut ignored = Vec::new();
+        if self.kv_cache_limit != super::KvCacheLimit::Auto {
+            self.kv_cache_limit = super::KvCacheLimit::Auto;
+            ignored.push("kv_cache_limit");
+        }
+        let warn_kv_extend = !matches!(
+            self.kv_cache_extend,
+            super::KvCacheExtend::Auto | super::KvCacheExtend::Off
+        );
+        self.kv_cache_extend = super::KvCacheExtend::Auto;
+        if warn_kv_extend {
+            ignored.push("kv_cache_extend");
+        }
+        if self.prefix_cache.compression != crate::offload::KvCompression::Off {
+            self.prefix_cache.compression = crate::offload::KvCompression::Off;
+            ignored.push("lossless_kv_compression");
+        }
+        if self.prefix_cache.memory_bytes.unwrap_or(0) != 0 {
+            ignored.push("prefix_cache_memory");
+        }
+        self.prefix_cache.memory_bytes = None;
+        if self.prefix_cache.disk.is_some() && self.prefix_cache.disk_limit != Some(0) {
+            ignored.push("prefix_cache_disk");
+        }
+        if self.prefix_cache.disk_limit.unwrap_or(0) != 0 {
+            ignored.push("prefix_cache_disk_limit");
+        }
+        self.prefix_cache.disk = None;
+        self.prefix_cache.disk_limit = None;
+        if self.prefix_cache.pool.take().is_some() {
+            ignored.push("prefix_cache_pool");
+        }
+        if !self.prefix_cache.drain_on_shutdown.is_zero() {
+            self.prefix_cache.drain_on_shutdown = std::time::Duration::ZERO;
+            ignored.push("prefix_cache_drain_on_shutdown");
+        }
+        if !self.prefix_cache.max_age.is_zero() {
+            self.prefix_cache.max_age = std::time::Duration::ZERO;
+            ignored.push("prefix_cache_max_age");
+        }
+        if self.prefix_cache_background_batch_bytes.take().is_some() {
+            ignored.push("prefix_cache_background_batch_bytes");
+        }
+        ignored
+    }
+
+    /// Borrow `self` unchanged when `!zero_kv`, or return an owned copy with KV-cache and
+    /// prefix-cache options stripped to zero-KV defaults when `zero_kv` is true.
+    pub fn normalized_for_zero_kv(&self, zero_kv: bool) -> std::borrow::Cow<'_, Self> {
+        if !zero_kv {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut stripped = self.clone();
+        stripped.strip_zero_kv_cache_options();
+        std::borrow::Cow::Owned(stripped)
+    }
+
     pub(super) fn validate_embedding_resident_scales(
         &self,
         has_tables: bool,
@@ -339,20 +400,6 @@ impl LoadOptions {
                 .is_ok_and(crate::execution::GraphKind::is_text_forward)
         });
         let has_vision = execution.graphs.iter().any(|g| g.kind == "vision");
-        let zero_kv = config.get("page_tokens").and_then(Value::as_u64) == Some(0);
-        if zero_kv
-            && (self.prefix_cache.enabled()
-                || self.prefix_cache.compression != crate::offload::KvCompression::Off)
-        {
-            return Err(invalid(
-                "prefix cache offload is not supported for models without a KV cache",
-            ));
-        }
-        if zero_kv && self.kv_cache_limit != super::KvCacheLimit::Auto {
-            return Err(invalid(
-                "KV cache limits are not supported for models without a KV cache",
-            ));
-        }
         let completion_token_capacity = crate::execution::resolve_completion_token_capacity(execution.completion_token_capacity);
         let prepared = usize::try_from(execution.max_active)
             .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
@@ -3053,19 +3100,79 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // Reject --prefix-cache host/disk offload flags on diffusion / zero-KV cores.
-        let mut offload = LoadOptions::default();
-        offload.prefix_cache.memory_bytes = Some(1 << 30);
-        let mut cfg = serde_json::json!({ "page_tokens": 0 });
-        assert!(offload.select(&mut [make_diffusion_core()], &mut cfg).is_err());
+        // Zero-KV diffusion and stateless ENCODE cores strip active KV/prefix-cache settings
+        // and report exact setting names while keeping explicit disabled overrides silent.
+        let mut disabled_noop = LoadOptions {
+            kv_cache_extend: crate::runtime_core::KvCacheExtend::Off,
+            ..Default::default()
+        };
+        disabled_noop.prefix_cache.memory_bytes = Some(0);
+        disabled_noop.prefix_cache.disk = Some(std::path::PathBuf::from("/tmp/flare-pcache"));
+        disabled_noop.prefix_cache.disk_limit = Some(0);
+        assert!(disabled_noop.strip_zero_kv_cache_options().is_empty());
+        assert_eq!(
+            disabled_noop.kv_cache_extend,
+            crate::runtime_core::KvCacheExtend::Auto
+        );
+        assert_eq!(
+            disabled_noop.prefix_cache,
+            crate::offload::PrefixCacheOffload::default()
+        );
 
-        // Reject --kv-cache-limit on diffusion / zero-KV cores.
-        let kv_limited = LoadOptions {
+        let mut offload = LoadOptions::default();
+        offload.prefix_cache.compression = crate::offload::KvCompression::Gpu;
+        offload.prefix_cache.memory_bytes = Some(1 << 30);
+        offload.prefix_cache.disk = Some(std::path::PathBuf::from("/tmp/flare-pcache"));
+        offload.prefix_cache.disk_limit = Some(2 << 30);
+        offload.prefix_cache.pool = Some(crate::offload::PoolOptions {
+            address: crate::offload::parse_pool_address("127.0.0.1:9100").unwrap(),
+            ca: None,
+            cert: None,
+            key: None,
+            token_file: None,
+        });
+        offload.prefix_cache.drain_on_shutdown = std::time::Duration::from_secs(30);
+        offload.prefix_cache.max_age = std::time::Duration::from_secs(120);
+        offload.prefix_cache_background_batch_bytes = Some(8 << 20);
+        let mut cfg = serde_json::json!({ "page_tokens": 0 });
+        assert!(offload.select(&mut [make_diffusion_core()], &mut cfg).is_ok());
+        let stripped_offload = offload.strip_zero_kv_cache_options();
+        assert_eq!(
+            stripped_offload,
+            vec![
+                "lossless_kv_compression",
+                "prefix_cache_memory",
+                "prefix_cache_disk",
+                "prefix_cache_disk_limit",
+                "prefix_cache_pool",
+                "prefix_cache_drain_on_shutdown",
+                "prefix_cache_max_age",
+                "prefix_cache_background_batch_bytes",
+            ]
+        );
+        assert_eq!(
+            offload.prefix_cache,
+            crate::offload::PrefixCacheOffload::default()
+        );
+        assert_eq!(offload.prefix_cache_background_batch_bytes, None);
+
+        let mut kv_limited = LoadOptions {
             kv_cache_limit: crate::runtime_core::KvCacheLimit::Context,
+            kv_cache_extend: crate::runtime_core::KvCacheExtend::Ram,
             ..Default::default()
         };
         let mut cfg = serde_json::json!({ "page_tokens": 0 });
-        assert!(kv_limited.select(&mut [make_diffusion_core()], &mut cfg).is_err());
+        assert!(kv_limited.select(&mut [make_diffusion_core()], &mut cfg).is_ok());
+        let stripped_kv = kv_limited.strip_zero_kv_cache_options();
+        assert_eq!(stripped_kv, vec!["kv_cache_limit", "kv_cache_extend"]);
+        assert_eq!(
+            kv_limited.kv_cache_limit,
+            crate::runtime_core::KvCacheLimit::Auto
+        );
+        assert_eq!(
+            kv_limited.kv_cache_extend,
+            crate::runtime_core::KvCacheExtend::Auto
+        );
     }
 
     #[test]

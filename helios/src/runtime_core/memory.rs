@@ -3942,20 +3942,8 @@ impl NativeModel {
         });
         let raw_page_tokens = self.server_config["page_tokens"].as_u64().unwrap_or(0);
         let zero_kv = !has_kv_planes && raw_page_tokens == 0 && contract.cache.page_tokens == 0;
-        if zero_kv {
-            if options.prefix_cache.enabled()
-                || options.prefix_cache.compression != crate::offload::KvCompression::Off
-            {
-                return Err(invalid(
-                    "prefix cache offload is not supported for models without a KV cache",
-                ));
-            }
-            if options.kv_cache_limit != KvCacheLimit::Auto {
-                return Err(invalid(
-                    "KV cache limits are not supported for models without a KV cache",
-                ));
-            }
-        }
+        let options = options.normalized_for_zero_kv(zero_kv);
+        let options = options.as_ref();
         let page_tokens = if zero_kv {
             0
         } else {
@@ -4155,9 +4143,13 @@ impl NativeModel {
         {
             return Ok(CacheSizing::CandidateFits(false));
         }
-        let capture =
-            options.prefix_cache.pool_only_uses_capture_buffer() && self.cluster().is_none();
-        let cfg = &options.prefix_cache;
+        let default_prefix_cache = crate::offload::PrefixCacheOffload::default();
+        let cfg = if zero_kv {
+            &default_prefix_cache
+        } else {
+            &options.prefix_cache
+        };
+        let capture = cfg.pool_only_uses_capture_buffer() && self.cluster().is_none();
         let compression_requested = cfg.compression != crate::offload::KvCompression::Off;
         let codec_layout = if compression_requested {
             let layout = contract.cache.codec_layout.as_ref().ok_or_else(|| {
@@ -4272,13 +4264,13 @@ impl NativeModel {
         }
         let peers = if let Some(cluster) = self.cluster().filter(|_| !probe) {
             agree.pool(crate::offload::shard::PoolOffer {
-                enabled: options.prefix_cache.pool.is_some(),
-                identity: if options.prefix_cache.pool.is_some() {
+                enabled: cfg.pool.is_some(),
+                identity: if cfg.pool.is_some() {
                     super::model::offload_identity(&self.server_config)?
                 } else {
                     [0; 32]
                 },
-                layout: if options.prefix_cache.pool.is_none() {
+                layout: if cfg.pool.is_none() {
                     [0; 16]
                 } else {
                     flare_selene::geometry::fingerprint(&geometry)
@@ -4286,7 +4278,7 @@ impl NativeModel {
                 codec_profile,
                 rank: cluster.rank,
                 world: cluster.world,
-                gpu_uuid: if options.prefix_cache.pool.is_some() {
+                gpu_uuid: if cfg.pool.is_some() {
                     crate::cuda::device_uuid(self.ranks[0].device)?
                 } else {
                     [0; 16]
@@ -4319,7 +4311,7 @@ impl NativeModel {
         let host_vmm_supported =
             host_vmm_supported_for_cores(&self.ranks, cores, zero_kv, options.kv_cache_extend);
         let mut pool_host_charge = 0u64;
-        if let Some(pool) = options.prefix_cache.pool.as_ref().filter(|_| !probe) {
+        if let Some(pool) = cfg.pool.as_ref().filter(|_| !probe) {
             let (serving_pages, _) = automatic_stage1_fit_pages(
                 automatic,
                 enforce_stage1,
@@ -4380,8 +4372,7 @@ impl NativeModel {
                     registration_context: self.ranks[0].context as usize,
                     budget,
                     peers,
-                    disk: options.prefix_cache.disk.is_some()
-                        && options.prefix_cache.disk_limit != Some(0),
+                    disk: cfg.disk.is_some() && cfg.disk_limit != Some(0),
                 },
                 progress,
                 |approved| match cluster {
@@ -4972,20 +4963,22 @@ impl NativeModel {
                 summary.push_str(&format!(" · limit {}% of GPU memory", fraction * 100.0));
             }
         }
-        match options.kv_cache_limit {
-            KvCacheLimit::Auto
-                if host_class.with_memory_limit(options.memory_limit)
-                    == DeviceMemoryClass::UnifiedShared =>
-            {
-                summary.push_str(&format!(" · KV auto-capped for {active} shared slots"));
-            }
-            KvCacheLimit::Auto | KvCacheLimit::Memory => {}
-            KvCacheLimit::Tokens(tokens) => {
-                summary.push_str(&format!(" · KV target {tokens} tokens"))
-            }
-            KvCacheLimit::Context => summary.push_str(" · KV capped at 1 context"),
-            KvCacheLimit::Concurrency => {
-                summary.push_str(&format!(" · KV capped at {active} contexts"));
+        if !zero_kv {
+            match options.kv_cache_limit {
+                KvCacheLimit::Auto
+                    if host_class.with_memory_limit(options.memory_limit)
+                        == DeviceMemoryClass::UnifiedShared =>
+                {
+                    summary.push_str(&format!(" · KV auto-capped for {active} shared slots"));
+                }
+                KvCacheLimit::Auto | KvCacheLimit::Memory => {}
+                KvCacheLimit::Tokens(tokens) => {
+                    summary.push_str(&format!(" · KV target {tokens} tokens"))
+                }
+                KvCacheLimit::Context => summary.push_str(" · KV capped at 1 context"),
+                KvCacheLimit::Concurrency => {
+                    summary.push_str(&format!(" · KV capped at {active} contexts"));
+                }
             }
         }
         if !zero_kv

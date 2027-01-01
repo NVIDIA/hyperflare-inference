@@ -7,12 +7,13 @@
 
 use std::{fmt, num::NonZeroU64, str::FromStr};
 
-/// The history capacity to retain in the shared physical page pool.
+/// The history capacity to retain in the shared physical page pool. Ignored on zero-KV cores.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KvCacheLimit {
     /// Automatic policy: `memory` on discrete and dedicated unified-memory GPUs, `shared`
     /// (`max_sequence_tokens + (active - 1) * min(max_sequence_tokens, 32,768)` tokens) on shared
-    /// unified-memory workstations without `--memory-limit`, and a no-op on `zero_kv` cores.
+    /// unified-memory workstations without `--memory-limit`, and a silent no-op on `zero_kv`
+    /// cores (where explicit non-`Auto` modes are stripped with a startup warning).
     #[default]
     Auto,
     Memory,

@@ -332,7 +332,10 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   below the floor (including under a tight explicit `--memory-limit`), `auto`
   spills up to the floor within WDDM non-local/host-RAM bounds while keeping
   device VRAM plus page tables strictly within `--memory-limit`. `auto` is a
-  clean no-op on integrated, unsupported, all-pinned, and `zero_kv` cores.
+  clean no-op on integrated, unsupported, and all-pinned cores; on `zero_kv`
+  cores (stateless `ENCODE` and pure-diffusion cores without `KV_PAGES`),
+  `auto` and `off` are silent no-ops and explicit `ram` or `<TOKENS>` settings
+  are ignored with a startup warning.
 - **Auxiliary embedding tables (PLE / Engram).** `--embedding-table-storage
   auto|disk|ram` (`[defaults]`/`[models.<name>] embedding_table_storage`,
   default `auto`) selects storage tiering automatically from core table bytes
@@ -449,7 +452,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   defaults (centralized `~/.cache/flare/prefix-cache`, discrete single-host warm
   DRAM, `compression = auto`, bounded shutdown drain, graceful degradation under
   `--memory-limit`) remain gated on Section 4 isolation qualification
-  ([TODO.txt](TODO.txt)).
+  ([TODO.txt](TODO.txt)). On `zero_kv` cores (stateless `ENCODE` and
+  pure-diffusion cores without `KV_PAGES`), `--lossless-kv-compression` and
+  `--prefix-cache-*` options are ignored with a startup warning, while
+  autoregressive-only server settings (scheduler policy, disaggregated prefill,
+  and default thinking mode) remain fail-closed.
 - **Disaggregated prefill delegation.** `--prefill-server URL` (repeatable,
   `[server] prefill_servers`) configures a Decode instance to delegate prompt
   prefill to one or more sibling Prefill `flare run` instances sharing the same
@@ -497,8 +504,9 @@ classes outside the serving policy engine:
   `--memory-limit` promotes concurrency and `--kv-cache-limit auto` resolution
   to `unified_dedicated` (`min(max_active, 8)` and `memory`).
 
-`--kv-cache-limit auto` (default, `[memory] kv_cache_limit`) is a clean no-op
-on `zero_kv` cores. `--kv-cache-limit memory` uses
+On `zero_kv` cores, `--kv-cache-limit auto` (default, `[memory] kv_cache_limit`)
+is a silent no-op and explicit `--kv-cache-limit` modes (`memory`, `context`,
+`concurrency`, `<TOKENS>`) are ignored with a startup warning. `--kv-cache-limit memory` uses
 remaining memory for KV; `context` caps useful
 KV history (prompt + generated tokens) at one prepared context; `concurrency`
 caps it at one context per selected active request (concurrency 3 uses three
