@@ -3126,7 +3126,6 @@ impl NativeResources {
         }
     }
 
-    /// Allocate pinned mapped-host 32-bit readiness words and pinned host staging slices
     /// Reports whether this rank runs on Windows single-engine WDDM where `QueuedCopy`
     /// keeps legacy `EventWait` nodes and skips in-graph Engram H2D lowering.
     pub(in crate::runtime_core) fn is_single_engine_wddm(&self) -> Result<bool> {
@@ -3237,12 +3236,7 @@ impl NativeResources {
             scales_stage: Option<(usize, usize)>,
         }
         let mut stage_plan: Vec<PlannedTable> = Vec::with_capacity(tables.len());
-        let mut total_stage_bytes = 0usize;
-        let align64 = |n: usize| -> Result<usize> {
-            n.checked_add(63)
-                .map(|v| v & !63)
-                .ok_or_else(|| invalid("Engram staging alignment overflow"))
-        };
+        let mut layout = engram::InGraphStagingLayout::default();
         for table in tables {
             if grammar_ready_event == Some(table.event.as_str()) {
                 return Err(invalid(format!(
@@ -3253,59 +3247,34 @@ impl NativeResources {
             if !seen.insert(table.event.as_str()) {
                 return Err(invalid("duplicate Engram readiness event in table catalog"));
             }
+            layout.push_table();
             let max_rows = table
                 .max_tokens
                 .checked_mul(table.heads)
                 .ok_or_else(|| invalid("Engram staged row count overflow"))?;
             let (weights_alloc, weights_offset, weights_buf_bytes, weights_mem) =
                 resolve_exec_buffer(&table.weights_alloc)?;
-            let weights_stage = if matches!(weights_mem, Memory::Device) {
-                let bytes = max_rows
-                    .checked_mul(table.weights_row_bytes)
-                    .ok_or_else(|| invalid("Engram weights staging byte count overflow"))?;
-                if bytes > weights_buf_bytes {
-                    return Err(invalid(
-                        "Engram staged weights exceed device buffer capacity",
-                    ));
-                }
-                if bytes > 0 {
-                    let off = align64(total_stage_bytes)?;
-                    total_stage_bytes = off
-                        .checked_add(bytes)
-                        .ok_or_else(|| invalid("Engram staging buffer size overflow"))?;
-                    Some((off, bytes))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let weights_stage = layout.plan_plane_stage(
+                "weights",
+                &table.weights_alloc,
+                weights_mem,
+                max_rows,
+                table.weights_row_bytes,
+                weights_buf_bytes,
+            )?;
             let (scales_alloc, scales_stage) = if let Some(scales_name) =
                 table.scales_alloc.as_deref()
             {
                 let (alloc, offset, scales_buf_bytes, scales_mem) =
                     resolve_exec_buffer(scales_name)?;
-                let stage = if matches!(scales_mem, Memory::Device) {
-                    let bytes = max_rows
-                        .checked_mul(table.scales_row_bytes)
-                        .ok_or_else(|| invalid("Engram scales staging byte count overflow"))?;
-                    if bytes > scales_buf_bytes {
-                        return Err(invalid(
-                            "Engram staged scales exceed device buffer capacity",
-                        ));
-                    }
-                    if bytes > 0 {
-                        let off = align64(total_stage_bytes)?;
-                        total_stage_bytes = off
-                            .checked_add(bytes)
-                            .ok_or_else(|| invalid("Engram staging buffer size overflow"))?;
-                        Some((off, bytes))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let stage = layout.plan_plane_stage(
+                    "scales",
+                    scales_name,
+                    scales_mem,
+                    max_rows,
+                    table.scales_row_bytes,
+                    scales_buf_bytes,
+                )?;
                 (Some((alloc, offset)), stage)
             } else {
                 (None, None)
@@ -3318,10 +3287,12 @@ impl NativeResources {
                 scales_stage,
             });
         }
-        let word_bytes = tables
-            .len()
-            .checked_mul(std::mem::size_of::<u32>())
-            .ok_or_else(|| invalid("Engram readiness wait word allocation overflow"))?;
+        let word_bytes = usize::try_from(
+            layout.word_bytes("Engram readiness wait word allocation overflow")?,
+        )
+        .map_err(|_| invalid("Engram readiness wait word allocation overflow"))?;
+        let total_stage_bytes = usize::try_from(layout.stage_bytes())
+            .map_err(|_| invalid("Engram staging buffer size overflow"))?;
         unsafe {
             self.driver
                 .check("cuCtxSetCurrent", (self.driver.context_set)(self.context))?;

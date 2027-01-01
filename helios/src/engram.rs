@@ -1421,6 +1421,23 @@ impl State {
     }
 }
 
+#[derive(Clone)]
+enum FreeWord {
+    Pinned(Arc<PinnedHost>),
+    #[cfg(test)]
+    Atomic(Arc<AtomicU32>),
+}
+
+impl FreeWord {
+    fn address(&self) -> usize {
+        match self {
+            Self::Pinned(buf) => buf.address(),
+            #[cfg(test)]
+            Self::Atomic(word) => word.as_ptr() as usize,
+        }
+    }
+}
+
 /// Host-accessible destination registered by a rank's `Transfers::new` when
 /// `engram_*_weights` and/or `engram_*_scales` live in mapped host memory or in-graph
 /// pinned staging buffers. Direct CPU delivery writes gathered planes into host memory
@@ -1430,7 +1447,7 @@ impl State {
 struct HostTarget {
     weights: Option<(usize, usize)>,
     scales: Option<(usize, usize)>,
-    free_word: Arc<PinnedHost>,
+    free_word: FreeWord,
     ready_word: Option<usize>,
     retired: Arc<AtomicBool>,
 }
@@ -1507,6 +1524,16 @@ impl HostTargets {
                 .iter()
                 .any(|slot| slot.as_ref().is_some_and(|t| t.ready_word.is_some()));
             self.any_ready_word.store(any_ready, Ordering::Release);
+        }
+    }
+
+    fn retire_rank(&self, rank: usize) {
+        let slots = self
+            .ranks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(Some(target)) = slots.get(rank) {
+            target.retired.store(true, Ordering::Release);
         }
     }
 
@@ -1630,6 +1657,17 @@ impl HostTargets {
         let Some((targets, _guard)) = self.begin_delivery(lane) else {
             return;
         };
+        if succeeded {
+            for target in &targets {
+                if let Some(ready_word_host) = target.ready_word {
+                    // SAFETY: `ready_word_host` is owned by `NativeResources` for the
+                    // entire lifetime of `_guard`, and `gather_and_deliver` already
+                    // observed `free_word >= sequence` and completed all plane writes.
+                    unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
+                }
+            }
+            return;
+        }
         let pending: Vec<(usize, usize, &AtomicBool)> = targets
             .iter()
             .filter_map(|target| {
@@ -1645,7 +1683,7 @@ impl HostTargets {
         // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
         // kept alive by `targets` for the entire lifetime of `_guard`.
         unsafe {
-            signal_ready_words(&pending, sequence, succeeded);
+            signal_ready_words(&pending, sequence, false);
         }
     }
 
@@ -1659,6 +1697,17 @@ impl HostTargets {
         let Some((per_lane, _guard)) = self.begin_delivery_lanes(lanes) else {
             return;
         };
+        if succeeded {
+            for target in per_lane.iter().flat_map(|targets| targets.iter()) {
+                if let Some(ready_word_host) = target.ready_word {
+                    // SAFETY: `ready_word_host` is owned by `NativeResources` for the
+                    // entire lifetime of `_guard`, and `gather_and_deliver_batch` already
+                    // observed `free_word >= sequence` and completed all plane writes.
+                    unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
+                }
+            }
+            return;
+        }
         let pending: Vec<(usize, usize, &AtomicBool)> = per_lane
             .iter()
             .flat_map(|targets| targets.iter())
@@ -1675,7 +1724,7 @@ impl HostTargets {
         // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
         // kept alive by `per_lane` for the entire lifetime of `_guard`.
         unsafe {
-            signal_ready_words(&pending, sequence, succeeded);
+            signal_ready_words(&pending, sequence, false);
         }
     }
 }
@@ -3760,7 +3809,7 @@ impl Transfers {
                         HostTarget {
                             weights: host_weights,
                             scales: host_scales,
-                            free_word: Arc::clone(&free_word),
+                            free_word: FreeWord::Pinned(Arc::clone(&free_word)),
                             ready_word: in_graph_ready.map(|(host_ptr, _)| host_ptr),
                             retired: Arc::new(AtomicBool::new(false)),
                         },
@@ -3961,6 +4010,19 @@ impl Transfers {
         // races and premature releases clobbered by a preceding graph's post-launch reset.
         for layer in &self.binding.shared.layers {
             layer.cancelled.store(true, Ordering::Release);
+        }
+    }
+    /// Mark this rank's registered host targets retired without waiting on in-flight
+    /// deliveries or freeing CUDA resources. Called immediately before forgetting executor
+    /// resources on abandoned or undrained teardown so workers drop `DeliveryGuard` instead
+    /// of spinning indefinitely or blocking sibling ranks in `unregister_and_drain`.
+    pub fn retire(&self) {
+        for (i, transfer) in self.layers.iter().enumerate() {
+            if transfer.host_free.is_some()
+                && let Some(layer) = self.binding.shared.layers.get(i)
+            {
+                layer.host_targets.retire_rank(self.binding.rank);
+            }
         }
     }
     pub fn drain(&self) -> Result<()> {
@@ -7621,6 +7683,112 @@ mod tests {
         let _ranks_guard = targets.ranks.lock().unwrap();
         targets.signal_ready(0, 1, true);
         targets.signal_ready_lanes(&[0, 1], 1, false);
+    }
+
+    #[test]
+    fn retiring_abandoned_rank_unblocks_signal_ready_and_sibling_unregister_and_drain() {
+        for (mode, per_rank) in [("shared_lane", false), ("coalesced_lanes", true)] {
+            let targets = Arc::new(HostTargets::new(2, per_rank));
+            let ready0 = Arc::new(AtomicU32::new(0));
+            let free0 = Arc::new(AtomicU32::new(1));
+            let ready1 = Arc::new(AtomicU32::new(0));
+            let free1 = Arc::new(AtomicU32::new(1));
+
+            targets.register(
+                0,
+                HostTarget {
+                    weights: None,
+                    scales: None,
+                    free_word: FreeWord::Atomic(Arc::clone(&free0)),
+                    ready_word: Some(ready0.as_ptr() as usize),
+                    retired: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            targets.register(
+                1,
+                HostTarget {
+                    weights: None,
+                    scales: None,
+                    free_word: FreeWord::Atomic(Arc::clone(&free1)),
+                    ready_word: Some(ready1.as_ptr() as usize),
+                    retired: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            // Success fast-path releases every rank directly without polling `free_word`.
+            if per_rank {
+                targets.signal_ready_lanes(&[0, 1], 1, true);
+            } else {
+                targets.signal_ready(0, 1, true);
+            }
+            assert_eq!(ready0.load(Ordering::Acquire), 1, "{mode}: success fast-path rank 0");
+            assert_eq!(ready1.load(Ordering::Acquire), 1, "{mode}: success fast-path rank 1");
+            ready0.store(0, Ordering::Release);
+            ready1.store(0, Ordering::Release);
+
+            // Error/cancel path for sequence 2: Rank 0 completes Frame 1 and advances free0=2,
+            // while Rank 1 fails/abandons with free1 stuck at 1.
+            let (worker_tx, worker_rx) = mpsc::channel();
+            let targets_worker = Arc::clone(&targets);
+            let worker = thread::spawn(move || {
+                if per_rank {
+                    targets_worker.signal_ready_lanes(&[0, 1], 2, false);
+                } else {
+                    targets_worker.signal_ready(0, 2, false);
+                }
+                let _ = worker_tx.send(());
+            });
+
+            free0.store(2, Ordering::Release);
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while ready0.load(Ordering::Acquire) != 1 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{mode}: healthy rank 0 must release once free_word reaches 2"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(
+                ready1.load(Ordering::Acquire),
+                0,
+                "{mode}: unretired rank 1 must stay 0 while free_word is 1"
+            );
+
+            // Healthy sibling rank 0 starts `unregister_and_drain` (simulating `Transfers::drop`).
+            let (drain_tx, drain_rx) = mpsc::channel();
+            let targets_drain = Arc::clone(&targets);
+            let drainer = thread::spawn(move || {
+                targets_drain.unregister_and_drain(0);
+                let _ = drain_tx.send(());
+            });
+            assert!(
+                drain_rx.recv_timeout(Duration::from_millis(20)).is_err(),
+                "{mode}: unregister_and_drain must wait while DeliveryGuard is held for rank 1"
+            );
+
+            // Abandoned/undrained rank 1 retires its HostTarget before forgetting resources.
+            targets.retire_rank(1);
+
+            if worker_rx.recv_timeout(Duration::from_millis(500)).is_err() {
+                targets.retire_all();
+                let _ = worker.join();
+                let _ = drainer.join();
+                panic!("{mode}: worker did not exit after retire_rank(1)");
+            }
+            if drain_rx.recv_timeout(Duration::from_millis(500)).is_err() {
+                targets.retire_all();
+                let _ = worker.join();
+                let _ = drainer.join();
+                panic!("{mode}: sibling unregister_and_drain deadlocked after retire_rank(1)");
+            }
+            worker.join().unwrap();
+            drainer.join().unwrap();
+            assert_eq!(
+                ready1.load(Ordering::Acquire),
+                1,
+                "{mode}: retired rank 1 ready_word must be released before worker exit"
+            );
+        }
     }
 }
 
