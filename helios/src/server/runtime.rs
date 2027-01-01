@@ -785,6 +785,10 @@ struct Incoming {
     image_slot_required: Option<u64>,
     /// Admitted once already, so the admission counter is not advanced again.
     readmitted: bool,
+    /// Input audio duration recorded once when `AudioEncode` packs this request;
+    /// preserved across `park` and `requeue` so late-pool-answer readmissions do
+    /// not double-count `flare_audio_input_duration_seconds`.
+    audio_input_observed: bool,
     prompt_score_end: usize,
     prompt_scored: usize,
     /// Retry admission only after the relevant progress event occurs.
@@ -3355,6 +3359,7 @@ impl ModelRuntime {
                 host_lookup,
                 image_slot_required: None,
                 readmitted: false,
+                audio_input_observed: false,
                 blocked: None,
                 pool_lookup: None,
                 pool_lookup_started: None,
@@ -7768,12 +7773,15 @@ impl<'a> Worker<'a> {
                 "non-audio completion record reserved field must be zero",
             ));
         }
+        const _: () = assert!(crate::execution::REQUEST_LANES <= u64::BITS as usize);
         let mut prefill = 0;
+        let mut prefill_lane_mask = 0u64;
+        let mut forward_tokens = 0u64;
         // Stage live prefixes until the scheduler validates the entire completion.
         let mut drafts: Option<[(u16, u16); crate::execution::REQUEST_LANES]> = None;
         let mut draft_rounds = 0;
         let mut verification_rounds = 0;
-        if matches!(
+        let is_target_forward = matches!(
             kind,
             GraphKind::Prefill
                 | GraphKind::TerminalPrefill
@@ -7781,25 +7789,35 @@ impl<'a> Worker<'a> {
                 | GraphKind::Decode
                 | GraphKind::Speculative
                 | GraphKind::Mixed
-        ) {
+        );
+        if is_target_forward {
             for (row, lane) in measured_step.lanes.iter().enumerate() {
                 let kind = measured_step.lane_kind(row);
+                let slot = lane.request.slot as usize;
                 let Ok(live) = self.scheduler.request(lane.request) else {
                     continue;
                 };
-                let record = &completion.records[lane.request.slot as usize];
+                let record = &completion.records[slot];
                 if live.error_code.is_some() || !matches!(record.status, 1 | 2) {
                     continue;
                 }
                 if kind.is_prefill() {
-                    prefill += (record.consumed_tokens.max(0) as u64)
+                    let consumed = (record.consumed_tokens.max(0) as u64)
                         .saturating_sub(live.consumed_tokens)
                         .min(lane.tokens as u64);
+                    if consumed > 0 {
+                        prefill += consumed;
+                        forward_tokens += consumed;
+                        debug_assert!(slot < crate::execution::REQUEST_LANES);
+                        prefill_lane_mask |= 1u64 << slot;
+                    }
                 } else if record.generated_tokens > live.generated_tokens as i64 {
                     verification_rounds += 1;
+                    let mut offered_positions = 0usize;
                     if let Some(vector) = record.vector.as_ref() {
                         let offered =
                             (vector.offered_drafts as usize).min(lane.tokens.saturating_sub(1));
+                        offered_positions = offered;
                         if offered > 0 {
                             let accepted_drafts = (vector.accepted_drafts as usize).min(offered);
                             let buf = drafts.get_or_insert_with(|| {
@@ -7815,6 +7833,7 @@ impl<'a> Worker<'a> {
                             }
                         }
                     }
+                    forward_tokens += 1 + offered_positions as u64;
                 }
             }
         }
@@ -7872,7 +7891,37 @@ impl<'a> Worker<'a> {
             drafts.as_ref().map_or(&[][..], |buf| &buf[..draft_rounds]),
         );
         if kind.samples() {
-            self.metrics.model_step(prefill + generated.len() as u64);
+            let mut generated_lane_mask = 0u64;
+            for token in &generated {
+                let slot = token.request.slot as usize;
+                debug_assert!(slot < crate::execution::REQUEST_LANES);
+                generated_lane_mask |= 1u64 << slot;
+            }
+            let progressing_lanes = (prefill_lane_mask | generated_lane_mask).count_ones() as u64;
+            let padding_tokens = if is_target_forward && forward_tokens > 0 {
+                let packed_capacity = if measured_step.packed_token_capacity != 0 {
+                    measured_step.packed_token_capacity
+                } else if let Some(mixed) = &measured_step.mixed {
+                    mixed.prefill_capacity.saturating_add(
+                        measured_step
+                            .batch_capacity
+                            .saturating_sub(1)
+                            .saturating_mul(measured_step.token_capacity),
+                    )
+                } else {
+                    measured_step
+                        .batch_capacity
+                        .saturating_mul(measured_step.token_capacity)
+                };
+                (packed_capacity as u64).saturating_sub(forward_tokens)
+            } else {
+                0
+            };
+            self.metrics.model_step_with_occupancy(
+                prefill + generated.len() as u64,
+                progressing_lanes,
+                padding_tokens,
+            );
         }
         self.metrics.replay_completed(completed_at_ns, completion.timing, prefill);
         self.metrics.media.graph(kind, completion.timing);
@@ -9092,21 +9141,29 @@ impl<'a> Worker<'a> {
         } else if step.kind == GraphKind::AudioEncode {
             let slot = step.lanes[0].request.slot as usize;
             let request = self.active[slot]
-                .as_ref()
+                .as_mut()
                 .ok_or("missing active audio_encode request")?;
             let audio_slot = self
                 .scheduler
                 .request(request.request)?
                 .audio_slot
                 .ok_or("audio_encode request lacks an audio feature slot")?;
-            let audio = request
-                .incoming
-                .prompt
-                .data
-                .audio_reference
-                .as_ref()
-                .ok_or("audio_encode request lacks reference audio")?;
-            inputs.pack_audio_encode(self.config, request.request, audio_slot, audio)?;
+            let (samples_per_channel, sample_rate) = {
+                let audio = request
+                    .incoming
+                    .prompt
+                    .data
+                    .audio_reference
+                    .as_ref()
+                    .ok_or("audio_encode request lacks reference audio")?;
+                inputs.pack_audio_encode(self.config, request.request, audio_slot, audio)?;
+                (audio.samples_per_channel, audio.sample_rate)
+            };
+            if !request.incoming.audio_input_observed {
+                request.incoming.audio_input_observed = true;
+                self.metrics
+                    .observe_audio_input(samples_per_channel, sample_rate);
+            }
         } else {
             crate::model::pack_inputs(
                 inputs,
@@ -11558,6 +11615,7 @@ mod tests {
             host_lookup: true,
             image_slot_required: None,
             readmitted: false,
+            audio_input_observed: false,
             prompt_score_end: 0,
             prompt_scored: 0,
             blocked: None,

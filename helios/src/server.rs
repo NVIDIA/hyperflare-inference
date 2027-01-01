@@ -2786,6 +2786,8 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     };
     let (stats, preparation) = state.input_stats();
     let input_metrics = metrics::input_metrics(stats, preparation);
+    let ws_metrics = state.websockets.metrics_snapshot();
+    let video_metrics = state.videos.as_ref().map(|store| store.metrics_snapshot());
     if format == metrics::Format::Json {
         let learned_drafter = state.runtime.config().has_learned_drafts();
         let snapshot = state.runtime.metrics().snapshot(learned_drafter);
@@ -2798,6 +2800,10 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
             }
             for (name, _, _, count) in input_metrics {
                 object.insert(name.into(), count.into());
+            }
+            object.insert("websocket".into(), serde_json::to_value(ws_metrics).unwrap());
+            if let Some(videos) = video_metrics {
+                object.insert("videos".into(), serde_json::to_value(videos).unwrap());
             }
             if let Some(worker) = state.runtime.persistent_worker_snapshot() {
                 object.insert("persistent_worker".into(), serde_json::to_value(worker).unwrap());
@@ -2827,6 +2833,76 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     }
     for (name, kind, help, value) in input_metrics {
         metrics::metric(&mut text, name, kind, help, value);
+    }
+    for (name, kind, help, value) in [
+        (
+            "websocket_active_connections",
+            "gauge",
+            "Active upgraded WebSocket connections.",
+            ws_metrics.active_connections,
+        ),
+        (
+            "websocket_connection_capacity",
+            "gauge",
+            "Maximum simultaneous upgraded WebSocket connections.",
+            ws_metrics.connection_capacity,
+        ),
+        (
+            "websocket_connections_total",
+            "counter",
+            "Accepted WebSocket upgrades since server start.",
+            ws_metrics.connections_total,
+        ),
+        (
+            "websocket_rejections_total",
+            "counter",
+            "WebSocket upgrades rejected because concurrent connection capacity was full.",
+            ws_metrics.rejections_total,
+        ),
+        (
+            "websocket_cache_bytes",
+            "gauge",
+            "Bytes retained across connection-local store:false WebSocket continuation caches.",
+            ws_metrics.cache_bytes,
+        ),
+        (
+            "websocket_cache_capacity_bytes",
+            "gauge",
+            "Maximum combined bytes retained across connection-local WebSocket continuation caches.",
+            ws_metrics.cache_capacity_bytes,
+        ),
+    ] {
+        metrics::metric(&mut text, name, kind, help, value);
+    }
+    if let Some(videos) = video_metrics {
+        use std::fmt::Write;
+        for (name, help, value) in [
+            (
+                "video_jobs_active",
+                "Queued or in-progress background /v1/videos generation jobs.",
+                videos.active_jobs,
+            ),
+            (
+                "video_store_bytes",
+                "On-disk MP4 and metadata bytes tracked by the /v1/videos job store.",
+                videos.store_bytes,
+            ),
+            (
+                "video_store_capacity_bytes",
+                "Configured on-disk retention byte cap for the /v1/videos job store.",
+                videos.store_capacity_bytes,
+            ),
+        ] {
+            metrics::metric(&mut text, name, "gauge", help, value);
+        }
+        text.push_str("# HELP flare_video_jobs_total Terminal /v1/videos background job outcomes and deletions.\n# TYPE flare_video_jobs_total counter\n");
+        for (status, count) in [
+            ("completed", videos.completed_jobs_total),
+            ("failed", videos.failed_jobs_total),
+            ("deleted", videos.deleted_jobs_total),
+        ] {
+            let _ = writeln!(text, "flare_video_jobs_total{{status=\"{status}\"}} {count}");
+        }
     }
     for (name, help, value) in [
         (

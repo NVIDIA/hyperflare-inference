@@ -2822,6 +2822,10 @@ mod tests {
         }
         // Sliding window decoded all 4 frames in 1 window call!
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 1);
+        let counts = processor.preparation_counts();
+        assert_eq!(counts.decoded_videos, 1);
+        assert_eq!(counts.decoded_video_frames, 4);
+        assert_eq!(counts.prepared_video_chunks, 2);
     }
 
     #[test]
@@ -3125,6 +3129,10 @@ mod tests {
             assert!(!batch.uploads().is_empty());
         }
         assert_eq!(stub.decode_calls.load(Ordering::Relaxed), 1);
+        let counts = processor.preparation_counts();
+        assert_eq!(counts.decoded_videos, 1);
+        assert_eq!(counts.decoded_video_frames, 3);
+        assert_eq!(counts.prepared_video_chunks, 3);
     }
 
     #[test]

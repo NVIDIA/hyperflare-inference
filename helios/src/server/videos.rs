@@ -103,6 +103,8 @@ struct ActiveVideoJob {
 struct SweepState {
     tracked_bytes: u64,
     added_during_sweep: u64,
+    deleted_during_sweep: bool,
+    sweep_epoch: u64,
     last_sweep: Option<Instant>,
     sweeping: bool,
     #[cfg(test)]
@@ -123,6 +125,17 @@ impl Drop for SweepGuard<'_> {
     }
 }
 
+/// Point-in-time `/v1/videos` job and storage telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct VideoStoreSnapshot {
+    pub active_jobs: u64,
+    pub completed_jobs_total: u64,
+    pub failed_jobs_total: u64,
+    pub deleted_jobs_total: u64,
+    pub store_bytes: u64,
+    pub store_capacity_bytes: u64,
+}
+
 /// Filesystem-indexed store for `/v1/videos` jobs and MP4 artifacts.
 ///
 /// Completed MP4s and metadata live exclusively on disk (`<dir>/<id>.mp4` and `<dir>/<id>.json`).
@@ -134,6 +147,9 @@ pub(super) struct VideoStore {
     active: Mutex<HashMap<String, ActiveVideoJob>>,
     sweep_state: Mutex<SweepState>,
     tmp_nonce: AtomicU64,
+    completed_jobs: AtomicU64,
+    failed_jobs: AtomicU64,
+    deleted_jobs: AtomicU64,
 }
 
 impl VideoStore {
@@ -155,6 +171,9 @@ impl VideoStore {
             active: Mutex::new(HashMap::new()),
             sweep_state: Mutex::new(SweepState::default()),
             tmp_nonce: AtomicU64::new(1),
+            completed_jobs: AtomicU64::new(0),
+            failed_jobs: AtomicU64::new(0),
+            deleted_jobs: AtomicU64::new(0),
         };
         store.recover_on_startup();
         store.sweep();
@@ -273,7 +292,7 @@ impl VideoStore {
         }
     }
 
-    fn complete_job(&self, id: &str, mp4_bytes: &[u8], deleted: &AtomicBool) -> bool {
+    fn persist_completed_job(&self, id: &str, mp4_bytes: &[u8], deleted: &AtomicBool) -> bool {
         if deleted.load(Ordering::Acquire) {
             return false;
         }
@@ -317,17 +336,27 @@ impl VideoStore {
             }
         };
 
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        active.remove(id);
-        drop(active);
+        // Hold `self.active` across `deleted` inspection and `record_written_bytes`
+        // (lock order `active` -> `sweep_state`) so a concurrent `delete(id)` either
+        // cancels the active entry before bytes are recorded or runs after the entry
+        // is retired and subtracts the recorded on-disk bytes cleanly.
+        let completed = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if deleted.load(Ordering::Acquire) || active.remove(id).is_none() {
+                false
+            } else {
+                self.completed_jobs.fetch_add(1, Ordering::Relaxed);
+                self.record_written_bytes(mp4_bytes.len() as u64 + json_bytes as u64);
+                true
+            }
+        };
 
-        if deleted.load(Ordering::Acquire) {
+        if !completed {
             let _ = fs::remove_file(self.mp4_path(id));
             let _ = fs::remove_file(self.json_path(id));
             return false;
         }
-        self.record_written_bytes(mp4_bytes.len() as u64 + json_bytes as u64);
-        self.maybe_sweep();
+
         true
     }
 
@@ -354,15 +383,23 @@ impl VideoStore {
         });
         let json_bytes = self.write_record(&record).ok();
 
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        active.remove(id);
-        drop(active);
+        let failed = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if deleted.load(Ordering::Acquire) || active.remove(id).is_none() {
+                false
+            } else {
+                self.failed_jobs.fetch_add(1, Ordering::Relaxed);
+                if let Some(n) = json_bytes {
+                    self.record_written_bytes(n as u64);
+                }
+                true
+            }
+        };
 
-        if deleted.load(Ordering::Acquire) {
+        if !failed {
             let _ = fs::remove_file(self.mp4_path(id));
             let _ = fs::remove_file(self.json_path(id));
-        } else if let Some(n) = json_bytes {
-            self.record_written_bytes(n as u64);
+        } else if json_bytes.is_some() {
             self.maybe_sweep();
         }
     }
@@ -426,9 +463,74 @@ impl VideoStore {
                 false
             }
         };
-        let mp4_removed = fs::remove_file(self.mp4_path(id)).is_ok();
-        let json_removed = fs::remove_file(self.json_path(id)).is_ok();
-        active_removed || mp4_removed || json_removed
+        let (was_sweeping, pre_epoch) = if active_removed {
+            (false, 0)
+        } else {
+            let state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+            (state.sweeping, state.sweep_epoch)
+        };
+        let mp4_path = self.mp4_path(id);
+        let json_path = self.json_path(id);
+        let mp4_len = fs::metadata(&mp4_path).map_or(0, |m| m.len());
+        let json_len = fs::metadata(&json_path).map_or(0, |m| m.len());
+        let mp4_removed = fs::remove_file(mp4_path).is_ok();
+        let json_removed = fs::remove_file(json_path).is_ok();
+        let removed_bytes = if active_removed {
+            0
+        } else {
+            (if mp4_removed { mp4_len } else { 0 }) + (if json_removed { json_len } else { 0 })
+        };
+        if !active_removed && (mp4_removed || json_removed) {
+            self.reconcile_post_unlink_bytes(removed_bytes, was_sweeping, pre_epoch);
+        }
+        let deleted_any = active_removed || mp4_removed || json_removed;
+        if deleted_any {
+            self.deleted_jobs.fetch_add(1, Ordering::Relaxed);
+        }
+        deleted_any
+    }
+
+    fn reconcile_post_unlink_bytes(&self, removed_bytes: u64, was_sweeping: bool, pre_epoch: u64) {
+        let need_reconcile_sweep = {
+            let mut state = self.sweep_state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.sweeping {
+                state.tracked_bytes = state.tracked_bytes.saturating_sub(removed_bytes);
+                state.deleted_during_sweep = true;
+                false
+            } else if !was_sweeping && state.sweep_epoch == pre_epoch {
+                state.tracked_bytes = state.tracked_bytes.saturating_sub(removed_bytes);
+                false
+            } else {
+                // A directory sweep overlapped the file unlink and finished before
+                // `sweep_state` was reacquired; rescan from disk instead of applying
+                // a stale delta that could double-subtract the unlinked bytes.
+                state.sweeping = true;
+                state.sweep_epoch = state.sweep_epoch.wrapping_add(1);
+                state.added_during_sweep = 0;
+                state.deleted_during_sweep = false;
+                true
+            }
+        };
+        if need_reconcile_sweep {
+            self.run_sweep_locked();
+        }
+    }
+
+    pub(super) fn metrics_snapshot(&self) -> VideoStoreSnapshot {
+        let active_jobs = self.active.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        let store_bytes = self
+            .sweep_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tracked_bytes;
+        VideoStoreSnapshot {
+            active_jobs,
+            completed_jobs_total: self.completed_jobs.load(Ordering::Relaxed),
+            failed_jobs_total: self.failed_jobs.load(Ordering::Relaxed),
+            deleted_jobs_total: self.deleted_jobs.load(Ordering::Relaxed),
+            store_bytes,
+            store_capacity_bytes: self.max_bytes,
+        }
     }
 
     fn record_written_bytes(&self, bytes: u64) {
@@ -454,7 +556,9 @@ impl VideoStore {
                 return;
             }
             state.sweeping = true;
+            state.sweep_epoch = state.sweep_epoch.wrapping_add(1);
             state.added_during_sweep = 0;
+            state.deleted_during_sweep = false;
         }
         self.run_sweep_locked();
     }
@@ -466,7 +570,9 @@ impl VideoStore {
                 return;
             }
             state.sweeping = true;
+            state.sweep_epoch = state.sweep_epoch.wrapping_add(1);
             state.added_during_sweep = 0;
+            state.deleted_during_sweep = false;
         }
         self.run_sweep_locked();
     }
@@ -560,6 +666,11 @@ impl VideoStore {
             #[cfg(test)]
             {
                 state.sweep_count += 1;
+            }
+            if state.deleted_during_sweep {
+                state.deleted_during_sweep = false;
+                state.added_during_sweep = 0;
+                continue;
             }
             let added = state.added_during_sweep;
             state.added_during_sweep = 0;
@@ -1585,7 +1696,9 @@ async fn drive_video_job(
     let bg_id = id.clone();
     let bg_deleted = deleted.clone();
     let job = generation.job.clone();
+    let mux_metrics = _ingress.state.as_ref().map(|s| s.runtime.metrics_handle());
     let bg_res = tokio::task::spawn_blocking(move || {
+        let mux_started_ns = super::observation::monotonic_ns();
         let audio = video.audio.as_ref().map(|a| tinymp4::AudioPcmF32 {
             sample_rate: a.sample_rate,
             channels: a.channels,
@@ -1593,7 +1706,13 @@ async fn drive_video_job(
         });
         match tinymp4::mux_mp4_pcm(&video.clip, audio) {
             Ok(mp4_bytes) => {
-                if bg_store.complete_job(&bg_id, &mp4_bytes, &bg_deleted) {
+                if bg_store.persist_completed_job(&bg_id, &mp4_bytes, &bg_deleted) {
+                    if let Some(metrics) = mux_metrics {
+                        let elapsed_ns =
+                            super::observation::monotonic_ns().saturating_sub(mux_started_ns);
+                        metrics.observe_video_mux(elapsed_ns);
+                    }
+                    bg_store.maybe_sweep();
                     job.finish();
                 }
             }
@@ -2090,7 +2209,8 @@ mod tests {
                 Arc::new(tokio::sync::Notify::new()),
             )
             .unwrap();
-        reopened.complete_job("vid_old", &vec![0u8; 700], &del1);
+        assert!(reopened.persist_completed_job("vid_old", &vec![0u8; 700], &del1));
+        reopened.maybe_sweep();
         std::thread::sleep(Duration::from_millis(20));
 
         let rec2 = VideoJobRecord {
@@ -2112,12 +2232,24 @@ mod tests {
                 Arc::new(tokio::sync::Notify::new()),
             )
             .unwrap();
-        reopened.complete_job("vid_new", &vec![1u8; 700], &del2);
+        assert_eq!(reopened.metrics_snapshot().active_jobs, 1);
+        assert!(reopened.persist_completed_job("vid_new", &vec![1u8; 700], &del2));
+        reopened.maybe_sweep();
+
+        let snap = reopened.metrics_snapshot();
+        assert_eq!(snap.active_jobs, 0);
+        assert_eq!(snap.completed_jobs_total, 2);
+        assert_eq!(snap.store_capacity_bytes, 1200);
+        assert!(snap.store_bytes >= 700 && snap.store_bytes <= 1200);
 
         assert!(reopened.get("vid_new").is_some());
         assert!(reopened.get("vid_old").is_none());
+        let before_delete = reopened.metrics_snapshot().store_bytes;
         assert!(reopened.delete("vid_new"));
         assert!(!reopened.delete("vid_new"));
+        let after_delete = reopened.metrics_snapshot();
+        assert_eq!(after_delete.deleted_jobs_total, 1);
+        assert!(after_delete.store_bytes < before_delete);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2968,7 +3100,8 @@ mod tests {
                 Arc::new(tokio::sync::Notify::new()),
             )
             .unwrap();
-        store.complete_job("vid_small_001", &vec![0u8; 512], &del1);
+        assert!(store.persist_completed_job("vid_small_001", &vec![0u8; 512], &del1));
+        store.maybe_sweep();
         assert_eq!(
             store.sweep_state.lock().unwrap().sweep_count,
             1,
@@ -3581,6 +3714,216 @@ mod tests {
         let shutdown = runtime.close();
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_during_in_progress_sweep_triggers_rescan_and_reconciles_store_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare_video_delete_during_sweep_{}_{}",
+            std::process::id(),
+            images::os_random_seed()
+        ));
+        let store = VideoStore::open_with_limits(dir.clone(), 1 << 20, Duration::ZERO).unwrap();
+
+        let rec = VideoJobRecord {
+            id: "vid_sweep_race".to_owned(),
+            object: "video".to_owned(),
+            model: "test-video".to_owned(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            created_at: 100,
+            size: "128x128".to_owned(),
+            seconds: "1".to_owned(),
+            completed_at: None,
+            error: None,
+        };
+        let del = store
+            .register_active(
+                rec,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .unwrap();
+        assert!(store.persist_completed_job("vid_sweep_race", &[0xAB; 1024], &del));
+        store.maybe_sweep();
+        let before = store.metrics_snapshot();
+        assert!(before.store_bytes > 1024);
+
+        // Simulate a delete landing while a directory sweep is already mid-scan.
+        let initial_sweeps = {
+            let mut state = store.sweep_state.lock().unwrap();
+            state.sweeping = true;
+            state.sweep_epoch = state.sweep_epoch.wrapping_add(1);
+            state.added_during_sweep = 0;
+            state.deleted_during_sweep = false;
+            state.sweep_count
+        };
+        assert!(store.delete("vid_sweep_race"));
+        assert!(store.sweep_state.lock().unwrap().deleted_during_sweep);
+
+        store.run_sweep_locked();
+        let after = store.metrics_snapshot();
+        assert_eq!(after.store_bytes, 0);
+        assert_eq!(after.deleted_jobs_total, 1);
+        assert!(
+            store.sweep_state.lock().unwrap().sweep_count >= initial_sweeps + 2,
+            "run_sweep_locked must rescan when a delete occurred mid-sweep"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_reconciles_when_sweep_finishes_between_unlink_and_post_unlink_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare_video_delete_epoch_reconcile_{}_{}",
+            std::process::id(),
+            images::os_random_seed()
+        ));
+        let store = VideoStore::open_with_limits(dir.clone(), 1 << 20, Duration::ZERO).unwrap();
+
+        let rec_keep = VideoJobRecord {
+            id: "vid_keep".to_owned(),
+            object: "video".to_owned(),
+            model: "test-video".to_owned(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            created_at: 100,
+            size: "128x128".to_owned(),
+            seconds: "1".to_owned(),
+            completed_at: None,
+            error: None,
+        };
+        let del_keep = store
+            .register_active(
+                rec_keep,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .unwrap();
+        assert!(store.persist_completed_job("vid_keep", &[0x11; 600], &del_keep));
+        let keep_only_bytes = store.metrics_snapshot().store_bytes;
+        assert!(keep_only_bytes > 600);
+
+        let rec_victim = VideoJobRecord {
+            id: "vid_victim".to_owned(),
+            object: "video".to_owned(),
+            model: "test-video".to_owned(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            created_at: 101,
+            size: "128x128".to_owned(),
+            seconds: "1".to_owned(),
+            completed_at: None,
+            error: None,
+        };
+        let del_victim = store
+            .register_active(
+                rec_victim,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .unwrap();
+        assert!(store.persist_completed_job("vid_victim", &[0x22; 2048], &del_victim));
+        assert!(store.metrics_snapshot().store_bytes > keep_only_bytes + 2048);
+
+        // Deterministically reproduce a sweep completing between `delete`'s file unlink
+        // and its post-unlink `sweep_state` update:
+        // 1. Snapshot `(was_sweeping, pre_epoch)` before unlink.
+        let pre_epoch = store.sweep_state.lock().unwrap().sweep_epoch;
+        let victim_bytes = fs::metadata(store.mp4_path("vid_victim")).unwrap().len()
+            + fs::metadata(store.json_path("vid_victim")).unwrap().len();
+        assert!(victim_bytes > keep_only_bytes);
+
+        // 2. Unlink `vid_victim` on disk, then run a full `sweep()` to completion so
+        //    `tracked_bytes` already equals `keep_only_bytes`, `sweeping == false`, and
+        //    `sweep_epoch == pre_epoch + 1`.
+        fs::remove_file(store.mp4_path("vid_victim")).unwrap();
+        fs::remove_file(store.json_path("vid_victim")).unwrap();
+        store.sweep();
+        let sweeps_after_interleaved_sweep = store.sweep_state.lock().unwrap().sweep_count;
+        assert_eq!(store.metrics_snapshot().store_bytes, keep_only_bytes);
+
+        // 3. Apply the post-unlink accounting step with the stale `pre_epoch`: it must skip
+        //    double-subtracting `victim_bytes` (which would clamp `store_bytes` to 0) and
+        //    instead reconcile from disk to preserve `keep_only_bytes`.
+        store.reconcile_post_unlink_bytes(victim_bytes, false, pre_epoch);
+        assert_eq!(
+            store.metrics_snapshot().store_bytes,
+            keep_only_bytes,
+            "stale pre_epoch after completed interleaved sweep must not double-subtract removed_bytes"
+        );
+        assert_eq!(
+            store.sweep_state.lock().unwrap().sweep_count,
+            sweeps_after_interleaved_sweep + 1
+        );
+
+        // 4. Also verify the `was_sweeping == true -> sweeping == false` transition at equal epoch.
+        let epoch_now = store.sweep_state.lock().unwrap().sweep_epoch;
+        store.reconcile_post_unlink_bytes(victim_bytes, true, epoch_now);
+        assert_eq!(store.metrics_snapshot().store_bytes, keep_only_bytes);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_completed_job_returns_false_on_storage_error_or_deleted_job() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare_video_persist_status_{}_{}",
+            std::process::id(),
+            images::os_random_seed()
+        ));
+        let store = VideoStore::open_with_limits(dir.clone(), 1 << 20, Duration::ZERO).unwrap();
+
+        // 1. Pre-deleted active job returns false and records 0 completed jobs.
+        let rec_deleted = VideoJobRecord {
+            id: "vid_cancelled".to_owned(),
+            object: "video".to_owned(),
+            model: "test-video".to_owned(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            created_at: 100,
+            size: "128x128".to_owned(),
+            seconds: "1".to_owned(),
+            completed_at: None,
+            error: None,
+        };
+        let del1 = store
+            .register_active(
+                rec_deleted,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .unwrap();
+        assert!(store.delete("vid_cancelled"));
+        assert!(!store.persist_completed_job("vid_cancelled", &[0u8; 256], &del1));
+
+        // 2. Storage error (target `.mp4` path blocked by a directory) fails job and returns false.
+        let rec_err = VideoJobRecord {
+            id: "vid_storage_err".to_owned(),
+            object: "video".to_owned(),
+            model: "test-video".to_owned(),
+            status: VideoJobStatus::Queued,
+            progress: 0,
+            created_at: 101,
+            size: "128x128".to_owned(),
+            seconds: "1".to_owned(),
+            completed_at: None,
+            error: None,
+        };
+        let del2 = store
+            .register_active(
+                rec_err,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(tokio::sync::Notify::new()),
+            )
+            .unwrap();
+        fs::create_dir_all(store.mp4_path("vid_storage_err")).unwrap();
+        assert!(!store.persist_completed_job("vid_storage_err", &[0u8; 256], &del2));
+
+        let snap = store.metrics_snapshot();
+        assert_eq!(snap.completed_jobs_total, 0);
+        assert_eq!(snap.failed_jobs_total, 1);
+        assert_eq!(snap.deleted_jobs_total, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

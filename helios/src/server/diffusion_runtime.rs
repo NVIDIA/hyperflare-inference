@@ -835,6 +835,7 @@ impl Drop for DiffusionGeneration {
 pub(super) struct IncomingDiffusion {
     job: Arc<super::media::Job>,
     _capacity: Option<Arc<OwnedSemaphorePermit>>,
+    pub(super) arrival_ns: u64,
     pub(super) request: DiffusionRequest,
     events: async_mpsc::Sender<DiffusionEvent>,
     cancelled: Arc<AtomicBool>,
@@ -886,6 +887,9 @@ pub(super) struct ActiveDiffusion {
     pub(super) image_slot: Option<usize>,
     pub(super) next_image: usize,
     pub(super) prepared_image: Option<ProcessedImages>,
+    pub(super) first_scheduled_ns: Option<u64>,
+    pub(super) denoise_gpu_ns: u64,
+    pub(super) denoise_steps: u32,
 }
 
 pub(super) fn validate_diffusion_requests(
@@ -1053,6 +1057,7 @@ pub(super) fn build_diffusion_generations(
 ) -> (Vec<IncomingDiffusion>, Vec<DiffusionGeneration>) {
     let mut incoming = Vec::with_capacity(requests.len());
     let mut generations = Vec::with_capacity(requests.len());
+    let arrival_ns = super::observation::monotonic_ns();
     for (req, permit) in requests.into_iter().zip(permits) {
         let channel_cap = usize::try_from(req.total_steps)
             .unwrap_or(event_capacity)
@@ -1065,6 +1070,7 @@ pub(super) fn build_diffusion_generations(
         incoming.push(IncomingDiffusion {
             job: job.clone(),
             _capacity: Some(permit.clone()),
+            arrival_ns,
             request: req,
             events: tx,
             cancelled: cancelled.clone(),
@@ -1187,6 +1193,9 @@ pub(super) fn admit_one_diffusion_for_cohort(
                     image_slot,
                     next_image: 0,
                     prepared_image: None,
+                    first_scheduled_ns: None,
+                    denoise_gpu_ns: 0,
+                    denoise_steps: 0,
                 });
                 metrics.admitted.fetch_add(1, Ordering::Relaxed);
                 return Ok(true);
@@ -1215,6 +1224,7 @@ pub(super) fn apply_diffusion_completion(
     now_ns: u64,
 ) -> Result<()> {
     let timing = completion.timing;
+    let step_gpu_ns = timing.gpu_ns.into_iter().flatten().max().unwrap_or(0);
     if completion.records.iter().any(|record| record.reserved != 0) {
         return Err(Error::execution(
             ExecutionError::Completion,
@@ -1281,6 +1291,10 @@ pub(super) fn apply_diffusion_completion(
                 }
             }
             GraphKind::DiffusionDenoise => {
+                if let Some(entry) = active[slot].as_mut() {
+                    entry.denoise_gpu_ns = entry.denoise_gpu_ns.saturating_add(step_gpu_ns);
+                    entry.denoise_steps = event.completed_steps;
+                }
                 if let Some(entry) = active[slot].as_ref()
                     && !entry.incoming.is_cancelled()
                 {
@@ -1372,6 +1386,7 @@ pub(super) fn apply_diffusion_completion(
                                     image,
                                 });
                                 scheduler.published_diffusion_output(event.handle, completion.fence)?;
+                                metrics.diffusion_preview_emitted();
                             }
                             Err(err) => {
                                 let entry = active[slot].take().unwrap();
@@ -1458,6 +1473,18 @@ pub(super) fn apply_diffusion_completion(
                     if entry.incoming.is_cancelled() {
                         metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                     } else {
+                        let frame_count = clip.frames.len() as u32;
+                        metrics.diffusion_completed(
+                            entry.incoming.arrival_ns,
+                            entry.first_scheduled_ns,
+                            now_ns,
+                            entry.denoise_gpu_ns,
+                            entry.denoise_steps,
+                            step_gpu_ns,
+                            super::metrics::DiffusionOutputMetric::Video {
+                                frames: frame_count,
+                            },
+                        );
                         entry.incoming.complete(
                             metrics,
                             DiffusionEvent::CompletedVideo(DecodedVideo { clip, audio }),
@@ -1486,6 +1513,15 @@ pub(super) fn apply_diffusion_completion(
                     if entry.incoming.is_cancelled() {
                         metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                     } else {
+                        metrics.diffusion_completed(
+                            entry.incoming.arrival_ns,
+                            entry.first_scheduled_ns,
+                            now_ns,
+                            entry.denoise_gpu_ns,
+                            entry.denoise_steps,
+                            step_gpu_ns,
+                            super::metrics::DiffusionOutputMetric::Audio,
+                        );
                         entry
                             .incoming
                             .complete(metrics, DiffusionEvent::CompletedAudio(decoded));
@@ -1534,6 +1570,15 @@ pub(super) fn apply_diffusion_completion(
                 if entry.incoming.is_cancelled() {
                     metrics.cancelled.fetch_add(1, Ordering::Relaxed);
                 } else {
+                    metrics.diffusion_completed(
+                        entry.incoming.arrival_ns,
+                        entry.first_scheduled_ns,
+                        now_ns,
+                        entry.denoise_gpu_ns,
+                        entry.denoise_steps,
+                        step_gpu_ns,
+                        super::metrics::DiffusionOutputMetric::Image,
+                    );
                     entry.incoming.complete(
                         metrics,
                         DiffusionEvent::Completed(DecodedImage {
@@ -1686,6 +1731,14 @@ where
         if submitted != Some(fence) {
             return Err("executor refused a reserved diffusion vision submission".into());
         }
+        let scheduled_ns = super::observation::monotonic_ns();
+        if let Some(active_diff) = active
+            .get_mut(slot)
+            .and_then(Option::as_mut)
+            .filter(|active| active.handle == handle)
+        {
+            active_diff.first_scheduled_ns.get_or_insert(scheduled_ns);
+        }
         metrics.launched(plan.step.kind);
         metrics.scheduler_trace.submitted(
             plan.step.graph_index, plan.step.lanes.len(), plan.duration_ns, false,
@@ -1703,6 +1756,16 @@ where
     )?;
     if submitted != Some(fence) {
         return Err("executor refused a reserved diffusion submission".into());
+    }
+    let scheduled_ns = super::observation::monotonic_ns();
+    for lane in &plan.step.lanes {
+        if let Some(active_diff) = active
+            .get_mut(lane.slot)
+            .and_then(Option::as_mut)
+            .filter(|active| active.handle == lane.handle)
+        {
+            active_diff.first_scheduled_ns.get_or_insert(scheduled_ns);
+        }
     }
     metrics.launched(plan.step.kind);
     metrics.scheduler_trace.submitted(

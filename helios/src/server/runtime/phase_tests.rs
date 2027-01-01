@@ -294,6 +294,7 @@ impl Fixture {
                 host_lookup: true,
                 image_slot_required: None,
                 readmitted: false,
+                audio_input_observed: false,
                 prompt_score_end: 0,
                 prompt_scored: 0,
                 blocked: None,

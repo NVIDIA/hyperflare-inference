@@ -262,7 +262,10 @@ state only:
   or `Accept` ranking `application/json` ahead of `text/plain` (`?format=prometheus`
   forces text; invalid `format` returns HTTP 400). JSON responses include the
   fields deserialized by `flare_helios::server::Snapshot` alongside
-  `first_response`, input metrics, optional `media` and `persistent_worker`, and
+  `first_response`, input/image/video preparation metrics, `websocket`
+  connection and continuation-cache metrics, optional `media`, optional `videos`
+  job-store metrics (when video generation is supported), optional
+  `persistent_worker`, and
   `sleep: {"is_sleeping": bool, "level": 1 | 2 | null}`;
   `flare_helios::server::view` keeps rate history. Prometheus text includes the
   `flare_sleeping` gauge (`1` while VMM physical backing is released for sleep,
@@ -305,14 +308,50 @@ offload, and async-transfer series. Key invariants:
     successful generation response that delivers at least one choice; HTTP SSE
     on body drain, non-streaming when the body is ready, and WebSocket
     `GET /v1/responses` turns immediately after writing the terminal
-    `response.completed` or `response.incomplete` frame),
+    `response.completed` or `response.incomplete` frame; includes completed
+    `/v1/audio/transcriptions` and `/v1/audio/translations` text responses),
     `flare_request_choices` and `flare_request_max_choice_generated_tokens` (per
     prompt across delivered choices; a choice stopped at the
     `parallel_tool_calls: false` tool limit is counted as cancelled even if
     generation completed naturally before delivery stopped, so it enters neither
     choice histogram), and `flare_time_to_first_response_seconds` (server-side
-    generation admission to first offered answer or reasoning text on HTTP or
-    WebSocket, including streams that later fail).
+    generation admission to first offered answer, transcript, or reasoning text
+    on HTTP or WebSocket, including streams that later fail).
+  - *Audio input and `/v1/audio/speech` synthesis:*
+    `flare_audio_input_duration_seconds` (decoded and resampled input audio
+    duration in seconds recorded once at first `audio_encode` graph submission
+    across `/v1/audio/transcriptions`, `/v1/audio/translations`, chat
+    `input_audio`, and `/v1/audio/speech` voice references; in `?format=json`,
+    `media.audio_in_ns` instead counts input audio duration at request
+    admission), `flare_time_to_first_audio_seconds` (server-side
+    `/v1/audio/speech` admission to first offered audio chunk or completed
+    buffered payload), `flare_audio_speech_e2e_seconds` (admission to completed
+    `/v1/audio/speech` delivery), `flare_audio_output_duration_seconds`
+    (synthesized non-empty output audio duration in seconds for completed
+    `/v1/audio/speech` responses),
+    `flare_audio_speech_rtf` (`elapsed / audio_duration` over buckets starting
+    at `0.01` for non-empty synthesized audio; `< 1` denotes faster than real
+    time), and
+    `flare_audio_stream_underrun_seconds` (cumulative simulated client audio
+    playback buffer deficit across completed multi-chunk streaming
+    `/v1/audio/speech` responses; bucket `le="0"` counts continuous
+    zero-underrun streams).
+  - *Diffusion, image, and `/v1/videos` generation:*
+    `flare_diffusion_queue_seconds` (arrival to first submitted diffusion or
+    conditioning vision graph), `flare_diffusion_inference_seconds` (first
+    submitted graph to completed `diffusion_decode`),
+    `flare_diffusion_e2e_seconds` (arrival to completed `diffusion_decode`),
+    `flare_diffusion_decode_seconds` (rank-max GPU duration of the terminal
+    `diffusion_decode` graph), `flare_diffusion_denoise_step_seconds` (mean
+    rank-max GPU duration per completed `diffusion_denoise` step over buckets
+    from `1 ms` to `2.5 s`, matching `flare_time_per_output_token_seconds`),
+    `flare_diffusion_steps` (completed denoising steps per completed diffusion
+    generation over integer buckets `1..100`), and `flare_video_mux_seconds`
+    (wall-clock `tinymp4` MP4 container muxing and persistence duration for
+    completed `/v1/videos` jobs over buckets from `1 ms` to `2.5 s`, excluding
+    storage failures and background directory sweeps).
+    Cancelled and failed diffusion generations never enter these completion
+    histograms.
   - *Runtime per-request (recorded on the same completion transition as
     `flare_requests_completed_total`, so cancelled and failed requests—including
     deferred output-validation failures, unread stream drops, and event-budget
@@ -336,7 +375,44 @@ offload, and async-transfer series. Key invariants:
   - *Model steps:* `flare_model_step_tokens` (computed prompt tokens plus
     committed generated tokens for each progressing prefill, resume, decode,
     speculative, or mixed graph; idle/failed steps and init/restore/vision/snapshot
-    graphs excluded).
+    graphs excluded) and `flare_model_step_requests` (distinct progressing
+    request lanes in `[1, 64]` over buckets `[1, 2, 4, 8, 12, 16, 32, 64, +Inf]`
+    for the same completed steps, so
+    `flare_model_step_requests_count == flare_model_step_tokens_count`).
+    `flare_graph_padding_tokens_total` (`Snapshot::graph_padding_tokens`)
+    accumulates unused target-model forward token positions
+    (`packed_token_capacity - unpadded_forward_tokens`) across completed
+    progressing target-model forward graphs (`prefill`, `terminal_prefill`,
+    `scored_prefill`, `decode`, `speculative`, and `mixed`).
+- **Transport, media input, and output counters/gauges.**
+  `flare_http_requests_total{api}` counts ingress requests before validation
+  across `chat`, `completions`, `messages`, `responses`, `count_tokens`,
+  `images_generations`, `images_edits`, `tokenize`, `videos`, `embeddings`,
+  `rerank`, `audio_speech`, `audio_transcriptions`, and `audio_translations`.
+  `flare_websocket_active_connections`, `flare_websocket_connection_capacity`,
+  `flare_websocket_connections_total`, `flare_websocket_rejections_total`,
+  `flare_websocket_cache_bytes`, and `flare_websocket_cache_capacity_bytes`
+  expose concurrent WebSocket session and connection-local `store: false`
+  continuation-cache utilization (mirrored under `websocket` in
+  `?format=json`). Input preparation series add
+  `flare_input_decoded_videos_total`,
+  `flare_input_decoded_video_frames_total`, and
+  `flare_input_prepared_video_chunks_total` alongside
+  `flare_input_decoded_images_total` and `flare_input_prepared_images_total`.
+  Prometheus diffusion output counters track `flare_generated_images_total`,
+  `flare_generated_image_previews_total`, `flare_generated_videos_total`, and
+  `flare_generated_video_frames_total` at `diffusion_decode` graph completion
+  (whereas in `?format=json`, `media.images_ready` and `media.videos_ready`
+  advance upon final HTTP image encoding and store MP4 publication). When the
+  `/v1/videos` store is active, `/metrics` exports `flare_video_jobs_active`,
+  `flare_video_jobs_total{status="completed"|"failed"|"deleted"}` (where
+  `status="deleted"` counts any `DELETE /v1/videos/{id}` that cancels an active
+  job or removes an on-disk `.mp4` or `.json` artifact, including orphaned
+  files), `flare_video_store_bytes` (decremented immediately on non-active
+  `DELETE /v1/videos/{id}` calls between directory sweeps and reconciled via
+  rescan if a delete races an in-progress sweep), and
+  `flare_video_store_capacity_bytes` (mirrored under `videos` in
+  `?format=json`).
 - **Process metrics (Prometheus text only).** Linux scrapes export the standard
   `process_cpu_seconds_total`, `process_resident_memory_bytes`,
   `process_open_fds`, and `process_start_time_seconds` series. Open-descriptor
