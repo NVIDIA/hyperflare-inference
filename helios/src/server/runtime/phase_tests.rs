@@ -29424,6 +29424,8 @@ async fn decisions_and_systemone_box_share_prefix_use_output_pipeline_and_check_
     let q2_tokens = q2[0].prompt.tokens.clone();
     let prefix_end = q1[0].prompt.message_boundaries[2];
     assert!(prefix_end > 0);
+    assert!(q1[0].prompt.preserve_message_anchor);
+    assert_eq!(q1[0].prompt.message_boundaries.last(), Some(&prefix_end));
     assert_eq!(q2[0].prompt.message_boundaries[2], prefix_end);
     assert_eq!(&q1_tokens[..prefix_end], &q2_tokens[..prefix_end]);
     assert!(q2[0].prompt.grammar.is_some());
@@ -29529,6 +29531,7 @@ async fn decisions_and_systemone_box_share_prefix_use_output_pipeline_and_check_
             panic!("xtml decisions::generate returned early with {status}: {body}");
         }
     };
+    assert!(!xtml_q[0].prompt.preserve_message_anchor);
     let xtml_json_tokens = xtml_state.frontend.encode_ordinary(box_json).unwrap();
     let xtml_close_tokens = xtml_state
         .frontend
@@ -29649,4 +29652,85 @@ async fn decisions_and_systemone_box_share_prefix_use_output_pipeline_and_check_
         delim_body["answers"][0]["confidence"].as_f64().unwrap(),
         xtml_body["answers"][0]["confidence"].as_f64().unwrap()
     );
+
+    let png_b_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let png_b_url = format!("data:image/png;base64,{png_b_b64}");
+    let (cond_state, mut cond_rx) = make_vision_state(0);
+    let cond_payload = serde_json::json!({
+        "model": "qwen-worker-phases",
+        "input": "Compare candidate photos",
+        "questions": [
+            {
+                "type": "predicate",
+                "name": "cand_a",
+                "instructions": [
+                    {"type": "input_text", "text": "Matches?"},
+                    {"type": "input_image", "image_url": png_url}
+                ]
+            },
+            {
+                "type": "predicate",
+                "name": "cand_b",
+                "instructions": [
+                    {"type": "input_text", "text": "Matches?"},
+                    {"type": "input_image", "image_url": png_b_url}
+                ]
+            }
+        ]
+    });
+    let ingress5 = Arc::new(cond_state.ingress_slots.clone().acquire_owned().await.unwrap());
+    let cond_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/decisions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(cond_payload.to_string()))
+        .unwrap();
+    let cond_handle = tokio::spawn(super::super::protocol::decisions::generate(
+        State(cond_state),
+        Extension(ingress5),
+        cond_req,
+    ));
+    let mut captured_prompts = Vec::new();
+    for _ in 0..2 {
+        let (incoming, next_rx) = tokio::task::spawn_blocking(move || {
+            let incoming = cond_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+                .into_text();
+            (incoming, cond_rx)
+        })
+        .await
+        .unwrap();
+        cond_rx = next_rx;
+        let tokens = incoming[0].prompt.tokens.clone();
+        let boundaries = incoming[0].prompt.message_boundaries.clone();
+        let conditioning = incoming[0].prompt.conditioning.clone();
+        let preserve = incoming[0].prompt.preserve_message_anchor;
+        let ids = incoming[0].prompt.logprob_token_ids.clone();
+        incoming[0].notify_admission(Ok(()));
+        incoming[0].emit(GenerationEvent::LogprobToken(
+            crate::execution::TokenLogprobs {
+                token: ids[1],
+                logprob: -0.1,
+                top: vec![(ids[0], -3.0), (ids[1], -0.1)],
+            },
+        ));
+        incoming[0].emit_finished(GenerationEvent::Finished {
+            prompt_tokens: tokens.len(),
+            generated_tokens: 1,
+            reused_prompt_tokens: 0,
+            reason: "stop",
+            stop_sequence: None,
+            termination: crate::output::Termination::OutputLimit,
+        });
+        captured_prompts.push((tokens, boundaries, conditioning, preserve));
+    }
+    let cond_resp = cond_handle.await.unwrap();
+    assert_eq!(cond_resp.status(), axum::http::StatusCode::OK);
+    assert_eq!(captured_prompts[0].0, captured_prompts[1].0);
+    assert_ne!(captured_prompts[0].2, captured_prompts[1].2);
+    let cond_pos = captured_prompts[0].2[0].position as usize;
+    assert!(captured_prompts[0].3);
+    assert!(captured_prompts[0].1.last().copied().unwrap() <= cond_pos);
+    assert_eq!(captured_prompts[0].1.len(), 3);
 }

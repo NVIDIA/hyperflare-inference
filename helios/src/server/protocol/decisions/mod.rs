@@ -76,6 +76,47 @@ enum PreparedQuestion {
     },
 }
 
+fn shared_prefix_len(a: &Prompt, b: &Prompt) -> usize {
+    let mut len = a
+        .tokens
+        .iter()
+        .zip(&b.tokens)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let shared_cond = a
+        .conditioning
+        .iter()
+        .zip(&b.conditioning)
+        .take_while(|(left, right)| left == right)
+        .count();
+    if let Some(pos) = match (
+        a.conditioning.get(shared_cond),
+        b.conditioning.get(shared_cond),
+    ) {
+        (Some(left), Some(right)) => Some(left.position.min(right.position)),
+        (Some(extra), None) | (None, Some(extra)) => Some(extra.position),
+        (None, None) => None,
+    } && let Ok(limit) = usize::try_from(pos)
+    {
+        len = len.min(limit);
+    }
+    len
+}
+
+impl PreparedQuestion {
+    fn prompt(&self) -> &Prompt {
+        match self {
+            Self::Options(prompt) | Self::Box { prompt, .. } => prompt,
+        }
+    }
+
+    fn prompt_mut(&mut self) -> &mut Prompt {
+        match self {
+            Self::Options(prompt) | Self::Box { prompt, .. } => prompt,
+        }
+    }
+}
+
 enum ScoredAnswer {
     Options {
         probabilities: Vec<f64>,
@@ -318,10 +359,18 @@ pub(in crate::server) async fn generate(
                 )
             })?;
         for prepared in &mut prompts {
-            match prepared {
-                PreparedQuestion::Options(prompt) | PreparedQuestion::Box { prompt, .. } => {
-                    prompt.cache_write_policy = cache_write_policy;
-                }
+            prepared.prompt_mut().cache_write_policy = cache_write_policy;
+        }
+        if prompts.len() > 1 && cache_write_policy.allows_gpu_checkpoints() {
+            let shared_len = prompts[1..]
+                .iter()
+                .map(|other| shared_prefix_len(prompts[0].prompt(), other.prompt()))
+                .min()
+                .unwrap_or(0);
+            let first = prompts[0].prompt_mut();
+            first.message_boundaries.retain(|&end| end <= shared_len);
+            if !first.message_boundaries.is_empty() {
+                first.preserve_message_anchor = true;
             }
         }
         Ok::<_, (StatusCode, Value)>((response_questions, prompts))
