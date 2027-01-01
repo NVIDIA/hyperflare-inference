@@ -228,8 +228,8 @@ docker run --rm --name flare \
 
 ## Debian package
 
-`flare-inference` installs `/usr/bin/flare` (serving, host-agent, and Orbit
-commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
+`flare-inference` installs `/usr/bin/flare` (serving, host-agent, Orbit, and
+`flare code` commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
 Spark). The package name avoids colliding with Ubuntu's `flare` game package;
 the installed command is `flare`.
 
@@ -295,6 +295,17 @@ in `/usr/share/doc/flare-inference/build-info`) with Docker Buildx:
 ```sh
 ./scripts/build_deb.sh --maintainer 'Release Maintainer <maintainer@example.org>'
 ```
+
+If Docker is not installed, Ubuntu provides it in the `docker.io` and
+`docker-buildx` packages. The user running the script needs access to the Docker
+daemon; otherwise the build stops with `permission denied while trying to connect
+to the docker API`. Membership in the `docker` group grants that access and is
+equivalent to root access on the host.
+
+Without `--version`, the package version is `0.0.0~git<timestamp>.<commit>-1`,
+which `apt` treats as older than any release version. Pass `--version` to upgrade
+an installed release package. The option sets only the package version;
+`flare --version` reports the version in `flare-cli/Cargo.toml`.
 
 The builder compiles locked Cargo dependencies with `--profile dist` in Ubuntu 24.04 (Rust 1.94.1)
 and writes the root-owned `.deb` with license notices under `dist/debian/`
