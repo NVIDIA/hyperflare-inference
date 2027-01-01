@@ -1208,6 +1208,18 @@ def test_export_unified_multi_tp_preserves_and_rewrites_tuning_gpus_through_real
         ("tp4", "0,1,2,3", all16),
     ]
 
+    # Each child must receive the rank order that fits its own shard sizes.
+    model.recipe = replace(recipe, ranks={**recipe.ranks, 2: replace(
+        recipe.ranks[2], weight_offsets=(1 << 30, -(1 << 30)))})
+    pair = _fake_sm120_host(2)
+    pair = replace(pair, gpus=(replace(pair.gpus[0], free_bytes=3 << 30), pair.gpus[1]))
+    rc, plans, jobs = _run(
+        pair, tp_sizes=(1, 2), gpus=None, tuning_gpus=None,
+        raw_argv=["export", "multitp-demo", "--tp", "1,2"],
+    )
+    assert [_flag_value(cmd, "--gpus") for _, cmd in jobs] == ["1", "1,0"]
+    model.recipe = recipe
+
     # Non-zero serving GPUs inside a range tuning pool are moved to the front so tuning_devices() passes.
     rc, plans, jobs = _run(
         host16,

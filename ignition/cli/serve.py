@@ -22,7 +22,9 @@ from ignition.parameters import explicit_flags_from_args
 
 from . import environment
 from .config import Configuration
-from .preparation import Host, compile_devices, derive, fetch, resolve_model, resolve_parameters, tuning_devices
+from .preparation import (
+    Host, automatic_gpus, compile_devices, derive, fetch, resolve_model, resolve_parameters, tuning_devices,
+)
 
 # Request bytes allowed per context token: JSON-escaped text (a \uXXXX escape takes six bytes per
 # UTF-16 unit) and message structure stay well within this for prompts that fill the context.
@@ -668,7 +670,6 @@ def _export_unified(
                 raise CapacityError(
                     f"host has {len(host.gpus)} visible GPU(s), fewer than max --tp {max_tp}"
                 )
-            gpu_pool = tuple(gpu.index for gpu in host.gpus[:max_tp])
 
     iter_tps: tuple[int | None, ...] = tp_sizes if tp_sizes else (None,)
     effective_command = getattr(args, "command", None) or "export"
@@ -825,9 +826,9 @@ def _export_unified(
             with phase(progress, "Plan unified deployments") as stage:
                 for tp in iter_tps:
                     child_world = (tp if tp is not None else args.ranks) if multi_host else tp
-                    tp_gpus_arg = (
+                    explicit_gpus = (
                         ",".join(str(g) for g in gpu_pool[:tp])
-                        if (not multi_host and tp is not None)
+                        if (gpu_pool and tp is not None)
                         else args.gpus
                     )
                     entries = _entries_for_tp(tp, None)
@@ -847,25 +848,31 @@ def _export_unified(
                             (tp_explicit - frozenset(entry.strip_flags))
                             | flags_from_extra_args(entry.extra_args, arities=entry_arities)
                         )
-                        if multi_host:
-                            child_tuning_gpus_arg = None
-                        elif multi_tp:
-                            assert tp is not None
-                            effective_params = (
-                                entry.parameters
-                                if entry.parameters is not None
-                                else getattr(getattr(model, "recipe", None), "parameters", None)
-                            )
-                            child_tuning_gpus_arg = _child_tuning_gpus_arg(
-                                args.tuning_gpus,
-                                tp_gpus_arg,
-                                tp,
-                                host,
-                                compile_workers=getattr(effective_params, "compile_workers", None),
-                            )
-                        else:
-                            child_tuning_gpus_arg = args.tuning_gpus
                         try:
+                            tp_gpus_arg = explicit_gpus
+                            if not multi_host and tp is not None and tp_gpus_arg is None:
+                                tp_gpus_arg = automatic_gpus(
+                                    configuration, model, host.gpus, tp, parameters=entry.parameters,
+                                    explicit_flags=entry_explicit, lcm_shards=child_lcm_shards,
+                                )
+                            if multi_host:
+                                child_tuning_gpus_arg = None
+                            elif multi_tp:
+                                assert tp is not None
+                                effective_params = (
+                                    entry.parameters
+                                    if entry.parameters is not None
+                                    else getattr(getattr(model, "recipe", None), "parameters", None)
+                                )
+                                child_tuning_gpus_arg = _child_tuning_gpus_arg(
+                                    args.tuning_gpus,
+                                    tp_gpus_arg,
+                                    tp,
+                                    host,
+                                    compile_workers=getattr(effective_params, "compile_workers", None),
+                                )
+                            else:
+                                child_tuning_gpus_arg = args.tuning_gpus
                             if multi_host:
                                 assert child_world is not None
                                 tp_gpus = cluster_gpus[:child_world]
@@ -1130,7 +1137,10 @@ def export(args) -> int:
                     raise CapacityError(
                         f"host has {len(host.gpus)} visible GPU(s), fewer than --tp {requested_tp}"
                     )
-                args.gpus = ",".join(str(gpu.index) for gpu in host.gpus[:requested_tp])
+                args.gpus = automatic_gpus(
+                    configuration, model, host.gpus, requested_tp, parameters=parameters,
+                    explicit_flags=explicit_flags_from_args(args), lcm_shards=tp_lcm_shards,
+                )
     if getattr(args, 'no_weights', False) and not (cache / 'blobs').is_dir():
         raise UsageError('--no-weights requires an existing blob cache; export or convert a core first')
     weight_source = reuse_weights = None

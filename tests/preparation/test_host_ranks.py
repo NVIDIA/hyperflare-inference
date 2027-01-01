@@ -34,84 +34,31 @@ def _write_token(path: Path, secret: bytes) -> Path:
 def test_peer_payload_files_have_independent_lifetimes(tmp_path, failure):
     from flare_heliopause import NativeExportStage
 
+    from ignition.preparation.peer_workspace import peer_workspace
+
     staging, cache = tmp_path / "graphs", tmp_path / "weights"
-    stage = NativeExportStage(None, staging, cache)
-    try:
-        graph = Path(stage.path) / "module.cubin"
-        graph.write_bytes(b"compiled")
-        assert graph.parent.parent == staging
-        with host_ranks._peer_payload_cache(stage, cached=False, core_cache=cache, export_staging=staging) as raw:
-            assert raw is None
-        with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging) as left:
+    with peer_workspace(staging, cache, cached=False) as (graphs, raw):
+        assert graphs.parent == staging and raw is None
+    with peer_workspace(staging, cache, cached=True) as (graphs, left):
+        stage = NativeExportStage(None, graphs, cache)
+        try:
+            graph = Path(stage.path) / "module.cubin"
+            graph.write_bytes(b"compiled")
             assert left.parent == cache and (left.stat().st_mode & 0o077) == 0
             (left / "payload").write_bytes(b"one")
             try:
-                disconnect = contextlib.ExitStack()
-                with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging,
-                                                    disconnect=disconnect) as right:
+                with peer_workspace(staging, cache, cached=True) as (_, right):
                     assert right != left
                     (right / "payload").write_bytes(b"two")
                     if failure:
-                        disconnect.close()
-                        assert not right.exists()
                         raise InterruptedError("peer disconnected")
             except InterruptedError:
                 assert failure
             assert not right.exists() and (left / "payload").read_bytes() == b"one"
-            right.mkdir()
-            disconnect.close()
-            assert right.exists()
-        assert not left.exists() and graph.read_bytes() == b"compiled"
-    finally:
-        stage.close()
-    assert not graph.exists()
-
-
-@pytest.mark.parametrize("exchange", [True, False])
-def test_peer_cache_disconnect_blocks_concurrent_writes(tmp_path, monkeypatch, exchange):
-    from flare_heliopause import NativeExportStage
-
-    if exchange:
-        probe = tmp_path / "probe"
-        probe.mkdir()
-        if not host_ranks._exchange_stage_with_sentinel(probe, tmp_path / "moved"):
-            pytest.skip("filesystem lacks atomic exchange")
-    else:
-        monkeypatch.setattr(host_ranks, "_exchange_stage_with_sentinel", lambda *_: False)
-
-    staging, cache = tmp_path / "graphs", tmp_path / "weights"
-    stage = NativeExportStage(None, staging, cache)
-    disconnect = contextlib.ExitStack()
-    real_rmtree = shutil.rmtree
-    real_open = os.open
-    blocked = []
-
-    def competing_open(path, flags, *args, **kwargs):
-        # A writer can win every gap between moving the tree and creating the sentinel.
-        if exchange and path == root and flags & os.O_CREAT:
-            (root / "blobs").mkdir(parents=True, exist_ok=True)
-        return real_open(path, flags, *args, **kwargs)
-
-    def remove(path, *args, **kwargs):
-        if Path(path).parent == cache:
-            assert root.is_file()
-            with pytest.raises((FileExistsError, NotADirectoryError)):
-                (root / "blobs").mkdir(parents=True, exist_ok=True)
-            blocked.append(path)
-        return real_rmtree(path, *args, **kwargs)
-
-    try:
-        with host_ranks._peer_payload_cache(stage, cached=True, core_cache=cache, export_staging=staging,
-                                            disconnect=disconnect) as root:
-            (root / "payload").write_bytes(b"data")
-            with monkeypatch.context() as patch:
-                patch.setattr(shutil, "rmtree", remove)
-                patch.setattr(os, "open", competing_open)
-                disconnect.close()
-            assert len(blocked) == 1
-            assert not list(cache.iterdir())
-    finally:
-        stage.close()
+            assert graph.read_bytes() == b"compiled"
+        finally:
+            stage.close()
+    assert not left.exists() and not graphs.exists()
 
 
 def topology(boot):
@@ -1296,9 +1243,16 @@ def test_serve_peer_session_terminates_child_process_group_on_sigterm_and_checks
     pid_file = tmp_path / "child.pid"
     sock_a, sock_b = socket.socketpair()
     try:
-        child_script = (
-            f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
-        )
+        child_script = f"""
+import os, time
+from pathlib import Path
+from ignition.preparation.peer_workspace import peer_workspace
+root = Path({str(tmp_path)!r})
+with peer_workspace(root / "graphs", root / "cache", cached=True) as (graphs, payloads):
+    (payloads / "blob").write_bytes(b"data")
+    (root / "child.pid").write_text(str(os.getpid()))
+    time.sleep(60)
+"""
         outer_script = f"""
 import socket, sys
 from ignition.preparation import host_ranks
@@ -1332,6 +1286,10 @@ raise SystemExit(host_ranks.serve_peer_session(sock, rank=1, gpu=0))
                 break
             time.sleep(0.02)
         assert not alive, f"detached child {child_pid} survived SIGTERM of serve_peer_session"
+        for directory in (tmp_path / "graphs", tmp_path / "cache"):
+            while list(directory.iterdir()) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert not list(directory.iterdir())
     finally:
         sock_a.close()
         try:
@@ -2522,8 +2480,8 @@ def test_host_export_failure_aborts_peers_immediately_and_preserves_original_err
 
 
 @pytest.mark.parametrize("before_export", [False, True])
-def test_serve_peer_registers_export_stage_in_watchdog_cleanup(tmp_path, monkeypatch, before_export):
-    """Disconnect prevents late registration and cache recreation during source and stage close."""
+def test_serve_peer_disconnect_before_and_during_export(tmp_path, monkeypatch, before_export):
+    """A disconnect prevents a new export. Late writes to an active export are reclaimed on release."""
     import contextlib
     import sys
     from types import SimpleNamespace
@@ -2534,23 +2492,22 @@ def test_serve_peer_registers_export_stage_in_watchdog_cleanup(tmp_path, monkeyp
 
     peer_staging = tmp_path / "peer_staging"
     peer_staging.mkdir()
-    stage_dir = peer_staging / ".flare-export-peer"
+    stage_dir = None
     captured_cleanup = []
     stage_closed = []
     cache = tmp_path / "core_cache"
-    protected = []
+    writes = []
     payload = None
 
     def try_write():
-        try:
-            (payload / "blobs").mkdir(parents=True, exist_ok=True)
-        except (FileExistsError, NotADirectoryError):
-            protected.append(True)
-        else:
-            protected.append(False)
+        (payload / "blobs").mkdir(parents=True, exist_ok=True)
+        (payload / "blobs" / "late").write_bytes(b"late")
+        writes.append(True)
 
     class _FakeStage:
         def __init__(self, destination, staging, cache):
+            nonlocal stage_dir
+            stage_dir = staging / ".flare-export-peer"
             stage_dir.mkdir(parents=True, exist_ok=True)
             self.path = str(stage_dir)
 
@@ -2607,8 +2564,7 @@ def test_serve_peer_registers_export_stage_in_watchdog_cleanup(tmp_path, monkeyp
         blob.write_bytes(b"Z" * 1024)
         assert len(captured_cleanup) == 1 and callable(captured_cleanup[0])
         captured_cleanup[0]()
-        assert not stage_dir.exists()
-        assert list(peer_staging.iterdir()) == []
+        (stage_dir / "late").write_bytes(b"late")
         return SimpleNamespace(memory_inventory={"rank": 1})
 
     def receive(_control):
@@ -2678,7 +2634,7 @@ def test_serve_peer_registers_export_stage_in_watchdog_cleanup(tmp_path, monkeyp
     if before_export:
         assert not stage_closed and not cache.exists()
     else:
-        assert protected == [True, True]
+        assert writes == [True, True]
         assert stage_closed == [True]
         assert not list(cache.iterdir())
     assert list(peer_staging.iterdir()) == []
@@ -3184,11 +3140,13 @@ def test_serve_peer_watchdog_cleanup_survives_source_close_error(tmp_path, monke
 
     peer_staging = tmp_path / "peer_staging"
     peer_staging.mkdir()
-    stage_dir = peer_staging / ".flare-export-peer-err"
+    stage_dir = None
     captured_cleanup = []
 
     class _FakeStage:
         def __init__(self, destination, staging, cache):
+            nonlocal stage_dir
+            stage_dir = staging / ".flare-export-peer-err"
             stage_dir.mkdir(parents=True, exist_ok=True)
             self.path = str(stage_dir)
 
@@ -3240,8 +3198,7 @@ def test_serve_peer_watchdog_cleanup_survives_source_close_error(tmp_path, monke
         (stage_dir / "peer-cache" / "blob.bin").write_bytes(b"Q" * 512)
         captured_cleanup[0]()
         assert len(source_close_calls) == 1
-        assert not stage_dir.exists()
-        assert list(peer_staging.iterdir()) == []
+        (stage_dir / "late").write_bytes(b"late")
         return SimpleNamespace(memory_inventory={"rank": 1})
 
     commands = iter([
@@ -3298,10 +3255,11 @@ def test_serve_peer_watchdog_cleanup_survives_source_close_error(tmp_path, monke
     assert list(peer_staging.iterdir()) == []
 
 
-@pytest.mark.parametrize("ordering", ["main_first", "watchdog_first"])
+@pytest.mark.parametrize("ordering", ["main_first", "watchdog_first", "recreate", "late", "sigterm"])
 def test_serve_peer_concurrent_teardown_and_watchdog_exit_completes_stage_removal(tmp_path, ordering):
-    """Neither serve_peer's main thread nor its watchdog can os._exit(1) mid-deletion."""
+    """Disconnect during native writes or stage close leaves neither directory behind."""
     import os
+    import signal
     import socket
     import subprocess
     import sys
@@ -3326,27 +3284,29 @@ ordering = {ordering!r}
 tmp_root = Path({str(tmp_path)!r})
 peer_staging = Path({str(peer_staging)!r})
 trigger_file = Path({str(trigger_file)!r})
-watchdog_entered_rmtree = threading.Event()
-real_rmtree = shutil.rmtree
 
-def slow_rmtree(path, *args, **kwargs):
-    target = Path(path)
-    if ordering == "watchdog_first" and ".aborted." in target.name:
-        if target.parent == peer_staging:
-            # The cache tombstone is already gone when native stage removal starts.
-            try:
-                (payload / "blobs").mkdir(parents=True, exist_ok=True)
-            except (FileExistsError, NotADirectoryError):
-                pass
-        watchdog_entered_rmtree.set()
-        time.sleep(0.35)
-    return real_rmtree(path, *args, **kwargs)
+# Force both fallback sentinel attempts to lose the race to a writer.
+if ordering == "recreate":
+    host_ranks._exchange_stage_with_sentinel = lambda *_: False
+    real_open = os.open
+    def competing_open(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT and path == payload:
+            payload.mkdir(exist_ok=True)
+        return real_open(path, flags, *args, **kwargs)
 
-shutil.rmtree = slow_rmtree
+# Synchronize a final write after watchdog callbacks, before process exit.
+release_writer = threading.Event()
+written = threading.Event()
+real_exit = os._exit
+def exit_after_write(code):
+    release_writer.set()
+    if not written.wait(5):
+        real_exit(2)
+    real_exit(code)
 
 class FakeStage:
     def __init__(self, destination, staging, cache):
-        self.dir = Path(tempfile.mkdtemp(prefix=".flare-export-", dir=peer_staging))
+        self.dir = Path(tempfile.mkdtemp(prefix=".flare-export-", dir=staging))
         blob = self.dir / "peer-cache" / "blobs" / "shard.bin"
         blob.parent.mkdir(parents=True, exist_ok=True)
         blob.write_bytes(b"B" * (1 << 16))
@@ -3359,7 +3319,7 @@ class FakeStage:
         if ordering == "main_first":
             trigger_file.write_text("main_in_stage_close")
             time.sleep(0.35)
-        real_rmtree(self.dir, ignore_errors=True)
+        shutil.rmtree(self.dir, ignore_errors=True)
 
 class FakeSource:
     channel_stats = ()
@@ -3383,9 +3343,25 @@ def fake_export_model(*_a, **_kw):
     (payload / "data").write_bytes(b"payload")
     if ordering == "main_first":
         raise RuntimeError("simulated export failure before peer disconnect")
+    if ordering in ("recreate", "late"):
+        if ordering == "recreate":
+            os.open = competing_open
+        os._exit = exit_after_write
+        trigger_file.write_text("ready_for_disconnect")
+        assert release_writer.wait(5)
+        payload.mkdir(exist_ok=True)
+        (payload / "late").write_bytes(b"late")
+        written.set()
+        time.sleep(10)
+        raise TimeoutError("watchdog failed to exit")
     trigger_file.write_text("ready_for_disconnect")
-    assert watchdog_entered_rmtree.wait(timeout=10.0), "watchdog did not start rmtree"
-    raise RuntimeError("simulated control EOF while watchdog is deleting tombstone")
+    # Continue writing until the socket watchdog exits the peer.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        payload.mkdir(exist_ok=True)
+        (payload / "late").write_bytes(b"late")
+        time.sleep(0.001)
+    raise TimeoutError("watchdog did not end the peer")
 
 commands = iter([
     {{"cmd": "checkpoint-source", "repository": "repo", "revision": "rev"}},
@@ -3440,13 +3416,19 @@ host_ranks.serve_peer(
             assert proc.poll() is None, f"peer exited early: {proc.communicate()}"
             time.sleep(0.01)
 
-        # Close control socket to wake _watch_until_closed while the peer is mid-teardown / exporting.
-        conn.shutdown(socket.SHUT_RDWR)
-        conn.close()
-        conn = None
+        if ordering == "sigterm":
+            proc.terminate()
+        else:
+            conn.shutdown(socket.SHUT_RDWR)
+            conn.close()
+            conn = None
 
         stdout, stderr = proc.communicate(timeout=10.0)
-        assert proc.returncode == 1, f"expected exit 1, got {proc.returncode}; out={stdout!r}; err={stderr!r}"
+        expected = -signal.SIGTERM if ordering == "sigterm" else 1
+        assert proc.returncode == expected, (proc.returncode, stdout, stderr)
+        deadline = time.monotonic() + 3
+        while (list((tmp_path / "core_cache").iterdir()) or list(peer_staging.iterdir())) and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert not list((tmp_path / "core_cache").iterdir())
         assert list(peer_staging.iterdir()) == [], f"leftover staging entries: {list(peer_staging.iterdir())}"
     finally:

@@ -82,6 +82,15 @@ def resolve_parameters(model: ResolvedModel, args, configuration: Configuration 
     return resolved
 
 
+def automatic_gpus(configuration, model, gpus, tp, *, parameters, explicit_flags, lcm_shards):
+    """Choose rank order for a fixed TP size before binding child and tuning GPU lists."""
+    plan = planning.plan(
+        model.recipe, model.checkpoint, tuple(gpus), requested_tp=tp, parameters=parameters,
+        reserve_bytes=configuration.reserve_bytes, explicit_flags=explicit_flags, lcm_shards=lcm_shards,
+    )
+    return ",".join(str(gpu.index) for gpu in plan.gpus)
+
+
 def derive(configuration: Configuration, model: ResolvedModel, host: Host, *,
            gpus: str | None = None,
            parameters: RecipeParameters | None = None,

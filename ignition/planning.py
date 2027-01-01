@@ -674,6 +674,7 @@ def host_shape_error(roce_ring: bool, roce_chain: bool, hosts: int | None) -> st
 
 def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
          selected: tuple[int, ...] | None = None,
+         requested_tp: int | None = None,
          parameters: RecipeParameters | None = None,
          reserve_bytes: int | None = None,
          cache_states: int | None = None,
@@ -681,8 +682,8 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
          lcm_shards: int | None = None) -> Plan:
     """Select GPUs and size the plan, or raise a capacity error that lists working settings.
 
-    Without `selected`, the plan uses the smallest supported tensor-parallel size
-    for which enough GPUs fit. Unequal shards can require a different rank order.
+    `selected` binds rank order. `requested_tp` fixes the rank count while allowing
+    automatic placement. Otherwise use the smallest supported size that fits.
     """
     from ignition.preparation.core_snapshot import current_lcm_shards
 
@@ -700,6 +701,10 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
     params.validate(pre_context)
 
     world_sizes = recipe.checkpoint_tensor_parallel(checkpoint)
+    if requested_tp is not None:
+        if requested_tp not in world_sizes or (selected is not None and len(selected) != requested_tp):
+            raise UsageError(f"cannot plan --tp {requested_tp} for {checkpoint.alias} on the selected GPUs")
+        world_sizes = (requested_tp,)
     capabilities = preparation_capabilities(recipe)
     architectures = (SUPPORTED_ARCHITECTURES if capabilities == SUPPORTED_CAPABILITIES else
                      ", ".join(f"SM{major}{minor}" for major, minor in capabilities))
@@ -762,20 +767,25 @@ def plan(recipe: Recipe, checkpoint: Checkpoint, gpus: tuple[Gpu, ...], *,
         candidate = fitted(tuple(fitting[:world_size]), candidate_params, flags=flags)
         if not candidate.costs.weight_offsets or _fits_chunk(candidate, candidate_params):
             return candidate
-        # Pair the largest shards with the most free memory to maximize the
-        # minimum remaining space across ranks.
-        by_space = sorted(supported, key=lambda gpu: -gpu.free_bytes)
+
+        # A discrete GPU can increase the headroom required on every rank.
+        # Exhaust the current group's placement before changing its members.
         weights = candidate.rank_weights
         by_size = sorted(range(world_size), key=lambda rank: -weights[rank])
-        paired = [by_space[0]] * world_size
-        for rank, gpu in zip(by_size, by_space):
-            paired[rank] = gpu
-        alternative = fitted(tuple(paired), candidate_params, flags=flags)
-        # A different GPU group can require more headroom. Preserve the
-        # best usable context for the prefill diagnostic if neither fits the chunk.
-        if candidate.fits and (not alternative.fits or candidate.context >= alternative.context):
-            return candidate
-        return alternative
+        best = candidate
+        for pool in (candidate.gpus, supported):
+            by_space = sorted(pool, key=lambda gpu: -gpu.free_bytes)
+            paired = list(candidate.gpus)
+            for rank, gpu in zip(by_size, by_space):
+                paired[rank] = gpu
+            if tuple(paired) in (candidate.gpus, best.gpus):
+                continue
+            alternative = fitted(tuple(paired), candidate_params, flags=flags)
+            if _fits_chunk(alternative, candidate_params):
+                return alternative
+            if alternative.fits and (not best.fits or alternative.context > best.context):
+                best = alternative
+        return best
 
     def candidates(candidate_params: RecipeParameters = params, *, flags: frozenset[str] = explicit_flags) -> list[Plan]:
         # Explicit GPU order is binding.

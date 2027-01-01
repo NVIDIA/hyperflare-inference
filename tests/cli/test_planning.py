@@ -833,6 +833,12 @@ def test_automatic_selection_requires_prefill_chunk_to_fit_context(monkeypatch):
     with pytest.raises(UsageError, match="--prefill-chunk-size 16,384 exceeds the 8,192-token context"):
         planning.plan(unequal, ckpt, devices, parameters=params)
 
+    larger = replace(devices[1], free_bytes=shared.free_bytes + 2 * GIB)
+    discrete = replace(devices[2], free_bytes=larger.free_bytes + 256 * MIB)
+    reordered = planning.plan(unequal, ckpt, (shared, larger, discrete), parameters=params)
+    assert reordered.gpus == (larger, shared)
+    assert reordered.context >= params.prefill_chunk
+
     # Explicit --gpus still surfaces the exact UsageError when the chosen GPU cannot hold prefill_chunk.
     with pytest.raises(UsageError, match="--prefill-chunk-size 16,384 exceeds"):
         planning.plan(recipe, ckpt, (small_gpu, large_gpu), selected=(0,), parameters=params)
@@ -1161,6 +1167,15 @@ def test_sparse_nvml_gpu_indices_select_by_device_index_not_position(monkeypatch
         serve.export(export_args)
     assert seen_export_gpus == ["1,2"]
 
+    # TP=1 also fits on GPU 2. Keep the requested TP and assign the larger shard there.
+    fake_model.recipe = replace(recipe, ranks={**recipe.ranks, 2: replace(
+        recipe.ranks[2], weight_offsets=(8 * GIB, -8 * GIB))})
+    monkeypatch.setattr(Host, "discover", staticmethod(lambda: rebuild_host))
+    with pytest.raises(RuntimeError, match="stop-after-prepare"):
+        serve.export(parse_args(["export", ckpt.alias, "--tp", "2"], recipes=(fake_model.recipe,)))
+    assert seen_export_gpus[-1] == "2,1"
+
+    monkeypatch.setattr(Host, "discover", staticmethod(lambda: sparse_host))
     # join() resolves --gpu by NVML index and defaults omitted --gpu to the first available GPU.
     import sys
     parsed_join = parse_args(["join", "127.0.0.1:29500", "--rank", "1", "--ranks", "2"])
@@ -1191,3 +1206,22 @@ def test_sparse_nvml_gpu_indices_select_by_device_index_not_position(monkeypatch
         assert session_gpus == [2, 1]
         with pytest.raises(UsageError, match="--gpu 0 names a GPU this host does not have"):
             serve.join(parse_args(["join", "127.0.0.1:29500", "--rank", "1", "--ranks", "2", "--gpu", "0"]))
+
+
+def test_unequal_rebuild_keeps_source_architecture_and_tp():
+    from ignition.cli.preparation import Host
+    from ignition.cli.rebuild import select_rebuild_gpus
+
+    recipe = _recipe(device_gib=20, ranks=(1, 2))
+    recipe = replace(recipe, ranks={**recipe.ranks, 2: replace(
+        recipe.ranks[2], weight_offsets=(8 * GIB, -8 * GIB))})
+    small = planning.Gpu(1, "Small", "GPU-1", 96 * GIB, 12 * GIB, (12, 0))
+    large = replace(small, index=2, uuid="GPU-2", free_bytes=80 * GIB)
+    other = replace(large, index=0, uuid="GPU-0", capability=(12, 1))
+    selected = select_rebuild_gpus(
+        SimpleNamespace(reserve_bytes=0), SimpleNamespace(recipe=recipe, checkpoint=recipe.checkpoints[0]),
+        Host(gpus=(other, small, large), restriction=None),
+        importer=SimpleNamespace(tensor_parallel=2, architecture=(12, 0)),
+        parameters=recipe.parameters, explicit_flags=frozenset(), gpus_arg=None,
+    )
+    assert selected == "2,1"

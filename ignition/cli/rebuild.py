@@ -23,7 +23,7 @@ from ignition.registry import ResolvedModel, current_recipes
 
 from . import environment
 from .config import Configuration
-from .preparation import Host, derive
+from .preparation import Host, automatic_gpus, derive
 from .publishing import _public_profiles, validate_repository
 from .serve import (
     _assemble_and_install_unified,
@@ -268,6 +268,7 @@ def select_rebuild_gpus(
     parameters: RecipeParameters,
     explicit_flags: frozenset[str],
     gpus_arg: str | None,
+    lcm_shards: int | None = None,
 ) -> str:
     """Resolve explicit or architecture-matched default `--gpus` indices for rebuild."""
     target_tp = importer.tensor_parallel
@@ -291,24 +292,10 @@ def select_rebuild_gpus(
             f"source deployment requires {target_tp} {_format_architecture(target_arch)} GPU(s), "
             f"but only {len(matching)} matching visible GPU(s) were found"
         )
-    fitting = [
-        gpu.index
-        for gpu in matching
-        if planning.fit(
-            model.recipe,
-            model.checkpoint,
-            (gpu,) * target_tp,
-            parameters=parameters,
-            reserve_bytes=configuration.reserve_bytes,
-            explicit_flags=explicit_flags,
-        ).fits
-    ]
-    if len(fitting) >= target_tp:
-        chosen_indices = fitting[:target_tp]
-    else:
-        top = sorted(matching, key=lambda gpu: (-gpu.free_bytes, gpu.index))[:target_tp]
-        chosen_indices = sorted(gpu.index for gpu in top)
-    return ",".join(str(index) for index in chosen_indices)
+    return automatic_gpus(
+        configuration, model, matching, target_tp, parameters=parameters,
+        explicit_flags=explicit_flags, lcm_shards=lcm_shards,
+    )
 
 
 def check_rebuild_gpu_architectures(plan: planning.Plan, importer: PreparedWeightImporter) -> None:
@@ -472,7 +459,6 @@ def _rebuild_unified(
         else:
             if len(host.gpus) < max_tp:
                 raise CapacityError(f"host has {len(host.gpus)} visible GPU(s), fewer than max --tp {max_tp}")
-            gpu_pool = tuple(range(max_tp))
 
     arg_arities = dict(getattr(args, "_option_arities", {}))
     staging_parent = configuration.directory("export_staging") or cache
@@ -511,10 +497,10 @@ def _rebuild_unified(
                     strip_flags.add("--max-concurrency")
                     if tp in max_concurrency_schedule:
                         extra_args.extend(["--max-concurrency", str(max_concurrency_schedule[tp])])
-                tp_gpus_arg = None if multi_host else ",".join(str(g) for g in gpu_pool[:tp])
+                tp_gpus_arg = None if not gpu_pool else ",".join(str(g) for g in gpu_pool[:tp])
                 child_tuning_gpus_arg = (
                     None
-                    if multi_host
+                    if tp_gpus_arg is None
                     else _child_tuning_gpus_arg(
                         getattr(args, "tuning_gpus", None),
                         tp_gpus_arg,
@@ -743,7 +729,15 @@ def rebuild(args) -> int:
                         parameters=parameters,
                         explicit_flags=explicit_flags,
                         gpus_arg=args.gpus,
+                        lcm_shards=lcm_shards,
                     )
+                    tuning_gpus = args.tuning_gpus
+                    if args.gpus is None and getattr(args, "export_destination", None) is not None:
+                        # Unified children know the source architecture and serving order here.
+                        tuning_gpus = _child_tuning_gpus_arg(
+                            tuning_gpus, gpus_arg, importer.tensor_parallel, host,
+                            compile_workers=parameters.compile_workers,
+                        )
                     compile_gpus_arg = getattr(args, "compile_gpus", None)
                     plan = derive(
                         configuration,
@@ -751,7 +745,7 @@ def rebuild(args) -> int:
                         host,
                         gpus=gpus_arg,
                         parameters=parameters,
-                        tuning_gpus=args.tuning_gpus,
+                        tuning_gpus=tuning_gpus,
                         **({"compile_gpus": compile_gpus_arg} if compile_gpus_arg is not None else {}),
                         explicit_flags=explicit_flags,
                         lcm_shards=lcm_shards,

@@ -642,7 +642,7 @@ def _exchange_stage_with_sentinel(stage_path, tombstone):
     return False
 
 
-def _cleanup_export_stage(stage_box, lock, *, sentinels=None):
+def _cleanup_export_stage(stage_box, lock):
     """Reclaim an active export staging directory before abrupt process exit.
 
     Holds ``lock`` across the entire reclamation so another thread cannot exit
@@ -656,7 +656,7 @@ def _cleanup_export_stage(stage_box, lock, *, sentinels=None):
         if stage is None:
             return
         sentinel_path = None
-        raw_path = stage if isinstance(stage, Path) else getattr(stage, "path", "")
+        raw_path = getattr(stage, "path", "")
         stage_path = Path(raw_path) if isinstance(raw_path, (str, os.PathLike)) and str(raw_path) else None
         try:
             if stage_path is not None and stage_path.name:
@@ -688,16 +688,12 @@ def _cleanup_export_stage(stage_box, lock, *, sentinels=None):
                     shutil.rmtree(tombstone, ignore_errors=True)
                 if sentinel_path is None:
                     shutil.rmtree(stage_path, ignore_errors=True)
-            if not isinstance(stage, Path):
-                with contextlib.suppress(BaseException):
-                    stage.close()
+            with contextlib.suppress(BaseException):
+                stage.close()
         finally:
             if sentinel_path is not None:
-                if sentinels is not None:
-                    sentinels.append(sentinel_path)
-                else:
-                    with contextlib.suppress(OSError):
-                        os.unlink(sentinel_path)
+                with contextlib.suppress(OSError):
+                    os.unlink(sentinel_path)
 
 
 def _join_before(thread, deadline, message):
@@ -2036,29 +2032,6 @@ def serve_peer_session(control, *, rank, gpu, world=None, config=None, checkpoin
             pass
 
 
-@contextlib.contextmanager
-def _peer_payload_cache(stage, *, cached, core_cache, export_staging, disconnect=None, sentinels=None):
-    """Keep transient payloads on the cache volume and small graph resources on the staging volume."""
-    if not cached:
-        yield None
-    elif core_cache is None or export_staging is None or Path(core_cache) == Path(export_staging):
-        yield Path(stage.path) / "peer-cache"
-    else:
-        Path(core_cache).mkdir(parents=True, exist_ok=True)
-        lock = threading.Lock()
-        path = Path(tempfile.mkdtemp(prefix=".flare-peer-cache-", dir=core_cache))
-        active = [path]
-        if disconnect is not None:
-            disconnect.callback(_cleanup_export_stage, active, lock, sentinels=sentinels)
-        try:
-            yield path
-        finally:
-            with lock:
-                if active[0] is not None:
-                    shutil.rmtree(path)
-                    active[0] = None
-
-
 def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, export_staging=None,
                core_cache=None, kernel_cache=None,
                checkpoint_token_file="~/.config/flare/agent.token", identity=None,
@@ -2073,10 +2046,7 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
     finished = threading.Event()
     owned_sources = []
     peer_lcm_atom_dir = [None]
-    peer_export_stage_lock = threading.RLock()
-    peer_export_stage = [None]
-    cache_disconnect = contextlib.ExitStack()
-    sentinels = []
+    disconnected = threading.Event()
 
     def _cleanup_peer_atom_dir():
         atom_path = peer_lcm_atom_dir[0]
@@ -2095,28 +2065,12 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         return peer_lcm_atom_dir[0]
 
     def _cleanup_on_disconnect():
-        nonlocal cache_disconnect
-        # Serialize registration and normal stage close with the entire teardown.
-        # The exporter can still write while sources and the native stage close.
-        with peer_export_stage_lock:
-            if cache_disconnect is None:
-                return
-            callbacks, cache_disconnect = cache_disconnect, None
-            try:
-                with contextlib.suppress(BaseException):
-                    callbacks.close()
-                for owned_source in list(owned_sources):
-                    with contextlib.suppress(BaseException):
-                        owned_source.close()
-                with contextlib.suppress(BaseException):
-                    _cleanup_peer_atom_dir()
-                with contextlib.suppress(BaseException):
-                    _cleanup_export_stage(peer_export_stage, peer_export_stage_lock, sentinels=sentinels)
-            finally:
-                # Release the payload path last, immediately before watchdog exit.
-                for sentinel in reversed(sentinels):
-                    with contextlib.suppress(OSError):
-                        sentinel.unlink()
+        disconnected.set()
+        for owned_source in list(owned_sources):
+            with contextlib.suppress(BaseException):
+                owned_source.close()
+        with contextlib.suppress(BaseException):
+            _cleanup_peer_atom_dir()
 
     _watch_until_closed(
         [control],
@@ -2286,25 +2240,22 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
         command = receive_json(control)
         if isinstance(command, dict) and command.get("cmd") == "export":
             import flare_heliopause
+            from .peer_workspace import peer_workspace
             from .runtime_core import export_model
 
             options = command["options"]
             settings = _decode_export_options(command.get("settings"))
             if settings is None:
                 raise ValueError("export command requires export options")
-            core = None
-            resources = contextlib.ExitStack()
-            try:
-                with peer_export_stage_lock:
-                    if cache_disconnect is None:
-                        raise ConnectionError("rank zero disconnected before export")
-                    native_stage = flare_heliopause.NativeExportStage(
-                        None, export_staging, core_cache)
-                    peer_export_stage[0] = native_stage
-                    # Register cleanup before the disconnect watcher can reclaim either directory.
-                    peer_cache = resources.enter_context(_peer_payload_cache(
-                        native_stage, cached=settings.cache is not None, core_cache=core_cache,
-                        export_staging=export_staging, disconnect=cache_disconnect, sentinels=sentinels))
+            if disconnected.is_set():
+                raise ConnectionError("rank zero disconnected before export")
+            with contextlib.ExitStack() as resources:
+                resources.callback(_cleanup_peer_atom_dir)
+                graphs, peer_cache = resources.enter_context(peer_workspace(
+                    export_staging, core_cache, cached=settings.cache is not None,
+                ))
+                native_stage = flare_heliopause.NativeExportStage(None, graphs, core_cache)
+                resources.callback(native_stage.close)
                 path = Path(native_stage.rank_path(rank))
                 if progress is not None:
                     progress(f"exporting rank {rank}")
@@ -2319,26 +2270,18 @@ def serve_peer(control, executor, rank, world, *, hub_cache, progress=None, expo
                 with context:
                     core = export_model(model, recorder, storage, path, options=options,
                                            progress=progress, bundle_only=True, sources=True)
-                inventory = core.memory_inventory
-                # Release GPU weights, graphs, and host regions before hashing and
-                # streaming staged export artifacts so unified-memory peers do not
-                # hold resident model storage during transfer.
-                recorder = None
-                _release_exported_rank_resources(model, storage, core)
-                send_export_sources(control, core, inventory,
-                                    channels=[channel for channel, _ in source.channel_stats])
-                source.close_transport()
-            finally:
-                core = None
                 try:
-                    resources.close()
+                    inventory = core.memory_inventory
+                    # Release GPU weights, graphs, and host regions before hashing and
+                    # streaming staged export artifacts so unified-memory peers do not
+                    # hold resident model storage during transfer.
+                    recorder = None
+                    _release_exported_rank_resources(model, storage, core)
+                    send_export_sources(control, core, inventory,
+                                        channels=[channel for channel, _ in source.channel_stats])
+                    source.close_transport()
                 finally:
-                    with peer_export_stage_lock:
-                        stage = peer_export_stage[0]
-                        peer_export_stage[0] = None
-                        if stage is not None:
-                            stage.close()
-                    _cleanup_peer_atom_dir()
+                    core = None
             command = receive_json(control)
             if not (isinstance(command, dict) and command.get("cmd") == "close"):
                 raise RuntimeError("exported peer rank only accepts close handoff")

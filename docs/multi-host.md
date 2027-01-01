@@ -295,7 +295,9 @@ On a joining peer, set `[paths] export_staging` to a low-latency directory for t
 small graph and module files. When `core_cache` is a separate path, cached exports
 write the peer's temporary payload blobs in a private directory there. Both directories
 must remain writable until the transfer finishes. Cacheless exports keep raw payloads
-in `export_staging`. Only rank zero installs a model entry.
+in `export_staging`. A separate process owns the peer's temporary export directories.
+It removes them when the peer releases the workspace or exits, including when the
+session terminates the peer during export. Only rank zero installs a model entry.
 
 ## Prepare the core
 
