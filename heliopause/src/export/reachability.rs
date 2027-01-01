@@ -185,6 +185,7 @@ pub(crate) struct Reachability {
     blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), Vec<(usize, u64)>>,
     unresolved: HashMap<u64, UnresolvedEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
+    alloc_reverse_refs: HashMap<String, HashSet<String>>,
 }
 
 impl Reachability {
@@ -194,6 +195,17 @@ impl Reachability {
         inactive: &[(u64, u64)],
         roots: &[String],
     ) -> ExportResult<Self> {
+        let mut alloc_reverse_refs: HashMap<String, HashSet<String>> = HashMap::new();
+        for alloc in allocations {
+            for reloc in &alloc.relocations {
+                if alloc.name != reloc.target.allocation {
+                    alloc_reverse_refs
+                        .entry(reloc.target.allocation.clone())
+                        .or_default()
+                        .insert(alloc.name.clone());
+                }
+            }
+        }
         let mut this = Self {
             allocations: allocations
                 .iter()
@@ -211,6 +223,7 @@ impl Reachability {
             blobs: HashMap::new(),
             unresolved: HashMap::new(),
             tail: None,
+            alloc_reverse_refs,
         };
         this.intervals.sort_unstable();
         for name in roots {
@@ -329,12 +342,45 @@ impl Reachability {
         }
     }
 
+    /// Resolves a raw 64-bit address to `(allocation_name, offset)` when it lies
+    /// inside a live recorded allocation and outside every inactive range.
+    pub(crate) fn resolve_address(&self, value: u64) -> Option<(&str, u64)> {
+        let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
+        if inactive > 0 && value < self.inactive[inactive - 1].1 {
+            return None;
+        }
+        let index = self
+            .intervals
+            .partition_point(|&(start, _, _)| start <= value);
+        if index > 0 && value < self.intervals[index - 1].1 {
+            let (start, _, ref name) = self.intervals[index - 1];
+            return Some((name.as_str(), value - start));
+        }
+        None
+    }
+
+    /// Expands `cross_rank_allocs` backward across all allocation-to-allocation
+    /// references discovered from explicit relocations and scanned payload bytes.
+    pub(crate) fn expand_cross_rank_allocations(&self, cross_rank_allocs: &mut HashSet<String>) {
+        let mut stack: Vec<String> = cross_rank_allocs.iter().cloned().collect();
+        while let Some(target) = stack.pop() {
+            if let Some(sources) = self.alloc_reverse_refs.get(&target) {
+                for src in sources {
+                    if cross_rank_allocs.insert(src.clone()) {
+                        stack.push(src.clone());
+                    }
+                }
+            }
+        }
+    }
+
     /// Retains the live recorded allocation containing `value`. Returns `true`
     /// only when `value` resolves to a live allocation; inactive ranges and
     /// gaps between allocations both return `false` without retaining storage.
     fn candidate(
         &mut self,
         value: u64,
+        source_alloc: Option<&str>,
         source: impl FnOnce() -> ReachSource,
     ) -> ExportResult<bool> {
         let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
@@ -345,8 +391,21 @@ impl Reachability {
             .intervals
             .partition_point(|&(start, _, _)| start <= value);
         if index > 0 && value < self.intervals[index - 1].1 {
-            if !self.reached.contains_key(&self.intervals[index - 1].2) {
-                let name = self.intervals[index - 1].2.clone();
+            let target = &self.intervals[index - 1].2;
+            if let Some(src) = source_alloc
+                && src != target
+                && !self
+                    .alloc_reverse_refs
+                    .get(target)
+                    .is_some_and(|sources| sources.contains(src))
+            {
+                self.alloc_reverse_refs
+                    .entry(target.clone())
+                    .or_default()
+                    .insert(src.to_owned());
+            }
+            if !self.reached.contains_key(target) {
+                let name = target.clone();
                 self.reference_from(&name, source)?;
             }
             return Ok(true);
@@ -356,8 +415,10 @@ impl Reachability {
 
     #[cfg(test)]
     pub(crate) fn pointer(&mut self, value: u64) -> ExportResult<()> {
-        self.candidate(value, || ReachSource::Terminal("direct pointer".to_owned()))
-            .map(|_| ())
+        self.candidate(value, None, || {
+            ReachSource::Terminal("direct pointer".to_owned())
+        })
+        .map(|_| ())
     }
 
     fn record_unresolved(
@@ -516,11 +577,17 @@ impl Reachability {
         }
         let floor = self.intervals[0].0;
         let ceiling = self.intervals.last().unwrap().1;
+        let source_alloc = match source {
+            ScanSource::Allocation { name, .. } => Some(name),
+            ScanSource::KernelArgument(_) | ScanSource::Opaque { .. } => None,
+        };
         for (offset, bytes) in data.windows(8).enumerate() {
             let pointer = u64::from_le_bytes(bytes.try_into().unwrap());
             if pointer >= floor
                 && pointer < ceiling
-                && !self.candidate(pointer, || source.into_reach_source(base, offset, pointer))?
+                && !self.candidate(pointer, source_alloc, || {
+                    source.into_reach_source(base, offset, pointer)
+                })?
                 && let Some(misses) = misses.as_deref_mut()
                 && (base + offset).is_multiple_of(8)
             {

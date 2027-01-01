@@ -3128,19 +3128,9 @@ impl NativeResources {
     }
 
     /// Allocate pinned mapped-host 32-bit readiness words and pinned host staging slices
-    /// for Engram tables so `prepare_graphs` lowers Engram `Node::EventWait` nodes to
-    /// `BatchMemOp(WAIT32_EQ, 1)` followed by in-graph `cuGraphAddMemcpyNode` H2D transfers
-    /// for device-resident planes. On Windows single-engine WDDM (where `QueuedCopy` may run
-    /// compute kernels on transfer streams), leaves `engram_delivery` empty so graphs keep
-    /// legacy `EventWait` nodes.
-    pub(in crate::runtime_core) unsafe fn configure_engram_in_graph_delivery(
-        &mut self,
-        core: &Core,
-        tables: &[InGraphEngramTable],
-    ) -> Result<()> {
-        if tables.is_empty() {
-            return Ok(());
-        }
+    /// Reports whether this rank runs on Windows single-engine WDDM where `QueuedCopy`
+    /// keeps legacy `EventWait` nodes and skips in-graph Engram H2D lowering.
+    pub(in crate::runtime_core) fn is_single_engine_wddm(&self) -> Result<bool> {
         #[cfg(windows)]
         {
             const CU_DEVICE_ATTRIBUTE_TCC_DRIVER: c_int = 35;
@@ -3150,7 +3140,11 @@ impl NativeResources {
             unsafe {
                 self.driver.check(
                     "cuDeviceGetAttribute(TCC_DRIVER)",
-                    (self.driver.device_attribute)(&mut tcc, CU_DEVICE_ATTRIBUTE_TCC_DRIVER, self.device),
+                    (self.driver.device_attribute)(
+                        &mut tcc,
+                        CU_DEVICE_ATTRIBUTE_TCC_DRIVER,
+                        self.device,
+                    ),
                 )?;
                 self.driver.check(
                     "cuDeviceGetAttribute(ASYNC_ENGINE_COUNT)",
@@ -3161,9 +3155,27 @@ impl NativeResources {
                     ),
                 )?;
             }
-            if tcc == 0 && engines <= 1 {
-                return Ok(());
-            }
+            Ok(crate::cuda::is_single_engine_wddm_attributes(tcc, engines))
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(false)
+        }
+    }
+
+    /// Allocate per-table mapped-host readiness words and per-plane pinned host staging slices
+    /// for Engram tables so `prepare_graphs` lowers Engram `Node::EventWait` nodes to
+    /// `BatchMemOp(WAIT32_EQ, 1)` followed by in-graph `cuGraphAddMemcpyNode` H2D transfers
+    /// for device-resident planes. On Windows single-engine WDDM (where `QueuedCopy` may run
+    /// compute kernels on transfer streams), leaves `engram_delivery` empty so graphs keep
+    /// legacy `EventWait` nodes.
+    pub(in crate::runtime_core) unsafe fn configure_engram_in_graph_delivery(
+        &mut self,
+        core: &Core,
+        tables: &[InGraphEngramTable],
+    ) -> Result<()> {
+        if tables.is_empty() || self.is_single_engine_wddm()? {
+            return Ok(());
         }
         if !self.engram_delivery.is_empty()
             && self.engram_delivery.len() == tables.len()
@@ -3180,6 +3192,10 @@ impl NativeResources {
             .execution
             .as_ref()
             .ok_or_else(|| invalid("Engram in-graph delivery requires an execution manifest"))?;
+        let grammar_ready_event = execution
+            .grammar_delivery
+            .as_ref()
+            .map(|gd| gd.ready_event.as_str());
         let resolve_exec_buffer = |name: &str| -> Result<(String, usize, usize, Memory)> {
             let buf = execution
                 .buffers
@@ -3229,6 +3245,12 @@ impl NativeResources {
                 .ok_or_else(|| invalid("Engram staging alignment overflow"))
         };
         for table in tables {
+            if grammar_ready_event == Some(table.event.as_str()) {
+                return Err(invalid(format!(
+                    "Engram readiness event {:?} collides with grammar_delivery.ready_event",
+                    table.event
+                )));
+            }
             if !seen.insert(table.event.as_str()) {
                 return Err(invalid("duplicate Engram readiness event in table catalog"));
             }
@@ -3510,14 +3532,8 @@ impl NativeResources {
                             .ok()
                             .is_some_and(crate::engram::consumes)
                     })
-                    .map(|g| {
-                        if g.packed_token_capacity != 0 {
-                            g.packed_token_capacity as usize
-                        } else {
-                            g.packed_tokens() as usize
-                        }
-                    })
-                    .unwrap_or(0);
+                    .map(|g| protobuf::size(g.packed_tokens()))
+                    .transpose()?;
                 let mut confirmed_max_cluster = 0u32;
                 let node_build_ctx = GraphNodeBuildContext {
                     driver: &driver,
@@ -5231,6 +5247,7 @@ unsafe fn resolve_cooperative_launch_with_driver(
     }
 }
 
+#[derive(Clone, Copy)]
 struct GraphNodeBuildContext<'a> {
     driver: &'a Driver,
     rank: usize,
@@ -5247,7 +5264,7 @@ struct GraphNodeBuildContext<'a> {
     function_symbols: &'a HashMap<usize, &'a str>,
     events: Option<&'a HashMap<String, Handle>>,
     engram_delivery: Option<&'a HashMap<String, InGraphEngramSpec>>,
-    engram_tokens: usize,
+    engram_tokens: Option<usize>,
     host_vmm: bool,
 }
 
@@ -5696,6 +5713,15 @@ unsafe fn add_graph_node_with_expansion(
             }
             Node::EventWait { event } => {
                 if let Some(spec) = ctx.engram_delivery.and_then(|map| map.get(event)) {
+                    let Some(engram_tokens) = ctx.engram_tokens.filter(|&tokens| tokens > 0) else {
+                        return Err(invalid(format!(
+                            "graph {:?} contains Engram readiness EventWait({event:?}) without a positive consuming packed token count",
+                            ctx.graph_name
+                        )));
+                    };
+                    let rows = engram_tokens
+                        .checked_mul(spec.heads)
+                        .ok_or_else(|| invalid("Engram in-graph row count overflow"))?;
                     let mut op = BatchMemOpParam { pad: [0; 6] };
                     op.value_op = StreamMemOpValueParams {
                         operation: CU_STREAM_MEM_OP_WAIT_VALUE_32 as i32,
@@ -5717,10 +5743,6 @@ unsafe fn add_graph_node_with_expansion(
                         "cuGraphAddBatchMemOpNode",
                         (driver.graph_batch_mem_op)(&mut wait_node, handle, null(), 0, &node_params),
                     )?;
-                    let rows = ctx
-                        .engram_tokens
-                        .checked_mul(spec.heads)
-                        .ok_or_else(|| invalid("Engram in-graph row count overflow"))?;
                     let mut copy_nodes: Vec<Handle> = Vec::with_capacity(2);
                     let mut add_plane_copy = |stage: Option<(usize, usize)>,
                                               alloc_target: Option<(&str, usize)>,
@@ -5735,7 +5757,10 @@ unsafe fn add_graph_node_with_expansion(
                             .checked_mul(row_bytes)
                             .ok_or_else(|| invalid("Engram in-graph copy size overflow"))?;
                         if nbytes == 0 {
-                            return Ok(());
+                            return Err(invalid(format!(
+                                "graph {:?} Engram in-graph copy for event {event:?} resolved to zero bytes",
+                                ctx.graph_name
+                            )));
                         }
                         if nbytes > stage_cap {
                             return Err(invalid(
@@ -6415,7 +6440,7 @@ unsafe fn instantiate_adapter_graph(
                 function_symbols: &function_symbol_refs,
                 events: None,
                 engram_delivery: None,
-                engram_tokens: 0,
+                engram_tokens: None,
                 host_vmm,
             };
             let resolve_allocation = |name: &str| -> Result<ResolvedAllocation> {
@@ -7191,7 +7216,7 @@ unsafe fn build_cold_wake_tuning_executable(
                 function_symbols: &function_symbols,
                 events: None,
                 engram_delivery: None,
-                engram_tokens: 0,
+                engram_tokens: None,
                 host_vmm: ctx.host_vmm,
             };
             let resolve_allocation = |name: &str| -> Result<ResolvedAllocation> {
@@ -14464,7 +14489,7 @@ mod persisting_l2_limit_tests {
             function_symbols: &function_symbols,
             events: None,
             engram_delivery: None,
-            engram_tokens: 0,
+            engram_tokens: None,
             host_vmm: false,
         };
         let copy_node = super::Node::Copy {
@@ -14833,7 +14858,7 @@ extern "C" __global__ void plain_noop(int* out) {
                 function_symbols: &symbols_map,
                 events: None,
                 engram_delivery: None,
-                engram_tokens: 0,
+                engram_tokens: None,
                 host_vmm: false,
             };
             super::add_graph_node(
@@ -14916,7 +14941,7 @@ extern "C" __global__ void plain_noop(int* out) {
                 function_symbols: &symbols_map,
                 events: None,
                 engram_delivery: None,
-                engram_tokens: 0,
+                engram_tokens: None,
                 host_vmm: false,
             };
             super::add_graph_node(
@@ -14955,7 +14980,7 @@ extern "C" __global__ void plain_noop(int* out) {
                 function_symbols: &symbols_map,
                 events: None,
                 engram_delivery: None,
-                engram_tokens: 0,
+                engram_tokens: None,
                 host_vmm: false,
             };
             super::add_graph_node(
@@ -15000,7 +15025,7 @@ extern "C" __global__ void plain_noop(int* out) {
                 function_symbols: &symbols_map,
                 events: None,
                 engram_delivery: None,
-                engram_tokens: 0,
+                engram_tokens: None,
                 host_vmm: false,
             };
             super::add_graph_node(

@@ -1474,6 +1474,7 @@ impl Drop for DeliveryGuard<'_> {
 pub(super) struct HostTargets {
     per_rank: bool,
     any_registered: AtomicBool,
+    any_ready_word: AtomicBool,
     ranks: Mutex<Vec<Option<HostTarget>>>,
     active_deliveries: Mutex<usize>,
     idle_cv: Condvar,
@@ -1484,6 +1485,7 @@ impl HostTargets {
         Self {
             per_rank,
             any_registered: AtomicBool::new(false),
+            any_ready_word: AtomicBool::new(false),
             ranks: Mutex::new(vec![None; ranks]),
             active_deliveries: Mutex::new(0),
             idle_cv: Condvar::new(),
@@ -1501,6 +1503,20 @@ impl HostTargets {
             }
             slots[rank] = Some(target);
             self.any_registered.store(true, Ordering::Release);
+            let any_ready = slots
+                .iter()
+                .any(|slot| slot.as_ref().is_some_and(|t| t.ready_word.is_some()));
+            self.any_ready_word.store(any_ready, Ordering::Release);
+        }
+    }
+
+    fn retire_all(&self) {
+        let slots = self
+            .ranks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for target in slots.iter().flatten() {
+            target.retired.store(true, Ordering::Release);
         }
     }
 
@@ -1517,6 +1533,10 @@ impl HostTargets {
             };
             let any = slots.iter().any(Option::is_some);
             self.any_registered.store(any, Ordering::Release);
+            let any_ready = slots
+                .iter()
+                .any(|slot| slot.as_ref().is_some_and(|t| t.ready_word.is_some()));
+            self.any_ready_word.store(any_ready, Ordering::Release);
             prev
         };
         if let Some(target) = removed {
@@ -1604,33 +1624,111 @@ impl HostTargets {
     }
 
     fn signal_ready(&self, lane: usize, sequence: u64, succeeded: bool) {
+        if !self.any_ready_word.load(Ordering::Acquire) {
+            return;
+        }
         let Some((targets, _guard)) = self.begin_delivery(lane) else {
             return;
         };
-        for target in &targets {
-            let Some(ready_word_host) = target.ready_word else {
-                continue;
-            };
-            // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
-            // kept alive by `target` for the entire lifetime of this `DeliveryGuard`.
-            unsafe {
-                signal_ready_word(
-                    ready_word_host,
-                    target.free_word.address(),
-                    sequence,
-                    succeeded,
-                    &target.retired,
-                );
+        let pending: Vec<(usize, usize, &AtomicBool)> = targets
+            .iter()
+            .filter_map(|target| {
+                target.ready_word.map(|ready_word_host| {
+                    (
+                        ready_word_host,
+                        target.free_word.address(),
+                        target.retired.as_ref(),
+                    )
+                })
+            })
+            .collect();
+        // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
+        // kept alive by `targets` for the entire lifetime of `_guard`.
+        unsafe {
+            signal_ready_words(&pending, sequence, succeeded);
+        }
+    }
+
+    /// Release in-graph readiness words for all coalesced lanes under one delivery guard,
+    /// polling every rank's `free_word` concurrently on failure so no rank stalls behind
+    /// a slower or retiring sibling rank.
+    fn signal_ready_lanes(&self, lanes: &[usize], sequence: u64, succeeded: bool) {
+        if !self.any_ready_word.load(Ordering::Acquire) {
+            return;
+        }
+        let Some((per_lane, _guard)) = self.begin_delivery_lanes(lanes) else {
+            return;
+        };
+        let pending: Vec<(usize, usize, &AtomicBool)> = per_lane
+            .iter()
+            .flat_map(|targets| targets.iter())
+            .filter_map(|target| {
+                target.ready_word.map(|ready_word_host| {
+                    (
+                        ready_word_host,
+                        target.free_word.address(),
+                        target.retired.as_ref(),
+                    )
+                })
+            })
+            .collect();
+        // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
+        // kept alive by `per_lane` for the entire lifetime of `_guard`.
+        unsafe {
+            signal_ready_words(&pending, sequence, succeeded);
+        }
+    }
+}
+
+/// Release in-graph `BatchMemOp(WAIT32_EQ, 1)` readiness words directly from the CPU.
+/// On success, `gather_and_deliver` already observed `free_word >= sequence` and completed
+/// every plane write before this store. On failure or cancellation, poll all pending targets
+/// concurrently until each target's `free_word >= sequence` (or retirement), so a healthy
+/// preceding graph's post-launch `ready_word = 0` reset never clobbers the release.
+unsafe fn signal_ready_words(
+    targets: &[(usize, usize, &AtomicBool)],
+    sequence: u64,
+    succeeded: bool,
+) {
+    if targets.is_empty() {
+        return;
+    }
+    if succeeded {
+        for &(ready_word_host, _, _) in targets {
+            unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
+        }
+        return;
+    }
+    let expected = sequence as u32;
+    let mut remaining: Vec<(usize, usize, &AtomicBool)> = targets.to_vec();
+    let mut spins = 0u32;
+    while !remaining.is_empty() {
+        let mut progressed = false;
+        let mut i = 0;
+        while i < remaining.len() {
+            let (ready_word_host, free_word_ptr, retired) = remaining[i];
+            let flag = unsafe { &*(free_word_ptr as *const AtomicU32) };
+            let seen = flag.load(Ordering::Acquire);
+            let free_reached = seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0;
+            if free_reached || retired.load(Ordering::Acquire) {
+                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
+                remaining.swap_remove(i);
+                progressed = true;
+            } else {
+                i += 1;
+            }
+        }
+        if !remaining.is_empty() {
+            if progressed {
+                spins = 0;
+            } else {
+                wait_backoff(&mut spins);
             }
         }
     }
 }
 
-/// Release one target's in-graph `BatchMemOp(WAIT32_EQ, 1)` readiness word directly from the
-/// CPU. On success, `gather_and_deliver` already observed `free_word >= sequence` and completed
-/// every plane write before this store. On failure, wait briefly for `free_word >= sequence`
-/// (exiting early on retirement) so a healthy preceding graph's post-launch reset does not race
-/// with the release.
+#[cfg(test)]
 unsafe fn signal_ready_word(
     ready_word_host: usize,
     free_word_ptr: usize,
@@ -1638,23 +1736,9 @@ unsafe fn signal_ready_word(
     succeeded: bool,
     retired: &AtomicBool,
 ) {
-    if !succeeded {
-        let expected = sequence as u32;
-        let flag = unsafe { &*(free_word_ptr as *const AtomicU32) };
-        let deadline = std::time::Instant::now() + Duration::from_millis(50);
-        let mut spins = 0u32;
-        loop {
-            let seen = flag.load(Ordering::Acquire);
-            if seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0 {
-                break;
-            }
-            if retired.load(Ordering::Acquire) || std::time::Instant::now() >= deadline {
-                break;
-            }
-            wait_backoff(&mut spins);
-        }
+    unsafe {
+        signal_ready_words(&[(ready_word_host, free_word_ptr, retired)], sequence, succeeded);
     }
-    unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
 }
 
 fn wait_host_target_free(
@@ -2178,6 +2262,7 @@ impl Layer {
 impl Drop for Layer {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        self.host_targets.retire_all();
         for sender in &mut self.senders {
             sender.take();
         }
@@ -2498,8 +2583,8 @@ fn run_multi_lane_worker<S: StagingSlot>(
                     }
                 };
                 // Signal all collected ranks together (zero rank skew).
+                targets.signal_ready_lanes(&batch_lanes, target_seq, batch_succeeded);
                 for &(lane, frame, generation) in &job_meta {
-                    targets.signal_ready(lane, target_seq, batch_succeeded);
                     all_buffers[lane][frame].signal(generation);
                 }
                 // Commit misses to RowCache once after all ranks are released.
@@ -3871,14 +3956,12 @@ impl Transfers {
         self.binding.shared.finish(self.binding.rank, sequence)
     }
     pub fn cancel(&self) {
+        // Setting `layer.cancelled` wakes every worker cleanly so it finishes any in-flight
+        // staging writes and waits for `free_word >= sequence` before storing `ready_word = 1`.
+        // Workers remain the sole publisher of `ready_word = 1`, preventing both CPU-write/GPU-DMA
+        // races and premature releases clobbered by a preceding graph's post-launch reset.
         for layer in &self.binding.shared.layers {
             layer.cancelled.store(true, Ordering::Release);
-        }
-        for transfer in &self.layers {
-            if let Some((ready_word_host, _)) = transfer.in_graph_ready {
-                // SAFETY: `ready_word_host` is owned by `NativeResources` for the executor's lifetime.
-                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
-            }
         }
     }
     pub fn drain(&self) -> Result<()> {
@@ -7421,5 +7504,404 @@ mod tests {
         retired.store(true, Ordering::Release);
         unsafe { signal_ready_word(ready_ptr, free_ptr, 99, false, &retired) };
         assert_eq!(ready.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn pipelined_engram_error_and_cancel_wait_past_50ms_without_deadlock() {
+        // Exercises 2-frame pipelining behind a >50 ms Frame 1:
+        // Frame 1 (seq=1) is running on GPU (`free_word == 1`), and Frame 2 (seq=2) fails
+        // or is cancelled before `free_word` reaches 2. The worker must NOT time out at 50 ms
+        // and store `ready_word = 1` prematurely (which Frame 1's post-launch reset would wipe).
+        for scenario in ["worker_error", "cancel_close"] {
+            let ready = Arc::new(AtomicU32::new(0));
+            let free = Arc::new(AtomicU32::new(1));
+            let retired = Arc::new(AtomicBool::new(false));
+            let worker_done = Arc::new(AtomicBool::new(false));
+
+            let ready_bg = Arc::clone(&ready);
+            let free_bg = Arc::clone(&free);
+            let retired_bg = Arc::clone(&retired);
+            let done_bg = Arc::clone(&worker_done);
+            let worker = thread::spawn(move || {
+                unsafe {
+                    signal_ready_words(
+                        &[(
+                            ready_bg.as_ptr() as usize,
+                            free_bg.as_ptr() as usize,
+                            retired_bg.as_ref(),
+                        )],
+                        2,
+                        false,
+                    );
+                }
+                done_bg.store(true, Ordering::Release);
+            });
+
+            // Simulate Frame 1 taking 80 ms (> the former 50 ms deadline) before finishing.
+            thread::sleep(Duration::from_millis(80));
+            assert_eq!(
+                ready.load(Ordering::Acquire),
+                0,
+                "{scenario}: ready_word must stay 0 while preceding frame has not reset and advanced free_word"
+            );
+            assert!(
+                !worker_done.load(Ordering::Acquire),
+                "{scenario}: worker must wait for free_word >= 2 before releasing ready_word"
+            );
+
+            // Frame 1 completes: post-launch reset writes ready_word=0, then Frame 2's
+            // enqueued `write_value(free_word, 2)` executes on model_stream.
+            ready.store(0, Ordering::Release);
+            free.store(2, Ordering::Release);
+            worker.join().unwrap();
+            assert_eq!(
+                ready.load(Ordering::Acquire),
+                1,
+                "{scenario}: worker must release ready_word=1 once free_word reaches 2"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_lane_error_signaling_releases_ready_lane_without_blocking_on_slower_lane() {
+        let ready0 = Arc::new(AtomicU32::new(0));
+        let free0 = Arc::new(AtomicU32::new(1));
+        let retired0 = Arc::new(AtomicBool::new(false));
+
+        let ready1 = Arc::new(AtomicU32::new(0));
+        let free1 = Arc::new(AtomicU32::new(2));
+        let retired1 = Arc::new(AtomicBool::new(false));
+
+        let r0 = Arc::clone(&ready0);
+        let f0 = Arc::clone(&free0);
+        let ret0 = Arc::clone(&retired0);
+        let r1 = Arc::clone(&ready1);
+        let f1 = Arc::clone(&free1);
+        let ret1 = Arc::clone(&retired1);
+
+        let worker = thread::spawn(move || {
+            unsafe {
+                signal_ready_words(
+                    &[
+                        (r0.as_ptr() as usize, f0.as_ptr() as usize, ret0.as_ref()),
+                        (r1.as_ptr() as usize, f1.as_ptr() as usize, ret1.as_ref()),
+                    ],
+                    2,
+                    false,
+                );
+            }
+        });
+
+        // Lane 1 already has free_word == 2 and must release immediately even while Lane 0
+        // is still at free_word == 1.
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while ready1.load(Ordering::Acquire) != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lane 1 must release immediately once its free_word reaches sequence"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            ready0.load(Ordering::Acquire),
+            0,
+            "lane 0 must remain 0 until its own free_word reaches sequence"
+        );
+        free0.store(2, Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!(ready0.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn legacy_mapped_host_target_skips_ready_word_locks() {
+        let targets = HostTargets::new(2, true);
+        assert!(!targets.any_ready_word.load(Ordering::Acquire));
+        // Even while `active_deliveries` and `ranks` locks are held on the current thread,
+        // `signal_ready` and `signal_ready_lanes` fast-return without acquiring either lock.
+        let _active_guard = targets.active_deliveries.lock().unwrap();
+        let _ranks_guard = targets.ranks.lock().unwrap();
+        targets.signal_ready(0, 1, true);
+        targets.signal_ready_lanes(&[0, 1], 1, false);
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::collections::{BTreeSet, VecDeque};
+
+    const MAX_SEQ: usize = 4;
+    const GPU_IDLE: usize = 0;
+    const GPU_QUEUED: usize = 1;
+    const GPU_WAITING: usize = 2;
+    const GPU_RUNNING: usize = 3;
+    const GPU_RESET_DONE: usize = 4;
+
+    const WORKER_IDLE: usize = 0;
+    const WORKER_PENDING: usize = 1;
+    const WORKER_WRITING: usize = 2;
+    const WORKER_SIGNALED: usize = 3;
+
+    #[derive(Clone)]
+    struct SimState {
+        submitted: usize,
+        completed: usize,
+        free_word: usize,
+        ready_word: usize,
+        cancelled: bool,
+        retired: bool,
+        frame_active: [bool; 2],
+        frame_seq: [usize; 2],
+        gpu_stage: [usize; 2],
+        worker_stage: [usize; 2],
+        frame_error: [bool; 2],
+        states: [State; STAGING_FRAMES],
+    }
+
+    impl SimState {
+        fn initial() -> Self {
+            Self {
+                submitted: 0,
+                completed: 0,
+                free_word: 0,
+                ready_word: 0,
+                cancelled: false,
+                retired: false,
+                frame_active: [false; 2],
+                frame_seq: [0; 2],
+                gpu_stage: [GPU_IDLE; 2],
+                worker_stage: [WORKER_IDLE; 2],
+                frame_error: [false; 2],
+                states: [State::default(); STAGING_FRAMES],
+            }
+        }
+
+        fn project(&self) -> [usize; 16] {
+            [
+                self.submitted,
+                self.completed,
+                self.free_word,
+                self.ready_word,
+                usize::from(self.cancelled),
+                usize::from(self.retired),
+                usize::from(self.frame_active[0]),
+                usize::from(self.frame_active[1]),
+                self.frame_seq[0],
+                self.frame_seq[1],
+                self.gpu_stage[0],
+                self.gpu_stage[1],
+                self.worker_stage[0],
+                self.worker_stage[1],
+                usize::from(self.frame_error[0]),
+                usize::from(self.frame_error[1]),
+            ]
+        }
+
+        fn earlier_gpu_reset_done(&self, p: usize) -> bool {
+            let q = 1 - p;
+            !self.frame_active[q]
+                || self.frame_seq[q] > self.frame_seq[p]
+                || self.gpu_stage[q] == GPU_RESET_DONE
+        }
+
+        fn earlier_worker_done(&self, p: usize) -> bool {
+            let q = 1 - p;
+            !self.frame_active[q]
+                || self.frame_seq[q] > self.frame_seq[p]
+                || self.worker_stage[q] == WORKER_SIGNALED
+        }
+    }
+
+    #[test]
+    fn engram_delivery_matches_tla_model() {
+        let initial = SimState::initial();
+        let mut seen: BTreeSet<[usize; 16]> = BTreeSet::new();
+        let mut queue: VecDeque<SimState> = VecDeque::new();
+        let mut edges: BTreeSet<([usize; 16], [usize; 3], [usize; 16])> = BTreeSet::new();
+
+        seen.insert(initial.project());
+        queue.push_back(initial);
+
+        let enqueue_edge = |before: &SimState,
+                            action: [usize; 3],
+                            after: SimState,
+                            seen: &mut BTreeSet<[usize; 16]>,
+                            queue: &mut VecDeque<SimState>,
+                            edges: &mut BTreeSet<([usize; 16], [usize; 3], [usize; 16])>| {
+            let b_proj = before.project();
+            let a_proj = after.project();
+            edges.insert((b_proj, action, a_proj));
+            if seen.insert(a_proj) {
+                queue.push_back(after);
+            }
+        };
+
+        while let Some(cur) = queue.pop_front() {
+            // 1. Enqueue via production `State::prepare`.
+            if !cur.cancelled
+                && !cur.retired
+                && !cur.frame_error[0]
+                && !cur.frame_error[1]
+                && cur.submitted < MAX_SEQ
+            {
+                let seq = cur.submitted + 1;
+                let p = seq % 2;
+                if !cur.frame_active[p] {
+                    let mut next = cur.clone();
+                    let fresh = next.states[p].prepare(0, seq as u64, 4, 1).unwrap();
+                    assert!(fresh);
+                    next.submitted = seq;
+                    next.frame_active[p] = true;
+                    next.frame_seq[p] = seq;
+                    next.gpu_stage[p] = GPU_QUEUED;
+                    next.worker_stage[p] = WORKER_PENDING;
+                    next.frame_error[p] = false;
+                    enqueue_edge(&cur, [1, 0, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+            }
+
+            for p in 0..2 {
+                if !cur.frame_active[p] {
+                    continue;
+                }
+                let seq = cur.frame_seq[p];
+
+                // 2. GpuPublishFree (model_stream executes write_value(free_word, seq)).
+                if cur.gpu_stage[p] == GPU_QUEUED && cur.earlier_gpu_reset_done(p) {
+                    let mut next = cur.clone();
+                    next.free_word = seq;
+                    next.gpu_stage[p] = GPU_WAITING;
+                    enqueue_edge(&cur, [2, p, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+
+                // 3. WorkerStartWrite via production `wait_host_target_free`.
+                if !cur.cancelled
+                    && !cur.retired
+                    && cur.worker_stage[p] == WORKER_PENDING
+                    && cur.earlier_worker_done(p)
+                    && cur.free_word >= seq
+                {
+                    let free_atomic = AtomicU32::new(cur.free_word as u32);
+                    let stop_atomic = AtomicBool::new(cur.cancelled);
+                    let retired_atomic = AtomicBool::new(cur.retired);
+                    wait_host_target_free(
+                        free_atomic.as_ptr() as usize,
+                        seq as u64,
+                        &stop_atomic,
+                        Some(&retired_atomic),
+                    )
+                    .unwrap();
+                    let mut next = cur.clone();
+                    next.worker_stage[p] = WORKER_WRITING;
+                    enqueue_edge(&cur, [3, p, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+
+                // 4. WorkerFinishWriteAndSignal via production `signal_ready_words(..., true)`.
+                if cur.worker_stage[p] == WORKER_WRITING && cur.free_word >= seq {
+                    let ready_atomic = AtomicU32::new(cur.ready_word as u32);
+                    let free_atomic = AtomicU32::new(cur.free_word as u32);
+                    let retired_atomic = AtomicBool::new(cur.retired);
+                    unsafe {
+                        signal_ready_words(
+                            &[(
+                                ready_atomic.as_ptr() as usize,
+                                free_atomic.as_ptr() as usize,
+                                &retired_atomic,
+                            )],
+                            seq as u64,
+                            true,
+                        );
+                    }
+                    assert_eq!(ready_atomic.load(Ordering::Acquire), 1);
+                    let mut next = cur.clone();
+                    next.worker_stage[p] = WORKER_SIGNALED;
+                    next.ready_word = 1;
+                    enqueue_edge(&cur, [4, p, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+
+                // 5. WorkerFailAndSignal via production `signal_ready_words(..., false)`.
+                if cur.worker_stage[p] == WORKER_PENDING
+                    && cur.earlier_worker_done(p)
+                    && cur.free_word >= seq
+                {
+                    let ready_atomic = AtomicU32::new(cur.ready_word as u32);
+                    let free_atomic = AtomicU32::new(cur.free_word as u32);
+                    let retired_atomic = AtomicBool::new(cur.retired);
+                    unsafe {
+                        signal_ready_words(
+                            &[(
+                                ready_atomic.as_ptr() as usize,
+                                free_atomic.as_ptr() as usize,
+                                &retired_atomic,
+                            )],
+                            seq as u64,
+                            false,
+                        );
+                    }
+                    assert_eq!(ready_atomic.load(Ordering::Acquire), 1);
+                    let mut next = cur.clone();
+                    next.worker_stage[p] = WORKER_SIGNALED;
+                    next.frame_error[p] = true;
+                    next.cancelled = true;
+                    next.ready_word = 1;
+                    enqueue_edge(&cur, [5, p, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+
+                // 6. GpuPassWait (BatchMemOp(WAIT32_EQ, 1)).
+                if cur.gpu_stage[p] == GPU_WAITING
+                    && cur.ready_word == 1
+                    && cur.earlier_gpu_reset_done(p)
+                {
+                    let mut next = cur.clone();
+                    next.gpu_stage[p] = GPU_RUNNING;
+                    enqueue_edge(&cur, [6, p, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+
+                // 7. GpuFinishAndReset (post-launch `reset_after_launch` writes ready_word = 0).
+                if cur.gpu_stage[p] == GPU_RUNNING {
+                    let mut next = cur.clone();
+                    next.gpu_stage[p] = GPU_RESET_DONE;
+                    next.ready_word = 0;
+                    enqueue_edge(&cur, [7, p, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+
+                // 8. FinishFrame via production `State::finish`.
+                if cur.gpu_stage[p] == GPU_RESET_DONE
+                    && cur.worker_stage[p] == WORKER_SIGNALED
+                    && seq == cur.completed + 1
+                {
+                    let mut next = cur.clone();
+                    next.states[p].finish(0, seq as u64).unwrap();
+                    next.completed = seq;
+                    next.frame_active[p] = false;
+                    next.frame_seq[p] = 0;
+                    next.gpu_stage[p] = GPU_IDLE;
+                    next.worker_stage[p] = WORKER_IDLE;
+                    next.frame_error[p] = false;
+                    enqueue_edge(&cur, [8, p, 0], next, &mut seen, &mut queue, &mut edges);
+                }
+            }
+
+            // 9. Cancel (sets `cancelled = true` only, never mutating `ready_word`).
+            if !cur.cancelled {
+                let mut next = cur.clone();
+                next.cancelled = true;
+                enqueue_edge(&cur, [9, 0, 0], next, &mut seen, &mut queue, &mut edges);
+            }
+
+            // 10. Retire (`Transfers::drop` after `model_stream.synchronize()` confirms GPU drain).
+            if !cur.retired
+                && (0..2).all(|p| !cur.frame_active[p] || cur.gpu_stage[p] == GPU_RESET_DONE)
+            {
+                let mut next = cur.clone();
+                next.retired = true;
+                enqueue_edge(&cur, [10, 0, 0], next, &mut seen, &mut queue, &mut edges);
+            }
+        }
+
+        assert!(!edges.is_empty());
+        for (before, action, after) in &edges {
+            println!("ENGRAM_DELIVERY_EDGE [{before:?},{action:?},{after:?}]");
+        }
     }
 }

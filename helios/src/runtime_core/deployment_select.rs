@@ -1370,6 +1370,73 @@ fn table_prefetch_queue_bytes(rank: &pwire::RankBody, table: &pwire::EngramTable
         .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
 }
 
+fn rank_in_graph_engram_staging_bytes(
+    rank: &pwire::RankBody,
+    catalog: &pwire::Engram,
+    max_tokens: u64,
+) -> Result<u64> {
+    if catalog.tables.is_empty() {
+        return Ok(0);
+    }
+    let Some(execution) = rank.execution.as_ref() else {
+        return Ok(0);
+    };
+    let word_bytes = (catalog.tables.len() as u64)
+        .checked_mul(std::mem::size_of::<u32>() as u64)
+        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+    let align64 = |n: u64| -> Result<u64> {
+        n.checked_add(63)
+            .map(|v| v & !63)
+            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+    };
+    let is_device_buffer = |name: &str| -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        execution
+            .buffers
+            .iter()
+            .find(|b| b.name == name)
+            .and_then(|b| b.reference.as_ref())
+            .and_then(|r| rank.allocations.iter().find(|a| a.name == r.allocation))
+            .is_some_and(|a| a.memory == 0)
+    };
+    let mut stage_bytes = 0u64;
+    for table in &catalog.tables {
+        let (weight_row_bytes, scale_row_bytes) =
+            super::engram::table_row_bytes(table.encoding, table.embedding_width)?;
+        let heads = rank_engram_heads(rank, table);
+        let max_rows = max_tokens
+            .checked_mul(heads)
+            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+        if is_device_buffer(&table.weight_buffer) {
+            let bytes = max_rows
+                .checked_mul(weight_row_bytes)
+                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+            if bytes > 0 {
+                stage_bytes = align64(stage_bytes)?
+                    .checked_add(bytes)
+                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+            }
+        }
+        if let Some(scale_row) = scale_row_bytes
+            && is_device_buffer(&table.scale_buffer)
+        {
+            let bytes = max_rows
+                .checked_mul(scale_row)
+                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+            if bytes > 0 {
+                stage_bytes = align64(stage_bytes)?
+                    .checked_add(bytes)
+                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+            }
+        }
+    }
+    word_bytes
+        .checked_add(stage_bytes)
+        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+}
+
 fn extract_engram_profile(
     engram: Option<&pwire::Engram>,
     ranks: &[pwire::RankBody],
@@ -1536,6 +1603,19 @@ fn extract_engram_profile(
                     .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))?;
             }
         }
+    }
+    for (rank, rank_profile) in ranks.iter().zip(rank_profiles.iter_mut()) {
+        let tokens = if partitioned {
+            rank_engram_max_tokens(rank)
+        } else {
+            max_tokens_all_ranks
+        };
+        let in_graph = rank_in_graph_engram_staging_bytes(rank, catalog, tokens)?;
+        rank_profile.engram.staging_bytes = rank_profile
+            .engram
+            .staging_bytes
+            .checked_add(in_graph)
+            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
     }
     Ok(profile)
 }
@@ -5696,6 +5776,11 @@ mod tests {
             unpart.engram.shared_weight_bytes
                 + unpart.engram.shared_scale_bytes
                 + unpart.engram.shared_staging_bytes
+                + unpart
+                    .ranks
+                    .iter()
+                    .map(|r| r.engram.staging_bytes)
+                    .sum::<u64>()
         );
 
         // Partitioned TP2 splits weights/scales across rank 0 and rank 1 (~53.6 GiB per rank).
@@ -6755,8 +6840,24 @@ mod tests {
 
     #[test]
     fn extract_engram_profile_scales_staging_and_prefetch_for_unpartitioned_per_rank_tables() {
-        let make_rank = |rank: u32, heads: u64| pwire::RankBody {
+        let make_rank = |rank: u32, heads: u64, plane_memory: i32| pwire::RankBody {
             rank,
+            allocations: vec![
+                pwire::Allocation {
+                    name: "engram_w_alloc".into(),
+                    nbytes: 128 * heads * 256,
+                    alignment: 64,
+                    memory: plane_memory,
+                    ..Default::default()
+                },
+                pwire::Allocation {
+                    name: "engram_s_alloc".into(),
+                    nbytes: 128 * heads * 8,
+                    alignment: 64,
+                    memory: plane_memory,
+                    ..Default::default()
+                },
+            ],
             execution: Some(rwire::Execution {
                 buffers: vec![
                     rwire::Buffer {
@@ -6766,6 +6867,28 @@ mod tests {
                         strides: vec![heads, 1],
                         nbytes: 128 * heads * 8,
                         ..Default::default()
+                    },
+                    rwire::Buffer {
+                        name: "engram_weights".into(),
+                        dtype: "uint8".into(),
+                        shape: vec![128 * heads, 256],
+                        strides: vec![256, 1],
+                        nbytes: 128 * heads * 256,
+                        reference: Some(rwire::Reference {
+                            allocation: "engram_w_alloc".into(),
+                            offset: 0,
+                        }),
+                    },
+                    rwire::Buffer {
+                        name: "engram_scales".into(),
+                        dtype: "uint8".into(),
+                        shape: vec![128 * heads, 8],
+                        strides: vec![8, 1],
+                        nbytes: 128 * heads * 8,
+                        reference: Some(rwire::Reference {
+                            allocation: "engram_s_alloc".into(),
+                            offset: 0,
+                        }),
                     },
                     rwire::Buffer {
                         name: "engram_prefetch".into(),
@@ -6813,6 +6936,8 @@ mod tests {
             embedding_width: 256,
             scale_block: 32,
             encoding: pwire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+            weight_buffer: "engram_weights".into(),
+            scale_buffer: "engram_scales".into(),
             hash_buffer: "engram_hashes".into(),
             prefetch_buffer: "engram_prefetch".into(),
             hash: Some(pwire::EngramHash {
@@ -6826,38 +6951,59 @@ mod tests {
             ..Default::default()
         };
 
-        // Unpartitioned compact TP4 table (staged heads 4 < full 16 -> per_rank = true):
-        // staging and prefetch queue scale by all 4 local ranks, while resident planes stay shared.
-        let ranks: Vec<_> = (0..4).map(|r| make_rank(r, 4)).collect();
+        // Unpartitioned compact TP4 table with Device planes (`memory == 0`):
+        // each rank owns one STAGING_FRAMES ring lane plus its in-graph H2D staging slice and wait word.
+        let ranks: Vec<_> = (0..4).map(|r| make_rank(r, 4, 0)).collect();
         let mut profiles: Vec<_> = (0..4).map(make_profile).collect();
         let engram = extract_engram_profile(Some(&catalog), &ranks, &mut profiles).unwrap();
         let expected_lane_staging = ((256 + 8) * 4 * 128 + 4) * 2;
+        let expected_in_graph_compact = 4 + (256 * 4 * 128) + (8 * 4 * 128);
         let expected_lane_prefetch = 768 * 8;
         assert_eq!(engram.shared_staging_bytes, 0);
         assert_eq!(engram.shared_prefetch_queue_bytes, 0);
         for rp in &profiles {
-            assert_eq!(rp.engram.staging_bytes, expected_lane_staging);
+            assert_eq!(
+                rp.engram.staging_bytes,
+                expected_lane_staging + expected_in_graph_compact
+            );
             assert_eq!(rp.engram.prefetch_queue_bytes, expected_lane_prefetch);
         }
         let total_staging: u64 = profiles.iter().map(|p| p.engram.staging_bytes).sum();
         let total_prefetch: u64 = profiles.iter().map(|p| p.engram.prefetch_queue_bytes).sum();
-        assert_eq!(total_staging, expected_lane_staging * 4);
+        assert_eq!(
+            total_staging,
+            (expected_lane_staging + expected_in_graph_compact) * 4
+        );
         assert_eq!(total_prefetch, expected_lane_prefetch * 4);
 
-        // Full-head unpartitioned table (heads == 16 -> per_rank = false) counts staging once.
-        let full_ranks: Vec<_> = (0..4).map(|r| make_rank(r, 16)).collect();
+        // Full-head unpartitioned table (`per_rank == false`) with Device planes counts the
+        // shared staging ring once and charges each rank's pinned in-graph staging slice + wait word.
+        let full_ranks: Vec<_> = (0..4).map(|r| make_rank(r, 16, 0)).collect();
         let mut full_profiles: Vec<_> = (0..4).map(make_profile).collect();
         let full_engram =
             extract_engram_profile(Some(&catalog), &full_ranks, &mut full_profiles).unwrap();
+        let expected_in_graph_full = 4 + (256 * 16 * 128) + (8 * 16 * 128);
         assert_eq!(
             full_engram.shared_staging_bytes,
             ((256 + 8) * 16 * 128 + 4) * 2
         );
         assert_eq!(full_engram.shared_prefetch_queue_bytes, expected_lane_prefetch);
-        assert!(full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
+        assert!(
+            full_profiles
+                .iter()
+                .all(|p| p.engram.staging_bytes == expected_in_graph_full)
+        );
+
+        // MappedHost planes (`memory == 1`) allocate no `engram_stage_host` copy buffer, charging
+        // only the 4-byte readiness wait word per table per rank.
+        let mapped_ranks: Vec<_> = (0..4).map(|r| make_rank(r, 16, 1)).collect();
+        let mut mapped_profiles: Vec<_> = (0..4).map(make_profile).collect();
+        let _ = extract_engram_profile(Some(&catalog), &mapped_ranks, &mut mapped_profiles).unwrap();
+        assert!(mapped_profiles.iter().all(|p| p.engram.staging_bytes == 4));
 
         // Order-3 XOR_MODULO table with width-96 FP8_E4M3_E8M0 (96 B weights + 3 B scales, 16 full heads):
-        // full-head staging counts once (per_rank = false), while compact 8-head TP2 scales per rank.
+        // full-head staging counts once (per_rank = false), while compact 8-head TP2 scales per rank;
+        // without device-resident weight/scale buffers, each rank still reserves the 4-byte wait word.
         let order3_catalog = pwire::Engram {
             tables: vec![pwire::EngramTable {
                 layer: 1,
@@ -6876,22 +7022,22 @@ mod tests {
             }],
             ..Default::default()
         };
-        let o3_full_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 16)).collect();
+        let o3_full_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 16, 1)).collect();
         let mut o3_full_profiles: Vec<_> = (0..2).map(make_profile).collect();
         let o3_full =
             extract_engram_profile(Some(&order3_catalog), &o3_full_ranks, &mut o3_full_profiles)
                 .unwrap();
         assert_eq!(o3_full.shared_staging_bytes, ((96 + 3) * 16 * 128 + 4) * 2);
-        assert!(o3_full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
+        assert!(o3_full_profiles.iter().all(|p| p.engram.staging_bytes == 4));
 
-        let o3_tp2_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 8)).collect();
+        let o3_tp2_ranks: Vec<_> = (0..2).map(|r| make_rank(r, 8, 1)).collect();
         let mut o3_tp2_profiles: Vec<_> = (0..2).map(make_profile).collect();
         let o3_tp2 =
             extract_engram_profile(Some(&order3_catalog), &o3_tp2_ranks, &mut o3_tp2_profiles)
                 .unwrap();
         assert_eq!(o3_tp2.shared_staging_bytes, 0);
         for rp in &o3_tp2_profiles {
-            assert_eq!(rp.engram.staging_bytes, ((96 + 3) * 8 * 128 + 4) * 2);
+            assert_eq!(rp.engram.staging_bytes, ((96 + 3) * 8 * 128 + 4) * 2 + 4);
         }
     }
     #[test]

@@ -470,6 +470,16 @@ pub(super) fn decode_with_locations(
                 .execution
                 .as_ref()
                 .ok_or_else(|| invalid("Engram rank lacks execution bindings"))?;
+            if execution
+                .grammar_delivery
+                .as_ref()
+                .is_some_and(|gd| gd.ready_event == table.ready_event)
+            {
+                return Err(invalid(format!(
+                    "Engram readiness event {:?} collides with grammar_delivery.ready_event",
+                    table.ready_event
+                )));
+            }
             let tokens = execution
                 .graphs
                 .iter()
@@ -1648,7 +1658,7 @@ mod tests {
         );
         let tp1_index = wire::ModelIndex {
             ranks: vec![wire::BundleIndex::default(); 1],
-            engram: Some(tp1_cat),
+            engram: Some(tp1_cat.clone()),
             ..Default::default()
         };
         let tp1_spans = spans(&tp1_index, Some(0)).unwrap();
@@ -1690,6 +1700,18 @@ mod tests {
         partial_missing.tables[0].shards[3].weights = None;
         partial_missing.tables[0].shards[3].scales = None;
         assert!(validate_shards(&partial_missing.tables[0], 2, true).is_err());
+
+        // Reject any Engram table whose ready_event collides with grammar_delivery.ready_event.
+        let mut colliding_core = tp1_core;
+        colliding_core.execution.as_mut().unwrap().grammar_delivery =
+            Some(wire::GrammarDelivery {
+                ready_event: tp1_cat.tables[0].ready_event.clone(),
+                ..Default::default()
+            });
+        let err = decode(tp1_cat, &archive, &colliding_core, 0, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("grammar_delivery.ready_event"), "{err}");
     }
 
     #[test]

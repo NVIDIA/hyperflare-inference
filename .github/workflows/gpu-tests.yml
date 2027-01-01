@@ -138,6 +138,7 @@ jobs:
           cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --lib -- \
             --test-threads=1 \
             async_transfer::worker::cuda_tests \
+            runtime_core::event_tests::in_graph_engram_delivery_lowers_event_wait_and_streams_without_queue_deadlock \
             runtime_core::payload::tests \
             runtime_core::sleep::tests \
             execution::transport::confidence_tests::video_nv12_graph_encodes_on_gpu_and_muxes_with_coemitted_audio \

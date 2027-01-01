@@ -537,7 +537,7 @@ fn in_graph_engram_delivery_lowers_event_wait_and_streams_without_queue_deadlock
         function_symbols: &empty_syms,
         events: None,
         engram_delivery: Some(&delivery),
-        engram_tokens: TOKENS,
+        engram_tokens: Some(TOKENS),
         host_vmm: false,
     };
 
@@ -545,6 +545,80 @@ fn in_graph_engram_delivery_lowers_event_wait_and_streams_without_queue_deadlock
         driver
             .check("cuGraphCreate", (driver.graph_create)(&mut graph_handle, 0))
             .unwrap();
+        // Fail-closed lowering checks: non-consuming graphs (`engram_tokens: None`), zero-token
+        // graphs (`Some(0)`), and device-staged planes resolving to zero copy bytes must all error.
+        let mut scratch_graph: Handle = null_mut();
+        driver
+            .check("cuGraphCreate", (driver.graph_create)(&mut scratch_graph, 0))
+            .unwrap();
+        let mut scratch_dyn = HashMap::new();
+        let mut scratch_cluster = 0u32;
+        let mut scratch_cache = HashMap::new();
+        let mut scratch_edges = Vec::new();
+        let lookup_alloc = |name: &str| {
+            allocs
+                .get(name)
+                .copied()
+                .ok_or_else(|| invalid(format!("missing {name}")))
+        };
+        let mut non_consuming_ctx = build_ctx;
+        non_consuming_ctx.engram_tokens = None;
+        assert!(
+            add_graph_node_with_expansion(
+                &non_consuming_ctx,
+                scratch_graph,
+                0,
+                &Node::EventWait {
+                    event: "engram_1_ready".to_string(),
+                },
+                &mut scratch_dyn,
+                &mut scratch_cluster,
+                &mut scratch_cache,
+                &mut scratch_edges,
+                &lookup_alloc,
+            )
+            .is_err()
+        );
+        let mut zero_token_ctx = build_ctx;
+        zero_token_ctx.engram_tokens = Some(0);
+        assert!(
+            add_graph_node_with_expansion(
+                &zero_token_ctx,
+                scratch_graph,
+                0,
+                &Node::EventWait {
+                    event: "engram_1_ready".to_string(),
+                },
+                &mut scratch_dyn,
+                &mut scratch_cluster,
+                &mut scratch_cache,
+                &mut scratch_edges,
+                &lookup_alloc,
+            )
+            .is_err()
+        );
+        let mut zero_row_delivery = delivery.clone();
+        zero_row_delivery.get_mut("engram_1_ready").unwrap().weights_row_bytes = 0;
+        let mut zero_row_ctx = build_ctx;
+        zero_row_ctx.engram_delivery = Some(&zero_row_delivery);
+        assert!(
+            add_graph_node_with_expansion(
+                &zero_row_ctx,
+                scratch_graph,
+                0,
+                &Node::EventWait {
+                    event: "engram_1_ready".to_string(),
+                },
+                &mut scratch_dyn,
+                &mut scratch_cluster,
+                &mut scratch_cache,
+                &mut scratch_edges,
+                &lookup_alloc,
+            )
+            .is_err()
+        );
+        let _ = (driver.graph_destroy)(scratch_graph);
+
         let mut entries = Vec::with_capacity(nodes_spec.len());
         let mut exits = Vec::with_capacity(nodes_spec.len());
         let mut extra_edges = Vec::new();
