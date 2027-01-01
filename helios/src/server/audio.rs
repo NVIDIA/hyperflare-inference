@@ -28,7 +28,7 @@ use axum::{
 };
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     HttpState, ServingRuntime,
@@ -2221,6 +2221,9 @@ enum TranscriptionResponseFormat {
     Json,
     Text,
     VerboseJson,
+    Srt,
+    Vtt,
+    DiarizedJson,
 }
 
 impl TranscriptionResponseFormat {
@@ -2229,16 +2232,92 @@ impl TranscriptionResponseFormat {
             None | Some("json") => Ok(Self::Json),
             Some("text") => Ok(Self::Text),
             Some("verbose_json") => Ok(Self::VerboseJson),
-            Some(other @ ("srt" | "vtt" | "diarized_json")) => Err(Error::admission(
-                AdmissionError::Feature,
-                format!("response_format {other:?} is not supported by this model core"),
-            )),
+            Some("srt") => Ok(Self::Srt),
+            Some("vtt") => Ok(Self::Vtt),
+            Some("diarized_json") => Ok(Self::DiarizedJson),
             Some(other) => Err(Error::admission(
                 AdmissionError::Invalid,
-                format!("unsupported response_format {other:?}; expected json, text, or verbose_json"),
+                format!(
+                    "unsupported response_format {other:?}; expected json, text, verbose_json, srt, vtt, or diarized_json"
+                ),
             )),
         }
     }
+
+    fn requests_timestamps(self) -> bool {
+        matches!(
+            self,
+            Self::VerboseJson | Self::Srt | Self::Vtt | Self::DiarizedJson
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TimestampGranularities {
+    explicit: bool,
+    segment: bool,
+    word: bool,
+}
+
+impl TimestampGranularities {
+    fn push_raw(&mut self, raw: &str) -> Result<()> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.starts_with('[') {
+            let items: Vec<String> = serde_json::from_str(trimmed).map_err(|e| {
+                Error::admission(
+                    AdmissionError::Invalid,
+                    format!("invalid timestamp_granularities JSON array: {e}"),
+                )
+            })?;
+            for item in items {
+                self.push_token(&item)?;
+            }
+        } else {
+            for item in trimmed.split(',') {
+                let token = item.trim();
+                if !token.is_empty() {
+                    self.push_token(token)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_token(&mut self, token: &str) -> Result<()> {
+        let clean = token.trim();
+        if clean.eq_ignore_ascii_case("segment") {
+            self.explicit = true;
+            self.segment = true;
+            Ok(())
+        } else if clean.eq_ignore_ascii_case("word") {
+            self.explicit = true;
+            self.word = true;
+            Ok(())
+        } else {
+            Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "unsupported timestamp_granularities value {clean:?}; expected \"segment\" or \"word\""
+                ),
+            ))
+        }
+    }
+}
+
+/// Maximum number of `audio_input.max_samples` windows processed sequentially for a single
+/// long-form `/v1/audio/transcriptions` or `/v1/audio/translations` upload (`128 * 30 s = 64 min`).
+const MAX_LONG_FORM_AUDIO_CHUNKS: usize = 128;
+/// Hard ceiling on total resampled planar F32 samples across all channels (`256 MiB`).
+const MAX_TRANSCRIPTION_PLANAR_SAMPLES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+struct PreparedAudioChunk {
+    audio: PreparedAudioInput,
+    offset_s: f64,
+    duration_s: f64,
 }
 
 fn require_audio_transcription(
@@ -2280,6 +2359,7 @@ fn require_audio_transcription(
     }
 }
 
+#[cfg(test)]
 fn prepare_transcription_audio(
     audio_input: &AudioInputCapabilities,
     wav_bytes: axum::body::Bytes,
@@ -2287,16 +2367,188 @@ fn prepare_transcription_audio(
     prepare_audio_wav_slice(audio_input, &wav_bytes)
 }
 
+fn detect_non_wav_audio_container(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"OggS") {
+        Some("Ogg (audio/ogg, e.g. Ogg Opus/Vorbis)")
+    } else if bytes.starts_with(b"fLaC") {
+        Some("FLAC (audio/flac)")
+    } else if bytes.starts_with(b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        Some("MP3 (audio/mpeg)")
+    } else if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        Some("WebM/Matroska (audio/webm)")
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        Some("MP4/M4A (audio/mp4)")
+    } else if bytes.len() >= 12
+        && bytes.starts_with(b"FORM")
+        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+    {
+        Some("AIFF (audio/aiff)")
+    } else {
+        None
+    }
+}
+
+fn decode_wav_with_container_hint(wav_bytes: &[u8]) -> Result<tinymp4::DecodedWav> {
+    tinymp4::decode_wav(wav_bytes).map_err(|e| {
+        let message = match detect_non_wav_audio_container(wav_bytes) {
+            Some(container) => format!(
+                "unsupported audio container {container}; accepted format is uncompressed RIFF WAV (audio/wav, 16-bit/24-bit/32-bit PCM or 32-bit IEEE float)"
+            ),
+            None => format!(
+                "invalid WAV audio ({e}); accepted format is uncompressed RIFF WAV (audio/wav, 16-bit/24-bit/32-bit PCM or 32-bit IEEE float)"
+            ),
+        };
+        Error::admission(AdmissionError::Invalid, message)
+    })
+}
+
+fn prepare_transcription_audio_chunks(
+    audio_input: &AudioInputCapabilities,
+    wav_bytes: &[u8],
+) -> Result<(f64, Vec<PreparedAudioChunk>)> {
+    let decoded = decode_wav_with_container_hint(wav_bytes)?;
+    let ch_usize = usize::from(decoded.channels);
+    if ch_usize == 0 || decoded.sample_rate == 0 || !decoded.planar.len().is_multiple_of(ch_usize) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "invalid audio PCM geometry",
+        ));
+    }
+    let out_ch = usize::from(audio_input.channels);
+    let chunk_cap = audio_input.max_samples;
+    if out_ch == 0 || audio_input.sample_rate == 0 || chunk_cap < 16 {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "invalid prepared audio_input geometry",
+        ));
+    }
+    let in_samples = decoded.planar.len() / ch_usize;
+    let max_total_samples = chunk_cap
+        .saturating_mul(MAX_LONG_FORM_AUDIO_CHUNKS)
+        .min(MAX_TRANSCRIPTION_PLANAR_SAMPLES / out_ch)
+        .max(chunk_cap);
+    let max_total_secs = max_total_samples as f64 / audio_input.sample_rate as f64;
+    let resampled = if decoded.channels == audio_input.channels
+        && decoded.sample_rate == audio_input.sample_rate
+    {
+        if in_samples < 16 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("audio too short ({in_samples} samples; minimum 16)"),
+            ));
+        }
+        if in_samples > max_total_samples {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("audio exceeds maximum supported duration of {max_total_secs:.1}s"),
+            ));
+        }
+        decoded.planar
+    } else {
+        if in_samples == 0 {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                "audio too short (0 samples; minimum 16)",
+            ));
+        }
+        if (in_samples as u128).saturating_mul(u128::from(audio_input.sample_rate))
+            > (max_total_samples as u128)
+                .saturating_add(2)
+                .saturating_mul(u128::from(decoded.sample_rate))
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!("audio exceeds maximum supported duration of {max_total_secs:.1}s"),
+            ));
+        }
+        let resampled = tinymp4::resample_planar_f32(
+            &decoded.planar,
+            decoded.channels,
+            decoded.sample_rate,
+            audio_input.channels,
+            audio_input.sample_rate,
+        )
+        .map_err(|e| {
+            Error::admission(
+                AdmissionError::Invalid,
+                format!("failed to resample audio: {e}"),
+            )
+        })?;
+        drop(decoded);
+        resampled
+    };
+    if !resampled.len().is_multiple_of(out_ch) {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "invalid resampled audio PCM geometry",
+        ));
+    }
+    let total_samples = resampled.len() / out_ch;
+    if total_samples < 16 {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("audio too short ({total_samples} samples; minimum 16)"),
+        ));
+    }
+    if total_samples > max_total_samples {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            format!("audio exceeds maximum supported duration of {max_total_secs:.1}s"),
+        ));
+    }
+    let sr_f64 = audio_input.sample_rate as f64;
+    let total_duration_s = total_samples as f64 / sr_f64;
+    if total_samples <= chunk_cap {
+        return Ok((
+            total_duration_s,
+            vec![PreparedAudioChunk {
+                audio: PreparedAudioInput {
+                    sample_rate: audio_input.sample_rate,
+                    channels: audio_input.channels,
+                    samples_per_channel: total_samples,
+                    planar: resampled,
+                },
+                offset_s: 0.0,
+                duration_s: total_duration_s,
+            }],
+        ));
+    }
+    let num_chunks = total_samples.div_ceil(chunk_cap);
+    let mut chunks = Vec::with_capacity(num_chunks);
+    let mut start = 0usize;
+    while start < total_samples {
+        let raw_len = (total_samples - start).min(chunk_cap);
+        let padded_len = raw_len.max(16);
+        let mut chunk_planar = Vec::with_capacity(out_ch * padded_len);
+        for ch in 0..out_ch {
+            let ch_base = ch * total_samples;
+            chunk_planar.extend_from_slice(&resampled[ch_base + start..ch_base + start + raw_len]);
+            if padded_len > raw_len {
+                chunk_planar.resize(chunk_planar.len() + (padded_len - raw_len), 0.0);
+            }
+        }
+        chunks.push(PreparedAudioChunk {
+            audio: PreparedAudioInput {
+                sample_rate: audio_input.sample_rate,
+                channels: audio_input.channels,
+                samples_per_channel: padded_len,
+                planar: chunk_planar,
+            },
+            offset_s: start as f64 / sr_f64,
+            duration_s: raw_len as f64 / sr_f64,
+        });
+        start += raw_len;
+    }
+    Ok((total_duration_s, chunks))
+}
+
 pub(super) fn prepare_audio_wav_slice(
     audio_input: &AudioInputCapabilities,
     wav_bytes: &[u8],
 ) -> Result<PreparedAudioInput> {
-    let decoded = tinymp4::decode_wav(wav_bytes).map_err(|e| {
-        Error::admission(
-            AdmissionError::Invalid,
-            format!("invalid WAV audio: {e}"),
-        )
-    })?;
+    let decoded = decode_wav_with_container_hint(wav_bytes)?;
     let ch_usize = usize::from(decoded.channels);
     if ch_usize == 0 || decoded.sample_rate == 0 || !decoded.planar.len().is_multiple_of(ch_usize) {
         return Err(Error::admission(
@@ -2468,12 +2720,20 @@ fn default_transcription_max_tokens(
 struct SseTranscriptionFormatter {
     full_text: String,
     emitted: bool,
+    chunk_boundary: bool,
     pending_ws: String,
 }
 
 impl SseTranscriptionFormatter {
+    fn begin_chunk(&mut self) {
+        if self.emitted {
+            self.pending_ws.clear();
+            self.chunk_boundary = true;
+        }
+    }
+
     fn push_delta(&mut self, delta: &str) -> Option<&str> {
-        let text = if !self.emitted {
+        let text = if !self.emitted || self.chunk_boundary {
             delta.trim_start()
         } else {
             delta
@@ -2484,13 +2744,17 @@ impl SseTranscriptionFormatter {
         let core = text.trim_end();
         let trailing_ws = &text[core.len()..];
         if core.is_empty() {
-            if self.emitted {
+            if self.emitted && !self.chunk_boundary {
                 self.pending_ws.push_str(trailing_ws);
             }
             return None;
         }
         let start = self.full_text.len();
-        if self.emitted && !self.pending_ws.is_empty() {
+        if self.chunk_boundary {
+            self.full_text.push(' ');
+            self.chunk_boundary = false;
+            self.pending_ws.clear();
+        } else if self.emitted && !self.pending_ws.is_empty() {
             self.full_text.push_str(&self.pending_ws);
             self.pending_ws.clear();
         }
@@ -2504,6 +2768,7 @@ impl SseTranscriptionFormatter {
         let start = self.full_text.len();
         let emitted = self.push_delta(tail).is_some();
         self.pending_ws.clear();
+        self.chunk_boundary = false;
         emitted.then(|| &self.full_text[start..])
     }
 
@@ -2512,30 +2777,18 @@ impl SseTranscriptionFormatter {
     }
 }
 
-fn build_transcription_prompt(
-    state: &HttpState,
-    runtime: &ModelRuntime,
-    audio: PreparedAudioInput,
+struct TranscriptionPromptOptions<'a> {
     task: TranscriptionTask,
-    language: Option<&str>,
+    language: Option<&'a str>,
     language_index: Option<i32>,
-    prompt_text: Option<&str>,
+    prompt_text: Option<&'a str>,
+    timestamps: bool,
     sampling: SamplingParameters,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
-) -> Result<Prompt> {
-    build_transcription_prompt_for_config(
-        &state.frontend,
-        runtime.config(),
-        audio,
-        task,
-        language,
-        language_index,
-        prompt_text,
-        sampling,
-        cache_write_policy,
-    )
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn build_transcription_prompt_for_config(
     frontend: &crate::frontend::Frontend,
     config: &crate::model::ModelConfig,
@@ -2547,6 +2800,37 @@ fn build_transcription_prompt_for_config(
     sampling: SamplingParameters,
     cache_write_policy: crate::cache::PrefixCacheWritePolicy,
 ) -> Result<Prompt> {
+    build_transcription_prompt_with_options(
+        frontend,
+        config,
+        audio,
+        TranscriptionPromptOptions {
+            task,
+            language,
+            language_index,
+            prompt_text,
+            timestamps: false,
+            sampling,
+            cache_write_policy,
+        },
+    )
+}
+
+fn build_transcription_prompt_with_options(
+    frontend: &crate::frontend::Frontend,
+    config: &crate::model::ModelConfig,
+    audio: PreparedAudioInput,
+    options: TranscriptionPromptOptions<'_>,
+) -> Result<Prompt> {
+    let TranscriptionPromptOptions {
+        task,
+        language,
+        language_index,
+        prompt_text,
+        timestamps,
+        sampling,
+        cache_write_policy,
+    } = options;
     let Some(tf) = config.contract.frontend.transcription.as_ref() else {
         return Err(Error::admission(
             AdmissionError::Feature,
@@ -2564,6 +2848,7 @@ fn build_transcription_prompt_for_config(
     ctx.insert("audio_channels".into(), json!(audio.channels));
     ctx.insert("audio_duration_ms".into(), json!(duration_ms));
     ctx.insert("task".into(), json!(task.as_str()));
+    ctx.insert("timestamps".into(), json!(timestamps));
     ctx.insert(
         "language".into(),
         match language {
@@ -2590,6 +2875,7 @@ fn build_transcription_prompt_for_config(
         "audio_channels",
         "audio_duration_ms",
         "task",
+        "timestamps",
         "language",
     ];
     const CONTROL_KEYS_WITHOUT_LANGUAGE: &[&str] = &[
@@ -2598,6 +2884,7 @@ fn build_transcription_prompt_for_config(
         "audio_channels",
         "audio_duration_ms",
         "task",
+        "timestamps",
     ];
     let language_trusted = !tf.languages.is_empty()
         || language.is_none()
@@ -2797,6 +3084,7 @@ async fn handle_audio_text_with_timeout(
         let mut response_format: Option<String> = None;
         let mut temperature: Option<f32> = None;
         let mut stream = false;
+        let mut granularities = TimestampGranularities::default();
         let mut total_bytes: usize = 0;
 
         loop {
@@ -2933,12 +3221,7 @@ async fn handle_audio_text_with_timeout(
                             format!("invalid timestamp_granularities: {e}"),
                         )
                     })?;
-                    if !text.trim().is_empty() {
-                        return Err(Error::admission(
-                            AdmissionError::Feature,
-                            "timestamp_granularities is not supported by this model core",
-                        ));
-                    }
+                    granularities.push_raw(text)?;
                 }
                 "chunking_strategy" => {
                     let text = std::str::from_utf8(&bytes).map_err(|e| {
@@ -2970,21 +3253,30 @@ async fn handle_audio_text_with_timeout(
             response_format,
             temperature,
             stream,
+            granularities,
         )))
     })
     .await;
-    let (audio_bytes, model, language, prompt_text, response_format, temperature, stream) =
-        match parsed_fields {
-            Ok(Ok(Ok(fields))) => fields,
-            Ok(Ok(Err(response))) => return Ok(response),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Ok(super::error(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "request body read timed out",
-                ));
-            }
-        };
+    let (
+        audio_bytes,
+        model,
+        language,
+        prompt_text,
+        response_format,
+        temperature,
+        stream,
+        granularities,
+    ) = match parsed_fields {
+        Ok(Ok(Ok(fields))) => fields,
+        Ok(Ok(Err(response))) => return Ok(response),
+        Ok(Err(error)) => return Err(error),
+        Err(_) => {
+            return Ok(super::error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            ));
+        }
+    };
 
     if let Some(m) = model.as_deref().filter(|s| !s.is_empty())
         && !model_catalog.accepts(m)
@@ -2999,6 +3291,17 @@ async fn handle_audio_text_with_timeout(
         return Err(Error::admission(
             AdmissionError::Invalid,
             "stream=true is only supported with response_format=\"json\"",
+        ));
+    }
+    if granularities.explicit
+        && !matches!(
+            format,
+            TranscriptionResponseFormat::VerboseJson | TranscriptionResponseFormat::DiarizedJson
+        )
+    {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "timestamp_granularities requires response_format=\"verbose_json\" or \"diarized_json\"",
         ));
     }
     let (resolved_language, language_index) =
@@ -3026,6 +3329,7 @@ async fn handle_audio_text_with_timeout(
         &runtime.config().sampling_ranges,
     )?;
 
+    let wants_timestamps = format.requests_timestamps();
     let frontend_permit = state
         .frontend_slots
         .clone()
@@ -3036,122 +3340,168 @@ async fn handle_audio_text_with_timeout(
     let blocking_runtime = runtime.clone();
     let blocking_language = resolved_language.clone();
     let blocking_prompt_text = prompt_text.clone();
-    let (duration_s, prompt) = tokio::task::spawn_blocking(move || -> Result<(f64, Prompt)> {
-        let _frontend_permit = frontend_permit;
-        let prepared_audio = prepare_transcription_audio(&audio_input, wav_bytes)?;
-        let duration_s =
-            prepared_audio.samples_per_channel as f64 / prepared_audio.sample_rate.max(1) as f64;
-        let prompt = build_transcription_prompt(
-            &blocking_state,
-            &blocking_runtime,
-            prepared_audio,
-            task,
-            blocking_language.as_deref(),
-            language_index,
-            blocking_prompt_text.as_deref(),
-            sampling,
-            cache_write_policy,
-        )?;
-        Ok((duration_s, prompt))
-    })
-    .await
-    .map_err(|e| Error::from(format!("audio decode failed: {e}")))??;
+    let (duration_s, chunk_prompts) =
+        tokio::task::spawn_blocking(move || -> Result<(f64, Vec<(f64, f64, Prompt)>)> {
+            let _frontend_permit = frontend_permit;
+            let (total_duration_s, chunks) =
+                prepare_transcription_audio_chunks(&audio_input, &wav_bytes)?;
+            let mut built = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                let prompt = build_transcription_prompt_with_options(
+                    &blocking_state.frontend,
+                    blocking_runtime.config(),
+                    chunk.audio,
+                    TranscriptionPromptOptions {
+                        task,
+                        language: blocking_language.as_deref(),
+                        language_index,
+                        prompt_text: blocking_prompt_text.as_deref(),
+                        timestamps: wants_timestamps,
+                        sampling: sampling.clone(),
+                        cache_write_policy,
+                    },
+                )?;
+                built.push((chunk.offset_s, chunk.duration_s, prompt));
+            }
+            Ok((total_duration_s, built))
+        })
+        .await
+        .map_err(|e| Error::from(format!("audio decode failed: {e}")))??;
 
-    // Enqueue before returning HTTP 200 so admission errors retain their HTTP status.
-    let mut generation = runtime.generate_for_output(vec![prompt], None)?.remove(0);
-    let job = state
-        .runtime
-        .metrics()
-        .media
-        .transcription(duration_s, admitted_at);
     if stream {
+        let mut prompts_iter = chunk_prompts.into_iter().map(|(_, _, p)| p);
+        let first_prompt = prompts_iter.next().ok_or_else(|| {
+            Error::admission(AdmissionError::Invalid, "audio file produced zero chunks")
+        })?;
+        // Enqueue chunk 0 before returning HTTP 200 so capacity/admission errors map to proper
+        // HTTP status codes, then run any subsequent long-form chunks sequentially in-stream.
+        let first_generation = runtime.generate_for_output(vec![first_prompt], None)?.remove(0);
+        let job = state
+            .runtime
+            .metrics()
+            .media
+            .transcription(duration_s, admitted_at);
+
         let stream_state = state.clone();
         let stream_runtime = runtime.clone();
         let stream_ingress = ingress;
+        let stream_languages = tf.languages.clone();
         let sse = async_stream::stream! {
             let _ingress = stream_ingress;
             let mut formatter = SseTranscriptionFormatter::default();
-            let mut decoder = stream_state.frontend.incremental_decoder(true);
             let eos_ids = &stream_runtime.config().eos_token_ids;
-            let mut failed = false;
-            let mut finished = false;
+            let mut current_gen = Some(first_generation);
+            let mut chunk_index = 0usize;
 
-            while let Some(event) = generation.events.recv().await {
-                let tok = match event {
-                    GenerationEvent::Token(tok) => Some(tok),
-                    GenerationEvent::LogprobToken(lp) => Some(lp.token),
-                    GenerationEvent::Finished { .. } => {
-                        finished = true;
-                        break;
-                    }
-                    GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
-                        let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
-                        yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
-                        failed = true;
-                        break;
-                    }
-                    _ => None,
-                };
-                if let Some(tok) = tok {
-                    if eos_ids.contains(&tok) {
-                        continue;
-                    }
-                    match decoder.push(&[tok]) {
-                        Ok(Some(delta)) => {
-                            let frame = formatter.push_delta(&delta).map(|piece| {
-                                let ev =
-                                    json!({ "type": "transcript.text.delta", "delta": piece });
-                                format!("event: transcript.text.delta\ndata: {ev}\n\n")
-                            });
-                            if let Some(frame) = frame {
-                                job.first_text();
-                                yield Ok(frame);
+            loop {
+                let mut generation = match current_gen.take() {
+                    Some(g) => g,
+                    None => match prompts_iter.next() {
+                        Some(next_prompt) => match stream_runtime.generate_for_output(vec![next_prompt], None) {
+                            Ok(mut v) => v.remove(0),
+                            Err(e) => {
+                                let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
+                                yield Ok::<_, std::io::Error>(format!("event: error\ndata: {payload}\n\n"));
+                                stream_state.touch_activity();
+                                return;
                             }
+                        },
+                        None => break,
+                    },
+                };
+
+                if chunk_index > 0 {
+                    formatter.begin_chunk();
+                }
+                chunk_index += 1;
+
+                let mut decoder = stream_state.frontend.incremental_decoder(true);
+                let mut failed = false;
+                let mut finished = false;
+
+                while let Some(event) = generation.events.recv().await {
+                    let tok = match event {
+                        GenerationEvent::Token(tok) => Some(tok),
+                        GenerationEvent::LogprobToken(lp) => Some(lp.token),
+                        GenerationEvent::Finished { .. } => {
+                            finished = true;
+                            break;
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            generation.fail_output();
+                        GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
                             let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
                             yield Ok(format!("event: error\ndata: {payload}\n\n"));
                             failed = true;
                             break;
                         }
+                        _ => None,
+                    };
+                    if let Some(tok) = tok {
+                        if eos_ids.contains(&tok)
+                            || is_special_or_structured_audio_token(
+                                &stream_state.frontend,
+                                tok,
+                                &stream_languages,
+                            )
+                        {
+                            continue;
+                        }
+                        match decoder.push(&[tok]) {
+                            Ok(Some(delta)) => {
+                                let frame = formatter.push_delta(&delta).map(|piece| {
+                                    let ev =
+                                        json!({ "type": "transcript.text.delta", "delta": piece });
+                                    format!("event: transcript.text.delta\ndata: {ev}\n\n")
+                                });
+                                if let Some(frame) = frame {
+                                    job.first_text();
+                                    yield Ok(frame);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                generation.fail_output();
+                                let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
+                                yield Ok(format!("event: error\ndata: {payload}\n\n"));
+                                failed = true;
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-            if failed {
-                stream_state.touch_activity();
-                return;
-            }
-            if !finished {
-                generation.fail_output();
-                let e = Error::execution(
-                    ExecutionError::Completion,
-                    "transcription generation stream ended unexpectedly before completion",
-                );
-                let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
-                yield Ok(format!("event: error\ndata: {payload}\n\n"));
-                stream_state.touch_activity();
-                return;
-            }
-            match decoder.finish() {
-                Ok(tail) => {
-                    generation.complete_output();
-                    let frame = formatter.finish(&tail).map(|piece| {
-                        let ev = json!({ "type": "transcript.text.delta", "delta": piece });
-                        format!("event: transcript.text.delta\ndata: {ev}\n\n")
-                    });
-                    if let Some(frame) = frame {
-                        job.first_text();
-                        yield Ok(frame);
-                    }
+                if failed {
+                    stream_state.touch_activity();
+                    return;
                 }
-                Err(e) => {
+                if !finished {
                     generation.fail_output();
+                    let e = Error::execution(
+                        ExecutionError::Completion,
+                        "transcription generation stream ended unexpectedly before completion",
+                    );
                     let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
                     yield Ok(format!("event: error\ndata: {payload}\n\n"));
                     stream_state.touch_activity();
                     return;
+                }
+                match decoder.finish() {
+                    Ok(tail) => {
+                        generation.complete_output();
+                        let frame = formatter.finish(&tail).map(|piece| {
+                            let ev = json!({ "type": "transcript.text.delta", "delta": piece });
+                            format!("event: transcript.text.delta\ndata: {ev}\n\n")
+                        });
+                        if let Some(frame) = frame {
+                            job.first_text();
+                            yield Ok(frame);
+                        }
+                    }
+                    Err(e) => {
+                        generation.fail_output();
+                        let payload = json!({ "error": Protocol::Chat.failure(&e)["error"] });
+                        yield Ok(format!("event: error\ndata: {payload}\n\n"));
+                        stream_state.touch_activity();
+                        return;
+                    }
                 }
             }
             stream_state.touch_activity();
@@ -3170,76 +3520,996 @@ async fn handle_audio_text_with_timeout(
 
     let _ingress = ingress;
     let eos_ids = &runtime.config().eos_token_ids;
-    let mut generated_ids: Vec<u32> = Vec::new();
-    let mut finished = false;
-    while let Some(event) = generation.events.recv().await {
-        match event {
-            GenerationEvent::Token(tok) => {
-                if !eos_ids.contains(&tok) {
-                    generated_ids.push(tok);
+    let mut chunk_iter = chunk_prompts.into_iter();
+    let (first_offset_s, first_chunk_dur_s, first_prompt) = chunk_iter.next().ok_or_else(|| {
+        Error::admission(AdmissionError::Invalid, "audio file produced zero chunks")
+    })?;
+    let first_generation = runtime.generate_for_output(vec![first_prompt], None)?.remove(0);
+    let job = state
+        .runtime
+        .metrics()
+        .media
+        .transcription(duration_s, admitted_at);
+    let mut chunk_token_runs: Vec<(f64, f64, Vec<u32>)> = Vec::with_capacity(1 + chunk_iter.len());
+    let mut pending_first = Some((first_offset_s, first_chunk_dur_s, first_generation));
+    loop {
+        let (offset_s, chunk_dur_s, mut generation) = if let Some(first) = pending_first.take() {
+            first
+        } else if let Some((off, dur, prompt)) = chunk_iter.next() {
+            (off, dur, runtime.generate_for_output(vec![prompt], None)?.remove(0))
+        } else {
+            break;
+        };
+        let mut generated_ids: Vec<u32> = Vec::new();
+        let mut finished = false;
+        while let Some(event) = generation.events.recv().await {
+            match event {
+                GenerationEvent::Token(tok) => {
+                    if !eos_ids.contains(&tok) {
+                        generated_ids.push(tok);
+                    }
                 }
-            }
-            GenerationEvent::LogprobToken(lp) => {
-                if !eos_ids.contains(&lp.token) {
-                    generated_ids.push(lp.token);
+                GenerationEvent::LogprobToken(lp) => {
+                    if !eos_ids.contains(&lp.token) {
+                        generated_ids.push(lp.token);
+                    }
                 }
+                GenerationEvent::Finished { .. } => {
+                    finished = true;
+                    break;
+                }
+                GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
+                    return Err(e);
+                }
+                _ => {}
             }
-            GenerationEvent::Finished { .. } => {
-                finished = true;
-                break;
-            }
-            GenerationEvent::AdmissionRejected(e) | GenerationEvent::Error(e) => {
-                return Err(e);
-            }
-            _ => {}
         }
-    }
-    if !finished {
-        generation.fail_output();
-        return Err(Error::execution(
-            ExecutionError::Completion,
-            "transcription generation stream ended unexpectedly before completion",
-        ));
-    }
-    let text = match state.frontend.decode(&generated_ids, true) {
-        Ok(decoded) => {
-            generation.complete_output();
-            decoded.trim().to_owned()
-        }
-        Err(e) => {
+        if !finished {
             generation.fail_output();
-            return Err(e);
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "transcription generation stream ended unexpectedly before completion",
+            ));
         }
-    };
-    if !text.is_empty() {
+        generation.complete_output();
+        chunk_token_runs.push((offset_s, chunk_dur_s, generated_ids));
+    }
+    let parsed = parse_transcription_chunks(
+        &state.frontend,
+        &tf.languages,
+        duration_s,
+        &chunk_token_runs,
+    )?;
+    if !parsed.text.is_empty() {
         job.first_text();
     }
     job.finish();
     state.touch_activity();
 
-    let response_language = resolved_language.unwrap_or_else(|| "auto".to_owned());
+    let response_language = resolved_language
+        .or(parsed.detected_language.clone())
+        .unwrap_or_else(|| "auto".to_owned());
 
     Ok(match format {
         TranscriptionResponseFormat::Text => (
             StatusCode::OK,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-            text,
+            parsed.text,
+        )
+            .into_response(),
+        TranscriptionResponseFormat::Json => {
+            (StatusCode::OK, Json(json!({ "text": parsed.text }))).into_response()
+        }
+        TranscriptionResponseFormat::Srt => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            format_segments_srt(&parsed.segments),
+        )
+            .into_response(),
+        TranscriptionResponseFormat::Vtt => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+            format_segments_vtt(&parsed.segments),
         )
             .into_response(),
         TranscriptionResponseFormat::VerboseJson => (
             StatusCode::OK,
-            Json(json!({
-                "task": task.as_str(),
-                "language": response_language,
-                "duration": duration_s,
-                "text": text,
-            })),
+            Json(build_structured_transcription_json(
+                task,
+                &response_language,
+                duration_s,
+                &parsed,
+                granularities,
+                false,
+            )),
         )
             .into_response(),
-        TranscriptionResponseFormat::Json => {
-            (StatusCode::OK, Json(json!({ "text": text }))).into_response()
-        }
+        TranscriptionResponseFormat::DiarizedJson => (
+            StatusCode::OK,
+            Json(build_structured_transcription_json(
+                task,
+                &response_language,
+                duration_s,
+                &parsed,
+                granularities,
+                true,
+            )),
+        )
+            .into_response(),
     })
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ParsedSegmentEmotion {
+    dominant: Option<String>,
+    confidence: Option<f64>,
+    arousal: Option<f64>,
+    valence: Option<f64>,
+    dominance: Option<f64>,
+}
+
+impl ParsedSegmentEmotion {
+    fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(dom) = &self.dominant {
+            map.insert("dominant".into(), json!(dom));
+        }
+        if let Some(conf) = self.confidence {
+            map.insert("confidence".into(), json!(round_ms(conf)));
+        }
+        if let Some(v) = self.valence {
+            map.insert("valence".into(), json!(round_ms(v)));
+        }
+        if let Some(a) = self.arousal {
+            map.insert("arousal".into(), json!(round_ms(a)));
+        }
+        if let Some(d) = self.dominance {
+            map.insert("dominance".into(), json!(round_ms(d)));
+        }
+        Value::Object(map)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedAudioSegment {
+    id: usize,
+    start: f64,
+    end: f64,
+    text: String,
+    speaker: Option<String>,
+    emotion: Option<ParsedSegmentEmotion>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedAudioWord {
+    word: String,
+    start: f64,
+    end: f64,
+    speaker: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ParsedAudioEvent {
+    index: Option<u32>,
+    mid: Option<String>,
+    label: String,
+    start: f64,
+    end: f64,
+    confidence: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ParsedTranscriptionOutput {
+    text: String,
+    detected_language: Option<String>,
+    segments: Vec<ParsedAudioSegment>,
+    audio_events: Vec<ParsedAudioEvent>,
+    emotion_scores: Vec<(String, f64)>,
+    vad_samples: Vec<(f64, f64, f64)>,
+    prosody_metrics: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Debug)]
+enum AudioSpecialTag {
+    Timestamp(f64),
+    Language(String),
+    Speaker(String),
+    AudioEvent {
+        index: Option<u32>,
+        mid: Option<String>,
+        label: String,
+        confidence: f64,
+        rel_range: Option<(f64, f64)>,
+    },
+    Emotion {
+        label: String,
+        confidence: f64,
+    },
+    Vad {
+        arousal: f64,
+        valence: f64,
+        dominance: f64,
+    },
+    Prosody(Vec<(String, Value)>),
+}
+
+#[inline]
+fn round_ms(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn normalize_speaker_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(num) = trimmed.parse::<u32>() {
+            return format!("SPEAKER_{num:02}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn parse_structured_audio_tag(raw: &str, allowed_languages: &[String]) -> Option<AudioSpecialTag> {
+    let inner = raw.strip_prefix("<|")?.strip_suffix("|>")?.trim();
+    if inner.is_empty() {
+        return None;
+    }
+
+    // 1. `<|SS.FF|>` timestamp tokens (`0.00..=30.00`).
+    if let Some((sec_str, frac_str)) = inner.split_once('.')
+        && !sec_str.is_empty()
+        && sec_str.bytes().all(|b| b.is_ascii_digit())
+        && frac_str.len() == 2
+        && frac_str.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(secs) = inner.parse::<f64>()
+        && (0.0..=30.0).contains(&secs)
+    {
+        return Some(AudioSpecialTag::Timestamp(secs));
+    }
+
+    // 2. `<|lang:xx|>` / `<|language:xx|>` or contract-declared `<|xx|>` language tokens.
+    if let Some(code) = inner
+        .strip_prefix("lang:")
+        .or_else(|| inner.strip_prefix("language:"))
+    {
+        let code = code.trim();
+        if !code.is_empty()
+            && code.len() <= 32
+            && code
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b' '))
+        {
+            let resolved = allowed_languages
+                .iter()
+                .find(|l| l.eq_ignore_ascii_case(code))
+                .cloned()
+                .unwrap_or_else(|| code.to_ascii_lowercase());
+            return Some(AudioSpecialTag::Language(resolved));
+        }
+        return None;
+    }
+    if !inner.contains(':')
+        && let Some(canon) = allowed_languages
+            .iter()
+            .find(|l| l.eq_ignore_ascii_case(inner))
+    {
+        return Some(AudioSpecialTag::Language(canon.clone()));
+    }
+
+    // 3. `<|speaker:...>` / `<|spk:...>`.
+    if let Some(spk) = inner
+        .strip_prefix("speaker:")
+        .or_else(|| inner.strip_prefix("spk:"))
+    {
+        let spk = spk.trim();
+        if !spk.is_empty() {
+            return Some(AudioSpecialTag::Speaker(normalize_speaker_label(spk)));
+        }
+        return None;
+    }
+
+    // 4. `<|event:...>` / `<|audio_event:...>`.
+    if let Some(rest) = inner
+        .strip_prefix("event:")
+        .or_else(|| inner.strip_prefix("audio_event:"))
+    {
+        let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
+        match parts.as_slice() {
+            [idx_s, mid_s, label_s, conf_s, start_s, end_s] if !label_s.is_empty() => {
+                if let (Ok(idx), Ok(conf), Ok(st), Ok(en)) = (
+                    idx_s.parse::<u32>(),
+                    conf_s.parse::<f64>(),
+                    start_s.parse::<f64>(),
+                    end_s.parse::<f64>(),
+                ) && conf.is_finite()
+                    && st.is_finite()
+                    && en.is_finite()
+                {
+                    return Some(AudioSpecialTag::AudioEvent {
+                        index: Some(idx),
+                        mid: (!mid_s.is_empty()).then(|| (*mid_s).to_owned()),
+                        label: (*label_s).to_owned(),
+                        confidence: conf,
+                        rel_range: Some((st.max(0.0), en.max(st.max(0.0)))),
+                    });
+                }
+            }
+            [label_s, conf_s, start_s, end_s] if !label_s.is_empty() => {
+                if let (Ok(conf), Ok(st), Ok(en)) = (
+                    conf_s.parse::<f64>(),
+                    start_s.parse::<f64>(),
+                    end_s.parse::<f64>(),
+                ) && conf.is_finite()
+                    && st.is_finite()
+                    && en.is_finite()
+                {
+                    return Some(AudioSpecialTag::AudioEvent {
+                        index: None,
+                        mid: None,
+                        label: (*label_s).to_owned(),
+                        confidence: conf,
+                        rel_range: Some((st.max(0.0), en.max(st.max(0.0)))),
+                    });
+                }
+            }
+            [idx_s, label_s, conf_s] if !label_s.is_empty() => {
+                if let (Ok(idx), Ok(conf)) = (idx_s.parse::<u32>(), conf_s.parse::<f64>())
+                    && conf.is_finite()
+                {
+                    return Some(AudioSpecialTag::AudioEvent {
+                        index: Some(idx),
+                        mid: None,
+                        label: (*label_s).to_owned(),
+                        confidence: conf,
+                        rel_range: None,
+                    });
+                }
+            }
+            [label_s, conf_s] if !label_s.is_empty() => {
+                if let Ok(conf) = conf_s.parse::<f64>()
+                    && conf.is_finite()
+                {
+                    return Some(AudioSpecialTag::AudioEvent {
+                        index: None,
+                        mid: None,
+                        label: (*label_s).to_owned(),
+                        confidence: conf,
+                        rel_range: None,
+                    });
+                }
+            }
+            [label_s] if !label_s.is_empty() => {
+                return Some(AudioSpecialTag::AudioEvent {
+                    index: None,
+                    mid: None,
+                    label: (*label_s).to_owned(),
+                    confidence: 1.0,
+                    rel_range: None,
+                });
+            }
+            _ => {}
+        }
+        return None;
+    }
+
+    // 5. `<|emotion:LABEL:CONF|>` / `<|emo:LABEL:CONF|>`.
+    if let Some(rest) = inner
+        .strip_prefix("emotion:")
+        .or_else(|| inner.strip_prefix("emo:"))
+    {
+        let rest = rest.trim();
+        if let Some((label_s, conf_s)) = rest.rsplit_once(':')
+            && let Ok(conf) = conf_s.trim().parse::<f64>()
+            && conf.is_finite()
+        {
+            let label = label_s.trim();
+            if !label.is_empty() {
+                return Some(AudioSpecialTag::Emotion {
+                    label: label.to_owned(),
+                    confidence: conf,
+                });
+            }
+        } else if !rest.is_empty() && !rest.contains(':') {
+            return Some(AudioSpecialTag::Emotion {
+                label: rest.to_owned(),
+                confidence: 1.0,
+            });
+        }
+        return None;
+    }
+
+    // 6. `<|vad:A:V:D|>`.
+    if let Some(rest) = inner.strip_prefix("vad:") {
+        let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
+        if let [a_s, v_s, d_s] = parts.as_slice()
+            && let (Ok(a), Ok(v), Ok(d)) =
+                (a_s.parse::<f64>(), v_s.parse::<f64>(), d_s.parse::<f64>())
+            && a.is_finite()
+            && v.is_finite()
+            && d.is_finite()
+        {
+            return Some(AudioSpecialTag::Vad {
+                arousal: a,
+                valence: v,
+                dominance: d,
+            });
+        }
+        return None;
+    }
+
+    // 7. `<|prosody:...>`.
+    if let Some(rest) = inner.strip_prefix("prosody:") {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let mut pairs = Vec::new();
+        if rest.contains('=') {
+            for entry in rest.split([',', ';']) {
+                if let Some((k, v)) = entry.split_once('=') {
+                    let key = k.trim();
+                    let val_s = v.trim();
+                    if !key.is_empty() && !val_s.is_empty() {
+                        let val = match val_s.parse::<f64>() {
+                            Ok(num) if num.is_finite() => json!(round_ms(num)),
+                            _ => json!(val_s),
+                        };
+                        pairs.push((key.to_owned(), val));
+                    }
+                }
+            }
+        } else {
+            let parts: Vec<&str> = rest.split(':').map(str::trim).collect();
+            match parts.as_slice() {
+                [k, v]
+                    if !k.is_empty()
+                        && !v.is_empty()
+                        && k.as_bytes()[0].is_ascii_alphabetic() =>
+                {
+                    let val = match v.parse::<f64>() {
+                        Ok(num) if num.is_finite() => json!(round_ms(num)),
+                        _ => json!(v),
+                    };
+                    pairs.push(((*k).to_owned(), val));
+                }
+                [l_mean, l_range, f0_med, f0_iqr] => {
+                    for (name, raw_v) in [
+                        ("loudness_dbfs_mean", *l_mean),
+                        ("loudness_dbfs_range", *l_range),
+                        ("pitch_hz_median", *f0_med),
+                        ("pitch_hz_iqr", *f0_iqr),
+                    ] {
+                        if let Ok(num) = raw_v.parse::<f64>()
+                            && num.is_finite()
+                        {
+                            pairs.push((name.to_owned(), json!(round_ms(num))));
+                        }
+                    }
+                }
+                [l_mean, l_range, f0_med, f0_iqr, voiced] => {
+                    for (name, raw_v) in [
+                        ("loudness_dbfs_mean", *l_mean),
+                        ("loudness_dbfs_range", *l_range),
+                        ("pitch_hz_median", *f0_med),
+                        ("pitch_hz_iqr", *f0_iqr),
+                        ("voiced_ratio", *voiced),
+                    ] {
+                        if let Ok(num) = raw_v.parse::<f64>()
+                            && num.is_finite()
+                        {
+                            pairs.push((name.to_owned(), json!(round_ms(num))));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !pairs.is_empty() {
+            return Some(AudioSpecialTag::Prosody(pairs));
+        }
+        return None;
+    }
+
+    None
+}
+
+fn is_special_or_structured_audio_token(
+    frontend: &crate::frontend::Frontend,
+    tok: u32,
+    allowed_languages: &[String],
+) -> bool {
+    let Some(entry) = frontend
+        .tokenizer()
+        .get_added_vocabulary()
+        .get_added_tokens_decoder()
+        .get(&tok)
+    else {
+        return false;
+    };
+    entry.special || parse_structured_audio_tag(&entry.content, allowed_languages).is_some()
+}
+
+fn parse_transcription_chunks(
+    frontend: &crate::frontend::Frontend,
+    allowed_languages: &[String],
+    total_duration_s: f64,
+    chunks: &[(f64, f64, Vec<u32>)],
+) -> Result<ParsedTranscriptionOutput> {
+    let added_decoder = frontend
+        .tokenizer()
+        .get_added_vocabulary()
+        .get_added_tokens_decoder();
+    let mut output = ParsedTranscriptionOutput::default();
+    let mut prev_global_end = 0.0f64;
+    let mut active_speaker: Option<String> = None;
+
+    for &(offset_s, chunk_dur_s, ref token_ids) in chunks {
+        let chunk_end_s = (offset_s + chunk_dur_s).min(total_duration_s);
+        let mut saw_timestamp = false;
+        let mut open_seg_start: Option<f64> = None;
+        let mut last_ts_abs: Option<f64> = None;
+        let mut cur_seg_text = String::new();
+        let mut cur_seg_emotion: Option<ParsedSegmentEmotion> = None;
+        let mut chunk_text_pieces: Vec<String> = Vec::new();
+        let mut pending_event_indices: Vec<usize> = Vec::new();
+        let mut ordinary_run: Vec<u32> = Vec::new();
+
+        let flush_run = |run: &mut Vec<u32>,
+                         saw_ts: bool,
+                         open_start: &mut Option<f64>,
+                         last_ts: Option<f64>,
+                         prev_end: f64,
+                         seg_text: &mut String,
+                         pieces: &mut Vec<String>|
+         -> Result<()> {
+            if run.is_empty() {
+                return Ok(());
+            }
+            let decoded = frontend.decode(run, true)?;
+            run.clear();
+            if !decoded.is_empty() {
+                if saw_ts && open_start.is_none() {
+                    *open_start = Some(last_ts.unwrap_or(offset_s).max(prev_end));
+                }
+                seg_text.push_str(&decoded);
+                pieces.push(decoded);
+            }
+            Ok(())
+        };
+
+        for &tok in token_ids {
+            let Some(added) = added_decoder.get(&tok) else {
+                ordinary_run.push(tok);
+                continue;
+            };
+            let parsed_tag = parse_structured_audio_tag(&added.content, allowed_languages);
+            if parsed_tag.is_none() && !added.special {
+                ordinary_run.push(tok);
+                continue;
+            }
+            flush_run(
+                &mut ordinary_run,
+                saw_timestamp,
+                &mut open_seg_start,
+                last_ts_abs,
+                prev_global_end,
+                &mut cur_seg_text,
+                &mut chunk_text_pieces,
+            )?;
+            let Some(tag) = parsed_tag else {
+                // Other `special: true` control tokens (such as `<|startoftranscript|>`,
+                // `<|transcribe|>`, `<|notimestamps|>`) are stripped without splitting text.
+                continue;
+            };
+            match tag {
+                AudioSpecialTag::Timestamp(rel_secs) => {
+                    saw_timestamp = true;
+                    let abs_t = round_ms(
+                        (offset_s + rel_secs)
+                            .min(chunk_end_s)
+                            .max(prev_global_end),
+                    );
+                    for idx in pending_event_indices.drain(..) {
+                        if let Some(ev) = output.audio_events.get_mut(idx) {
+                            ev.end = round_ms(abs_t.max(ev.start));
+                        }
+                    }
+                    if let Some(start) = open_seg_start.take() {
+                        let end = round_ms(abs_t.max(start));
+                        if !cur_seg_text.trim().is_empty() {
+                            output.segments.push(ParsedAudioSegment {
+                                id: output.segments.len(),
+                                start: round_ms(start),
+                                end,
+                                text: std::mem::take(&mut cur_seg_text),
+                                speaker: active_speaker.clone(),
+                                emotion: cur_seg_emotion.take(),
+                            });
+                            prev_global_end = end;
+                        } else {
+                            cur_seg_text.clear();
+                            cur_seg_emotion = None;
+                        }
+                    } else {
+                        open_seg_start = Some(abs_t);
+                    }
+                    last_ts_abs = Some(abs_t);
+                }
+                AudioSpecialTag::Language(lang) => {
+                    if output.detected_language.is_none() {
+                        output.detected_language = Some(lang);
+                    }
+                }
+                AudioSpecialTag::Speaker(spk) => {
+                    // If a speaker change happens mid-segment while text has already accumulated,
+                    // close the previous speaker's segment at the most recent timestamp boundary.
+                    if !cur_seg_text.trim().is_empty() && active_speaker.as_ref() != Some(&spk) {
+                        let start = open_seg_start
+                            .take()
+                            .or(last_ts_abs)
+                            .unwrap_or(offset_s)
+                            .max(prev_global_end);
+                        let end = round_ms(last_ts_abs.unwrap_or(start).max(start));
+                        output.segments.push(ParsedAudioSegment {
+                            id: output.segments.len(),
+                            start: round_ms(start),
+                            end,
+                            text: std::mem::take(&mut cur_seg_text),
+                            speaker: active_speaker.clone(),
+                            emotion: cur_seg_emotion.take(),
+                        });
+                        prev_global_end = end;
+                    }
+                    active_speaker = Some(spk);
+                }
+                AudioSpecialTag::AudioEvent {
+                    index,
+                    mid,
+                    label,
+                    confidence,
+                    rel_range,
+                } => {
+                    if let Some((rel_st, rel_en)) = rel_range {
+                        let st = round_ms((offset_s + rel_st).min(chunk_end_s));
+                        let en = round_ms((offset_s + rel_en).min(chunk_end_s).max(st));
+                        output.audio_events.push(ParsedAudioEvent {
+                            index,
+                            mid,
+                            label,
+                            start: st,
+                            end: en,
+                            confidence: round_ms(confidence),
+                        });
+                    } else {
+                        let st = round_ms(
+                            open_seg_start
+                                .or(last_ts_abs)
+                                .unwrap_or(offset_s)
+                                .max(offset_s),
+                        );
+                        let ev_idx = output.audio_events.len();
+                        output.audio_events.push(ParsedAudioEvent {
+                            index,
+                            mid,
+                            label,
+                            start: st,
+                            end: round_ms(chunk_end_s.max(st)),
+                            confidence: round_ms(confidence),
+                        });
+                        pending_event_indices.push(ev_idx);
+                    }
+                }
+                AudioSpecialTag::Emotion { label, confidence } => {
+                    let emo = cur_seg_emotion.get_or_insert_with(ParsedSegmentEmotion::default);
+                    emo.dominant = Some(label.clone());
+                    emo.confidence = Some(confidence);
+                    output.emotion_scores.push((label, confidence));
+                }
+                AudioSpecialTag::Vad {
+                    arousal,
+                    valence,
+                    dominance,
+                } => {
+                    let emo = cur_seg_emotion.get_or_insert_with(ParsedSegmentEmotion::default);
+                    emo.arousal = Some(arousal);
+                    emo.valence = Some(valence);
+                    emo.dominance = Some(dominance);
+                    output.vad_samples.push((arousal, valence, dominance));
+                }
+                AudioSpecialTag::Prosody(pairs) => {
+                    output.prosody_metrics.extend(pairs);
+                }
+            }
+        }
+
+        flush_run(
+            &mut ordinary_run,
+            saw_timestamp,
+            &mut open_seg_start,
+            last_ts_abs,
+            prev_global_end,
+            &mut cur_seg_text,
+            &mut chunk_text_pieces,
+        )?;
+        for idx in pending_event_indices.drain(..) {
+            if let Some(ev) = output.audio_events.get_mut(idx) {
+                ev.end = round_ms(chunk_end_s.max(ev.start));
+            }
+        }
+
+        if saw_timestamp {
+            if !cur_seg_text.trim().is_empty() {
+                let start = round_ms(
+                    open_seg_start
+                        .or(last_ts_abs)
+                        .unwrap_or(offset_s)
+                        .max(prev_global_end),
+                );
+                let end = round_ms(chunk_end_s.max(start));
+                output.segments.push(ParsedAudioSegment {
+                    id: output.segments.len(),
+                    start,
+                    end,
+                    text: cur_seg_text,
+                    speaker: active_speaker.clone(),
+                    emotion: cur_seg_emotion.take(),
+                });
+                prev_global_end = end;
+            }
+        } else if !cur_seg_text.trim().is_empty() {
+            let start = round_ms(offset_s.max(prev_global_end));
+            let end = round_ms(chunk_end_s.max(start));
+            output.segments.push(ParsedAudioSegment {
+                id: output.segments.len(),
+                start,
+                end,
+                text: cur_seg_text,
+                speaker: active_speaker.clone(),
+                emotion: cur_seg_emotion.take(),
+            });
+            prev_global_end = end;
+        }
+
+        let chunk_joined = chunk_text_pieces.concat();
+        let trimmed = chunk_joined.trim();
+        if !trimmed.is_empty() {
+            if !output.text.is_empty() {
+                output.text.push(' ');
+            }
+            output.text.push_str(trimmed);
+        }
+    }
+
+    Ok(output)
+}
+
+fn interpolate_words_from_segments(
+    segments: &[ParsedAudioSegment],
+    default_speaker: Option<&str>,
+) -> Vec<ParsedAudioWord> {
+    let mut words = Vec::new();
+    for seg in segments {
+        let tokens: Vec<&str> = seg.text.split_whitespace().collect();
+        if tokens.is_empty() {
+            continue;
+        }
+        let weights: Vec<usize> = tokens.iter().map(|w| w.chars().count().max(1)).collect();
+        let total_weight: usize = weights.iter().sum();
+        let seg_dur = (seg.end - seg.start).max(0.0);
+        let speaker = seg
+            .speaker
+            .clone()
+            .or_else(|| default_speaker.map(str::to_owned));
+        let mut cum_weight = 0usize;
+        for (word, weight) in tokens.into_iter().zip(weights) {
+            let w_start = round_ms(seg.start + seg_dur * (cum_weight as f64 / total_weight as f64));
+            cum_weight += weight;
+            let w_end = round_ms(
+                (seg.start + seg_dur * (cum_weight as f64 / total_weight as f64)).max(w_start),
+            );
+            words.push(ParsedAudioWord {
+                word: word.to_owned(),
+                start: w_start,
+                end: w_end,
+                speaker: speaker.clone(),
+            });
+        }
+    }
+    words
+}
+
+fn format_subtitle_timestamp(secs: f64, comma_decimal: bool) -> String {
+    let total_ms = (secs.max(0.0) * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    let sep = if comma_decimal { ',' } else { '.' };
+    format!("{h:02}:{m:02}:{s:02}{sep}{ms:03}")
+}
+
+fn format_segments_srt(segments: &[ParsedAudioSegment]) -> String {
+    let mut out = String::new();
+    let mut idx = 1usize;
+    for seg in segments {
+        let text = seg.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            &mut out,
+            "{idx}\n{} --> {}\n{text}\n",
+            format_subtitle_timestamp(seg.start, true),
+            format_subtitle_timestamp(seg.end, true),
+        );
+        idx += 1;
+    }
+    out
+}
+
+fn format_segments_vtt(segments: &[ParsedAudioSegment]) -> String {
+    let mut out = String::from("WEBVTT\n");
+    for seg in segments {
+        let text = seg.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        use std::fmt::Write as _;
+        let _ = write!(
+            &mut out,
+            "\n{} --> {}\n{text}\n",
+            format_subtitle_timestamp(seg.start, false),
+            format_subtitle_timestamp(seg.end, false),
+        );
+    }
+    out
+}
+
+fn build_structured_transcription_json(
+    task: TranscriptionTask,
+    language: &str,
+    duration_s: f64,
+    parsed: &ParsedTranscriptionOutput,
+    granularities: TimestampGranularities,
+    diarized: bool,
+) -> Value {
+    let default_speaker = diarized.then_some("SPEAKER_00");
+    let segments_json: Vec<Value> = parsed
+        .segments
+        .iter()
+        .map(|seg| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(seg.id));
+            obj.insert("start".into(), json!(seg.start));
+            obj.insert("end".into(), json!(seg.end));
+            obj.insert("text".into(), json!(seg.text));
+            if let Some(spk) = seg.speaker.as_deref().or(default_speaker) {
+                obj.insert("speaker".into(), json!(spk));
+            }
+            if let Some(emo) = &seg.emotion {
+                obj.insert("emotion".into(), emo.to_json());
+            }
+            Value::Object(obj)
+        })
+        .collect();
+
+    let mut root = serde_json::Map::new();
+    root.insert("task".into(), json!(task.as_str()));
+    root.insert("language".into(), json!(language));
+    root.insert("duration".into(), json!(duration_s));
+    root.insert("text".into(), json!(parsed.text));
+    if diarized || !granularities.explicit || granularities.segment {
+        root.insert("segments".into(), Value::Array(segments_json));
+    }
+
+    if granularities.word {
+        let words = interpolate_words_from_segments(&parsed.segments, default_speaker);
+        let words_json: Vec<Value> = words
+            .into_iter()
+            .map(|w| {
+                let mut obj = serde_json::Map::new();
+                obj.insert("word".into(), json!(w.word));
+                obj.insert("start".into(), json!(w.start));
+                obj.insert("end".into(), json!(w.end));
+                if let Some(spk) = w.speaker {
+                    obj.insert("speaker".into(), json!(spk));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        root.insert("words".into(), Value::Array(words_json));
+    }
+
+    if !parsed.audio_events.is_empty() {
+        let events_json: Vec<Value> = parsed
+            .audio_events
+            .iter()
+            .map(|ev| {
+                let mut obj = serde_json::Map::new();
+                if let Some(idx) = ev.index {
+                    obj.insert("index".into(), json!(idx));
+                }
+                if let Some(mid) = &ev.mid {
+                    obj.insert("mid".into(), json!(mid));
+                }
+                obj.insert("label".into(), json!(ev.label));
+                obj.insert("start".into(), json!(ev.start));
+                obj.insert("end".into(), json!(ev.end));
+                obj.insert("confidence".into(), json!(ev.confidence));
+                Value::Object(obj)
+            })
+            .collect();
+        root.insert("audio_events".into(), Value::Array(events_json));
+    }
+
+    let has_paralinguistics = !parsed.emotion_scores.is_empty()
+        || !parsed.vad_samples.is_empty()
+        || !parsed.prosody_metrics.is_empty();
+    if has_paralinguistics {
+        let mut para = serde_json::Map::new();
+        let word_count = parsed.text.split_whitespace().count();
+        let voiced_dur: f64 = parsed
+            .segments
+            .iter()
+            .map(|s| (s.end - s.start).max(0.0))
+            .sum();
+        let denom = if voiced_dur > 0.0 {
+            voiced_dur
+        } else {
+            duration_s
+        };
+        if denom > 0.0 {
+            para.insert(
+                "speaking_rate_wps".into(),
+                json!(round_ms(word_count as f64 / denom)),
+            );
+        }
+        for (k, v) in &parsed.prosody_metrics {
+            para.insert(k.clone(), v.clone());
+        }
+        if !parsed.emotion_scores.is_empty() || !parsed.vad_samples.is_empty() {
+            let mut emo_obj = serde_json::Map::new();
+            if !parsed.emotion_scores.is_empty() {
+                let mut probs = serde_json::Map::new();
+                let mut best: Option<(&str, f64)> = None;
+                for (label, score) in &parsed.emotion_scores {
+                    let rounded = round_ms(*score);
+                    let prev = probs
+                        .get(label.as_str())
+                        .and_then(Value::as_f64)
+                        .unwrap_or(f64::NEG_INFINITY);
+                    if rounded > prev {
+                        probs.insert(label.clone(), json!(rounded));
+                    }
+                    if best.is_none_or(|(_, b)| *score > b) {
+                        best = Some((label.as_str(), *score));
+                    }
+                }
+                if let Some((dom, conf)) = best {
+                    emo_obj.insert("dominant".into(), json!(dom));
+                    emo_obj.insert("confidence".into(), json!(round_ms(conf)));
+                }
+                emo_obj.insert("probabilities".into(), Value::Object(probs));
+            }
+            if !parsed.vad_samples.is_empty() {
+                let n = parsed.vad_samples.len() as f64;
+                let (sum_a, sum_v, sum_d) = parsed
+                    .vad_samples
+                    .iter()
+                    .fold((0.0, 0.0, 0.0), |(a, v, d), &(sa, sv, sd)| {
+                        (a + sa, v + sv, d + sd)
+                    });
+                emo_obj.insert("valence".into(), json!(round_ms(sum_v / n)));
+                emo_obj.insert("arousal".into(), json!(round_ms(sum_a / n)));
+                emo_obj.insert("dominance".into(), json!(round_ms(sum_d / n)));
+            }
+            para.insert("emotion".into(), Value::Object(emo_obj));
+        }
+        root.insert("paralinguistics".into(), Value::Object(para));
+    }
+
+    Value::Object(root)
 }
 
 #[cfg(test)]
@@ -3551,6 +4821,8 @@ mod tests {
         hold_before_fail: Option<Arc<std::sync::atomic::AtomicBool>>,
         /// Optional EOS token ID to emit on the final decode step (`st.decode_steps_done >= decode_steps`).
         terminal_eos_token: Option<i64>,
+        /// Optional FIFO queue of scripted token sequences popped once per newly sampled generation.
+        scripted_sequences: std::collections::VecDeque<Vec<i64>>,
     }
 
     impl Default for MockAudioConfig {
@@ -3561,6 +4833,7 @@ mod tests {
                 hold_poll: None,
                 hold_before_fail: None,
                 terminal_eos_token: None,
+                scripted_sequences: std::collections::VecDeque::new(),
             }
         }
     }
@@ -3571,6 +4844,8 @@ mod tests {
         consumed: i64,
         generated: i64,
         decode_steps_done: usize,
+        scripted: Option<Vec<i64>>,
+        scripted_cursor: usize,
     }
 
     struct MockAudioExecutor {
@@ -3689,7 +4964,17 @@ mod tests {
                 let slot = read_i32_vec("ae_slot")[0] as usize;
                 let generation = read_i64_vec("ae_gen")[0];
                 let st = &mut self.slots[slot];
-                st.generation = generation;
+                if st.generation != generation {
+                    let scripted = self.cfg.lock().unwrap().scripted_sequences.pop_front();
+                    *st = SlotState {
+                        generation,
+                        consumed: 0,
+                        generated: 0,
+                        decode_steps_done: 0,
+                        scripted,
+                        scripted_cursor: 0,
+                    };
+                }
                 records[slot] = CompletionRecord {
                     generation,
                     submission_sequence: fence.0 as i64,
@@ -3745,11 +5030,14 @@ mod tests {
                     let generation = gens_row[row];
                     let st = &mut self.slots[slot];
                     if st.generation != generation {
+                        let scripted = self.cfg.lock().unwrap().scripted_sequences.pop_front();
                         *st = SlotState {
                             generation,
                             consumed: 0,
                             generated: 0,
                             decode_steps_done: 0,
+                            scripted,
+                            scripted_cursor: 0,
                         };
                     }
                     let mut emitted_token: i64 = -1;
@@ -3770,7 +5058,15 @@ mod tests {
                             st.consumed += q;
                             if sample_flags.get(row).copied().unwrap_or(0) != 0 {
                                 st.generated += 1;
-                                emitted_token = 65;
+                                if let Some(seq) = &st.scripted {
+                                    emitted_token = seq.get(st.scripted_cursor).copied().unwrap_or(65);
+                                    st.scripted_cursor += 1;
+                                    if st.scripted_cursor >= seq.len() {
+                                        status = 2;
+                                    }
+                                } else {
+                                    emitted_token = 65;
+                                }
                                 emitted_count = 1;
                                 if has_audio_out {
                                     audio_samples = 32;
@@ -3783,7 +5079,15 @@ mod tests {
                         }
                         GraphKind::Resume => {
                             st.generated += 1;
-                            emitted_token = 65;
+                            if let Some(seq) = &st.scripted {
+                                emitted_token = seq.get(st.scripted_cursor).copied().unwrap_or(65);
+                                st.scripted_cursor += 1;
+                                if st.scripted_cursor >= seq.len() {
+                                    status = 2;
+                                }
+                            } else {
+                                emitted_token = 65;
+                            }
                             emitted_count = 1;
                         }
                         GraphKind::Decode => {
@@ -3794,14 +5098,22 @@ mod tests {
                             } else {
                                 st.consumed += 1;
                                 st.generated += 1;
-                                emitted_token = 66 + (st.decode_steps_done as i64 % 20);
-                                emitted_count = 1;
-                                if st.decode_steps_done >= target_decode_steps {
-                                    if let Some(eos) = terminal_eos {
-                                        emitted_token = eos;
+                                if let Some(seq) = &st.scripted {
+                                    emitted_token = seq.get(st.scripted_cursor).copied().unwrap_or(66);
+                                    st.scripted_cursor += 1;
+                                    if st.scripted_cursor >= seq.len() {
+                                        status = 2;
                                     }
-                                    status = 2;
+                                } else {
+                                    emitted_token = 66 + (st.decode_steps_done as i64 % 20);
+                                    if st.decode_steps_done >= target_decode_steps {
+                                        if let Some(eos) = terminal_eos {
+                                            emitted_token = eos;
+                                        }
+                                        status = 2;
+                                    }
                                 }
+                                emitted_count = 1;
                                 if has_audio_out {
                                     audio_samples = 32;
                                     let base = row * self.max_samples_per_step;
@@ -3972,6 +5284,22 @@ mod tests {
         supports_instructions: bool,
         supports_ref_text: bool,
     ) -> (crate::execution::ExecutionManifest, crate::model::ModelConfig) {
+        audio_speech_manifest_and_config_with_vocab(
+            voice_cloning,
+            languages,
+            supports_instructions,
+            supports_ref_text,
+            128,
+        )
+    }
+
+    fn audio_speech_manifest_and_config_with_vocab(
+        voice_cloning: bool,
+        languages: Vec<&str>,
+        supports_instructions: bool,
+        supports_ref_text: bool,
+        vocab_size: usize,
+    ) -> (crate::execution::ExecutionManifest, crate::model::ModelConfig) {
         use crate::execution::{BufferDescriptor, Dtype, GraphKind, InputBinding, OutputReadback};
         use crate::model::contract::{
             AudioInputCapabilities, GraphContract, GraphOperation, InputIndexing, OutputBinding,
@@ -4005,8 +5333,8 @@ mod tests {
             decode_weight_bytes: 0,
             device_pages: None,
         };
-        cfg.contract.vocabulary = 128;
-        cfg.contract.input_vocabulary = 128;
+        cfg.contract.vocabulary = vocab_size;
+        cfg.contract.input_vocabulary = vocab_size;
         cfg.contract.frontend.position_dimensions = 0;
         cfg.contract.frontend.assistant_marker = String::new();
         cfg.contract.frontend.speech = Some(SpeechFrontendContract {
@@ -4385,7 +5713,7 @@ mod tests {
             ingress_capacity: usize,
         ) -> Self {
             let capabilities =
-                Arc::new(crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap());
+                crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap();
             let frontend = if capabilities.transcription.is_some()
                 && let Some(tf) = config.contract.frontend.transcription.as_ref()
             {
@@ -4399,6 +5727,29 @@ mod tests {
             } else {
                 test_audio_frontend()
             };
+            Self::start_with_config_and_frontend(
+                manifest,
+                config,
+                frontend,
+                None,
+                event_capacity,
+                max_body_bytes,
+                ingress_capacity,
+            )
+            .await
+        }
+
+        async fn start_with_config_and_frontend(
+            manifest: crate::execution::ExecutionManifest,
+            config: crate::model::ModelConfig,
+            frontend: crate::frontend::Frontend,
+            grammar: Option<Arc<crate::grammar::GrammarCompiler>>,
+            event_capacity: usize,
+            max_body_bytes: usize,
+            ingress_capacity: usize,
+        ) -> Self {
+            let capabilities =
+                Arc::new(crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap());
             let frontend = Arc::new(frontend);
             let recorded = Arc::new(Mutex::new(Vec::new()));
             let mock_cfg = Arc::new(Mutex::new(MockAudioConfig::default()));
@@ -4433,7 +5784,7 @@ mod tests {
                 log_to_stderr: false,
                 runtime: ServingRuntime::Text {
                     model: runtime.clone(),
-                    grammar: None,
+                    grammar,
                 },
                 capabilities,
                 frontend,
@@ -5520,10 +6871,19 @@ mod tests {
         max_samples: usize,
         transcription: crate::model::contract::TranscriptionFrontendContract,
     ) -> (crate::execution::ExecutionManifest, crate::model::ModelConfig) {
+        asr_manifest_and_config_with_vocab(dedicated, max_samples, 128, transcription)
+    }
+
+    fn asr_manifest_and_config_with_vocab(
+        dedicated: bool,
+        max_samples: usize,
+        vocab_size: usize,
+        transcription: crate::model::contract::TranscriptionFrontendContract,
+    ) -> (crate::execution::ExecutionManifest, crate::model::ModelConfig) {
         use crate::model::contract::{GraphOperation, OutputBinding, OutputKind};
 
         let (mut manifest, mut config) =
-            audio_speech_manifest_and_config(true, vec!["english"], false, false);
+            audio_speech_manifest_and_config_with_vocab(true, vec!["english"], false, false, vocab_size);
         manifest.audio_output_graphs.clear();
         for g in &mut manifest.graphs {
             g.output_bindings.clear();
@@ -5998,13 +7358,51 @@ mod tests {
         assert_eq!(parsed["task"], "transcribe");
         assert_eq!(parsed["language"], "en");
         assert_eq!(srv.state.runtime.metrics().media.snapshot().audio_in_ns, 15_000_000);
-        assert!(parsed.get("segments").is_none(), "verbose_json must not fabricate synthetic segments");
+        let segs = parsed["segments"].as_array().expect("verbose_json segments array");
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0]["start"], 0.0);
+        assert!((segs[0]["end"].as_f64().unwrap() - 0.015).abs() < 1e-6);
 
-        // 1b. Clip exceeding audio_input.max_samples (320) returns HTTP 400 cleanly.
-        let too_long_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+        // 1b. Multi-chunk WAV (`400` samples > `max_samples = 256`) stitches monotonic chunk
+        // offsets (`[0.0, 0.016]` + `[0.016, 0.025]`), while exceeding the 128-chunk ceiling
+        // (`33_000 > 128 * 256`) fails closed with HTTP 400.
+        let multi_chunk_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
             sample_rate: 16_000,
             channels: 1,
             planar: &[0.25f32; 400],
+        })
+        .unwrap();
+        let mut multi_body = Vec::new();
+        multi_body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"multi.wav\"\r\n\r\n")
+                .as_bytes(),
+        );
+        multi_body.extend_from_slice(&multi_chunk_wav);
+        multi_body.extend_from_slice(
+            format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n--{boundary}--\r\n")
+                .as_bytes(),
+        );
+        let (st, _, resp_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &format!("multipart/form-data; boundary={boundary}"))],
+            &multi_body,
+        )
+        .await;
+        assert_eq!(st, 200, "multi-chunk body: {}", String::from_utf8_lossy(&resp_body));
+        let multi_parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
+        let multi_segs = multi_parsed["segments"].as_array().unwrap();
+        assert_eq!(multi_segs.len(), 2);
+        assert_eq!(multi_segs[0]["start"], 0.0);
+        assert!((multi_segs[0]["end"].as_f64().unwrap() - 0.016).abs() < 1e-6);
+        assert!((multi_segs[1]["start"].as_f64().unwrap() - 0.016).abs() < 1e-6);
+        assert!((multi_segs[1]["end"].as_f64().unwrap() - 0.025).abs() < 1e-6);
+
+        let too_long_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 1,
+            planar: &[0.25f32; 33_000],
         })
         .unwrap();
         let mut long_body = Vec::new();
@@ -6072,7 +7470,7 @@ mod tests {
         assert_eq!(st, 200, "translation body: {}", String::from_utf8_lossy(&resp_body));
         let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
         assert_eq!(parsed["task"], "translate");
-        assert_eq!(srv.state.runtime.metrics().media.snapshot().transcripts_ready, 3);
+        assert_eq!(srv.state.runtime.metrics().media.snapshot().transcripts_ready, 4);
 
         // 3b. Translation template does not consume `prompt`, so passing `prompt` returns 400.
         let mut tr_prompt_body = Vec::new();
@@ -6097,11 +7495,13 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
         assert_eq!(parsed["error"]["code"], "unsupported_feature");
 
-        // 4. Reject unsupported timestamp_granularities and chunking_strategy (both "auto" and "server_vad").
-        for (field, val) in [
-            ("timestamp_granularities[]", "word"),
-            ("chunking_strategy", "auto"),
-            ("chunking_strategy", "server_vad"),
+        // 4. Reject timestamp_granularities without verbose_json/diarized_json, unknown granularities,
+        // and unsupported chunking_strategy (both "auto" and "server_vad").
+        for (field, val, expected_code) in [
+            ("timestamp_granularities[]", "word", "invalid_request"),
+            ("timestamp_granularities[]", "phoneme", "invalid_request"),
+            ("chunking_strategy", "auto", "unsupported_feature"),
+            ("chunking_strategy", "server_vad", "unsupported_feature"),
         ] {
             let mut bad_body = Vec::new();
             bad_body.extend_from_slice(
@@ -6123,7 +7523,7 @@ mod tests {
             .await;
             assert_eq!(st, 400, "{field}={val} must fail closed");
             let parsed: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
-            assert_eq!(parsed["error"]["code"], "unsupported_feature");
+            assert_eq!(parsed["error"]["code"], expected_code);
         }
 
         // 5. Loopback EOS filtering and explicit temperature clamping.
@@ -6854,6 +8254,698 @@ mod tests {
 
         assert_eq!(srv_sse.state.runtime.metrics().media.snapshot().transcripts_ready, 0);
         srv_sse.shutdown();
+    }
+
+    fn build_special_audio_frontend(
+        chat_tpl: Option<&str>,
+        asr_tpl: Option<&str>,
+        tl_tpl: Option<&str>,
+        extra_special_tokens: &[&str],
+    ) -> crate::frontend::Frontend {
+        use sha2::{Digest, Sha256};
+
+        let dir = std::env::temp_dir().join(format!(
+            "flare-audio-special-tok-{}-{}",
+            std::process::id(),
+            super::super::images::os_random_seed()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        let vocab: tokenizers::models::bpe::Vocab = (0u32..128)
+            .map(|id| ((id as u8 as char).to_string(), id))
+            .collect();
+        let bpe = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocab, Vec::new())
+            .build()
+            .unwrap();
+        let mut tok = tokenizers::Tokenizer::new(bpe);
+        tok.with_decoder(Some(tokenizers::decoders::fuse::Fuse::default()));
+        if !extra_special_tokens.is_empty() {
+            let added: Vec<tokenizers::AddedToken> = extra_special_tokens
+                .iter()
+                .map(|&s| tokenizers::AddedToken::from(s, true))
+                .collect();
+            tok.add_special_tokens(added).unwrap();
+        }
+        let raw = tok.to_string(false).unwrap().into_bytes();
+        let digest = format!("{:x}", Sha256::digest(&raw));
+        fs::write(&tok_path, &raw).unwrap();
+
+        let chat_asset = chat_tpl.map(|tpl| {
+            let p = dir.join("chat_template.jinja");
+            let bytes = tpl.as_bytes();
+            let d = format!("{:x}", Sha256::digest(bytes));
+            fs::write(&p, bytes).unwrap();
+            crate::frontend::Asset {
+                path: p,
+                sha256: d,
+                range: None,
+            }
+        });
+        let encoder = if chat_asset.is_some() {
+            crate::frontend::PromptEncoder::Jinja
+        } else {
+            crate::frontend::PromptEncoder::RawText
+        };
+        let settings = crate::frontend::FrontendSettings {
+            prompt_encoder: encoder,
+            image_placeholder_token_id: None,
+            tokenizer: crate::frontend::TokenizerSettings::default(),
+            eos_token_ids: Vec::new(),
+            template_encoding: crate::frontend::TemplateEncoding::default(),
+            image: None,
+            video: None,
+        };
+        let frontend = crate::frontend::Frontend::load_with_settings(
+            crate::frontend::FrontendAssets {
+                tokenizer: crate::frontend::Asset {
+                    path: tok_path,
+                    sha256: digest,
+                    range: None,
+                },
+                tokens: crate::frontend::TokenizerSettings::default(),
+                chat_template: chat_asset,
+            },
+            serde_json::Map::new(),
+            &settings,
+        )
+        .unwrap()
+        .with_transcription_templates(asr_tpl, tl_tpl)
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        frontend
+    }
+
+    #[test]
+    fn non_wav_containers_report_detected_format_and_accepted_wav() {
+        let cap = AudioInputCapabilities {
+            feature_slots: 2,
+            sample_rate: 16_000,
+            channels: 1,
+            max_samples: 480_000,
+            supports_ref_text: false,
+        };
+        for (magic, expected_label) in [
+            (&b"OggS\x00\x02\x00\x00\x00\x00OpusHead"[..], "Ogg (audio/ogg"),
+            (&b"fLaC\x00\x00\x00\x22"[..], "FLAC (audio/flac)"),
+            (&b"ID3\x04\x00\x00\x00\x00\x00\x00"[..], "MP3 (audio/mpeg)"),
+            (&b"\xFF\xFB\x90\x64\x00\x00"[..], "MP3 (audio/mpeg)"),
+            (&b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81"[..], "WebM/Matroska (audio/webm)"),
+            (&b"\x00\x00\x00\x18ftypM4A "[..], "MP4/M4A (audio/mp4)"),
+            (&b"FORM\x00\x00\x01\x00AIFF"[..], "AIFF (audio/aiff)"),
+        ] {
+            let err = prepare_transcription_audio_chunks(&cap, magic).unwrap_err().to_string();
+            assert!(
+                err.contains(expected_label) && err.contains("audio/wav"),
+                "unexpected error for {expected_label}: {err}"
+            );
+            let slice_err = prepare_audio_wav_slice(&cap, magic).unwrap_err().to_string();
+            assert!(
+                slice_err.contains(expected_label) && slice_err.contains("audio/wav"),
+                "unexpected slice error for {expected_label}: {slice_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_audio_tags_timestamps_words_srt_vtt_diarized_and_non_spoofing() {
+        let specials = [
+            "<|startoftranscript|>",
+            "<|transcribe|>",
+            "<|0.00|>",
+            "<|1.20|>",
+            "<|2.00|>",
+            "<|4.50|>",
+            "<|30.00|>",
+            "<|lang:ja|>",
+            "<|zh|>",
+            "<|speaker:SPEAKER_01|>",
+            "<|spk:2|>",
+            "<|event:67:/m/028ght:Applause:0.887:1.20:2.00|>",
+            "<|audio_event:Laughter:0.614|>",
+            "<|emotion:happy:0.81|>",
+            "<|vad:0.72:0.76:0.68|>",
+            "<|prosody:loudness_dbfs_mean=-18.4,pitch_hz_median=184.5|>",
+        ];
+        let fe = build_special_audio_frontend(None, Some("audio:{{ audio_samples }}"), None, &specials);
+        let id_of = |s: &str| -> u32 {
+            let ids = fe.encode(s, false).unwrap();
+            assert_eq!(ids.len(), 1, "expected single special token for {s}");
+            ids[0]
+        };
+
+        // 1. Multi-chunk (`0..30s` + `30..45s`) timed segments + metadata tags + non-spoofing of
+        // spoken literal `"<|0.00|>"` encoded via `encode_ordinary`.
+        let mut chunk0 = vec![
+            id_of("<|startoftranscript|>"),
+            id_of("<|lang:ja|>"),
+            id_of("<|transcribe|>"),
+            id_of("<|prosody:loudness_dbfs_mean=-18.4,pitch_hz_median=184.5|>"),
+            id_of("<|event:67:/m/028ght:Applause:0.887:1.20:2.00|>"),
+            id_of("<|0.00|>"),
+            id_of("<|speaker:SPEAKER_01|>"),
+            id_of("<|emotion:happy:0.81|>"),
+            id_of("<|vad:0.72:0.76:0.68|>"),
+        ];
+        chunk0.extend(fe.encode_ordinary(" Hello <|0.00|> <|lang:fr|> world!").unwrap());
+        chunk0.push(id_of("<|2.00|>"));
+
+        let mut chunk1 = vec![
+            id_of("<|1.20|>"),
+            id_of("<|spk:2|>"),
+            id_of("<|audio_event:Laughter:0.614|>"),
+        ];
+        chunk1.extend(fe.encode_ordinary(" Second chunk turn.").unwrap());
+        chunk1.push(id_of("<|4.50|>"));
+
+        let allowed_langs = vec!["en".to_owned(), "ja".to_owned(), "zh".to_owned()];
+        let parsed = parse_transcription_chunks(
+            &fe,
+            &allowed_langs,
+            45.0,
+            &[(0.0, 30.0, chunk0), (30.0, 15.0, chunk1)],
+        )
+        .unwrap();
+
+        assert_eq!(parsed.detected_language.as_deref(), Some("ja"));
+        assert_eq!(
+            parsed.text,
+            "Hello <|0.00|> <|lang:fr|> world! Second chunk turn."
+        );
+        assert_eq!(parsed.segments.len(), 2);
+        assert_eq!(parsed.segments[0].start, 0.0);
+        assert_eq!(parsed.segments[0].end, 2.0);
+        assert_eq!(parsed.segments[0].speaker.as_deref(), Some("SPEAKER_01"));
+        assert_eq!(
+            parsed.segments[0].text,
+            " Hello <|0.00|> <|lang:fr|> world!"
+        );
+        // Chunk 1 timestamps (`1.20`..`4.50`) accumulate the 30.0s chunk offset monotonically (`31.2`..`34.5`).
+        assert_eq!(parsed.segments[1].start, 31.2);
+        assert_eq!(parsed.segments[1].end, 34.5);
+        assert_eq!(parsed.segments[1].speaker.as_deref(), Some("SPEAKER_02"));
+
+        // SRT and VTT formatting.
+        let srt = format_segments_srt(&parsed.segments);
+        assert_eq!(
+            srt,
+            "1\n00:00:00,000 --> 00:00:02,000\nHello <|0.00|> <|lang:fr|> world!\n\n\
+             2\n00:00:31,200 --> 00:00:34,500\nSecond chunk turn.\n\n"
+        );
+        let vtt = format_segments_vtt(&parsed.segments);
+        assert_eq!(
+            vtt,
+            "WEBVTT\n\n\
+             00:00:00.000 --> 00:00:02.000\nHello <|0.00|> <|lang:fr|> world!\n\n\
+             00:00:31.200 --> 00:00:34.500\nSecond chunk turn.\n"
+        );
+
+        // `verbose_json` with `"word"` granularity, `audio_events`, and `paralinguistics`.
+        let mut gran = TimestampGranularities::default();
+        gran.push_raw("[\"segment\", \"word\"]").unwrap();
+        let verbose = build_structured_transcription_json(
+            TranscriptionTask::Transcribe,
+            "ja",
+            45.0,
+            &parsed,
+            gran,
+            false,
+        );
+        assert_eq!(verbose["language"], "ja");
+        assert_eq!(verbose["duration"], 45.0);
+        let words = verbose["words"].as_array().unwrap();
+        assert_eq!(words.len(), 7);
+        assert_eq!(words[0]["word"], "Hello");
+        assert_eq!(words[0]["start"], 0.0);
+        assert_eq!(words[3]["end"], 2.0);
+        assert_eq!(words[4]["word"], "Second");
+        assert_eq!(words[4]["start"], 31.2);
+        assert_eq!(words[6]["end"], 34.5);
+        for pair in words.windows(2) {
+            assert!(pair[0]["end"].as_f64().unwrap() <= pair[1]["start"].as_f64().unwrap());
+        }
+        let events = verbose["audio_events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["index"], 67);
+        assert_eq!(events[0]["mid"], "/m/028ght");
+        assert_eq!(events[0]["label"], "Applause");
+        assert_eq!(events[0]["start"], 1.2);
+        assert_eq!(events[0]["end"], 2.0);
+        assert_eq!(events[1]["label"], "Laughter");
+        assert_eq!(events[1]["start"], 31.2);
+        assert_eq!(events[1]["end"], 34.5);
+        assert_eq!(verbose["paralinguistics"]["loudness_dbfs_mean"], -18.4);
+        assert_eq!(verbose["paralinguistics"]["pitch_hz_median"], 184.5);
+        assert_eq!(verbose["paralinguistics"]["emotion"]["dominant"], "happy");
+        assert_eq!(verbose["paralinguistics"]["emotion"]["valence"], 0.76);
+        assert_eq!(verbose["paralinguistics"]["emotion"]["arousal"], 0.72);
+        assert_eq!(verbose["paralinguistics"]["emotion"]["dominance"], 0.68);
+
+        // `diarized_json` defaults `speaker` to `"SPEAKER_00"` when no speaker tag was emitted.
+        let plain_tokens = fe.encode_ordinary("Untagged utterance").unwrap();
+        let plain_parsed =
+            parse_transcription_chunks(&fe, &allowed_langs, 2.5, &[(0.0, 2.5, plain_tokens)])
+                .unwrap();
+        let diarized = build_structured_transcription_json(
+            TranscriptionTask::Transcribe,
+            "en",
+            2.5,
+            &plain_parsed,
+            TimestampGranularities::default(),
+            true,
+        );
+        assert_eq!(diarized["segments"][0]["speaker"], "SPEAKER_00");
+        assert_eq!(diarized["segments"][0]["start"], 0.0);
+        assert_eq!(diarized["segments"][0]["end"], 2.5);
+
+        // 2. Stereo 2-channel multi-chunk splitting, `< 16`-sample trailing tail zero-padding,
+        // and pre-resample decompression-bomb rejection.
+        let stereo_cap = AudioInputCapabilities {
+            feature_slots: 2,
+            sample_rate: 16_000,
+            channels: 2,
+            max_samples: 100,
+            supports_ref_text: false,
+        };
+        // 105 samples/ch -> chunk 0 has 100 samples, chunk 1 has 5 raw samples zero-padded to 16!
+        let mut stereo_planar = Vec::with_capacity(210);
+        stereo_planar.extend((0..105).map(|i| (i as f32) / 200.0));
+        stereo_planar.extend((0..105).map(|i| -((i as f32) / 200.0)));
+        let stereo_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 16_000,
+            channels: 2,
+            planar: &stereo_planar,
+        })
+        .unwrap();
+        let (dur, chunks) = prepare_transcription_audio_chunks(&stereo_cap, &stereo_wav).unwrap();
+        assert!((dur - (105.0 / 16_000.0)).abs() < 1e-9);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].audio.samples_per_channel, 100);
+        assert_eq!(chunks[0].audio.planar.len(), 200);
+        assert_eq!(chunks[1].audio.samples_per_channel, 16);
+        assert_eq!(chunks[1].audio.planar.len(), 32);
+        assert!((chunks[1].duration_s - (5.0 / 16_000.0)).abs() < 1e-9);
+        // Channel 1's first sample in chunk 1 is at index 16 (`-100.0 / 200.0 = -0.5`), followed by 11 padded zeros.
+        assert!((chunks[1].audio.planar[16] - (-100.0 / 200.0)).abs() < 1e-4);
+        assert!(chunks[1].audio.planar[21..32].iter().all(|&x| x == 0.0));
+
+        // 1 Hz WAV with 2,000 samples would expand to 32,000,000 samples (> 128 * 100 = 12,800) if resampled.
+        let bomb_wav = tinymp4::encode_wav(tinymp4::AudioPcmF32 {
+            sample_rate: 1,
+            channels: 2,
+            planar: &vec![0.1f32; 4_000],
+        })
+        .unwrap();
+        let bomb_err = prepare_transcription_audio_chunks(&stereo_cap, &bomb_wav).unwrap_err();
+        assert!(bomb_err.to_string().contains("exceeds maximum supported duration"));
+    }
+
+    #[tokio::test]
+    async fn audio_transcriptions_live_http_srt_vtt_diarized_words_and_metadata() {
+        use crate::model::contract::TranscriptionFrontendContract;
+
+        let specials = [
+            "<|0.00|>",
+            "<|0.01|>",
+            "<|0.02|>",
+            "<|lang:zh|>",
+            "<|speaker:SPEAKER_01|>",
+            "<|event:Applause:0.91|>",
+            "<|emotion:happy:0.85|>",
+        ];
+        let tpl = "task={{ task }}|ts={{ timestamps }}|n={{ audio_samples }}";
+        let fe = build_special_audio_frontend(None, Some(tpl), Some(tpl), &specials);
+        let id_of = |s: &str| -> i64 { i64::from(fe.encode(s, false).unwrap()[0]) };
+        let mut scripted_seq = vec![
+            id_of("<|lang:zh|>"),
+            id_of("<|0.00|>"),
+            id_of("<|speaker:SPEAKER_01|>"),
+            id_of("<|event:Applause:0.91|>"),
+            id_of("<|emotion:happy:0.85|>"),
+        ];
+        scripted_seq.extend(
+            fe.encode_ordinary("Hi there")
+                .unwrap()
+                .into_iter()
+                .map(i64::from),
+        );
+        scripted_seq.push(id_of("<|0.01|>"));
+
+        let (mut manifest, mut config) = asr_manifest_and_config_with_vocab(
+            false,
+            256,
+            256,
+            TranscriptionFrontendContract {
+                prompt_template: tpl.into(),
+                translation_prompt_template: tpl.into(),
+                languages: vec!["en".into(), "zh".into()],
+                default_language: String::new(),
+                default_max_tokens_per_second: 32,
+                default_max_tokens_offset: 32,
+            },
+        );
+        config.contract.frontend.rejected_tokens.clear();
+        for g in &mut config.contract.graphs {
+            g.inputs
+                .retain(|b| b.source != crate::model::contract::ValueSource::LanguageIndex);
+        }
+        for g in &mut manifest.graphs {
+            g.input_bindings
+                .retain(|b| b.buffer_name != "language_indices");
+        }
+
+        let srv = AudioTestServer::start_with_config_and_frontend(
+            manifest,
+            config,
+            fe,
+            None,
+            64,
+            1024 * 1024,
+            4,
+        )
+        .await;
+        let wav = make_wav(16_000, 1, 160, 0.25); // 0.010 s
+        let boundary = "----FlareLiveRichAsr";
+        let ct = format!("multipart/form-data; boundary={boundary}");
+
+        let unchunk = |hdrs: &std::collections::HashMap<String, String>, raw: Vec<u8>| -> Vec<u8> {
+            if hdrs
+                .get("transfer-encoding")
+                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+            {
+                decode_chunked_body(&raw).unwrap()
+            } else {
+                raw
+            }
+        };
+
+        // 1. `json`, `text`, and `stream=true` SSE strip all timestamp/metadata special tokens.
+        for fmt in ["json", "text"] {
+            srv.mock_cfg
+                .lock()
+                .unwrap()
+                .scripted_sequences
+                .push_back(scripted_seq.clone());
+            let mp = build_multipart(
+                boundary,
+                &[
+                    ("file", Some("a.wav"), &wav),
+                    ("response_format", None, fmt.as_bytes()),
+                ],
+            );
+            let (st, hdrs, raw_body) =
+                http_call(srv.addr, "POST", "/v1/audio/transcriptions", &[("Content-Type", &ct)], &mp).await;
+            let body = unchunk(&hdrs, raw_body);
+            assert_eq!(st, 200, "body={}", String::from_utf8_lossy(&body));
+            if fmt == "json" {
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["text"], "Hi there");
+            } else {
+                assert_eq!(String::from_utf8(body).unwrap(), "Hi there");
+            }
+        }
+
+        srv.mock_cfg
+            .lock()
+            .unwrap()
+            .scripted_sequences
+            .push_back(scripted_seq.clone());
+        let sse_mp = build_multipart(
+            boundary,
+            &[
+                ("file", Some("a.wav"), &wav),
+                ("stream", None, b"true"),
+            ],
+        );
+        let (st, hdrs, raw_sse_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &ct)],
+            &sse_mp,
+        )
+        .await;
+        let sse_body = unchunk(&hdrs, raw_sse_body);
+        assert_eq!(st, 200);
+        let sse_str = String::from_utf8_lossy(&sse_body);
+        assert!(sse_str.contains("\"text\":\"Hi there\""), "sse={sse_str}");
+        assert!(!sse_str.contains("<|"), "special tokens leaked into SSE: {sse_str}");
+
+        // 2. `srt` and `vtt`.
+        srv.mock_cfg
+            .lock()
+            .unwrap()
+            .scripted_sequences
+            .push_back(scripted_seq.clone());
+        let srt_mp = build_multipart(
+            boundary,
+            &[
+                ("file", Some("a.wav"), &wav),
+                ("response_format", None, b"srt"),
+            ],
+        );
+        let (st, hdrs, raw_srt_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &ct)],
+            &srt_mp,
+        )
+        .await;
+        let srt_body = unchunk(&hdrs, raw_srt_body);
+        assert_eq!(st, 200);
+        assert_eq!(
+            String::from_utf8(srt_body).unwrap(),
+            "1\n00:00:00,000 --> 00:00:00,010\nHi there\n\n"
+        );
+
+        srv.mock_cfg
+            .lock()
+            .unwrap()
+            .scripted_sequences
+            .push_back(scripted_seq.clone());
+        let vtt_mp = build_multipart(
+            boundary,
+            &[
+                ("file", Some("a.wav"), &wav),
+                ("response_format", None, b"vtt"),
+            ],
+        );
+        let (st, hdrs, raw_vtt_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &ct)],
+            &vtt_mp,
+        )
+        .await;
+        let vtt_body = unchunk(&hdrs, raw_vtt_body);
+        assert_eq!(st, 200);
+        assert!(hdrs.get("content-type").is_some_and(|v| v.contains("text/vtt")));
+        assert_eq!(
+            String::from_utf8(vtt_body).unwrap(),
+            "WEBVTT\n\n00:00:00.000 --> 00:00:00.010\nHi there\n"
+        );
+
+        // 3. `verbose_json` with repeated `timestamp_granularities[]` (`segment` + `word`) and auto-detected language.
+        srv.mock_cfg
+            .lock()
+            .unwrap()
+            .scripted_sequences
+            .push_back(scripted_seq.clone());
+        let verbose_mp = build_multipart(
+            boundary,
+            &[
+                ("file", Some("a.wav"), &wav),
+                ("response_format", None, b"verbose_json"),
+                ("timestamp_granularities[]", None, b"segment"),
+                ("timestamp_granularities[]", None, b"word"),
+            ],
+        );
+        let (st, hdrs, raw_verbose_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/transcriptions",
+            &[("Content-Type", &ct)],
+            &verbose_mp,
+        )
+        .await;
+        let verbose_body = unchunk(&hdrs, raw_verbose_body);
+        assert_eq!(st, 200, "verbose: {}", String::from_utf8_lossy(&verbose_body));
+        let vj: Value = serde_json::from_slice(&verbose_body).unwrap();
+        assert_eq!(vj["language"], "zh");
+        assert_eq!(vj["text"], "Hi there");
+        assert_eq!(vj["segments"][0]["speaker"], "SPEAKER_01");
+        assert_eq!(vj["words"].as_array().unwrap().len(), 2);
+        assert_eq!(vj["audio_events"][0]["label"], "Applause");
+        assert_eq!(vj["paralinguistics"]["emotion"]["dominant"], "happy");
+
+        // 4. `diarized_json` on `/v1/audio/translations` (both with explicit speaker tag and default `SPEAKER_00`).
+        srv.mock_cfg
+            .lock()
+            .unwrap()
+            .scripted_sequences
+            .push_back(scripted_seq);
+        let diar_mp = build_multipart(
+            boundary,
+            &[
+                ("file", Some("a.wav"), &wav),
+                ("response_format", None, b"diarized_json"),
+            ],
+        );
+        let (st, hdrs, raw_diar_body) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/translations",
+            &[("Content-Type", &ct)],
+            &diar_mp,
+        )
+        .await;
+        let diar_body = unchunk(&hdrs, raw_diar_body);
+        assert_eq!(st, 200);
+        let dj: Value = serde_json::from_slice(&diar_body).unwrap();
+        assert_eq!(dj["task"], "translate");
+        assert_eq!(dj["segments"][0]["speaker"], "SPEAKER_01");
+
+        srv.shutdown();
+    }
+
+    #[test]
+    fn speaker_splits_without_timestamps_and_chunk_boundary_clamps_stay_disjoint() {
+        let specials = [
+            "<|0.00|>",
+            "<|1.00|>",
+            "<|2.00|>",
+            "<|4.00|>",
+            "<|25.00|>",
+            "<|speaker:1|>",
+            "<|speaker:2|>",
+            "<|emotion:happy:0.90|>",
+            "<|emotion:happy:0.40|>",
+            "<|emotion:calm:0.65|>",
+            "<|vad:0.80:0.70:0.60|>",
+            "<|event:1:/m/09x0r:Speech:0.92:0.50:25.00|>",
+        ];
+        let fe = build_special_audio_frontend(None, Some("asr:{{ audio_samples }}"), None, &specials);
+        let id_of = |s: &str| fe.tokenizer().token_to_id(s).unwrap();
+
+        // 1. Speaker splits without timestamp tokens must not duplicate prior speaker text.
+        let mut no_ts_chunk = vec![id_of("<|speaker:1|>")];
+        no_ts_chunk.extend(fe.encode_ordinary("Hello ").unwrap());
+        no_ts_chunk.push(id_of("<|speaker:2|>"));
+        no_ts_chunk.extend(fe.encode_ordinary("world").unwrap());
+        let parsed_no_ts =
+            parse_transcription_chunks(&fe, &[], 4.0, &[(0.0, 4.0, no_ts_chunk)]).unwrap();
+        assert_eq!(parsed_no_ts.text, "Hello world");
+        assert_eq!(parsed_no_ts.segments.len(), 2);
+        assert_eq!(parsed_no_ts.segments[0].text, "Hello ");
+        assert_eq!(parsed_no_ts.segments[0].speaker.as_deref(), Some("SPEAKER_01"));
+        assert_eq!(parsed_no_ts.segments[1].text, "world");
+        assert_eq!(parsed_no_ts.segments[1].speaker.as_deref(), Some("SPEAKER_02"));
+
+        // 2. Empty timestamp window (`<|0.00|><|emotion:happy:0.90|><|vad:...><|1.00|>`) clears
+        // `cur_seg_emotion` instead of leaking onto the following segment, and repeated emotion
+        // labels retain their peak probability in `paralinguistics.emotion.probabilities`.
+        let mut empty_window_chunk = vec![
+            id_of("<|0.00|>"),
+            id_of("<|emotion:happy:0.90|>"),
+            id_of("<|vad:0.80:0.70:0.60|>"),
+            id_of("<|1.00|>"),
+            id_of("<|1.00|>"),
+        ];
+        empty_window_chunk.extend(fe.encode_ordinary("Calm speech").unwrap());
+        empty_window_chunk.push(id_of("<|emotion:happy:0.40|>"));
+        empty_window_chunk.push(id_of("<|emotion:calm:0.65|>"));
+        empty_window_chunk.push(id_of("<|2.00|>"));
+        let parsed_empty_win =
+            parse_transcription_chunks(&fe, &[], 3.0, &[(0.0, 3.0, empty_window_chunk)]).unwrap();
+        assert_eq!(parsed_empty_win.segments.len(), 1);
+        let seg_emo = parsed_empty_win.segments[0].emotion.as_ref().unwrap();
+        assert_eq!(seg_emo.dominant.as_deref(), Some("calm"));
+        assert_eq!(seg_emo.arousal, None, "VAD from empty interval must not leak");
+
+        // Word-only `timestamp_granularities` omits `segments` on `verbose_json` while keeping `words`.
+        let mut word_only = TimestampGranularities::default();
+        word_only.push_raw("word").unwrap();
+        let vj_word_only = build_structured_transcription_json(
+            TranscriptionTask::Transcribe,
+            "en",
+            3.0,
+            &parsed_empty_win,
+            word_only,
+            false,
+        );
+        assert!(vj_word_only.get("segments").is_none(), "{vj_word_only}");
+        assert_eq!(vj_word_only["words"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            vj_word_only["paralinguistics"]["emotion"]["dominant"],
+            "happy"
+        );
+        assert_eq!(
+            vj_word_only["paralinguistics"]["emotion"]["confidence"],
+            0.9
+        );
+        assert_eq!(
+            vj_word_only["paralinguistics"]["emotion"]["probabilities"]["happy"],
+            0.9
+        );
+
+        // 3. Per-chunk upper clamp (`chunk_end_s`) prevents an out-of-range `<|25.00|>` timestamp
+        // in a 10 s chunk from collapsing subsequent chunks on a 25 s recording.
+        let mut overrun_c0 = vec![
+            id_of("<|0.00|>"),
+            id_of("<|event:1:/m/09x0r:Speech:0.92:0.50:25.00|>"),
+        ];
+        overrun_c0.extend(fe.encode_ordinary("First ten seconds.").unwrap());
+        overrun_c0.push(id_of("<|25.00|>"));
+
+        let mut overrun_c1 = vec![id_of("<|1.00|>")];
+        overrun_c1.extend(fe.encode_ordinary("Second chunk.").unwrap());
+        overrun_c1.push(id_of("<|4.00|>"));
+
+        let parsed_clamped = parse_transcription_chunks(
+            &fe,
+            &[],
+            25.0,
+            &[(0.0, 10.0, overrun_c0), (10.0, 10.0, overrun_c1)],
+        )
+        .unwrap();
+        assert_eq!(parsed_clamped.segments.len(), 2);
+        assert_eq!(parsed_clamped.segments[0].start, 0.0);
+        assert_eq!(parsed_clamped.segments[0].end, 10.0);
+        assert_eq!(parsed_clamped.audio_events[0].end, 10.0);
+        assert_eq!(parsed_clamped.segments[1].start, 11.0);
+        assert_eq!(parsed_clamped.segments[1].end, 14.0);
+    }
+
+    #[test]
+    fn sse_transcription_formatter_inserts_single_space_across_leading_whitespace_chunks() {
+        let mut fmt = SseTranscriptionFormatter::default();
+        let mut deltas = Vec::new();
+        if let Some(d) = fmt.push_delta(" Hello ") {
+            deltas.push(d.to_owned());
+        }
+        if let Some(d) = fmt.push_delta("world ") {
+            deltas.push(d.to_owned());
+        }
+        fmt.begin_chunk();
+        if let Some(d) = fmt.push_delta("   ") {
+            deltas.push(d.to_owned());
+        }
+        if let Some(d) = fmt.push_delta(" Second") {
+            deltas.push(d.to_owned());
+        }
+        if let Some(d) = fmt.push_delta(" chunk. ") {
+            deltas.push(d.to_owned());
+        }
+        // Trailing silent chunk emits no extra trailing space.
+        fmt.begin_chunk();
+        if let Some(d) = fmt.finish("  ") {
+            deltas.push(d.to_owned());
+        }
+        let joined = deltas.concat();
+        assert_eq!(joined, "Hello world Second chunk.");
+        assert_eq!(fmt.full_text(), "Hello world Second chunk.");
     }
 
     #[tokio::test]

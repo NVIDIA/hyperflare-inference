@@ -699,7 +699,8 @@ message SpeechFrontend {
 message TranscriptionFrontend {
   // Optional sandboxed Jinja template rendered for `/v1/audio/transcriptions`.
   // Receives audio_samples, sample_rate, audio_channels, audio_duration_ms,
-  // language (string or null), prompt (string or null), and task ("transcribe"|"translate").
+  // language (string or null), prompt (string or null), task ("transcribe"|"translate"),
+  // and timestamps (bool: true when the requested response_format consumes timed segments).
   // At least one of prompt_template or translation_prompt_template must be non-empty.
   string prompt_template = 1;
   // Optional sandboxed Jinja template rendered for `/v1/audio/translations`.

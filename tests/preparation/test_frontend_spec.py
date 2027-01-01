@@ -488,7 +488,7 @@ def test_audio_input_prepared_body_limit_raises_small_context_cap():
         server_config={
             "model_contract": {
                 "audio_input": {"sample_rate": 16000, "channels": 1, "max_samples": 480000},
-                "frontend": {"transcription": {"prompt_template": "ok"}},
+                "frontend": {"chat": {}},
             }
         }
     )
@@ -497,6 +497,23 @@ def test_audio_input_prepared_body_limit_raises_small_context_cap():
     assert _server_options(cfg, model, small_plan)["max_body_bytes"] == 1024 * _BODY_BYTES_PER_TOKEN
     assert _server_options(cfg, model, small_plan, prepared=audio_prepared)["max_body_bytes"] == expected_small
     assert _debug_serve_options(cfg, model, small_plan, prepared=audio_prepared)["max_body_bytes"] == expected_small
+
+    # Dedicated transcription cores chunk long-form uploads across up to 128 encoder windows,
+    # reserving Helios's 256 MiB HTTP admission cap even when a single window is 30 seconds.
+    transcription_prepared = SimpleNamespace(
+        server_config={
+            "model_contract": {
+                "audio_input": {"sample_rate": 16000, "channels": 1, "max_samples": 480000},
+                "frontend": {"transcription": {"prompt_template": "ok"}},
+            }
+        }
+    )
+    assert _audio_input_body_bytes(transcription_prepared) == _MAX_BODY_BYTES
+    assert _server_options(cfg, model, small_plan, prepared=transcription_prepared)["max_body_bytes"] == _MAX_BODY_BYTES
+    assert (
+        _debug_serve_options(cfg, model, small_plan, prepared=transcription_prepared)["max_body_bytes"]
+        == _MAX_BODY_BYTES
+    )
 
     # Large audio_input max_samples scales headroom linearly above the 16 MiB floor, capped at 256 MiB.
     long_audio = SimpleNamespace(
