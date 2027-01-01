@@ -1381,14 +1381,7 @@ fn rank_in_graph_engram_staging_bytes(
     let Some(execution) = rank.execution.as_ref() else {
         return Ok(0);
     };
-    let word_bytes = (catalog.tables.len() as u64)
-        .checked_mul(std::mem::size_of::<u32>() as u64)
-        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-    let align64 = |n: u64| -> Result<u64> {
-        n.checked_add(63)
-            .map(|v| v & !63)
-            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
-    };
+    const OVERFLOW_MSG: &str = "embedding staging exceeds the memory budget";
     let is_device_buffer = |name: &str| -> bool {
         if name.is_empty() {
             return false;
@@ -1401,40 +1394,25 @@ fn rank_in_graph_engram_staging_bytes(
             .and_then(|r| rank.allocations.iter().find(|a| a.name == r.allocation))
             .is_some_and(|a| a.memory == 0)
     };
-    let mut stage_bytes = 0u64;
+    let mut layout = super::engram::InGraphStagingLayout::default();
     for table in &catalog.tables {
+        layout.push_table();
         let (weight_row_bytes, scale_row_bytes) =
             super::engram::table_row_bytes(table.encoding, table.embedding_width)?;
         let heads = rank_engram_heads(rank, table);
         let max_rows = max_tokens
             .checked_mul(heads)
-            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+            .ok_or_else(|| invalid(OVERFLOW_MSG))?;
         if is_device_buffer(&table.weight_buffer) {
-            let bytes = max_rows
-                .checked_mul(weight_row_bytes)
-                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            if bytes > 0 {
-                stage_bytes = align64(stage_bytes)?
-                    .checked_add(bytes)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            }
+            layout.reserve_device_plane(max_rows, weight_row_bytes, OVERFLOW_MSG)?;
         }
         if let Some(scale_row) = scale_row_bytes
             && is_device_buffer(&table.scale_buffer)
         {
-            let bytes = max_rows
-                .checked_mul(scale_row)
-                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            if bytes > 0 {
-                stage_bytes = align64(stage_bytes)?
-                    .checked_add(bytes)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            }
+            layout.reserve_device_plane(max_rows, scale_row, OVERFLOW_MSG)?;
         }
     }
-    word_bytes
-        .checked_add(stage_bytes)
-        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+    layout.total_bytes(OVERFLOW_MSG)
 }
 
 fn extract_engram_profile(

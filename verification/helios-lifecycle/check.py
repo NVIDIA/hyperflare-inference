@@ -2666,6 +2666,19 @@ def main():
                      "lane 1 must release immediately once its free_word reaches sequence"),
                 ],
             )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/engram.rs",
+                "engram::tests::retiring_abandoned_rank_unblocks_signal_ready_and_sibling_unregister_and_drain",
+                [
+                    ("retire_rank omits setting target.retired before forgetting resources",
+                     "        if let Some(Some(target)) = slots.get(rank) {\n"
+                     "            target.retired.store(true, Ordering::Release);\n"
+                     "        }",
+                     "        let _ = (slots, rank);",
+                     "worker did not exit after retire_rank(1)"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

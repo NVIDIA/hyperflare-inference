@@ -112,14 +112,7 @@ pub(super) fn in_graph_engram_staging_bytes(
     let Some(execution) = core.execution.as_ref() else {
         return Ok(0);
     };
-    let word_bytes = (index.tables.len() as u64)
-        .checked_mul(std::mem::size_of::<u32>() as u64)
-        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-    let align64 = |n: u64| -> Result<u64> {
-        n.checked_add(63)
-            .map(|v| v & !63)
-            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
-    };
+    const OVERFLOW_MSG: &str = "embedding staging exceeds the memory budget";
     let is_device_buffer = |name: &str| -> bool {
         execution
             .buffers
@@ -129,38 +122,27 @@ pub(super) fn in_graph_engram_staging_bytes(
             .and_then(|r| core.allocations.iter().find(|a| a.name == r.allocation))
             .is_some_and(|a| matches!(a.memory, Memory::Device))
     };
-    let mut stage_bytes = 0u64;
+    let mut layout = super::engram::InGraphStagingLayout::default();
     for table in &index.tables {
+        layout.push_table();
         let max_rows = (max_tokens as u64)
             .checked_mul(table.heads as u64)
-            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+            .ok_or_else(|| invalid(OVERFLOW_MSG))?;
         if is_device_buffer(&table.weights) {
-            let bytes = max_rows
-                .checked_mul(table.planes.weights.row_bytes as u64)
-                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            if bytes > 0 {
-                stage_bytes = align64(stage_bytes)?
-                    .checked_add(bytes)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            }
+            layout.reserve_device_plane(
+                max_rows,
+                table.planes.weights.row_bytes as u64,
+                OVERFLOW_MSG,
+            )?;
         }
         if let (Some(scales_name), Some(scales_plane)) =
             (table.scales.as_deref(), table.planes.scales.as_ref())
             && is_device_buffer(scales_name)
         {
-            let bytes = max_rows
-                .checked_mul(scales_plane.row_bytes as u64)
-                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            if bytes > 0 {
-                stage_bytes = align64(stage_bytes)?
-                    .checked_add(bytes)
-                    .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-            }
+            layout.reserve_device_plane(max_rows, scales_plane.row_bytes as u64, OVERFLOW_MSG)?;
         }
     }
-    word_bytes
-        .checked_add(stage_bytes)
-        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+    layout.total_bytes(OVERFLOW_MSG)
 }
 
 pub(super) fn embedding_geometry(
