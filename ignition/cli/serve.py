@@ -151,6 +151,9 @@ def _publisher(configuration, args, model=None, hub_cache=None):
     return replace(signer, license=license)
 
 
+signing_publisher = _publisher
+
+
 def _check_host_shape(args) -> None:
     """Reject a host shape the rank count cannot form, before any model or GPU work."""
     from ignition.planning import host_shape_error

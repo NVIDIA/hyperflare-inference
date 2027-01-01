@@ -1323,6 +1323,26 @@ impl PreparedCoreInner {
         Ok(dst.len())
     }
 
+    fn adapter_span_commitment(
+        &self,
+        rank: u32,
+        allocation: &str,
+        byte_offset: u64,
+        byte_length: u64,
+    ) -> Result<[u8; 32]> {
+        let body = self
+            .verified
+            .rank(rank)
+            .ok_or_else(|| invalid(format!("rank {rank} is not loaded in this prepared core")))?;
+        let inits = schema::rank_signed_initializers(body)?;
+        Ok(schema::base_span_metadata_commitment(
+            &inits,
+            allocation,
+            byte_offset,
+            byte_length,
+        )?)
+    }
+
     fn read_asset(&self, name: &str) -> Result<Vec<u8>> {
         let payloads = self.require_payloads()?;
         let asset = self
@@ -1552,6 +1572,41 @@ impl PreparedCoreInner {
                     .and_then(|body| body.execution.as_ref())
                     .map(|exec| exec.tuning_graphs.iter().map(|g| g.name.clone()).collect())
                     .unwrap_or_default();
+                let allocations: Vec<Value> = self
+                    .verified
+                    .rank(rank_entry.rank)
+                    .map(|body| {
+                        body.allocations
+                            .iter()
+                            .enumerate()
+                            .map(|(index, alloc)| {
+                                json!({
+                                    "index": index,
+                                    "name": alloc.name,
+                                    "address": alloc.address,
+                                    "nbytes": alloc.nbytes,
+                                    "alignment": alloc.alignment,
+                                    "memory": alloc.memory,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let reservations: Vec<Value> = self
+                    .verified
+                    .rank(rank_entry.rank)
+                    .map(|body| {
+                        body.reservations
+                            .iter()
+                            .map(|res| {
+                                json!({
+                                    "address": res.address,
+                                    "nbytes": res.nbytes,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 json!({
                     "rank": rank_entry.rank,
                     "version": rank_entry.catalog_version,
@@ -1559,6 +1614,8 @@ impl PreparedCoreInner {
                     "unavailable": rank_entry.unavailable,
                     "external_extents": external_extents,
                     "tuning_graphs": tuning_graphs,
+                    "allocations": allocations,
+                    "reservations": reservations,
                 })
             })
             .collect();
@@ -1743,6 +1800,21 @@ impl NativePreparedCore {
     ) -> PyResult<usize> {
         let inner = self.active()?;
         write_span_to_py_buffer(py, inner, rank, allocation, offset, buffer, None)
+    }
+
+    fn adapter_span_commitment<'py>(
+        &self,
+        py: Python<'py>,
+        rank: u32,
+        allocation: String,
+        byte_offset: u64,
+        byte_length: u64,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let inner = self.active()?;
+        let digest = inner
+            .adapter_span_commitment(rank, &allocation, byte_offset, byte_length)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        Ok(PyBytes::new(py, &digest))
     }
 
     fn read_asset<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyBytes>> {
@@ -1957,6 +2029,7 @@ mod tests {
                 payloads: vec![],
                 assets: core_assets,
                 deployments: vec![],
+                adapter: None,
             },
             payloads: core_payloads,
             deployments: publish_deployments,
@@ -3443,6 +3516,7 @@ mod tests {
                     payloads: vec![],
                     assets: vec![],
                     deployments: vec![],
+                    adapter: None,
                 },
                 payloads: vec![],
                 deployments: vec![payload_export::PublishDeployment {
@@ -3861,6 +3935,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![payload_export::PublishDeployment {
@@ -4181,6 +4256,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![payload_export::PublishDeployment {
@@ -4303,5 +4379,178 @@ mod tests {
             assert!(shards[1].get("weights").is_none());
             assert!(shards[1].get("scales").is_none());
         }
+    }
+
+    #[test]
+    fn adapter_span_commitment_uses_signed_metadata_without_reading_weight_files() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = scratch.path().join("signed-no-io-core");
+        let (key, profiles, pub_bytes) = test_signer();
+
+        let weight_bytes = vec![0x5au8; 4096];
+        let weight_id = PayloadId::of(&weight_bytes);
+        let weight_src_path = scratch.path().join("w0.bin");
+        std::fs::write(&weight_src_path, &weight_bytes).unwrap();
+        let weight_src = payload_export::PayloadSource::from_file(&weight_src_path, 4096);
+        let graph_path = scratch.path().join("g0.bin");
+        std::fs::write(&graph_path, b"dummy-graph").unwrap();
+        let rank = pwire::RankBody {
+            rank: 0,
+            deployment_id: "dep-0".into(),
+            context: Some(rwire::Context::default()),
+            allocations: vec![pwire::Allocation {
+                name: "device-0".into(),
+                nbytes: 4096,
+                alignment: 256,
+                address: Some(0x0800_0000_0000),
+                memory: rwire::Memory::Device as i32,
+                sizing: None,
+                relocations: vec![],
+            }],
+            initializers: vec![pwire::Initializer {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: weight_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: 4096,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+            }],
+            payloads: vec![pwire::PayloadDescriptor {
+                id: weight_id.as_bytes().to_vec(),
+                nbytes: 4096,
+            }],
+            graphs: vec![pwire::Graph {
+                name: "decode".into(),
+                flags: 0,
+                resource: 0,
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            prepared_weights: Some(pwire::PreparedWeightCatalog {
+                version: 1,
+                views: vec![pwire::PreparedWeightView {
+                    name: "dit.proj.weight".into(),
+                    group: "dit".into(),
+                    dtype: "bfloat16".into(),
+                    element_bytes: 2,
+                    shape: vec![32, 64],
+                    stride: vec![64, 1],
+                    layout_type: String::new(),
+                    allocation: 0,
+                    offset: 0,
+                    nbytes: 4096,
+                    packing: None,
+                    sources: vec![],
+                    padding: vec![],
+                    statistics_domain: String::new(),
+                }],
+                unavailable: vec![],
+            }),
+            ..Default::default()
+        };
+        let core_id = [0x77u8; 32];
+        let request = payload_export::PublishRequest {
+            core: pwire::CoreBody {
+                format_version: 2,
+                core_id: core_id.to_vec(),
+                model_identity: "test-org/adapter-meta".into(),
+                hardware_identity: "sm120".into(),
+                publisher: Some(pwire::PublisherMetadata {
+                    namespace: "test-org".into(),
+                    official_source: "https://huggingface.co/test-org/adapter-meta".into(),
+                    development: false,
+                    license_name: "Apache-2.0".into(),
+                    license_link: "https://apache.org/licenses/LICENSE-2.0".into(),
+                    ranks: 1,
+                }),
+                frontend: Some(rwire::FrontendSettings::default()),
+                sampling_defaults: Some(rwire::DefaultSamplingParameters {
+                    seed: Some(0),
+                    temperature: Some(1.0),
+                    top_k: Some(-1),
+                    top_p: Some(1.0),
+                    min_p: Some(0.0),
+                    repetition_penalty: Some(1.0),
+                    presence_penalty: Some(0.0),
+                    frequency_penalty: Some(0.0),
+                    ranges: None,
+                }),
+                payloads: vec![],
+                assets: vec![],
+                deployments: vec![],
+                adapter: None,
+            },
+            payloads: vec![],
+            deployments: vec![payload_export::PublishDeployment {
+                body: base_deployment("dep-0", 1, base_preparation_manifest(4, false)),
+                payloads: vec![],
+                ranks: vec![payload_export::PublishRank {
+                    body: rank,
+                    payloads: vec![payload_export::PublishPayload {
+                        id: weight_id,
+                        role: pwire::PayloadRole::Weights,
+                        relative: "weights/w0.safetensors".into(),
+                        source: weight_src,
+                        tensor: None,
+                    }],
+                    resources: vec![payload_export::PublishResource {
+                        kind: pwire::ExecutableKind::Graph,
+                        path: graph_path,
+                        nbytes: 11,
+                    }],
+                }],
+            }],
+            core_id,
+            public_key: pub_bytes,
+            accepted: "test-org".into(),
+            no_weights: false,
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        payload_export::publish(&request, &key, payload_export::Destination::Directory(&dir))
+            .unwrap();
+
+        // Remove weight blobs completely to prove commitment computation reads zero weight bytes.
+        for entry in std::fs::read_dir(dir.join("weights")).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_file() {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+
+        let opened = PreparedCoreInner::open(
+            dir.to_str().unwrap(),
+            &profiles,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let got = opened.adapter_span_commitment(0, "device-0", 512, 2048).unwrap();
+        let expected = schema::base_span_metadata_commitment(
+            &[schema::SignedInitializerSpan {
+                allocation: "device-0".into(),
+                destination_offset: 0,
+                payload_id: *weight_id.as_bytes(),
+                source_offset: 0,
+                nbytes: 4096,
+            }],
+            "device-0",
+            512,
+            2048,
+        )
+        .unwrap();
+        assert_eq!(got, expected);
     }
 }

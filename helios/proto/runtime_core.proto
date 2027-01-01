@@ -78,6 +78,39 @@ message ModelIndex {
   // preparation description was recorded; serving uses contract and rank
   // bundles regardless of this field's version.
   PreparationManifest preparation = 12;
+  // Present only on signed weight-patching adapter cores.
+  AdapterInfo adapter = 13;
+}
+
+// Shared binding metadata for a signed weight-patching adapter core.
+message AdapterInfo {
+  // Must match the loaded base core's `CoreBody.model_identity`.
+  string base_model_identity = 1;
+  // Human-friendly adapter identifier or repository name (for example `example-org/style-lora`).
+  string adapter_name = 2;
+  // Informational provenance digest of the base core used during offline preparation (non-gating).
+  bytes source_base_core_id = 3;
+  // Default FP32 scale applied when a request omits `scale` (defaults to 1.0 when 0).
+  float default_scale = 4;
+  // Optional named device buffer in `Execution.buffers` (backed by a dedicated zero-payload
+  // fixed-VA allocation at offset 0) mapped to one shared VMM physical allocation across every
+  // adapter in a cohort during staged per-target patching.
+  string staging_buffer = 5;
+}
+
+// One contiguous base-core weight span modified by an adapter rank's patch graphs.
+message AdapterBaseSpan {
+  // Name of the base core's device allocation (for example `device-0`).
+  string allocation = 1;
+  // Fixed GPU virtual address of that base allocation on this rank.
+  uint64 fixed_va = 2;
+  // Byte offset within the base allocation.
+  uint64 byte_offset = 3;
+  // Contiguous byte length within the base allocation.
+  uint64 byte_length = 4;
+  // SHA-256 commitment over the base rank's signed initializer `(payload_id, source_offset, byte_length)`
+  // slices covering `[byte_offset, byte_offset + byte_length)` (verified from signed metadata with zero disk I/O).
+  bytes base_payload_sha256 = 5;
 }
 
 // Preparation provenance and Ignition-owned options. Serving ignores this
@@ -427,6 +460,8 @@ enum ValueSource {
   AUDIO_LENGTH = 52;
   // Shared leading prefix token count across all active items in an ENCODE batch.
   SHARED_PREFIX_LENGTH = 53;
+  // Per-adapter FP32 scalar multiplier consumed by PATCH_* adapter graphs.
+  ADAPTER_SCALE = 54;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
@@ -486,6 +521,9 @@ enum GraphOperation {
   DIFFUSION_DECODE = 17;
   AUDIO_ENCODE = 18;
   ENCODE = 19;
+  PATCH_BEGIN = 20;
+  PATCH_ACCUMULATE = 21;
+  PATCH_COMMIT = 22;
 }
 enum OutputKind {
   OUTPUT_KIND_UNSPECIFIED = 0;
@@ -521,6 +559,10 @@ message GraphContract {
   GraphOperation kind = 8;
   repeated TunedBinding tuned_bindings = 9;
   repeated OutputBinding outputs = 10;
+  // Optional opaque target key grouping staged PATCH_BEGIN / PATCH_ACCUMULATE / PATCH_COMMIT
+  // graphs that share `AdapterInfo.staging_buffer` for one base tensor. Empty for whole-adapter
+  // ungrouped patch graphs (such as direct floating-point patches).
+  string patch_target = 11;
 }
 enum ToolParserKind {
   TOOL_PARSER_UNSPECIFIED = 0;
@@ -907,6 +949,8 @@ message BundleIndex {
   RoceTransport roce = 11;
   // Absent in cores without a prepared-weight catalog. Ignored during replay.
   RebuildWeights rebuild_weights = 12;
+  // Base-core weight spans patched by this rank's adapter graphs; empty on base model cores.
+  repeated AdapterBaseSpan adapter_base_spans = 13;
 }
 // A RoCEnante (b12x.comm.roce) transport whose kernels the rank's graphs launch. Its pinned region
 // and device counters are allocations restored at their recorded addresses and zeroed; the native

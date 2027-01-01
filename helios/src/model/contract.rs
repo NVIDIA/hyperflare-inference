@@ -63,7 +63,7 @@ contract_enum!(ValueSource {
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
     LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
-    SharedPrefixLength = 53,
+    SharedPrefixLength = 53, AdapterScale = 54,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -75,7 +75,7 @@ contract_enum!(GraphOperation {
     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
     DiffusionEncode = 15, DiffusionDenoise = 16, DiffusionDecode = 17, AudioEncode = 18,
-    Encode = 19,
+    Encode = 19, PatchBegin = 20, PatchAccumulate = 21, PatchCommit = 22,
 });
 contract_enum!(OutputKind {
     ImageRgbU8 = 1,
@@ -101,6 +101,13 @@ impl GraphOperation {
 
     pub const fn is_encode(self) -> bool {
         matches!(self, Self::Encode)
+    }
+
+    pub const fn is_patch(self) -> bool {
+        matches!(
+            self,
+            Self::PatchBegin | Self::PatchAccumulate | Self::PatchCommit
+        )
     }
 
     pub const fn is_text_forward(self) -> bool {
@@ -360,6 +367,9 @@ impl TryFrom<GraphKind> for GraphOperation {
             GraphKind::DiffusionDecode => Self::DiffusionDecode,
             GraphKind::AudioEncode => Self::AudioEncode,
             GraphKind::Encode => Self::Encode,
+            GraphKind::PatchBegin => Self::PatchBegin,
+            GraphKind::PatchAccumulate => Self::PatchAccumulate,
+            GraphKind::PatchCommit => Self::PatchCommit,
         })
     }
 }
@@ -1484,14 +1494,14 @@ impl PreparedContract {
                     "duplicate graph contract or invalid continuation-row requirement".into(),
                 );
             }
-            if graph.kind == GraphOperation::Encode {
+            if graph.kind == GraphOperation::Encode || graph.kind.is_patch() {
                 if !graph.state.is_empty()
                     || graph.draft_cursor.is_some()
                     || graph.pending_token.is_some()
                     || graph.state_rows_per_request != 0
                 {
                     return Err(
-                        "stateless encode graphs cannot declare continuation state or pending tokens"
+                        "stateless encode and adapter patch graphs cannot declare continuation state or pending tokens"
                             .into(),
                     );
                 }
@@ -1770,6 +1780,26 @@ impl PreparedContract {
                     }
                 }
                 let buffer = manifest.buffer(&input.buffer)?;
+                if input.source == ValueSource::AdapterScale {
+                    if !descriptor.kind.is_patch() {
+                        return Err(
+                            "adapter_scale belongs only to adapter patch graphs".into(),
+                        );
+                    }
+                    if input.indexing != InputIndexing::Scalar
+                        || buffer.dtype != Dtype::Float32
+                        || buffer.shape != [1]
+                        || input.value_offset != 0
+                        || input.padding != 0
+                        || !input.tensor.is_empty()
+                        || !input.parameter.is_empty()
+                    {
+                        return Err(
+                            "adapter_scale requires a scalar float32 [1] binding with zero offset and padding"
+                                .into(),
+                        );
+                    }
+                }
                 if input.source == ValueSource::SharedPrefixLength {
                     if !is_encode_graph {
                         return Err(

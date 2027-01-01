@@ -1367,6 +1367,7 @@ pub(super) async fn create(
         seed: decoded.seed,
         core_parameters: decoded.core_parameters,
         partial_images: 0,
+        cohort: crate::execution::AdapterCohort::base(),
     };
 
     let generation = match state.generate_video_diffusion(request_payload) {
@@ -2983,6 +2984,7 @@ mod tests {
                 seed: 7,
                 core_parameters: CoreParameters::default(),
                 partial_images: 0,
+                cohort: crate::execution::AdapterCohort::base(),
             }])
             .unwrap();
         let generation = gens.pop().unwrap();

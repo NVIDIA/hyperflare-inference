@@ -18,6 +18,10 @@ pub struct LoadedSession {
     peers: Option<RankPeers>,
     bootstrap: Bootstrap,
     graph_cost_cache: Option<super::GraphCostCacheLocation>,
+    adapter_config: Option<(
+        Vec<std::path::PathBuf>,
+        crate::runtime_core::AdapterTrustPolicy,
+    )>,
     // CUDA contexts outlive all retained manifest/peer bindings, including
     // registered host storage when a loaded session is dropped before start.
     owner: NativeModel,
@@ -50,6 +54,7 @@ impl LoadedSession {
                 peers,
                 bootstrap,
                 graph_cost_cache: None,
+                adapter_config: None,
                 owner,
             }),
             Err(message) => {
@@ -73,10 +78,27 @@ impl LoadedSession {
         &mut self.bootstrap.server
     }
 
+    /// Configure live discovery and cryptographic verification of dynamic adapter cores across
+    /// one or more search roots in priority order.
+    pub fn set_adapter_config(
+        &mut self,
+        adapter_roots: Vec<std::path::PathBuf>,
+        trust: crate::runtime_core::AdapterTrustPolicy,
+    ) {
+        self.adapter_config = Some((adapter_roots, trust));
+    }
+
     /// Cancel before binding the listener. Release borrowed bindings before their CUDA owner.
     pub fn cancel_load(self) -> Result<()> {
-        let Self { manifest, peers, bootstrap, graph_cost_cache, mut owner } = self;
-        drop((manifest, peers, bootstrap, graph_cost_cache));
+        let Self {
+            manifest,
+            peers,
+            bootstrap,
+            graph_cost_cache,
+            adapter_config,
+            mut owner,
+        } = self;
+        drop((manifest, peers, bootstrap, graph_cost_cache, adapter_config));
         owner.teardown()
     }
 
@@ -87,6 +109,7 @@ impl LoadedSession {
             peers,
             bootstrap,
             graph_cost_cache,
+            adapter_config,
         } = self;
         // Assume an unconfirmed drain before entering code that may launch GPU work.
         // Unwinding also retains the owner rather than freeing referenced storage.
@@ -109,6 +132,11 @@ impl LoadedSession {
                 if let Some(model) = owner.value.as_ref() {
                     server.attach_async_transfers(model.async_transfer_handles());
                     server.attach_sleep_controller(model.sleep_controller());
+                    if let Some((adapter_roots, adapter_trust)) = adapter_config {
+                        server.attach_adapter_controller(
+                            model.adapter_controller(adapter_roots, adapter_trust),
+                        );
+                    }
                 }
                 Ok(ServingSession {
                     server,

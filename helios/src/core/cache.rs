@@ -59,7 +59,7 @@ const MAX_NAME: usize = 128;
 
 /// Top-level directories owned by a [`Root`] cache layout.
 pub const ROOT_DIRECTORIES: &[&str] = &[
-    "blobs", "models", "refs", "sources", "origins", "staging", "locks",
+    "adapters", "blobs", "models", "refs", "sources", "origins", "staging", "locks",
 ];
 
 static TRANSACTION: AtomicU64 = AtomicU64::new(0);
@@ -3324,6 +3324,10 @@ impl Root {
             for entry in entries {
                 collect_inodes(&entry, &mut live)?;
             }
+        }
+        let adapters_dir = self.root.join("adapters");
+        if adapters_dir.is_dir() {
+            collect_inodes(&adapters_dir, &mut live)?;
         }
         for tree in read_dir(&self.root.join("staging/trees"))? {
             // A staging transaction that carries a Hugging Face transport cache is a
@@ -7311,6 +7315,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -7662,6 +7667,7 @@ mod tests {
                     sha256: protection::sha256(asset_bytes).to_vec(),
                 }],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![asset_payload],
             deployments: vec![
@@ -10857,6 +10863,7 @@ mod selection_tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {

@@ -18,6 +18,13 @@ fn main() {
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
             .file_descriptor_set_path(out.join("runtime_core_descriptor.bin"))
             .field_attribute(".flare.runtime.ModelIndex.preparation", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ModelIndex.adapter", "#[serde(default)]")
+            .field_attribute(".flare.runtime.BundleIndex.adapter_base_spans", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AdapterInfo.base_model_identity", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AdapterInfo.adapter_name", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AdapterInfo.source_base_core_id", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AdapterInfo.default_scale", "#[serde(default)]")
+            .field_attribute(".flare.runtime.AdapterInfo.staging_buffer", "#[serde(default)]")
             .field_attribute(".flare.runtime.PreparationManifest.source_identity", "#[serde(default)]")
             .field_attribute(".flare.runtime.PreparationManifest.checkpoint_repository", "#[serde(default)]")
             .field_attribute(".flare.runtime.PreparationManifest.checkpoint_revision", "#[serde(default)]")
@@ -91,6 +98,10 @@ fn main() {
             .field_attribute(".flare.runtime.TranscriptionFrontend.default_max_tokens_per_second", "#[serde(default)]")
             .field_attribute(".flare.runtime.TranscriptionFrontend.default_max_tokens_offset", "#[serde(default)]")
             .field_attribute(".flare.runtime.GraphContract.outputs", "#[serde(default)]")
+            .field_attribute(
+                ".flare.runtime.GraphContract.patch_target",
+                "#[serde(default, skip_serializing_if = \"String::is_empty\")]",
+            )
             .field_attribute(".flare.runtime.OutputBinding.rate_hz", "#[serde(default)]")
             .field_attribute(".flare.runtime.OutputBinding.default_variant", "#[serde(default)]")
             .field_attribute(".flare.runtime.ExecutionGraph.output_bindings", "#[serde(default)]")
@@ -109,8 +120,10 @@ fn main() {
         core
             .protoc_arg("--experimental_allow_proto3_optional")
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
+            .field_attribute(".flare.core.CoreBody.adapter", "#[serde(default)]")
             .field_attribute(".flare.core.DeploymentBody.preparation", "#[serde(default)]")
             .field_attribute(".flare.core.RankBody.strided_initializers", "#[serde(default)]")
+            .field_attribute(".flare.core.RankBody.adapter_base_spans", "#[serde(default)]")
             .field_attribute(".flare.core.PayloadLocation.external_repository_id", "#[serde(default)]")
             .field_attribute(".flare.core.LocationSet.external_repositories", "#[serde(default)]")
             .field_attribute(".flare.core.StridedField.inner_count", "#[serde(default)]")

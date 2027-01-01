@@ -1852,6 +1852,118 @@ impl RankVmmState {
         }
     }
 
+    pub(super) fn driver(&self) -> Arc<Driver> {
+        Arc::clone(&self.driver)
+    }
+
+    pub(super) fn context(&self) -> Handle {
+        self.context
+    }
+
+    pub(super) fn execution_context(&self) -> Handle {
+        self.execution_context
+    }
+
+    pub(super) fn device(&self) -> i32 {
+        self.device
+    }
+
+    pub(super) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    pub(super) fn is_unified(&self) -> bool {
+        self.integrated
+    }
+
+    pub(super) fn is_sleeping(&self) -> bool {
+        self.sleeping_level.is_some()
+    }
+
+    pub(super) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    pub(super) fn fixed_allocations(&self) -> &[FixedVmmAllocation] {
+        &self.fixed_allocations
+    }
+
+    /// Reload clean base-core weights directly into mapped fixed-VA device allocations without
+    /// unmapping or remapping VMM ranges. Callers must quiesce all serving work first.
+    ///
+    /// When `dirty_ranges` is `Some(ranges)`, reloads only the payload slices and relocations
+    /// overlapping `ranges` (returning `Ok(0)` immediately when `ranges` is empty). When `None`,
+    /// reloads every device payload chunk and relocation. Returns the total base bytes reloaded.
+    pub(super) fn reload_base_weights_in_place(
+        &mut self,
+        dirty_ranges: Option<&[(u64, u64)]>,
+    ) -> Result<u64> {
+        if self.poisoned {
+            return Err(Error::execution(
+                ExecutionError::Drain,
+                "cannot reload base weights on a poisoned rank",
+            ));
+        }
+        if self.sleeping_level.is_some() {
+            return Err(Error::admission(
+                AdmissionError::Conflict,
+                "cannot reload base weights while the rank is sleeping",
+            ));
+        }
+        let reload = self
+            .reload_plan
+            .as_ref()
+            .ok_or_else(|| invalid("base core lacks retained payload reload plan"))?;
+        let merged_dirty = dirty_ranges.map(|ranges| crate::execution::merge_va_ranges(ranges.to_vec()));
+        let selective_plan = match merged_dirty.as_deref() {
+            Some([]) => return Ok(0),
+            Some(ranges) => Some(reload.device_plan.subset_for_va_ranges(ranges)?),
+            None => None,
+        };
+        let active_plan = selective_plan.as_ref().unwrap_or(&reload.device_plan);
+        let bytes_reloaded = active_plan.planned_bytes();
+        if bytes_reloaded == 0 && selective_plan.is_some() {
+            return Ok(0);
+        }
+        // SAFETY: Serving work has drained and all base fixed-VA allocations remain backed.
+        unsafe {
+            self.driver.check(
+                "cuCtxSetCurrent(adapter_base_reload)",
+                (self.driver.context_set)(self.context),
+            )?;
+            self.driver.check(
+                "cuCtxSynchronize(pre_adapter_base_reload)",
+                (self.driver.context_sync)(),
+            )?;
+            payload::load_device_plan_direct(&self.driver, &reload.source_path, active_plan)?;
+            for reloc in &reload.relocations {
+                let apply = match merged_dirty.as_deref() {
+                    None => true,
+                    Some(ranges) => {
+                        let reloc_len = match reloc.kind {
+                            super::format::RelocationKind::Pointer => 8u64,
+                            super::format::RelocationKind::TensorMap => 128u64,
+                        };
+                        let reloc_end = reloc.destination_address.saturating_add(reloc_len);
+                        crate::execution::va_range_overlaps(
+                            ranges,
+                            reloc.destination_address,
+                            reloc_end,
+                        )
+                    }
+                };
+                if apply {
+                    apply_resolved_relocation(&self.driver, *reloc)?;
+                }
+            }
+            self.driver.check(
+                "cuCtxSynchronize(post_adapter_base_reload)",
+                (self.driver.context_sync)(),
+            )?;
+        }
+        Ok(bytes_reloaded)
+    }
+
     fn backup_before_unmap(&mut self, level: SleepLevel, prefault_workers: usize) -> Result<()> {
         // SAFETY: Context is synchronized and current; every backed range is live.
         unsafe {
@@ -4225,7 +4337,7 @@ fn classify_failed_wake_error(rank: usize, primary: Error, rollback: Result<()>)
     primary
 }
 
-unsafe fn apply_resolved_relocation(
+pub(super) unsafe fn apply_resolved_relocation(
     driver: &Driver,
     reloc: ResolvedDeviceRelocation,
 ) -> Result<()> {
@@ -11127,6 +11239,7 @@ extern "C" __global__ void worker_spin(const unsigned int* stop_flag, unsigned l
                     seed,
                     core_parameters: BTreeMap::new(),
                     partial_images: 0,
+                    cohort: crate::execution::AdapterCohort::base(),
                 }])
                 .unwrap();
             rt.block_on(async {

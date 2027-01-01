@@ -412,7 +412,11 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   (default: `[paths].video_dir`, else `~/.cache/flare/videos`).
   `--audio-voices-dir PATH` sets the directory storing `/v1/audio/voices`
   uploaded reference metadata and WAV files (default: `[paths].audio_voices_dir`,
-  else `~/.cache/flare/voices`). Non-loopback listeners
+  else `~/.cache/flare/voices`). `--adapter-dir PATH` (repeatable; additive with
+  `[paths].adapter_dirs` and `<core_cache>/adapters`) adds extra non-cache-managed
+  directories of prepared adapter cores scanned alongside `<core_cache>/adapters`,
+  with explicit CLI directories checked before configured directories and the
+  managed cache. Non-loopback listeners
   advertise `_ai-gateway._tcp.local.` unless `--no-advertise` or `[server]
   advertise = false` ([mDNS advertisement](api.md#mdns-advertisement)).
 - **Idle sleep and wake-on-request.** `--sleep-on-idle DURATION|off`
@@ -834,7 +838,7 @@ below; additional optional keys are accepted when added manually:
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca`, `pool_cert`, `pool_key`, `pool_token_file` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `adapter_dirs` (list of additional non-cache-managed adapter directories scanned alongside `<core_cache>/adapters`), `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 | `[updates]` | *(omitted)* | `auto` (`true` or `false`; overrides standalone background auto-updates for installations carrying `install.json`; `deny_unknown_fields` in native Flare) |
 
@@ -843,7 +847,7 @@ keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `embedding_table_storage`), `[models.<name>]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
-`audio_voices_dir`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
+`audio_voices_dir`, `adapter_dirs`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
 and `[updates]`, ignoring unused keys
 everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,

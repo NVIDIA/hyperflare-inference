@@ -634,6 +634,29 @@ class CoreStorage:
         self._preparation_pools.add(pool.pool.id)
         return pool
 
+    def isolated_zero_buffer(self, shape, dtype):
+        """Allocate one zeroed buffer occupying a dedicated VMM segment at offset 0.
+
+        Returns `(tensor, (segment_address, segment_total_size), pool)`. Keep `pool`
+        alive while `tensor` and graphs referencing it are live, and pass
+        `(segment_address, segment_total_size)` in `export_zero_ranges` when exporting
+        a zero-payload fixed-VA buffer.
+        """
+        import torch
+        from ignition.errors import PreparationError
+
+        pool = torch.cuda.MemPool(self._allocator.allocator())
+        cuda_dev = torch.device("cuda", self.device)
+        with torch.cuda.use_mem_pool(pool, device=self.device):
+            tensor = torch.zeros(shape, dtype=dtype, device=cuda_dev)
+        self.numeric_storage.record(tensor)
+        segs = _pool_memory_snapshot(self.device, pool.id)
+        if len(segs) != 1 or int(segs[0]["address"]) != tensor.data_ptr():
+            raise PreparationError(
+                "isolated zero buffer must occupy a single dedicated VMM allocation at offset 0"
+            )
+        return tensor, (int(segs[0]["address"]), int(segs[0]["total_size"])), pool
+
     def trial_graph_pool(self):
         """Own a core-backed graph pool for trial captures that are never exported.
 
@@ -1447,3 +1470,190 @@ def close_host_regions(storage, *, suppress_errors=False):
                 first_error = error
     if first_error is not None and not suppress_errors:
         raise first_error
+
+
+def _merge_va_intervals(intervals):
+    ordered = sorted((int(s), int(e)) for s, e in intervals if int(s) < int(e))
+    merged = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def choose_disjoint_device_window(
+    occupied_allocations,
+    occupied_reservations,
+    *,
+    extent: int = CoreStorage.RESERVATION_BYTES,
+) -> tuple[int, int]:
+    """Choose a fixed device VA window strictly disjoint from occupied ranges and host VMM."""
+    from ignition.errors import PreparationError
+
+    extent = int(extent)
+    if extent <= 0:
+        raise ValueError(f"device window extent must be positive, got {extent}")
+    forbidden = [
+        (CoreStorage.HOST_BASE, CoreStorage.HOST_BASE + CoreStorage.HOST_RESERVATION_BYTES)
+    ]
+    for alloc in occupied_allocations:
+        addr = alloc.get("address")
+        nbytes = int(alloc.get("nbytes", 0))
+        if addr is not None and nbytes > 0:
+            forbidden.append((int(addr), int(addr) + nbytes))
+    for res in occupied_reservations:
+        addr = int(res["address"])
+        nbytes = int(res["nbytes"])
+        if nbytes > 0:
+            forbidden.append((addr, addr + nbytes))
+
+    # Prefer 10 TiB (`0xA00_0000_0000`) inside the 16 TiB WDDM portable window, then scan upward.
+    candidates = [
+        0xA00_0000_0000,
+        0x900_0000_0000,
+        0xB00_0000_0000,
+        0xD00_0000_0000,
+        0xE00_0000_0000,
+        0xF00_0000_0000,
+    ]
+    for base in range(0x1000_0000_0000, 0x4000_0000_0000, extent):
+        candidates.append(base)
+    for base in candidates:
+        end = base + extent
+        if not any(base < f_end and f_start < end for f_start, f_end in forbidden):
+            return (base, extent)
+    raise PreparationError("could not find a disjoint fixed device VA window")
+
+
+class AliasedFixedVaGuard:
+    """Map target fixed VAs onto a single aliased VMM physical granule during graph capture.
+
+    Captured kernel nodes record exact target fixed virtual addresses while consuming
+    only one VMM allocation granule (typically 2 MiB) of physical VRAM during eager
+    warmup and CUDA graph capture.
+    """
+
+    def __init__(self, device: int, spans) -> None:
+        from ignition.errors import PreparationError
+
+        self._cuda = _Cuda()
+        self._device = int(device)
+        self._physical = 0
+        self._mapped = []
+        self._reserved = []
+        self._closed = False
+
+        prop = _Properties(1, 0, _Location(1, self._device), None, (C.c_ubyte * 8)())
+        gran = C.c_size_t()
+        self._cuda.call(
+            "cuMemGetAllocationGranularity",
+            C.byref(gran),
+            C.byref(prop),
+            C.c_int(0),
+        )
+        granule = max(4096, int(gran.value))
+        res_granule = max(granule, 1 << 30)
+        aligned = [
+            ((int(start) // granule) * granule, ((int(end) + granule - 1) // granule) * granule)
+            for start, end in spans
+            if int(start) < int(end)
+        ]
+        self.merged_ranges: tuple[tuple[int, int], ...] = tuple(_merge_va_intervals(aligned))
+        if not self.merged_ranges:
+            self.reservation_ranges: tuple[tuple[int, int], ...] = ()
+            return
+        # NVIDIA CUDA VMM honors fixed addresses below the mmap arena only for >= 1 GiB
+        # reservations (matching Helios's 1 GiB device_reservation_range). Reserve 1 GiB-aligned
+        # VA windows while physically mapping only the granule-aligned touched pages.
+        res_aligned = [
+            ((start // res_granule) * res_granule, ((end + res_granule - 1) // res_granule) * res_granule)
+            for start, end in self.merged_ranges
+        ]
+        self.reservation_ranges = tuple(_merge_va_intervals(res_aligned))
+
+        access = _Access(_Location(1, self._device), 3)
+        phys = C.c_uint64()
+        try:
+            self._cuda.call(
+                "cuMemCreate",
+                C.byref(phys),
+                C.c_size_t(granule),
+                C.byref(prop),
+                C.c_uint64(0),
+            )
+            self._physical = int(phys.value)
+            for res_start, res_end in self.reservation_ranges:
+                res_len = res_end - res_start
+                ptr = C.c_uint64()
+                self._cuda.call(
+                    "cuMemAddressReserve",
+                    C.byref(ptr),
+                    C.c_size_t(res_len),
+                    C.c_size_t(granule),
+                    C.c_uint64(res_start),
+                    C.c_uint64(0),
+                )
+                if int(ptr.value) != res_start:
+                    self._cuda.call("cuMemAddressFree", ptr, C.c_size_t(res_len))
+                    raise PreparationError(
+                        f"could not reserve target fixed VA 0x{res_start:x} ({res_len} bytes) "
+                        f"for graph capture (got 0x{int(ptr.value):x})"
+                    )
+                self._reserved.append((res_start, res_len))
+            for va_start, va_end in self.merged_ranges:
+                length = va_end - va_start
+                for off in range(0, length, granule):
+                    self._cuda.call(
+                        "cuMemMap",
+                        C.c_uint64(va_start + off),
+                        C.c_size_t(granule),
+                        C.c_size_t(0),
+                        C.c_uint64(self._physical),
+                        C.c_uint64(0),
+                    )
+                self._mapped.append((va_start, length))
+                self._cuda.call(
+                    "cuMemSetAccess",
+                    C.c_uint64(va_start),
+                    C.c_size_t(length),
+                    C.byref(access),
+                    C.c_size_t(1),
+                )
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, _kind, _value, _traceback):
+        self.close()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._cuda.call("cuCtxSynchronize")
+        except Exception:
+            pass
+        for va_start, length in reversed(self._mapped):
+            try:
+                self._cuda.call("cuMemUnmap", C.c_uint64(va_start), C.c_size_t(length))
+            except Exception:
+                pass
+        self._mapped.clear()
+        if self._physical:
+            try:
+                self._cuda.call("cuMemRelease", C.c_uint64(self._physical))
+            except Exception:
+                pass
+            self._physical = 0
+        for va_start, length in reversed(self._reserved):
+            try:
+                self._cuda.call("cuMemAddressFree", C.c_uint64(va_start), C.c_size_t(length))
+            except Exception:
+                pass
+        self._reserved.clear()

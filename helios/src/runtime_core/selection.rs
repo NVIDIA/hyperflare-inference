@@ -387,6 +387,11 @@ impl LoadOptions {
                     saw_diffusion = true;
                 } else if kind == GraphKind::Encode {
                     saw_encode = true;
+                } else if kind.is_patch() {
+                    // Patch graphs live on adapter cores, never on serving cores.
+                    return Err(invalid(
+                        "adapter patch graphs cannot be loaded as a serving core",
+                    ));
                 } else if kind == GraphKind::Vision {
                     saw_vision = true;
                 } else if kind.is_text_forward() {

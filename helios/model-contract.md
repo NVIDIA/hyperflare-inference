@@ -330,6 +330,38 @@ diffusion requests in one unified pass (`plan_unified`), sharing one physical
 slot pool (`0..max_active`), one monotonic `Fence` timeline, one GPU-time
 `ServiceAccounting` currency, and `ValueRate` arbitration across modalities.
 
+### Dynamic weight-patching adapter graphs (`PATCH_BEGIN`, `PATCH_ACCUMULATE`, `PATCH_COMMIT`)
+
+Offline-prepared adapter cores declare `ContractMode::Adapter` with
+`CoreBody.adapter` (`AdapterInfo`) and one or more captured patch graphs using
+`PATCH_BEGIN` (`GraphOperation` 20), `PATCH_ACCUMULATE` (`21`), and
+`PATCH_COMMIT` (`22`). Patch operations cannot be mixed with serving graph
+operations in one core. Adapter cores declare zero vocabulary and zero cache
+pages and bind at most one host input source: `ADAPTER_SCALE` (`ValueSource`
+54, scalar `float32 [1]`, carrying the requested FP32 multiplier for that
+adapter).
+
+Patch graphs support two forms that may coexist within one adapter core:
+
+- **Direct whole-adapter graphs** (`GraphContract.patch_target`, field 11,
+  empty): at most one graph per phase (`PATCH_BEGIN`, `PATCH_ACCUMULATE`,
+  `PATCH_COMMIT`) applying in-place updates directly to floating-point base
+  weights.
+- **Staged per-target graphs** (`GraphContract.patch_target` nonempty, bounded
+  to 512 bytes): every distinct `patch_target` key must declare a complete
+  `(PATCH_BEGIN, PATCH_ACCUMULATE, PATCH_COMMIT)` triple, and `AdapterInfo`
+  must declare a nonempty `staging_buffer` naming a zero-payload fixed-VA device
+  buffer at offset 0.
+
+At switch time, single-owner staged targets execute `BEGIN -> ACCUMULATE ->
+COMMIT` back-to-back per adapter with zero intermediate VMM remaps. Multi-owner
+staged targets touched by two or more adapters in a cohort invert the loop per
+target (`BEGIN` once into the cohort-shared physical `staging_buffer`,
+`ACCUMULATE` across every touching adapter, `COMMIT` once back to base storage)
+so quantized weight formats such as paired MXFP8 (`values` + `scale_mma`)
+accumulate all adapter deltas in full precision with a single requantization
+pass while Helios remains agnostic to the underlying weight encoding.
+
 ### Complete speculative generation
 
 `SPECULATIVE` runs proposal generation, optional GPU confidence/prefix

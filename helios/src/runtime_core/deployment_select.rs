@@ -226,6 +226,7 @@ impl DeploymentCapabilities {
             mode,
             crate::core::schema::ContractMode::DiffusionOnly
                 | crate::core::schema::ContractMode::Encode
+                | crate::core::schema::ContractMode::Adapter
         );
         let raw_page_tokens = contract.map_or(0, |c| c.page_tokens);
         let page_tokens = if zero_kv && raw_page_tokens == 0 {
@@ -304,7 +305,10 @@ impl DeploymentCapabilities {
                 None => graph.kind != rwire::GraphOperation::Speculative as i32,
             }
         };
-        let encode_only = mode == crate::core::schema::ContractMode::Encode;
+        let encode_only = matches!(
+            mode,
+            crate::core::schema::ContractMode::Encode | crate::core::schema::ContractMode::Adapter
+        );
         let spec_state_rows_per_request = if encode_only {
             0
         } else {

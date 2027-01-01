@@ -1065,6 +1065,7 @@ impl Metrics {
             GraphKind::DiffusionDecode => 11,
             GraphKind::AudioEncode => 12,
             GraphKind::Encode => 13,
+            GraphKind::PatchBegin | GraphKind::PatchAccumulate | GraphKind::PatchCommit => return,
         };
         self.launches[index].fetch_add(1, Ordering::Relaxed);
         let sampling_index = match kind {

@@ -843,6 +843,7 @@ fn publish_payload_with_fd_limits(
             payloads: vec![],
             assets,
             deployments: vec![],
+            adapter: root_rank.adapter.clone(),
         };
         let cache_root = match cache.as_deref() {
             Some(path) => Some(helios_core::core::cache::Root::open(path)?),
@@ -990,6 +991,11 @@ fn publish_payload_with_fd_limits(
             super::io::Source::from_file(object.file().clone(), object.slice().offset(), object.length()))
             .collect::<Result<_>>()?;
         if let Some(root) = cache_root {
+            if request.core.adapter.is_some() {
+                return Err(invalid(
+                    "adapter cores must publish to an explicit destination under adapters/, not the models/ cache",
+                ));
+            }
             // The cache owns model-key encoding: an unusable identity is an
             // error, never a lossy rewrite that could merge two models.
             let model = helios_core::core::cache::model_key(&request.core.model_identity)?;
@@ -2888,6 +2894,7 @@ fn rank_plan_with_atoms(
             prepared_weights: prepared,
             compressed_prepared_weights: None,
             external_extents,
+            adapter_base_spans: bundle.adapter_base_spans.clone(),
     };
     helios_core::core::prepared_weights::compact(&mut body)?;
     Ok(payload_export::PublishRank {
@@ -8647,6 +8654,7 @@ mod lcm_pipeline_tests {
                 device_identity: super::super::DeviceIdentity::None,
                 execution: None,
                 external_extents: external_extents.clone(),
+                excluded_external_ranges: vec![],
                 strided_initializers: strided_inputs,
                 deployment_id: Some(deployment_id.into()),
                 server: None,

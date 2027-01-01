@@ -19,8 +19,9 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
 | `POST /v1/embeddings` | String, string array, or (when `allow_pretokenized` is enabled) token-ID array(s), optional `encoding_format` (`float` or `base64`), Matryoshka `dimensions`, `core_parameters` | OpenAI-compatible embedding list with float32 or base64 vectors and token usage |
 | `POST /v1/rerank` / `POST /rerank` | Query string, document strings or `{"text": ...}` objects, optional `top_n`, `return_documents` (default `true`), `instruct`, `core_parameters` | Relevance-sorted document scores with optional document echo and token usage |
-| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
-| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format, optional `stream` + `partial_images` (`0..=3`); rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
+| `GET /v1/adapters` | — | Discovered compatible signed weight-patching adapters and active cohort |
+| `POST /v1/images/generations` | Text prompt, `size` (`WxH` snapped to nearest prepared resolution or `auto`), steps, seed, format, optional `adapters`, `stream` + `partial_images` (`0..=3`) | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
+| `POST /v1/images/edits` | Multipart (`image`/`image[]`) or JSON (`image`/`images`) input images plus text prompt, `size` (defaults to nearest prepared resolution to the first input image), steps, seed, format, optional `adapters`, `stream` + `partial_images` (`0..=3`); rejects `mask` | Base64 PNG/JPEG/WebP JSON or progress/partial-image/completion SSE |
 | `POST /v1/videos` | JSON or multipart text prompt, optional `input_reference` image (I2V), `size` (`WxH` or `auto`), `seconds`, steps, seed, `core_parameters` | Asynchronous `video` job object (`queued`) |
 | `GET /v1/videos` / `GET /v1/videos/{id}` | Video job list or single job ID lookup | List of `video` job records or single job status/progress |
 | `GET /v1/videos/{id}/content` | Completed video ID and optional HTTP `Range` header | Streamed fast-start `video/mp4` (`200` / `206` / `416`) |
@@ -1416,6 +1417,25 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   `image_edit.partial_image` SSE frames. Nonempty `mask` inputs and unsupported
   OpenAI Images fields (`quality`, `style`, `background`, `moderation`,
   `input_fidelity`) return HTTP 400 `unsupported_feature`.
+- **Dynamic adapters (`GET /v1/adapters` and per-request `adapters`).**
+  Diffusion servers attach an adapter controller scanning explicit
+  `--adapter-dir` paths, configured `[paths].adapter_dirs`, and
+  `<core_cache>/adapters` in priority order. `GET /v1/adapters` returns the
+  compatible signed adapters (`id`, `adapter_name`, `core_id`,
+  `base_model_identity`, `default_scale`, `phases`, `touched_bytes`,
+  `weight_bytes`) together with the active cohort (`active`). Both
+  `POST /v1/images/generations` and `POST /v1/images/edits` (JSON array or
+  multipart JSON-encoded `adapters` field) accept an optional `adapters` list of
+  `{"id": "<id-or-name-or-core-id>", "scale": <finite float>}` objects (omitted
+  `scale` uses the adapter's `default_scale`; an omitted or empty list selects
+  the unpatched base core). Duplicate adapter IDs, non-finite scales, unknown
+  adapters, or requests targeting a server without an attached adapter
+  controller return HTTP 400. When a request requires a cohort different from
+  the active cohort, the diffusion runtime quiesces in-flight work, selectively
+  restores only the union of dirtied base-weight virtual-address ranges from
+  core storage when leaving a non-base cohort, and executes the target cohort's
+  captured patch graphs while holding adapter VMM allocations transiently only
+  for the switch.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a

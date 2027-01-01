@@ -151,6 +151,41 @@ pruning. In-process Python execution (`GraphExecutor`,
 `serve_tensor_parallel_rank`, and `Server`) rejects persistent-worker manifests;
 persistent workers run only through exported cores served by `flare run`.
 
+## Dynamic adapter cores
+
+Signed weight-patching adapter cores use the same Ed25519 envelope, payload
+catalog, and fixed-VA graph serialization as base model cores, adding two
+metadata structures:
+
+- **`AdapterInfo`** (`CoreBody.adapter`, field 11 in `core.proto`;
+  `ModelIndex.adapter`, field 13 in `runtime_core.proto`): records
+  `base_model_identity` (matching the base core's `CoreBody.model_identity`),
+  `adapter_name`, `source_base_core_id` (32-byte digest of the base core used
+  for preparation), `default_scale` (finite FP32, defaulting to `1.0` when `0`),
+  and optional `staging_buffer` (field 5, naming a zero-payload device buffer at
+  offset 0 shared across all cohort adapters via CUDA VMM during staged
+  per-target patching).
+- **`AdapterBaseSpan`** (`RankBody.adapter_base_spans`, field 20 in
+  `core.proto`; `RankCore.adapter_base_spans`, field 13 in
+  `runtime_core.proto`): enumerates every contiguous base-core device weight
+  span modified by the rank's patch graphs (`allocation`, `fixed_va`,
+  `byte_offset`, `byte_length`, and 32-byte `base_payload_sha256`).
+  `base_payload_sha256` commits to the covering signed `RankBody.initializers`
+  slices (`(payload_id, source_offset, byte_length)`), allowing both offline
+  adapter core exporters and Helios discovery/loading to verify exact
+  base-weight layout and content compatibility with zero base-weight disk reads.
+
+Adapter device allocations must occupy a fixed-VA window strictly disjoint from
+the base core's allocations and reservations, while separate adapters may reuse
+overlapping adapter-window addresses. During a cohort switch, Helios reserves
+merged 1 GiB fixed VA windows once per rank, partitions shared physical handles
+for `staging_buffer` and zero-payload scratch at the cohort's distinct
+mapped-size boundaries (so every `cuMemMap` maps a full handle while total
+physical VRAM equals the cohort peak), loads each adapter's private weight
+handles once, swaps only differing mappings via diff-based VMM remaps, and
+drains and releases every physical handle and VA reservation before returning
+(retaining 0 B of adapter weight, staging, or scratch VRAM while idle).
+
 ## Asynchronous extent transfers
 
 `Execution.async_transfers` (`AsyncTransfer`, field 9 in

@@ -385,18 +385,23 @@ pub(super) fn describe_index(
         .contract
         .as_ref()
         .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-    let frontend = index
-        .frontend
-        .as_ref()
-        .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let zero_kv = match contract.model_contract.as_ref() {
-        Some(model) => matches!(
-            crate::core::schema::validate_contract_mode(model)?,
-            crate::core::schema::ContractMode::DiffusionOnly
-                | crate::core::schema::ContractMode::Encode
-        ),
-        None => false,
+    let mode = match contract.model_contract.as_ref() {
+        Some(model) => crate::core::schema::validate_contract_mode(model)?,
+        None => crate::core::schema::ContractMode::Text,
     };
+    let is_adapter = mode == crate::core::schema::ContractMode::Adapter || index.adapter.is_some();
+    let default_frontend = wire::FrontendSettings::default();
+    let frontend = match index.frontend.as_ref() {
+        Some(frontend) => frontend,
+        None if is_adapter => &default_frontend,
+        None => return Err(invalid("model core lacks frontend settings")),
+    };
+    let zero_kv = matches!(
+        mode,
+        crate::core::schema::ContractMode::DiffusionOnly
+            | crate::core::schema::ContractMode::Encode
+            | crate::core::schema::ContractMode::Adapter
+    );
     let sampling = match index.sampling_defaults.as_ref() {
         Some(sampling) => Some(sampling),
         None if zero_kv => None,
@@ -481,18 +486,23 @@ pub(super) fn describe_payload(
         .contract
         .as_ref()
         .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-    let frontend = core
-        .frontend
-        .as_ref()
-        .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let zero_kv = match contract.model_contract.as_ref() {
-        Some(model) => matches!(
-            crate::core::schema::validate_contract_mode(model)?,
-            crate::core::schema::ContractMode::DiffusionOnly
-                | crate::core::schema::ContractMode::Encode
-        ),
-        None => false,
+    let mode = match contract.model_contract.as_ref() {
+        Some(model) => crate::core::schema::validate_contract_mode(model)?,
+        None => crate::core::schema::ContractMode::Text,
     };
+    let is_adapter = mode == crate::core::schema::ContractMode::Adapter || core.adapter.is_some();
+    let default_frontend = wire::FrontendSettings::default();
+    let frontend = match core.frontend.as_ref() {
+        Some(frontend) => frontend,
+        None if is_adapter => &default_frontend,
+        None => return Err(invalid("model core lacks frontend settings")),
+    };
+    let zero_kv = matches!(
+        mode,
+        crate::core::schema::ContractMode::DiffusionOnly
+            | crate::core::schema::ContractMode::Encode
+            | crate::core::schema::ContractMode::Adapter
+    );
     let sampling = match core.sampling_defaults.as_ref() {
         Some(sampling) => Some(sampling),
         None if zero_kv => None,
@@ -564,6 +574,30 @@ pub(super) fn describe_payload(
         options,
     )?;
     document["external_repositories"] = json!(external_repositories_json(locations));
+    if let Some(adapter) = core.adapter.as_ref() {
+        let base_spans_count: usize = selected_ranks
+            .iter()
+            .map(|rank| rank.adapter_base_spans.len())
+            .sum();
+        let base_spans_bytes: u64 = selected_ranks
+            .iter()
+            .flat_map(|rank| &rank.adapter_base_spans)
+            .map(|span| span.byte_length)
+            .sum();
+        let source_base_core_id: String = adapter
+            .source_base_core_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        document["adapter"] = json!({
+            "base_model_identity": adapter.base_model_identity,
+            "adapter_name": adapter.adapter_name,
+            "source_base_core_id": source_base_core_id,
+            "default_scale": if adapter.default_scale == 0.0 { 1.0 } else { adapter.default_scale },
+            "base_spans_count": base_spans_count,
+            "base_spans_bytes": base_spans_bytes,
+        });
+    }
     Ok(document)
 }
 
@@ -1476,6 +1510,7 @@ mod tests {
             events: vec![],
             roce: None,
             rebuild_weights: None,
+            adapter_base_spans: vec![],
         };
         let value = rank_json(
             2,

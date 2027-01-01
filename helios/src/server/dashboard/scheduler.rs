@@ -474,6 +474,9 @@ fn shape(graph: &GraphLabel) -> String {
         GraphKind::DiffusionDecode => "diffusion decode",
         GraphKind::AudioEncode => "audio encode",
         GraphKind::Encode => "encode",
+        GraphKind::PatchBegin => "patch begin",
+        GraphKind::PatchAccumulate => "patch accumulate",
+        GraphKind::PatchCommit => "patch commit",
     };
     if graph.kind == GraphKind::Mixed {
         format!(
@@ -509,6 +512,7 @@ fn kind_style(kind: GraphKind) -> (&'static str, Color) {
         GraphKind::DiffusionDecode => ("K", PURPLE),
         GraphKind::AudioEncode => ("A", CYAN),
         GraphKind::Encode => ("X", CYAN),
+        GraphKind::PatchBegin | GraphKind::PatchAccumulate | GraphKind::PatchCommit => ("W", GOLD),
     }
 }
 

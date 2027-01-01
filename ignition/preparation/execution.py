@@ -18,6 +18,7 @@ from .graphs import PreparedGraphBundle
 
 
 _DIFFUSION_KINDS = ("diffusion_encode", "diffusion_denoise", "diffusion_decode")
+_PATCH_KINDS = ("patch_begin", "patch_accumulate", "patch_commit")
 _RESERVED_OUTPUT_BUFFERS = frozenset({
     "frame_index",
     "submission_sequence",
@@ -105,8 +106,13 @@ class GraphSignature:
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
-                             "decode", "resume", "vision", "audio_encode", "encode", "speculative", "mixed", *_DIFFUSION_KINDS):
+                             "decode", "resume", "vision", "audio_encode", "encode", "speculative", "mixed",
+                             *_DIFFUSION_KINDS, *_PATCH_KINDS):
             raise ValueError("unknown prepared graph operation")
+        if self.kind in _PATCH_KINDS and (self.batch_capacity != 1 or self.token_capacity != 1):
+            raise ValueError("adapter patch graphs require batch_capacity == 1 and token_capacity == 1")
+        if self.kind in _PATCH_KINDS and self.output_bindings:
+            raise ValueError("adapter patch graphs cannot declare output_bindings")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
                 or self.token_capacity < 64 or self.token_capacity % 64
                 or "prompt_target_tokens" not in self.inputs):
@@ -517,7 +523,8 @@ class PreparedExecution(PreparedGraphBundle):
     """
 
     def __init__(self, *, signatures: Mapping[str, GraphSignature], max_active: int = 4,
-                 estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
+                 estimated_durations_ns=None, export_zero_ranges=(),
+                 export_excluded_external_ranges=(), export_events=None,
                  tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
                  async_transfers=(), grammar_delivery: object | None = None,
                  strided_initializers=(), deployment_id: str | None = None,
@@ -607,10 +614,16 @@ class PreparedExecution(PreparedGraphBundle):
             raise ValueError("every prepared graph requires exactly one signature")
         if any(not isinstance(value, GraphSignature) for value in signatures.values()):
             raise TypeError("prepared graph signatures must be GraphSignature objects")
-        required = {"frame_index", "submission_sequence", "completion_records"}
-        if not required <= self.buffers.keys():
-            raise ValueError("execution requires frame index, submission sequence, and completion buffers")
-        self.completion_token_capacity = validate_completion_buffers(self.buffers, request_capacity(max_active))
+        is_adapter = bool(signatures) and all(sig.kind in _PATCH_KINDS for sig in signatures.values())
+        if any(sig.kind in _PATCH_KINDS for sig in signatures.values()) and not is_adapter:
+            raise ValueError("adapter patch graphs cannot be mixed with serving graphs")
+        if not is_adapter:
+            required = {"frame_index", "submission_sequence", "completion_records"}
+            if not required <= self.buffers.keys():
+                raise ValueError("execution requires frame index, submission sequence, and completion buffers")
+            self.completion_token_capacity = validate_completion_buffers(self.buffers, request_capacity(max_active))
+        else:
+            self.completion_token_capacity = 1
         for signature in signatures.values():
             if not set(signature.inputs) <= self.buffers.keys():
                 raise ValueError("graph signature references an unregistered input buffer")
@@ -777,6 +790,7 @@ class PreparedExecution(PreparedGraphBundle):
         self.estimated_durations_ns = MappingProxyType(durations)
         self.max_active = max_active
         self.export_zero_ranges = tuple(export_zero_ranges)
+        self.export_excluded_external_ranges = tuple(export_excluded_external_ranges)
         self.export_events = events_map
         self.strided_initializers = tuple(strided_initializers or ())
         if any(not isinstance(s, StridedInitializerSpec) for s in self.strided_initializers):
@@ -796,7 +810,10 @@ class PreparedExecution(PreparedGraphBundle):
         descriptors = []
         offsets = {}
         cursor = 0
-        reserved = ("frame_index", "submission_sequence")
+        is_adapter = bool(self.signatures) and all(
+            sig.kind in _PATCH_KINDS for sig in self.signatures.values()
+        )
+        reserved = () if is_adapter else ("frame_index", "submission_sequence")
         if "logprob_requested" in self.buffers:
             reserved += tuple(name for name in ("logprob_requested", "logprob_token_ids",
                                                 "logprob_token_id_counts") if name in self.buffers)

@@ -828,6 +828,38 @@ class PreparedWeightImporter:
             raise ValueError(f"rank {rank} is not loaded in PreparedWeightImporter (loaded: {self.ranks})")
         return self._catalogs[rank]
 
+    def _rank_metadata(self, rank: int) -> Mapping[str, Any]:
+        self._ensure_open()
+        for entry in self._metadata.get("ranks", ()):
+            if int(entry["rank"]) == int(rank):
+                return entry
+        raise ValueError(f"rank {rank} is not loaded in PreparedWeightImporter (loaded: {self.ranks})")
+
+    def rank_allocations(self, rank: int = 0) -> tuple[Mapping[str, Any], ...]:
+        """Return signed allocation descriptors (including fixed virtual addresses) for `rank`."""
+        entry = self._rank_metadata(rank)
+        return tuple(MappingProxyType(dict(alloc)) for alloc in entry.get("allocations", ()))
+
+    def rank_reservations(self, rank: int = 0) -> tuple[Mapping[str, Any], ...]:
+        """Return signed fixed virtual address reservation descriptors for `rank`."""
+        entry = self._rank_metadata(rank)
+        return tuple(MappingProxyType(dict(res)) for res in entry.get("reservations", ()))
+
+    def adapter_span_commitment(
+        self,
+        rank: int,
+        allocation_name: str,
+        byte_offset: int,
+        byte_length: int,
+    ) -> bytes:
+        """Compute the signed-metadata SHA-256 commitment for one base-core device weight span."""
+        self._ensure_open()
+        return bytes(
+            self._native.adapter_span_commitment(
+                int(rank), str(allocation_name), int(byte_offset), int(byte_length)
+            )
+        )
+
     def validate_catalog(
         self,
         expectations: Sequence[WeightExpectation],

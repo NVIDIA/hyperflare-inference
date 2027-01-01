@@ -2109,6 +2109,13 @@ fn prepare_allocations(
             {
                 continue;
             }
+            if request
+                .excluded_external_ranges
+                .iter()
+                .any(|&(ex_start, ex_end)| recorded.address < ex_end && ex_start < end)
+            {
+                continue;
+            }
             let mut context = std::ptr::null_mut();
             let mut memory = 0i32;
             cu!(

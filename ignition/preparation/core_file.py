@@ -109,10 +109,11 @@ def read_sources(path):
 
 
 def combine(path, ranks, peer_memory, *, publisher=None,
-            cluster=None, form=None, cache_only=False):
+            cluster=None, form=None, cache_only=False, use_cache=True):
     import flare_heliopause
     from types import SimpleNamespace
     options = _options(path)
+    cache_dir = options['cache'] if use_cache else None
     if cluster is not None:
         cluster = dict(world=cluster[0], export_id=cluster[1])
     sources = [str(rank) for rank in ranks]
@@ -123,7 +124,7 @@ def combine(path, ranks, peer_memory, *, publisher=None,
     value = _export_native(path, form,
         lambda destination, selected: flare_heliopause.export_combine(
             destination, sources, peers, publisher_request, cluster_request,
-            options['cache'], options['no_weights'], selected),
+            cache_dir, options['no_weights'], selected),
         cache_only=cache_only)
     result = json.loads(value)
     result.setdefault('form', form)

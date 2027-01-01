@@ -64,9 +64,11 @@ pub use runtime::{
     OffloadScopeMeta, PoolScopeInfo, PrefixHandoff, Prompt, SleepReport, WakeReport,
 };
 pub use crate::execution::{
+    AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
     CacheEvictionReport, CacheResetReport, DEFAULT_PROGRESSIVE_CHUNK_BYTES, IdleSleepLevel,
-    PersistentWorkerSnapshot, ProgressivePromotionStatus, PromotionStepOutcome, SleepController,
-    SleepLevel, SleepOutcome, SleepStatus, WakeMode, WakeOutcome, WorkerState,
+    PatchPhase, PersistentWorkerSnapshot, ProgressivePromotionStatus, PromotionStepOutcome,
+    ResolvedAdapter, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeMode, WakeOutcome,
+    WorkerState,
 };
 
 /// Read-only JSON payload served by `GET /v1/worker`.
@@ -358,6 +360,19 @@ impl ServingRuntime {
             Self::Text { model, .. } => model.attach_sleep_controller(controller),
             Self::Diffusion(diffusion) => diffusion.attach_sleep_controller(controller),
             Self::Encode(encode) => encode.attach_sleep_controller(controller),
+        }
+    }
+
+    fn attach_adapter_controller(&self, controller: Arc<dyn AdapterController>) {
+        if let Self::Diffusion(diffusion) = self {
+            diffusion.attach_adapter_controller(controller);
+        }
+    }
+
+    pub(crate) fn adapter_controller(&self) -> Option<Arc<dyn AdapterController>> {
+        match self {
+            Self::Diffusion(diffusion) => diffusion.adapter_controller(),
+            Self::Text { .. } | Self::Encode(_) => None,
         }
     }
 
@@ -1587,6 +1602,14 @@ impl Server {
     pub fn attach_sleep_controller(&self, controller: Arc<dyn SleepController>) {
         self.runtime.attach_sleep_controller(controller);
     }
+    /// Attach a dynamic weight-patching adapter controller owned by the loaded model.
+    pub fn attach_adapter_controller(&self, controller: Arc<dyn AdapterController>) {
+        self.runtime.attach_adapter_controller(controller);
+    }
+    /// Dynamic adapter controller attached to this server, if configured.
+    pub fn adapter_controller(&self) -> Option<Arc<dyn AdapterController>> {
+        self.runtime.adapter_controller()
+    }
     /// Current VMM sleep state.
     pub fn sleep_status(&self) -> SleepStatus {
         self.runtime.sleep_status()
@@ -1756,6 +1779,7 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .add_service(prefill_grpc::service(state.clone()));
     let authed = Router::new()
         .merge(models::router_with_catalog(model_catalog.clone()))
+        .route("/v1/adapters", get(models::list_adapters))
         .route("/v1/embeddings", post(embeddings::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/v1/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))
         .route("/rerank", post(rerank::create).layer(middleware::from_fn_with_state(state.clone(), admit_http)))

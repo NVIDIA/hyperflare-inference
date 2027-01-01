@@ -16,7 +16,7 @@ from .memory_inventory import print_inventory
 
 
 def export_core(prepared, images, storage, path, *, options, publisher, progress=None, console=None,
-                   staging=None, form='directory'):
+                   staging=None, form='directory', use_cache=True):
     """Export every rank, close preparation resources, and assemble the model file.
 
     Ranks reuse immutable allocation blobs and stage execution resources under `staging`
@@ -81,7 +81,7 @@ def export_core(prepared, images, storage, path, *, options, publisher, progress
             finally:
                 host_regions_closed = True
         result = combine(None if cache_only else path, roots, peers,
-                         publisher=publisher, form=form, cache_only=cache_only)
+                         publisher=publisher, form=form, cache_only=cache_only, use_cache=use_cache)
         print_inventory(inventories, console=console or getattr(progress, "console", None))
     except BaseException as error:
         active_error = error

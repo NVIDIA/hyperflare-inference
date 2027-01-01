@@ -2294,6 +2294,10 @@ fn verify_payload_ids(
 }
 
 impl PayloadSource {
+    pub(super) fn verified(&self) -> &payload_auth::VerifiedCore {
+        self.authorized.verified()
+    }
+
     fn payload_file(&self, id: &[u8]) -> Result<(&super::archive::PayloadFile, u64)> {
         let placement = self
             .placements
@@ -2723,6 +2727,9 @@ fn push_peer(
 /// `ModelIndex` or `BundleIndex` wire structs; legacy cores adapt into it once at load.
 #[derive(Debug)]
 pub(super) struct LoadedModelDescriptor {
+    pub model_identity: String,
+    pub adapter: Option<wire::AdapterInfo>,
+    pub rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
     pub cluster: Option<wire::Cluster>,
     pub rank_roce: Vec<Option<wire::RoceTransport>>,
     pub peer_memory: Vec<wire::PeerMemory>,
@@ -2740,6 +2747,13 @@ impl LoadedModelDescriptor {
         let rank_roce = index.ranks.iter_mut().map(|b| b.roce.take()).collect();
         let bundles = index.ranks;
         let descriptor = Self {
+            model_identity: index
+                .contract
+                .as_ref()
+                .map(|c| c.model_id.clone())
+                .unwrap_or_default(),
+            adapter: index.adapter,
+            rank_initializers: Vec::new(),
             cluster: index.cluster,
             rank_roce,
             peer_memory: index.peer_memory,
@@ -2847,13 +2861,18 @@ fn build_loaded_descriptor<F: Fn(&crate::core::schema::wire::PayloadUse) -> Resu
     let mut peers = Vec::new();
     let mut peer_indices = BTreeMap::new();
     let mut rank_roce = Vec::new();
+    let mut rank_initializers = Vec::with_capacity(verified.ranks().len());
     for body in verified.ranks() {
         for peer in &body.peers {
             push_peer(&mut peers, &mut peer_indices, peer)?;
         }
         rank_roce.push(body.roce.clone());
+        rank_initializers.push(crate::core::schema::rank_signed_initializers(body)?);
     }
     Ok(LoadedModelDescriptor {
+        model_identity: core.model_identity.clone(),
+        adapter: core.adapter.clone(),
+        rank_initializers,
         cluster: deployment.cluster.clone(),
         rank_roce,
         peer_memory: peers,
@@ -4458,6 +4477,7 @@ mod payload_core_tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![
@@ -6153,6 +6173,7 @@ mod payload_core_tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![
@@ -7340,6 +7361,7 @@ mod payload_core_tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {

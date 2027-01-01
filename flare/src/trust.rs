@@ -134,6 +134,21 @@ impl Entry {
         })
     }
 }
+/// Accepted verification profiles with stored keys (never unaccepted imported profiles).
+pub fn accepted_profiles(store: Option<&Path>) -> Result<Vec<Publisher>> {
+    let store = load_store(&store_path(store)?)?;
+    let mut profiles: Vec<Publisher> = Vec::new();
+    for profile in store.trusted.iter().filter_map(Entry::profile) {
+        if !profiles.iter().any(|existing| {
+            existing.fingerprint() == profile.fingerprint()
+                && existing.namespace == profile.namespace
+        }) {
+            profiles.push(profile);
+        }
+    }
+    Ok(profiles)
+}
+
 /// Imported and accepted public profiles. Acceptance entries without a stored key are omitted.
 pub fn trusted_profiles(store: Option<&Path>) -> Result<Vec<Publisher>> {
     let store = load_store(&store_path(store)?)?;

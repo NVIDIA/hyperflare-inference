@@ -247,6 +247,145 @@ impl DeviceLoadPlan {
         planned_bytes(&self.chunks)
     }
 
+    /// Build a selective [`DeviceLoadPlan`] containing only the payload slices overlapping
+    /// `dirty_ranges` (half-open GPU VA `[start, end)` intervals).
+    ///
+    /// Every contiguous chunk overlapping any dirty interval is sliced down to the exact overlap
+    /// `[ov_start, ov_end)`, preserving `O_DIRECT` alignment guarantees (`sub.read_range().2 <=
+    /// orig.read_range().2`). Any strided chunk overlapping a dirty interval is retained verbatim.
+    /// Fails closed if any byte in `dirty_ranges` is not covered by the reload plan.
+    pub(super) fn subset_for_va_ranges(&self, dirty_ranges: &[(u64, u64)]) -> Result<Self> {
+        let merged = crate::execution::merge_va_ranges(dirty_ranges.to_vec());
+        if merged.is_empty() {
+            return Ok(Self {
+                chunks: Vec::new(),
+                plan: self.plan,
+                scan_spans: Vec::new(),
+                unified_memory: self.unified_memory,
+            });
+        }
+        let mut selected = Vec::new();
+        let mut covered: Vec<(u64, u64)> = Vec::new();
+        for chunk in &self.chunks {
+            match &chunk.target {
+                ChunkTarget::Contiguous {
+                    destination,
+                    memory,
+                    alloc_offset,
+                    ..
+                } => {
+                    let chunk_start = *destination;
+                    let chunk_end = chunk_start
+                        .checked_add(chunk.nbytes as u64)
+                        .ok_or_else(|| invalid("device chunk virtual address overflow"))?;
+                    let first = merged.partition_point(|&(_, r_end)| r_end <= chunk_start);
+                    for &(r_start, r_end) in &merged[first..] {
+                        if r_start >= chunk_end {
+                            break;
+                        }
+                        let ov_start = chunk_start.max(r_start);
+                        let ov_end = chunk_end.min(r_end);
+                        if ov_start >= ov_end {
+                            continue;
+                        }
+                        let delta = ov_start - chunk_start;
+                        let ov_nbytes = usize::try_from(ov_end - ov_start)
+                            .map_err(|_| invalid("dirty reload slice size overflow"))?;
+                        let file_offset = chunk
+                            .file_offset
+                            .checked_add(delta)
+                            .ok_or_else(|| invalid("dirty reload file offset overflow"))?;
+                        let sliced_alloc_offset = alloc_offset
+                            .checked_add(usize::try_from(delta).map_err(|_| {
+                                invalid("dirty reload allocation offset overflow")
+                            })?)
+                            .ok_or_else(|| invalid("dirty reload allocation offset overflow"))?;
+                        selected.push(Chunk {
+                            file: Arc::clone(&chunk.file),
+                            file_offset,
+                            nbytes: ov_nbytes,
+                            target: ChunkTarget::Contiguous {
+                                destination: ov_start,
+                                memory: *memory,
+                                scan_span: None,
+                                alloc_offset: sliced_alloc_offset,
+                            },
+                        });
+                        covered.push((ov_start, ov_end));
+                    }
+                }
+                ChunkTarget::Strided {
+                    record_stride,
+                    record_count,
+                    fields,
+                } => {
+                    if *record_count == 0 {
+                        continue;
+                    }
+                    let mut overlaps = false;
+                    let mut field_envelopes = Vec::new();
+                    for field in fields {
+                        let span_bytes = (*record_count - 1)
+                            .saturating_mul(field.destination_stride)
+                            .saturating_add(
+                                field
+                                    .inner_count
+                                    .saturating_sub(1)
+                                    .saturating_mul(field.inner_destination_stride),
+                            )
+                            .saturating_add(field.nbytes);
+                        let end = field
+                            .destination_base
+                            .checked_add(span_bytes as u64)
+                            .ok_or_else(|| invalid("strided field virtual address overflow"))?;
+                        if crate::execution::va_range_overlaps(&merged, field.destination_base, end)
+                        {
+                            overlaps = true;
+                            field_envelopes.push((field.destination_base, end));
+                        }
+                    }
+                    if overlaps {
+                        selected.push(Chunk {
+                            file: Arc::clone(&chunk.file),
+                            file_offset: chunk.file_offset,
+                            nbytes: chunk.nbytes,
+                            target: ChunkTarget::Strided {
+                                record_stride: *record_stride,
+                                record_count: *record_count,
+                                fields: fields.clone(),
+                            },
+                        });
+                        for (env_start, env_end) in field_envelopes {
+                            let first = merged.partition_point(|&(_, r_end)| r_end <= env_start);
+                            for &(r_start, r_end) in &merged[first..] {
+                                if r_start >= env_end {
+                                    break;
+                                }
+                                let ov_start = env_start.max(r_start);
+                                let ov_end = env_end.min(r_end);
+                                if ov_start < ov_end {
+                                    covered.push((ov_start, ov_end));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let covered = crate::execution::merge_va_ranges(covered);
+        if covered != merged {
+            return Err(invalid(
+                "dirty adapter base VA ranges are not fully covered by the base reload plan",
+            ));
+        }
+        Ok(Self {
+            chunks: selected,
+            plan: self.plan,
+            scan_spans: Vec::new(),
+            unified_memory: self.unified_memory,
+        })
+    }
+
     /// Replace every chunk's container handle with a deduplicated direct-I/O handle so retaining
     /// the reload plan across serving never keeps buffered startup descriptors open.
     pub(super) fn rebind_to_direct(&mut self) -> Result<()> {
@@ -2410,6 +2549,32 @@ pub(super) unsafe fn load_mapped_host_chunks_with_unready(
     Ok(ScannedTables {
         peer_spans,
         unready_spans,
+    })
+}
+
+/// Collect `Device` payload chunks for explicit allocation base addresses (for example adapter
+/// cores whose VMM allocations are mapped on demand rather than held by a `NativeResources`).
+pub(super) fn collect_device_chunks_for_addresses<F: Files>(
+    alloc_address: impl Fn(&str) -> u64,
+    files: &F,
+    core: &Core,
+    ranks: usize,
+    unified_memory: bool,
+) -> Result<DeviceLoadPlan> {
+    let plan = tier_io_plan(files, core, ranks, Memory::Device)?;
+    let (chunks, scan_spans) = collect_tier_chunks_for_addresses_with_scratch(
+        alloc_address,
+        files,
+        core,
+        plan.chunk_bytes,
+        plan.scratch_chunk_bytes,
+        Memory::Device,
+    )?;
+    Ok(DeviceLoadPlan {
+        chunks,
+        plan,
+        scan_spans,
+        unified_memory,
     })
 }
 
@@ -8065,5 +8230,113 @@ mod tests {
             }
         }
         verify_direct_regions(&host_out);
+    }
+
+    #[test]
+    fn device_load_plan_subset_for_va_ranges_slices_multi_chunk_and_rejects_gaps() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-dirty-subset-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("weights.bin");
+        std::fs::write(&file_path, vec![0xabu8; 32768]).unwrap();
+        let file = Arc::new(File::open(&file_path).unwrap());
+
+        let plan = DeviceLoadPlan {
+            chunks: vec![
+                Chunk {
+                    file: file.clone(),
+                    file_offset: 512,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_0000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 0,
+                    },
+                },
+                Chunk {
+                    file: file.clone(),
+                    file_offset: 8192,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_1000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 4096,
+                    },
+                },
+                // Untouched chunk between two dirty regions.
+                Chunk {
+                    file: file.clone(),
+                    file_offset: 12288,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_2000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 8192,
+                    },
+                },
+                Chunk {
+                    file,
+                    file_offset: 16384,
+                    nbytes: 4096,
+                    target: ChunkTarget::Contiguous {
+                        destination: 0x1000_3000,
+                        memory: Memory::Device,
+                        scan_span: None,
+                        alloc_offset: 12288,
+                    },
+                },
+            ],
+            plan: IoPlan {
+                chunk_bytes: MIN_CHUNK,
+                scratch_chunk_bytes: MIN_CHUNK,
+                readers: 2,
+                slots: 2,
+                per_rank_budget: 2 * MIN_CHUNK,
+            },
+            scan_spans: Vec::new(),
+            unified_memory: false,
+        };
+
+        // Empty dirty ranges -> empty plan (0 bytes).
+        let empty = plan.subset_for_va_ranges(&[]).unwrap();
+        assert!(empty.chunks.is_empty());
+        assert_eq!(empty.planned_bytes(), 0);
+
+        // Two dirty regions: one spanning chunks 0..1 (unaligned) and one inside chunk 3; chunk 2 skipped.
+        let sub = plan
+            .subset_for_va_ranges(&[
+                (0x1000_0800, 0x1000_1400), // 3072 bytes across chunks 0 and 1
+                (0x1000_3200, 0x1000_3600), // 1024 bytes inside chunk 3
+                (0x1000_3400, 0x1000_3800), // overlaps previous -> merged to [0x1000_3200..0x1000_3800) (1536 bytes)
+            ])
+            .unwrap();
+        assert_eq!(sub.chunks.len(), 3);
+        assert_eq!(sub.planned_bytes(), 3072 + 1536);
+
+        // Verify exact sliced file offsets, destinations, and read_range bounds.
+        assert_eq!(sub.chunks[0].file_offset, 512 + 0x800);
+        assert_eq!(sub.chunks[0].nbytes, 0x800);
+        assert!(sub.chunks[0].read_range().2 <= plan.chunks[0].read_range().2);
+        assert_eq!(sub.chunks[1].file_offset, 8192);
+        assert_eq!(sub.chunks[1].nbytes, 0x400);
+        assert!(sub.chunks[1].read_range().2 <= plan.chunks[1].read_range().2);
+        assert_eq!(sub.chunks[2].file_offset, 16384 + 0x200);
+        assert_eq!(sub.chunks[2].nbytes, 0x600);
+        assert!(sub.chunks[2].read_range().2 <= plan.chunks[3].read_range().2);
+
+        // Uncovered gap / tail overrun must fail closed.
+        assert!(plan.subset_for_va_ranges(&[(0x1000_3800, 0x1000_5000)]).is_err());
+        assert!(plan.subset_for_va_ranges(&[(0x2000_0000, 0x2000_1000)]).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

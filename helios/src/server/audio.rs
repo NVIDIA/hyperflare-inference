@@ -1442,6 +1442,7 @@ async fn handle_diffusion_speech(
         seed,
         core_parameters,
         partial_images: 0,
+        cohort: crate::execution::AdapterCohort::base(),
     })?;
 
     let expected_sr = audio_variant.sample_rate;

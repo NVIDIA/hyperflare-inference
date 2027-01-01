@@ -311,6 +311,8 @@ pub(crate) struct CaptureRequest {
     #[serde(default)]
     pub zero_ranges: Vec<(u64, u64)>,
     #[serde(default)]
+    pub excluded_external_ranges: Vec<(u64, u64)>,
+    #[serde(default)]
     pub device_address_floor: u64,
     /// Pre-shift rank-group `(base, extent)` device window configured for preparation.
     #[serde(default)]

@@ -21,6 +21,10 @@ use std::{collections::HashSet, num::NonZeroU64, ops::ControlFlow, thread};
 
 pub struct NativeModel {
     core_envelope_digest: [u8; 32],
+    model_identity: String,
+    architecture: [i32; 2],
+    tensor_parallel: u32,
+    rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
     pub(super) ranks: Vec<NativeResources>,
     _core_files: Vec<std::sync::Arc<std::fs::File>>,
     pub(super) server_config: serde_json::Value,
@@ -60,6 +64,8 @@ fn highest_fitting_slots(
 /// Authenticated metadata and pinned input files shared by startup catalog selections.
 struct LoadCatalog {
     core_envelope_digest: [u8; 32],
+    model_identity: String,
+    rank_initializers: Vec<Vec<crate::core::schema::SignedInitializerSpan>>,
     cores: Vec<Core>,
     files: FilesRef,
     config: serde_json::Value,
@@ -834,14 +840,20 @@ impl LoadCatalog {
             .contract
             .take()
             .ok_or_else(|| invalid("model core lacks a typed serving contract"))?;
-        let zero_kv = match serving.model_contract.as_ref() {
-            Some(model) => matches!(
-                crate::core::schema::validate_contract_mode(model)?,
-                crate::core::schema::ContractMode::DiffusionOnly
-                    | crate::core::schema::ContractMode::Encode
-            ),
-            None => false,
+        let mode = match serving.model_contract.as_ref() {
+            Some(model) => crate::core::schema::validate_contract_mode(model)?,
+            None => crate::core::schema::ContractMode::Text,
         };
+        if mode == crate::core::schema::ContractMode::Adapter || descriptor.adapter.is_some() {
+            return Err(invalid(
+                "cannot serve an adapter core directly; run its compatible base model core instead",
+            ));
+        }
+        let zero_kv = matches!(
+            mode,
+            crate::core::schema::ContractMode::DiffusionOnly
+                | crate::core::schema::ContractMode::Encode
+        );
         let dedicated_transcription = serving
             .model_contract
             .as_ref()
@@ -887,6 +899,8 @@ impl LoadCatalog {
         let prepared_active = options.select(&mut cores, &mut server_config)?;
         let catalog = Self {
             core_envelope_digest,
+            model_identity: descriptor.model_identity,
+            rank_initializers: descriptor.rank_initializers,
             cores,
             files,
             config: server_config,
@@ -1569,8 +1583,14 @@ impl NativeModel {
         } else {
             Vec::new()
         };
+        let architecture = cores.first().map_or([0, 0], |c| c.architecture);
+        let tensor_parallel = u32::try_from(cores.len()).unwrap_or(1);
         let mut model = Self {
             core_envelope_digest,
+            model_identity: catalog.model_identity.clone(),
+            architecture,
+            tensor_parallel,
+            rank_initializers: catalog.rank_initializers.clone(),
             _core_files: core_files,
             ranks: Vec::new(),
             server_config: server_config.clone(),
@@ -3830,6 +3850,59 @@ impl NativeModel {
         )
     }
 
+    /// Return a domain-agnostic dynamic weight-patching adapter controller bound weakly to this
+    /// model's ranks and discovering verified adapter cores across `adapter_roots` in priority order.
+    pub fn adapter_controller(
+        &self,
+        adapter_roots: Vec<std::path::PathBuf>,
+        trust: super::AdapterTrustPolicy,
+    ) -> std::sync::Arc<dyn crate::execution::AdapterController> {
+        let ranks = self
+            .ranks
+            .iter()
+            .filter_map(|rank| rank.vmm_sleep.as_ref().map(std::sync::Arc::downgrade))
+            .collect();
+        let base_reservations: Vec<Vec<(u64, u64)>> = self
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.reservations
+                    .iter()
+                    .filter_map(|&(addr, len)| {
+                        addr.checked_add(len as u64).map(|end| (addr, end))
+                    })
+                    .collect()
+            })
+            .collect();
+        let base_allocations: Vec<std::collections::HashMap<String, (u64, usize)>> = self
+            .ranks
+            .iter()
+            .map(|rank| {
+                rank.vmm_sleep
+                    .as_ref()
+                    .map(|lock| {
+                        let vmm = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        vmm.fixed_allocations()
+                            .iter()
+                            .map(|a| (a.name.clone(), (a.address, a.nbytes)))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        super::adapter::NativeAdapterController::new(
+            self.model_identity.clone(),
+            self.architecture,
+            self.tensor_parallel,
+            ranks,
+            base_allocations,
+            base_reservations,
+            self.rank_initializers.clone(),
+            adapter_roots,
+            trust,
+        )
+    }
+
     /// The RoCE transport local rank `rank` launches, if any.
     pub fn roce(&self, rank: usize) -> Option<&RoceSpec> {
         self.roce.get(rank).and_then(Option::as_ref)
@@ -4415,6 +4488,10 @@ mod tests {
             ranks: Vec::new(),
             server_config: serde_json::Value::Null,
             core_envelope_digest: [0; 32],
+            model_identity: "test-model".to_string(),
+            architecture: [12, 0],
+            tensor_parallel: 1,
+            rank_initializers: Vec::new(),
             engram: Vec::new(),
             offload: Default::default(),
             copy_gate: None,

@@ -1690,7 +1690,10 @@ fn kind_index(kind: GraphKind) -> Option<usize> {
         GraphKind::DiffusionEncode
         | GraphKind::DiffusionDenoise
         | GraphKind::DiffusionDecode
-        | GraphKind::Encode => None,
+        | GraphKind::Encode
+        | GraphKind::PatchBegin
+        | GraphKind::PatchAccumulate
+        | GraphKind::PatchCommit => None,
     }
 }
 

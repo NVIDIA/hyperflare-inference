@@ -6,6 +6,8 @@
 
 //! Native ownership and reconstruction of prepared CUDA graph cores.
 
+mod adapter;
+pub use adapter::{AdapterTrustPolicy, NativeAdapterController};
 mod archive;
 pub(crate) use archive::legacy_envelope_digest;
 mod cache_memory;
@@ -5688,6 +5690,291 @@ struct TuningReplayContext<'a> {
     phase_label: &'a str,
     drain_timeout: std::time::Duration,
     load_exclusive_modules: bool,
+}
+
+/// Apply one resolved relocation into mapped GPU device memory.
+unsafe fn apply_adapter_relocation(
+    driver: &Driver,
+    target_address: u64,
+    destination_address: u64,
+    kind: format::RelocationKind,
+) -> Result<()> {
+    let reloc = sleep::ResolvedDeviceRelocation {
+        destination_address,
+        target_address,
+        kind,
+    };
+    unsafe { sleep::apply_resolved_relocation(driver, reloc) }
+}
+
+/// Load cubins, initialized globals, and function handles for one adapter rank into `context`.
+unsafe fn load_adapter_rank_modules<F: payload::Files>(
+    driver: &Driver,
+    context: Handle,
+    files: &F,
+    core: &Core,
+    reference_allocations: &HashMap<String, ResolvedAllocation>,
+) -> Result<(Vec<(String, Handle)>, HashMap<usize, Handle>, HashMap<usize, String>)> {
+    unsafe {
+        driver.check(
+            "cuCtxSetCurrent(adapter_modules)",
+            (driver.context_set)(context),
+        )?;
+        let mut modules_vec: Vec<(String, Handle)> = Vec::with_capacity(core.modules.len());
+        let mut modules_map: HashMap<String, Handle> = HashMap::with_capacity(core.modules.len());
+        let load_res = (|| -> Result<(HashMap<usize, Handle>, HashMap<usize, String>)> {
+            for module in &core.modules {
+                let image = files.read(core, &module.file)?;
+                if !image.starts_with(b"\x7fELF") {
+                    return Err(invalid("adapter module image is not a compiled cubin"));
+                }
+                let mut handle = null_mut();
+                driver.check(
+                    "cuModuleLoadData(adapter)",
+                    (driver.module_load)(&mut handle, image.as_ptr().cast()),
+                )?;
+                modules_vec.push((module.name.clone(), handle));
+                modules_map.insert(module.name.clone(), handle);
+                for global in &module.globals {
+                    let symbol = CString::new(global.symbol.as_str())
+                        .map_err(|_| invalid("adapter module global contains NUL"))?;
+                    let (mut address, mut size) = (0u64, 0usize);
+                    driver.check(
+                        "cuModuleGetGlobal_v2(adapter)",
+                        (driver.module_global)(&mut address, &mut size, handle, symbol.as_ptr()),
+                    )?;
+                    let mut contents = files.read(core, &global.file)?;
+                    if size != global.nbytes || contents.len() != size {
+                        return Err(invalid(format!(
+                            "adapter module global size mismatch for {}",
+                            global.symbol
+                        )));
+                    }
+                    for rel in &global.relocations {
+                        let target = reference_allocations.get(&rel.target.allocation).ok_or_else(
+                            || {
+                                invalid(format!(
+                                    "adapter global relocation references unknown allocation {:?}",
+                                    rel.target.allocation
+                                ))
+                            },
+                        )?;
+                        let resolved = target
+                            .address
+                            .checked_add(rel.target.offset as u64)
+                            .ok_or_else(|| invalid("adapter global relocation overflow"))?;
+                        match rel.kind {
+                            RelocationKind::Pointer => {
+                                let end = rel
+                                    .offset
+                                    .checked_add(8)
+                                    .filter(|&e| e <= contents.len())
+                                    .ok_or_else(|| invalid("adapter global pointer relocation out of range"))?;
+                                contents[rel.offset..end].copy_from_slice(&resolved.to_le_bytes());
+                            }
+                            RelocationKind::TensorMap => {
+                                let end = rel
+                                    .offset
+                                    .checked_add(128)
+                                    .filter(|&e| e <= contents.len())
+                                    .ok_or_else(|| invalid("adapter global tensormap relocation out of range"))?;
+                                let mut map =
+                                    driver::TensorMap(contents[rel.offset..end].try_into().unwrap());
+                                driver.check(
+                                    "cuTensorMapReplaceAddress(adapter_global)",
+                                    (driver.tensor_map_replace)(&mut map, resolved as Handle),
+                                )?;
+                                contents[rel.offset..end].copy_from_slice(&map.0);
+                            }
+                        }
+                    }
+                    driver.check(
+                        "cuMemcpyHtoD_v2(adapter_global)",
+                        (driver.upload)(address, contents.as_ptr().cast(), size),
+                    )?;
+                }
+            }
+            let mut functions = HashMap::with_capacity(core.functions.len());
+            let mut symbols = HashMap::with_capacity(core.functions.len());
+            for func in &core.functions {
+                let &module_handle = modules_map.get(&func.module).ok_or_else(|| {
+                    invalid(format!(
+                        "adapter function {:?} references missing module {:?}",
+                        func.symbol, func.module
+                    ))
+                })?;
+                let symbol = CString::new(func.symbol.as_str())
+                    .map_err(|_| invalid("adapter function symbol contains NUL"))?;
+                let mut fn_handle = null_mut();
+                driver.check(
+                    "cuModuleGetFunction(adapter)",
+                    (driver.function)(&mut fn_handle, module_handle, symbol.as_ptr()),
+                )?;
+                for &[attr, value] in &func.attributes {
+                    driver.check(
+                        "cuFuncSetAttribute(adapter)",
+                        (driver.function_attribute)(fn_handle, attr, value),
+                    )?;
+                }
+                functions.insert(func.id, fn_handle);
+                symbols.insert(func.id, func.symbol.clone());
+            }
+            Ok((functions, symbols))
+        })();
+        match load_res {
+            Ok((functions, symbols)) => Ok((modules_vec, functions, symbols)),
+            Err(err) => {
+                for (_, handle) in modules_vec {
+                    let _ = (driver.module_unload)(handle);
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
+/// Build, instantiate, and upload one adapter patch graph into an executable `CUgraphExec`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn instantiate_adapter_graph(
+    driver: &Driver,
+    context: Handle,
+    device: i32,
+    rank: usize,
+    graph_header: &format::Graph,
+    graph_bytes: &[u8],
+    functions: &HashMap<usize, Handle>,
+    function_symbols: &HashMap<usize, String>,
+    reference_allocations: &HashMap<String, ResolvedAllocation>,
+    host_vmm: bool,
+) -> Result<Handle> {
+    let device_sms = unsafe { device_sm_count(driver, device)? };
+    validate_graph_sm_bounds(
+        &graph_header.name,
+        graph_header.min_compute_sms,
+        graph_header.max_cluster_size,
+        device_sms,
+        false,
+        "",
+    )?;
+    let mut records = payload::RecordReader::Borrowed {
+        bytes: graph_bytes,
+        position: 0,
+    };
+    let mut decoded_nodes = Vec::with_capacity(graph_header.node_count);
+    for _ in 0..graph_header.node_count {
+        let raw = records.read()?;
+        decoded_nodes.push(protobuf::node(raw)?);
+    }
+    let mut decoded_edges = Vec::with_capacity(graph_header.edge_count);
+    for _ in 0..graph_header.edge_count {
+        let raw = records.read()?;
+        decoded_edges.push(protobuf::edge(raw)?);
+    }
+    records.finish()?;
+
+    unsafe {
+        driver.check(
+            "cuCtxSetCurrent(adapter_graph)",
+            (driver.context_set)(context),
+        )?;
+        let mut template = null_mut();
+        let mut executable = null_mut();
+        let mut dynamic_shared: HashMap<usize, u32> = HashMap::new();
+        for &fn_handle in functions.values() {
+            let mut allowance = 0i32;
+            driver.check(
+                "cuFuncGetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)",
+                (driver.function_get_attribute)(&mut allowance, 8, fn_handle),
+            )?;
+            dynamic_shared.insert(fn_handle as usize, allowance.max(0) as u32);
+        }
+        let function_symbol_refs: HashMap<usize, &str> = function_symbols
+            .iter()
+            .map(|(&id, name)| (id, name.as_str()))
+            .collect();
+        let build_result = (|| -> Result<Handle> {
+            driver.check(
+                "cuGraphCreate(adapter)",
+                (driver.graph_create)(&mut template, 0),
+            )?;
+            let node_build_ctx = GraphNodeBuildContext {
+                driver,
+                rank,
+                graph_index: 0,
+                graph_name: &graph_header.name,
+                graph_context: context,
+                upload_stream: null_mut(),
+                avail_sms: device_sms,
+                partition_sms: None,
+                partition_cluster: None,
+                scope: "device",
+                effective_hint: "",
+                functions,
+                function_symbols: &function_symbol_refs,
+                events: None,
+                host_vmm,
+            };
+            let resolve_allocation = |name: &str| -> Result<ResolvedAllocation> {
+                reference_allocations.get(name).copied().ok_or_else(|| {
+                    invalid(format!(
+                        "adapter patch graph {:?} references unknown allocation {:?}",
+                        graph_header.name, name
+                    ))
+                })
+            };
+            let mut nodes = Vec::with_capacity(decoded_nodes.len());
+            let mut confirmed_max_cluster = 0u32;
+            let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> = HashMap::new();
+            for node in &decoded_nodes {
+                let result = add_graph_node(
+                    &node_build_ctx,
+                    template,
+                    nodes.len(),
+                    node,
+                    &mut dynamic_shared,
+                    &mut confirmed_max_cluster,
+                    &mut required_cluster_cache,
+                    &resolve_allocation,
+                )?;
+                nodes.push(result);
+            }
+            let mut edges_iter = decoded_edges.iter().copied();
+            let _ = add_graph_edges_from(
+                driver,
+                template,
+                decoded_nodes.len(),
+                decoded_edges.len(),
+                &nodes,
+                || {
+                    edges_iter
+                        .next()
+                        .ok_or_else(|| invalid("adapter graph edge count mismatch"))
+                },
+            )?;
+            driver.check(
+                "cuGraphInstantiateWithFlags(adapter)",
+                (driver.graph_instantiate)(&mut executable, template, graph_header.flags),
+            )?;
+            driver.check(
+                "cuGraphUpload(adapter)",
+                (driver.graph_upload)(executable, null_mut()),
+            )?;
+            driver.check("cuCtxSynchronize(adapter_upload)", (driver.context_sync)())?;
+            driver.check("cuGraphDestroy(adapter)", (driver.graph_destroy)(template))?;
+            template = null_mut();
+            Ok(executable)
+        })();
+        if let Err(err) = build_result {
+            if !executable.is_null() {
+                let _ = (driver.executable_destroy)(executable);
+            }
+            if !template.is_null() {
+                let _ = (driver.graph_destroy)(template);
+            }
+            return Err(err);
+        }
+        build_result
+    }
 }
 
 /// Execute one early-startup or level-2 cold-wake tuning graph and tear down all temporary CUDA

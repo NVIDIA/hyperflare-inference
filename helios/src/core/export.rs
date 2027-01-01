@@ -2965,6 +2965,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -3101,6 +3102,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -3230,6 +3232,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -3289,6 +3292,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -3366,6 +3370,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -3453,6 +3458,7 @@ mod tests {
                 sha256: crate::core::protection::sha256(&tokenizer).to_vec(),
             }],
             deployments: vec![],
+            adapter: None,
         };
         let rank = wire::RankBody {
             rank: 0,
@@ -3525,6 +3531,7 @@ mod tests {
             prepared_weights: None,
             compressed_prepared_weights: None,
             external_extents: vec![],
+            adapter_base_spans: vec![],
         };
         let request = PublishRequest {
             core,
@@ -3729,6 +3736,7 @@ mod tests {
                 payloads: vec![],
                 assets: vec![],
                 deployments: vec![],
+                adapter: None,
             },
             payloads: vec![],
             deployments: vec![PublishDeployment {
@@ -4490,6 +4498,7 @@ mod tests {
                     payloads: vec![],
                     assets: vec![],
                     deployments: vec![],
+                    adapter: None,
                 },
                 payloads: vec![],
                 deployments: vec![PublishDeployment {
