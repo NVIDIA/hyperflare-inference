@@ -4733,12 +4733,6 @@ fn expand_chat_audio(
     let Some(source_url) = audio_urls.next() else {
         return Ok(None);
     };
-    if audio_urls.next().is_some() {
-        return Err(Error::admission(
-            AdmissionError::Invalid,
-            "at most one input_audio clip is supported per request",
-        ));
-    }
 
     let source_url_sha256: [u8; 32] = {
         use sha2::Digest as _;
@@ -4759,11 +4753,23 @@ fn expand_chat_audio(
         let derived_cache_salt = if cached.raw_cache_salt == *raw_cache_salt {
             cached.derived_cache_salt.clone()
         } else {
-            super::runtime::compute_speech_cache_salt(
+            let recomputed = super::runtime::compute_speech_cache_salt(
                 raw_cache_salt.as_deref(),
                 None,
                 Some(cached.audio.as_ref()),
-            )
+            );
+            if let Some(prefix) = next_prefix.as_mut() {
+                prefix.set_prior_chat_audio(std::sync::Arc::new(
+                    crate::frontend::CachedChatAudio {
+                        source_url_sha256: cached.source_url_sha256,
+                        token_span: cached.token_span.clone(),
+                        audio: std::sync::Arc::clone(&cached.audio),
+                        raw_cache_salt: raw_cache_salt.clone(),
+                        derived_cache_salt: recomputed.clone(),
+                    },
+                ));
+            }
+            recomputed
         };
         return Ok(Some(ExpandedChatAudio {
             audio: std::sync::Arc::clone(&cached.audio),

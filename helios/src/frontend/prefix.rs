@@ -193,6 +193,13 @@ impl RenderedPrefix {
         }
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn set_prior_chat_audio(&mut self, audio: std::sync::Arc<CachedChatAudio>) {
+        if let PrefixKind::JinjaText { prior_audio, .. } = &mut self.kind {
+            *prior_audio = Some(audio);
+        }
+    }
+
     #[cfg(all(test, feature = "server"))]
     pub(crate) fn token_ids(&self) -> &[u32] {
         match &self.kind {

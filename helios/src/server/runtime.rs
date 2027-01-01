@@ -69,9 +69,10 @@ pub struct Prompt {
     pub handoff_put: Option<HandoffPut>,
     /// Verified disaggregated prefix handoff descriptor attached by a Decode server.
     pub prefix_handoff: Option<PrefixHandoff>,
-    /// Pre-derived cache salt supplied verbatim across the internal `PrefillService`
-    /// boundary so Prefill computes the exact `PrefixHistory` prepared by Decode without
-    /// double-escaping reserved namespace prefixes.
+    /// Pre-derived cache salt supplied verbatim (either from chat-audio `flare-speech-v1:`
+    /// prefix preparation or across the internal `PrefillService` handoff boundary) so the
+    /// worker computes the exact `PrefixHistory` without double-escaping reserved namespace
+    /// prefixes.
     pub(crate) prederived_cache_salt: Option<String>,
 }
 
