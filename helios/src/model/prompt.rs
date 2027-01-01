@@ -576,6 +576,7 @@ pub fn prepare_output_state(
     let output = crate::output::OutputConfig {
         syntax: syntax.clone(),
         control_tokens,
+        allow_undeclared_tools: false,
         content: crate::output::tagged::OutputConfig {
             structured,
             start,

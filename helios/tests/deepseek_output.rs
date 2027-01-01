@@ -135,6 +135,7 @@ fn pipeline_with_tools(
     OutputPipeline::new(OutputConfig {
         syntax: contract.frontend,
         control_tokens: vec![],
+        allow_undeclared_tools: false,
         content: flare_helios::output::tagged::OutputConfig {
             structured,
             start,
@@ -748,6 +749,7 @@ fn deepseek_control_markers_require_special_tokens_for_token_input() {
         let config = OutputConfig {
             syntax: contract.frontend,
             control_tokens: vec![(101, "</think>".into()), (102, "｜DSML｜".into())],
+            allow_undeclared_tools: false,
             content: flare_helios::output::tagged::OutputConfig {
                 structured: false,
                 start: OutputStart::Reasoning,
@@ -794,6 +796,7 @@ fn deepseek_tool_markup_uses_special_dsml_token() {
         let config = OutputConfig {
             syntax: contract.frontend,
             control_tokens: vec![(101, "</think>".into()), (102, "｜DSML｜".into())],
+            allow_undeclared_tools: false,
             content: flare_helios::output::tagged::OutputConfig {
                 structured: false,
                 start: OutputStart::Content,

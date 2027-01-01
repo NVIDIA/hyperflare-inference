@@ -98,6 +98,7 @@ fn glm53_close_delimiter_tokens_never_become_content() {
     let mut parser = OutputPipeline::new(OutputConfig {
         syntax,
         control_tokens: control,
+        allow_undeclared_tools: false,
         content: ContentConfig {
             structured: false,
             start: OutputStart::Reasoning,

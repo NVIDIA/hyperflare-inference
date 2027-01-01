@@ -223,6 +223,7 @@ fn checkpoint_template_tokenization_requests_and_message_boundaries_match_transf
                 flare_helios::output::OutputPipeline::new(flare_helios::output::OutputConfig {
                     syntax: support::contract("glm53").frontend,
                     control_tokens: vec![],
+                    allow_undeclared_tools: false,
                     content: flare_helios::output::tagged::OutputConfig {
                         structured: false,
                         start: flare_helios::output::tagged::OutputStart::Content,

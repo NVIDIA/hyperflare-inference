@@ -5687,6 +5687,221 @@ SOURCE: /[\s\S]+/
     }
 
     #[test]
+    fn atem_undeclared_prepare_inference_policy_and_ambiguous_namespace_metadata() {
+        use crate::output::{Event, Input, OutputPipeline, Termination};
+
+        let (frontend, compiler, config) = atem_renderer();
+        let prepare_req = |request: &crate::server::inference::Request| {
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+        let prepare = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            prepare_req(&decoded.request)
+        };
+        let drive = |output: crate::output::OutputConfig, text: &str| -> crate::Result<Vec<Event>> {
+            let mut parser = OutputPipeline::new(output);
+            let mut events = Vec::new();
+            for id in frontend.encode(text, false).unwrap() {
+                let piece = frontend.decode(&[id], false).unwrap();
+                events.extend(parser.push(Input::Token(id))?);
+                events.extend(parser.push(Input::Text(&piece))?);
+            }
+            events.extend(parser.finish(Termination::Eos)?);
+            Ok(events)
+        };
+        let extract_calls = |events: Vec<Event>| -> (String, Vec<(String, Value)>) {
+            let mut text = String::new();
+            let mut calls = Vec::new();
+            let mut current: Option<(String, String)> = None;
+            for event in events {
+                match event {
+                    Event::Content(chunk) => text.push_str(&chunk),
+                    Event::ToolBegin { name, .. } => current = Some((name, String::new())),
+                    Event::ToolArguments { text: chunk, .. } => {
+                        if let Some((_, buf)) = &mut current {
+                            buf.push_str(&chunk);
+                        }
+                    }
+                    Event::ToolEnd { .. } => {
+                        let (name, args) = current.take().unwrap();
+                        calls.push((name, serde_json::from_str::<Value>(&args).unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            (text, calls)
+        };
+
+        let resume = "<|eom|><|start|>assistant";
+        let undeclared_named = format!(
+            " to=user<|message|>Checking.{resume} to=undeclared_search<|message|><atem:function_calls><atem:invoke name=\"undeclared_search\"><atem:parameter name=\"query\">rust</atem:parameter></atem:invoke></atem:function_calls>"
+        );
+        let undeclared_generic = format!(
+            " to=user<|message|>Checking.{resume} to=tool<|message|><atem:function_calls><atem:invoke name=\"undeclared_search\"><atem:parameter name=\"query\">rust</atem:parameter></atem:invoke></atem:function_calls>"
+        );
+
+        // `prepare_inference` enables `allow_undeclared_tools` only for `ToolChoice::Auto`
+        // (both with declared tools and with `tools: []`) and passes undeclared ATEM calls through.
+        for body in [
+            weather_request(json!("auto"), false),
+            json!({
+                "messages": [{"role": "user", "content": "Search"}],
+                "tools": [],
+                "tool_choice": "auto",
+            }),
+        ] {
+            let output = prepare(Protocol::Chat, body).output.unwrap();
+            assert!(output.allow_undeclared_tools);
+            for stream in [&undeclared_named, &undeclared_generic] {
+                let (text, calls) = extract_calls(drive(output.clone(), stream).unwrap());
+                assert_eq!(text, "Checking.");
+                assert_eq!(
+                    calls,
+                    vec![("undeclared_search".into(), json!({"query": "rust"}))]
+                );
+            }
+        }
+
+        // Non-`Auto` tool choices keep `allow_undeclared_tools = false` and reject undeclared calls.
+        let named = json!({"type": "function", "function": {"name": "get_weather"}});
+        for choice in [json!("none"), json!("required"), named] {
+            let output = prepare(Protocol::Chat, weather_request(choice.clone(), false))
+                .output
+                .unwrap();
+            assert!(
+                !output.allow_undeclared_tools,
+                "expected allow_undeclared_tools=false for {choice}"
+            );
+            for stream in [&undeclared_named, &undeclared_generic] {
+                assert!(
+                    drive(output.clone(), stream).is_err(),
+                    "expected undeclared ATEM call rejection for {choice}"
+                );
+            }
+        }
+        for required in [false, true] {
+            let mut req = decode(Protocol::Chat, weather_request(json!("auto"), false), false)
+                .unwrap()
+                .request;
+            req.tool_choice = crate::server::inference::ToolChoice::Allowed {
+                tools: vec!["get_weather".into()],
+                required,
+            };
+            let output = prepare_req(&req).output.unwrap();
+            assert!(!output.allow_undeclared_tools);
+            for stream in [&undeclared_named, &undeclared_generic] {
+                assert!(
+                    drive(output.clone(), stream).is_err(),
+                    "expected undeclared ATEM call rejection for Allowed(required={required})"
+                );
+            }
+        }
+
+        // Ambiguous bare namespaced dotted name (`a__lookup.lookup`, `b__lookup.lookup`, `lookup`)
+        // retains namespace metadata when both siblings remain in `out.content.tools`, so
+        // `OutputPipeline` rejects `lookup.lookup` end-to-end under `tool_choice: "auto"` instead
+        // of collapsing to `lookup` or passing `lookup.lookup` through as undeclared.
+        let ambig_tools = json!([
+            {"type": "namespace", "name": "a", "tools": [
+                {"type": "function", "name": "lookup.lookup", "parameters": {"type": "object", "properties": {}}}
+            ]},
+            {"type": "namespace", "name": "b", "tools": [
+                {"type": "function", "name": "lookup.lookup", "parameters": {"type": "object", "properties": {}}}
+            ]},
+            {"type": "function", "name": "lookup", "parameters": {"type": "object", "properties": {}}}
+        ]);
+        let ambig_output = prepare(
+            Protocol::Responses,
+            json!({
+                "input": "Look up",
+                "tools": ambig_tools,
+                "tool_choice": "auto",
+            }),
+        )
+        .output
+        .unwrap();
+        assert!(ambig_output.allow_undeclared_tools);
+        let ns_for = |tools: &[Value], native: &str| {
+            tools
+                .iter()
+                .find(|t| t["function"]["name"] == native)
+                .and_then(|t| t["function"].get("namespace"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            ns_for(&ambig_output.content.tools, "a__lookup.lookup").as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            ns_for(&ambig_output.content.tools, "b__lookup.lookup").as_deref(),
+            Some("b")
+        );
+        for stream in [
+            " to=lookup.lookup<|message|><atem:function_calls><atem:invoke name=\"lookup.lookup\"></atem:invoke></atem:function_calls>",
+            " to=tool<|message|><atem:function_calls><atem:invoke name=\"lookup.lookup\"></atem:invoke></atem:function_calls>",
+        ] {
+            let err = drive(ambig_output.clone(), stream)
+                .expect_err("ambiguous dotted namespaced tool must be rejected under auto");
+            assert!(
+                err.to_string().contains("ambiguous"),
+                "expected ambiguous error, got: {err}"
+            );
+        }
+        let (_, exact_calls) = extract_calls(
+            drive(
+                ambig_output,
+                " to=lookup<|message|><atem:function_calls><atem:invoke name=\"lookup\"></atem:invoke></atem:function_calls>",
+            )
+            .unwrap(),
+        );
+        assert_eq!(exact_calls, vec![("lookup".into(), json!({}))]);
+
+        // Filtering an ambiguous group down to one sibling omits `"namespace"` so
+        // `lookup_tool_function` never falsely resolves the bare name to that single tool.
+        let named_filtered = prepare(
+            Protocol::Responses,
+            json!({
+                "input": "Look up",
+                "tools": ambig_tools,
+                "tool_choice": {"type": "function", "name": "a__lookup.lookup"},
+            }),
+        )
+        .output
+        .unwrap();
+        assert_eq!(named_filtered.content.tools.len(), 1);
+        assert!(ns_for(&named_filtered.content.tools, "a__lookup.lookup").is_none());
+
+        let mut allowed_req = decode(
+            Protocol::Responses,
+            json!({
+                "input": "Look up",
+                "tools": ambig_tools,
+                "tool_choice": "auto",
+            }),
+            false,
+        )
+        .unwrap()
+        .request;
+        allowed_req.tool_choice = crate::server::inference::ToolChoice::Allowed {
+            tools: vec!["a__lookup.lookup".into()],
+            required: false,
+        };
+        let allowed_filtered = prepare_req(&allowed_req).output.unwrap();
+        assert_eq!(allowed_filtered.content.tools.len(), 1);
+        assert!(ns_for(&allowed_filtered.content.tools, "a__lookup.lookup").is_none());
+    }
+
+    #[test]
     fn token_segments_json_schema_and_delimited_args_pipeline_end_to_end() {
         let (frontend, compiler, config) = delimited_args_renderer();
         let tok = |s: &str| frontend.tokenizer().token_to_id(s).unwrap();

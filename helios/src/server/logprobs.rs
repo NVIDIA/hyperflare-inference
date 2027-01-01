@@ -156,9 +156,8 @@ mod tests {
             kind: crate::model::contract::ReasoningParserKind::ThinkTags,
             open: "<think>".into(), close: "</think>".into(), wrapping_newlines: 0, terminal_markers: vec![],
         });
-        OutputConfig { syntax, control_tokens: vec![], content: Tags { structured: false,
-            start: if reasoning { OutputStart::Reasoning } else { OutputStart::Content }, tools: vec![] },
-            structured_allows_tools: false }
+        OutputConfig { syntax, control_tokens: vec![], structured_allows_tools: false, allow_undeclared_tools: false, content: Tags { structured: false,
+            start: if reasoning { OutputStart::Reasoning } else { OutputStart::Content }, tools: vec![] } }
     }
     fn encoder(protocol: Protocol, frontend: Arc<Frontend>, streaming: bool) -> Encoder {
         let mut encoder = Encoder::new(protocol, "lp".into(), "model".into(), 1, 1,
@@ -460,6 +459,7 @@ mod tests {
         let cfg = OutputConfig {
             syntax,
             control_tokens: vec![(1, "</think>".into())],
+            allow_undeclared_tools: false,
             content: Tags {
                 structured: false,
                 start: OutputStart::Reasoning,

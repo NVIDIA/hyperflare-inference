@@ -490,6 +490,7 @@ mod tests {
             let mut parser = crate::output::OutputPipeline::new(crate::output::OutputConfig {
                 syntax: syntax.clone(),
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: config(),
                 structured_allows_tools: false,
             });
@@ -515,6 +516,7 @@ mod tests {
         let mut parser = crate::output::OutputPipeline::new(crate::output::OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: config(),
             structured_allows_tools: false,
         });

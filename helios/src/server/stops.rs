@@ -689,6 +689,7 @@ pub(super) mod string_tests {
                 tools: vec![],
             },
             structured_allows_tools: false,
+            allow_undeclared_tools: false,
         });
         let mut content = String::new();
         for token in [0, close_id] {

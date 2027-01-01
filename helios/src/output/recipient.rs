@@ -29,6 +29,7 @@ pub struct RecipientOutput {
     header: String,
     state: State,
     tools: Vec<Value>,
+    allow_undeclared_tools: bool,
     calls: usize,
     recipient: Option<String>,
     received: usize,
@@ -62,6 +63,7 @@ impl RecipientOutput {
                 super::tagged::OutputStart::ToolBody => State::Tool,
             },
             tools: config.tools,
+            allow_undeclared_tools: false,
             calls: 0,
             recipient: None,
             received: 0,
@@ -70,6 +72,11 @@ impl RecipientOutput {
             pending_controls: VecDeque::new(),
             pending_text: String::new(),
         }
+    }
+
+    pub fn with_allow_undeclared_tools(mut self, allow: bool) -> Self {
+        self.allow_undeclared_tools = allow;
+        self
     }
     pub fn reasoning_open(&self) -> bool {
         matches!(self.state, State::Reasoning)
@@ -138,22 +145,34 @@ impl RecipientOutput {
                         .ok_or("recipient frame requires assistant role")?;
                     let recipient = header.trim().strip_prefix("to=").unwrap_or("user").trim();
                     self.recipient = None;
-                    if !matches!(recipient, "self" | "user" | "commentary") {
-                        if self.tools.is_empty() {
-                            return Err("recipient names an unavailable tool".into());
-                        }
-                        if recipient != "tool" {
-                            let Some((canonical, _)) = resolve_atem_tool(&self.tools, recipient) else {
-                                return Err("recipient names an unavailable tool".into());
-                            };
-                            self.recipient = Some(canonical.to_owned());
-                        }
+                    if recipient.is_empty() {
+                        return Err("recipient header is empty".into());
                     }
                     self.state = match recipient {
                         "self" => State::Reasoning,
                         "user" | "commentary" => State::Content,
-                        "" => return Err("recipient header is empty".into()),
-                        _ => State::Tool,
+                        "tool" => {
+                            if self.tools.is_empty() && !self.allow_undeclared_tools {
+                                return Err("recipient names an unavailable tool".into());
+                            }
+                            State::Tool
+                        }
+                        _ => match resolve_atem_tool(&self.tools, recipient) {
+                            AtemToolLookup::Found(canonical, _) => {
+                                self.recipient = Some(canonical.to_owned());
+                                State::Tool
+                            }
+                            AtemToolLookup::Ambiguous => {
+                                return Err("recipient names an ambiguous tool".into());
+                            }
+                            AtemToolLookup::NotFound if self.allow_undeclared_tools => {
+                                self.recipient = Some(recipient.to_owned());
+                                State::Tool
+                            }
+                            AtemToolLookup::NotFound => {
+                                return Err("recipient names an unavailable tool".into());
+                            }
+                        },
                     };
                     self.header.clear();
                 }
@@ -235,15 +254,18 @@ impl RecipientOutput {
         if calls.len() != 1 {
             return Err("recipient frames require exactly one ATEM invocation".into());
         }
-        if calls.iter().any(|(name, _)| {
+        if calls.iter().any(|(name, _, resolved)| {
             self.recipient
                 .as_ref()
                 .is_some_and(|recipient| recipient != name)
-                || crate::output::resolve_tool_name(&self.tools, name).is_none()
+                || (!resolved && !self.allow_undeclared_tools)
         }) {
             return Err("ATEM invocation does not match its registered tool recipient".into());
         }
-        Ok(calls)
+        Ok(calls
+            .into_iter()
+            .map(|(name, arguments, _)| (name, arguments))
+            .collect())
     }
 
     pub fn finish(&mut self, cause: Termination) -> Result<Vec<Event>> {
@@ -281,29 +303,44 @@ impl RecipientOutput {
     }
 }
 
-/// Resolves an ATEM recipient or invocation name to its registered tool name
-/// and function definition.
+enum AtemToolLookup<'a> {
+    Found(&'a str, &'a Value),
+    Ambiguous,
+    NotFound,
+}
+
+/// Resolves an ATEM recipient or invocation name against registered tools,
+/// preserving the distinction between ambiguous namespaced matches and
+/// undeclared tool names.
 ///
 /// Exact registered matches and unambiguous bare names for declared namespaced
-/// tools always win via `crate::output::resolve_tool_function`. Otherwise, an
-/// unregistered doubled `name.name` spelling collapses to `name` before
-/// applying the same resolution rule (for example `bash.bash` -> `bash`, or
-/// `lookup.lookup` -> `db__lookup` when `db__lookup` is the sole namespaced
-/// tool named `lookup`).
-fn resolve_atem_tool<'a>(tools: &'a [Value], emitted: &str) -> Option<(&'a str, &'a Value)> {
-    match crate::output::lookup_tool_function(tools, emitted) {
+/// tools always win via `crate::output::lookup_tool_function`. Otherwise, a
+/// nonempty doubled `name.name` spelling collapses to `name` when registered
+/// (for example `bash.bash` -> `bash`, or `lookup.lookup` -> `db__lookup` when
+/// `db__lookup` is the sole namespaced tool named `lookup`), while unregistered
+/// doubled names return `NotFound` so callers preserve them verbatim.
+fn resolve_atem_tool<'a>(tools: &'a [Value], emitted: &str) -> AtemToolLookup<'a> {
+    let classify = |lookup: crate::output::ToolLookup<'a>| match lookup {
         crate::output::ToolLookup::Found(function) => {
-            return Some((function.get("name")?.as_str()?, function));
+            match function.get("name").and_then(Value::as_str) {
+                Some(name) => AtemToolLookup::Found(name, function),
+                None => AtemToolLookup::NotFound,
+            }
         }
-        crate::output::ToolLookup::Ambiguous => return None,
-        crate::output::ToolLookup::NotFound => {}
+        crate::output::ToolLookup::Ambiguous => AtemToolLookup::Ambiguous,
+        crate::output::ToolLookup::NotFound => AtemToolLookup::NotFound,
+    };
+    match classify(crate::output::lookup_tool_function(tools, emitted)) {
+        AtemToolLookup::NotFound => {}
+        resolved => return resolved,
     }
-    let (head, tail) = emitted.split_once('.')?;
-    if tail != head {
-        return None;
+    let Some((head, tail)) = emitted.split_once('.') else {
+        return AtemToolLookup::NotFound;
+    };
+    if head.is_empty() || tail != head {
+        return AtemToolLookup::NotFound;
     }
-    let function = crate::output::resolve_tool_function(tools, head)?;
-    Some((function.get("name")?.as_str()?, function))
+    classify(crate::output::lookup_tool_function(tools, head))
 }
 
 fn attribute(value: &str) -> String {
@@ -315,7 +352,7 @@ fn attribute(value: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String, bool)>> {
     let mut rest = text
         .trim()
         .strip_prefix("<atem:function_calls>")
@@ -339,9 +376,14 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         if name.is_empty() {
             return Err("ATEM function name is empty".into());
         }
-        let (name, function) = match resolve_atem_tool(tools, &name) {
-            Some((canonical, function)) => (canonical.to_owned(), Some(function)),
-            None => (name, None),
+        let (name, function, resolved) = match resolve_atem_tool(tools, &name) {
+            AtemToolLookup::Found(canonical, function) => {
+                (canonical.to_owned(), Some(function), true)
+            }
+            AtemToolLookup::Ambiguous => {
+                return Err("ATEM invocation names an ambiguous tool".into());
+            }
+            AtemToolLookup::NotFound => (name, None, false),
         };
         rest = tail;
         let parameters = function.and_then(|f| f.get("parameters"));
@@ -378,6 +420,7 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         calls.push((
             name,
             serde_json::to_string(&args).map_err(|e| e.to_string())?,
+            resolved,
         ));
     }
     if calls.is_empty() {
@@ -875,7 +918,6 @@ mod tests {
             .is_err()
         );
     }
-
     #[test]
     fn atem_resolves_local_schema_refs_for_scalars_and_nested_containers() {
         let tools = vec![json!({
@@ -993,5 +1035,456 @@ mod tests {
             })
             .collect();
         assert_eq!(content, format!("hi{marker}bye"));
+    }
+
+    fn parser_with_options(
+        start: OutputStart,
+        tools: Vec<Value>,
+        allow_undeclared: bool,
+    ) -> RecipientOutput {
+        RecipientOutput::new(
+            OutputConfig {
+                structured: false,
+                start,
+                tools,
+            },
+            vec![
+                (1, START.into()),
+                (2, MESSAGE.into()),
+                (3, END.into()),
+                (4, TURN_END.into()),
+            ],
+        )
+        .with_allow_undeclared_tools(allow_undeclared)
+    }
+
+    fn single_call(events: &[Event]) -> (&str, Value) {
+        let name = events
+            .iter()
+            .find_map(|e| match e {
+                Event::ToolBegin { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .expect("expected ToolBegin");
+        let args = events
+            .iter()
+            .find_map(|e| match e {
+                Event::ToolArguments { text, .. } => Some(serde_json::from_str::<Value>(text).unwrap()),
+                _ => None,
+            })
+            .expect("expected ToolArguments");
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolEnd { index: 0 })),
+            "expected ToolEnd"
+        );
+        (name, args)
+    }
+
+    #[test]
+    fn undeclared_tool_calls_pass_through_when_allowed() {
+        let lookup_tool = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}
+            }
+        })];
+
+        // Declared tools present + undeclared named recipient; untyped parameters stay strings.
+        let mut p = parser_with_options(OutputStart::RecipientHeader, lookup_tool.clone(), true);
+        let events = feed(
+            &mut p,
+            concat!(
+                " to=web_search<|message|><atem:function_calls>",
+                "<atem:invoke name=\"web_search\">",
+                "<atem:parameter name=\"query\">rust</atem:parameter>",
+                "<atem:parameter name=\"limit\">0003</atem:parameter>",
+                "<atem:parameter name=\"exact\">true</atem:parameter>",
+                "</atem:invoke></atem:function_calls><|eom|>"
+            ),
+            0,
+        );
+        assert_eq!(
+            single_call(&events),
+            ("web_search", json!({"query": "rust", "limit": "0003", "exact": "true"}))
+        );
+
+        // Empty tool catalog + undeclared named recipient.
+        let mut p = parser_with_options(OutputStart::RecipientHeader, vec![], true);
+        let events = feed(
+            &mut p,
+            concat!(
+                " to=recall<|message|><atem:function_calls>",
+                "<atem:invoke name=\"recall\"><atem:parameter name=\"topic\">deploy</atem:parameter></atem:invoke>",
+                "</atem:function_calls><|eom|>"
+            ),
+            0,
+        );
+        assert_eq!(single_call(&events), ("recall", json!({"topic": "deploy"})));
+
+        // Generic `to=tool` with undeclared invocation (both with declared tools and `tools: []`).
+        for tools in [lookup_tool.clone(), vec![]] {
+            let mut p = parser_with_options(OutputStart::RecipientHeader, tools, true);
+            let events = feed(
+                &mut p,
+                concat!(
+                    " to=tool<|message|><atem:function_calls>",
+                    "<atem:invoke name=\"web_fetch\"><atem:parameter name=\"url\">https://example.com</atem:parameter></atem:invoke>",
+                    "</atem:function_calls><|eom|>"
+                ),
+                0,
+            );
+            assert_eq!(
+                single_call(&events),
+                ("web_fetch", json!({"url": "https://example.com"}))
+            );
+        }
+
+        // Prompt-opened `OutputStart::ToolBody` with undeclared invocation.
+        for tools in [lookup_tool, vec![]] {
+            let mut p = parser_with_options(OutputStart::ToolBody, tools, true);
+            let events = feed(
+                &mut p,
+                concat!(
+                    "<atem:function_calls>",
+                    "<atem:invoke name=\"web_fetch\"><atem:parameter name=\"url\">https://example.com</atem:parameter></atem:invoke>",
+                    "</atem:function_calls><|eom|>"
+                ),
+                0,
+            );
+            assert_eq!(
+                single_call(&events),
+                ("web_fetch", json!({"url": "https://example.com"}))
+            );
+        }
+    }
+
+    #[test]
+    fn undeclared_narration_then_call_survives_every_utf8_split() {
+        let text = concat!(
+            " to=self<|message|>Plan café 世界<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Searching café 世界…\n<|eom|>",
+            "<|start|>assistant to=web_search<|message|><atem:function_calls>",
+            "<atem:invoke name=\"web_search\"><atem:parameter name=\"query\">café 世界</atem:parameter></atem:invoke>",
+            "</atem:function_calls><|eom|>"
+        );
+        for split in text
+            .char_indices()
+            .map(|(at, _)| at)
+            .chain(std::iter::once(text.len()))
+        {
+            let mut p = parser().with_allow_undeclared_tools(true);
+            let events = feed(&mut p, text, split);
+            let content: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Content(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let reasoning: String = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Reasoning(s) => Some(s.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(content, "Searching café 世界…\n", "split {split}");
+            assert_eq!(reasoning, "Plan café 世界", "split {split}");
+            assert_eq!(
+                single_call(&events),
+                ("web_search", json!({"query": "café 世界"}))
+            );
+        }
+    }
+
+    #[test]
+    fn suppressed_eos_closes_undeclared_tool_frame() {
+        for (tools, recipient) in [
+            (vec![], "recall"),
+            (vec![], "tool"),
+            (
+                vec![json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}})],
+                "web_search",
+            ),
+        ] {
+            let invoke = if recipient == "tool" { "web_fetch" } else { recipient };
+            let text = format!(
+                " to={recipient}<|message|><atem:function_calls><atem:invoke name=\"{invoke}\"><atem:parameter name=\"q\">abc</atem:parameter></atem:invoke></atem:function_calls>"
+            );
+            let mut p = parser_with_options(OutputStart::RecipientHeader, tools, true);
+            let events = feed(&mut p, &text, text.len());
+            assert_eq!(single_call(&events), (invoke, json!({"q": "abc"})));
+        }
+    }
+
+    #[test]
+    fn undeclared_mode_rejects_empty_recipient_and_preserves_single_dot() {
+        for empty_header in [" to=<|message|>", " to=   <|message|>"] {
+            for tools in [
+                vec![],
+                vec![json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}})],
+            ] {
+                for allow in [false, true] {
+                    let mut p = parser_with_options(OutputStart::RecipientHeader, tools.clone(), allow);
+                    let err = try_feed(&mut p, empty_header, 0)
+                        .expect_err("empty recipient header must fail");
+                    assert_eq!(err.to_string(), "recipient header is empty");
+                }
+            }
+        }
+
+        // `"."` must not collapse to `""` during doubled-name checking.
+        let mut p = parser_with_options(OutputStart::RecipientHeader, vec![], true);
+        let events = feed(
+            &mut p,
+            r#" to=.<|message|><atem:function_calls><atem:invoke name="."></atem:invoke></atem:function_calls><|eom|>"#,
+            0,
+        );
+        assert_eq!(single_call(&events), (".", json!({})));
+
+        let mut p = parser_with_options(OutputStart::RecipientHeader, vec![], true);
+        let err = try_feed(
+            &mut p,
+            r#" to=.<|message|><atem:function_calls><atem:invoke name=""></atem:invoke></atem:function_calls><|eom|>"#,
+            0,
+        )
+        .expect_err("empty invoke name must fail");
+        assert_eq!(err.to_string(), "ATEM function name is empty");
+    }
+
+    #[test]
+    fn undeclared_mode_rejects_recipient_invocation_mismatches_and_multi_calls() {
+        for (recipient, invoke) in [
+            ("web_search", "lookup"),
+            ("lookup", "web_search"),
+            ("web_search", "web_fetch"),
+            ("web_search", "web_search.web_search"),
+            ("foo.foo", "foo"),
+        ] {
+            let mut p = parser().with_allow_undeclared_tools(true);
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls><|eom|>"#
+            );
+            let err = try_feed(&mut p, &text, 0)
+                .expect_err(&format!("expected mismatch error for {recipient} vs {invoke}"));
+            assert!(
+                err.to_string().contains("does not match"),
+                "unexpected error for {recipient} vs {invoke}: {err}"
+            );
+        }
+
+        let mut p = parser_with_options(OutputStart::RecipientHeader, vec![], true);
+        let err = try_feed(
+            &mut p,
+            r#" to=tool<|message|><atem:function_calls><atem:invoke name="a"></atem:invoke><atem:invoke name="b"></atem:invoke></atem:function_calls><|eom|>"#,
+            0,
+        )
+        .expect_err("multiple invocations must fail");
+        assert_eq!(
+            err.to_string(),
+            "recipient frames require exactly one ATEM invocation"
+        );
+    }
+
+    #[test]
+    fn undeclared_mode_rejects_ambiguous_bare_dotted_and_doubled_names() {
+        let dotted_ambiguous = vec![
+            json!({"type": "function", "function": {"name": "a__lookup.lookup", "namespace": "a", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "b__lookup.lookup", "namespace": "b", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        for (recipient, invoke) in [("lookup.lookup", "lookup.lookup"), ("tool", "lookup.lookup")] {
+            let mut p = parser_with_options(OutputStart::RecipientHeader, dotted_ambiguous.clone(), true);
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls><|eom|>"#
+            );
+            let err = try_feed(&mut p, &text, 0).expect_err("ambiguous dotted name must fail");
+            assert!(err.to_string().contains("ambiguous"), "{err}");
+        }
+        let mut p = parser_with_options(OutputStart::ToolBody, dotted_ambiguous, true);
+        let err = try_feed(
+            &mut p,
+            r#"<atem:function_calls><atem:invoke name="lookup.lookup"></atem:invoke></atem:function_calls><|eom|>"#,
+            0,
+        )
+        .expect_err("ambiguous dotted ToolBody invocation must fail");
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+
+        let bare_ambiguous = vec![
+            json!({"type": "function", "function": {"name": "a__lookup", "namespace": "a", "parameters": {"type": "object", "properties": {}}}}),
+            json!({"type": "function", "function": {"name": "b__lookup", "namespace": "b", "parameters": {"type": "object", "properties": {}}}}),
+        ];
+        for (recipient, invoke) in [
+            ("lookup", "lookup"),
+            ("tool", "lookup"),
+            ("lookup.lookup", "lookup.lookup"),
+            ("tool", "lookup.lookup"),
+        ] {
+            let mut p = parser_with_options(OutputStart::RecipientHeader, bare_ambiguous.clone(), true);
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls><|eom|>"#
+            );
+            let err = try_feed(&mut p, &text, 0)
+                .expect_err(&format!("ambiguous {recipient}/{invoke} must fail"));
+            assert!(err.to_string().contains("ambiguous"), "{err}");
+        }
+        for invoke in ["lookup", "lookup.lookup"] {
+            let mut p = parser_with_options(OutputStart::ToolBody, bare_ambiguous.clone(), true);
+            let text = format!(
+                r#"<atem:function_calls><atem:invoke name="{invoke}"></atem:invoke></atem:function_calls><|eom|>"#
+            );
+            let err = try_feed(&mut p, &text, 0)
+                .expect_err(&format!("ambiguous ToolBody {invoke} must fail"));
+            assert!(err.to_string().contains("ambiguous"), "{err}");
+        }
+    }
+
+    #[test]
+    fn undeclared_mode_keeps_unregistered_doubled_names_verbatim_and_normalizes_registered() {
+        // Unregistered doubled name stays verbatim.
+        for recipient in ["foo.foo", "tool"] {
+            let mut p = parser().with_allow_undeclared_tools(true);
+            let text = format!(
+                r#" to={recipient}<|message|><atem:function_calls><atem:invoke name="foo.foo"><atem:parameter name="n">0003</atem:parameter></atem:invoke></atem:function_calls><|eom|>"#
+            );
+            let events = feed(&mut p, &text, 0);
+            assert_eq!(single_call(&events), ("foo.foo", json!({"n": "0003"})));
+        }
+
+        // Registered doubled name still normalizes to canonical name with schema coercion.
+        for (recipient, invoke) in [
+            ("lookup", "lookup.lookup"),
+            ("lookup.lookup", "lookup"),
+            ("lookup.lookup", "lookup.lookup"),
+            ("tool", "lookup.lookup"),
+        ] {
+            let mut p = parser().with_allow_undeclared_tools(true);
+            let text = format!(
+                concat!(
+                    " to={recipient}<|message|><atem:function_calls>",
+                    "<atem:invoke name=\"{invoke}\">",
+                    "<atem:parameter name=\"text\">true</atem:parameter>",
+                    "<atem:parameter name=\"n\">0003</atem:parameter>",
+                    "<atem:parameter name=\"ok\">true</atem:parameter>",
+                    "</atem:invoke></atem:function_calls><|eom|>"
+                ),
+                recipient = recipient,
+                invoke = invoke,
+            );
+            let events = feed(&mut p, &text, 0);
+            assert_eq!(
+                single_call(&events),
+                ("lookup", json!({"text": "true", "n": 3, "ok": true}))
+            );
+        }
+    }
+
+    #[test]
+    fn undeclared_tool_calls_are_rejected_when_disallowed() {
+        // Declared tools present + undeclared named recipient.
+        let mut p = parser();
+        let err = try_feed(
+            &mut p,
+            r#" to=web_search<|message|><atem:function_calls><atem:invoke name="web_search"></atem:invoke></atem:function_calls><|eom|>"#,
+            0,
+        )
+        .expect_err("undeclared named recipient must fail when disallowed");
+        assert_eq!(err.to_string(), "recipient names an unavailable tool");
+
+        // Empty tools + undeclared named recipient or `to=tool`.
+        for header in ["recall", "tool"] {
+            let mut p = parser_with_options(OutputStart::RecipientHeader, vec![], false);
+            let text = format!(
+                r#" to={header}<|message|><atem:function_calls><atem:invoke name="recall"></atem:invoke></atem:function_calls><|eom|>"#
+            );
+            let err = try_feed(&mut p, &text, 0)
+                .expect_err(&format!("to={header} with tools=[] must fail when disallowed"));
+            assert_eq!(err.to_string(), "recipient names an unavailable tool");
+        }
+
+        // Declared tools + `to=tool` with undeclared invocation.
+        let mut p = parser();
+        assert!(
+            try_feed(
+                &mut p,
+                r#" to=tool<|message|><atem:function_calls><atem:invoke name="web_search"></atem:invoke></atem:function_calls><|eom|>"#,
+                0
+            )
+            .is_err()
+        );
+
+        // `OutputStart::ToolBody` with undeclared invocation (both with declared tools and `tools: []`).
+        for tools in [
+            vec![json!({"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}})],
+            vec![],
+        ] {
+            let mut p = parser_with_options(OutputStart::ToolBody, tools, false);
+            assert!(
+                try_feed(
+                    &mut p,
+                    r#"<atem:function_calls><atem:invoke name="web_search"></atem:invoke></atem:function_calls><|eom|>"#,
+                    0
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn output_pipeline_wires_allow_undeclared_tools_into_recipient_output() {
+        use crate::model::contract::{ToolParser, ToolParserKind};
+        use crate::output::{OutputConfig as PipelineConfig, OutputPipeline};
+
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::Atem,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        let controls = vec![
+            (1, START.into()),
+            (2, MESSAGE.into()),
+            (3, END.into()),
+            (4, TURN_END.into()),
+        ];
+
+        for allow in [false, true] {
+            let mut pipeline = OutputPipeline::new(PipelineConfig {
+                syntax: syntax.clone(),
+                control_tokens: controls.clone(),
+                structured_allows_tools: false,
+                allow_undeclared_tools: allow,
+                content: OutputConfig {
+                    structured: false,
+                    start: OutputStart::RecipientHeader,
+                    tools: vec![],
+                },
+            });
+            pipeline.push(Input::Text(" to=web_search")).unwrap();
+            pipeline.push(Input::Token(2)).unwrap();
+            let header = pipeline.push(Input::Text(MESSAGE));
+            if !allow {
+                assert_eq!(
+                    header.unwrap_err().to_string(),
+                    "recipient names an unavailable tool"
+                );
+                continue;
+            }
+            header.unwrap();
+            let mut events = pipeline
+                .push(Input::Text(
+                    r#"<atem:function_calls><atem:invoke name="web_search"><atem:parameter name="q">rust</atem:parameter></atem:invoke></atem:function_calls>"#,
+                ))
+                .unwrap();
+            pipeline.push(Input::Token(3)).unwrap();
+            events.extend(pipeline.push(Input::Text(END)).unwrap());
+            events.extend(pipeline.finish(Termination::Eos).unwrap());
+            assert_eq!(single_call(&events), ("web_search", json!({"q": "rust"})));
+        }
     }
 }

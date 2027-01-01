@@ -435,6 +435,8 @@ fn prepare_inference_inner(
             ToolChoice::Auto | ToolChoice::Required => true,
         }
     };
+    let mut namespaced_tools: std::collections::HashMap<String, (&str, &str)> =
+        std::collections::HashMap::new();
     let unique_bare_aliases: std::collections::HashMap<String, (&str, &str)> =
         if request.tools.iter().any(|t| t.namespace.is_some()) {
             let mut exact_native_names =
@@ -442,21 +444,21 @@ fn prepare_inference_inner(
             let mut bare_ns_counts: std::collections::HashMap<&str, usize> =
                 std::collections::HashMap::new();
             for tool in &request.tools {
-                exact_native_names.insert(tool.native_name());
-                if tool.namespace.is_some() {
-                    *bare_ns_counts.entry(tool.name.as_str()).or_insert(0) += 1;
+                let native = tool.native_name();
+                exact_native_names.insert(native.clone());
+                if let Some(ns) = tool.namespace.as_deref() {
+                    let bare = tool.name.as_str();
+                    *bare_ns_counts.entry(bare).or_insert(0) += 1;
+                    namespaced_tools.insert(native, (ns, bare));
                 }
             }
-            request
-                .tools
+            namespaced_tools
                 .iter()
-                .filter_map(|tool| {
-                    let ns = tool.namespace.as_deref()?;
-                    let bare = tool.name.as_str();
+                .filter_map(|(native, &(ns, bare))| {
                     if !exact_native_names.contains(bare)
                         && bare_ns_counts.get(bare).copied() == Some(1)
                     {
-                        Some((tool.native_name(), (ns, bare)))
+                        Some((native.clone(), (ns, bare)))
                     } else {
                         None
                     }
@@ -466,6 +468,7 @@ fn prepare_inference_inner(
             std::collections::HashMap::new()
         };
     if let Some(out) = output.as_mut() {
+        out.allow_undeclared_tools = request.tool_choice == ToolChoice::Auto;
         if has_deferred_tools && request.tool_choice != ToolChoice::None {
             out.content.tools = request
                 .tools
@@ -482,11 +485,30 @@ fn prepare_inference_inner(
                     .is_some_and(|name| tools.iter().any(|allowed| allowed == name))
             });
         }
-        if !unique_bare_aliases.is_empty() {
+        if !namespaced_tools.is_empty() {
+            // Preserve namespace metadata for unique bare aliases and for ambiguous
+            // sibling groups that remain together (`>= 2` entries for the same bare
+            // name) so `lookup_tool_function` detects ambiguity instead of falling
+            // through. Single remaining members of an ambiguous group omit namespace
+            // metadata so filtered views never falsely resolve the bare name.
+            let mut remaining_bare_counts: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            for entry in &out.content.tools {
+                if let Some(native_name) = entry
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    && let Some(&(_, bare)) = namespaced_tools.get(native_name)
+                {
+                    *remaining_bare_counts.entry(bare).or_insert(0) += 1;
+                }
+            }
             for entry in &mut out.content.tools {
                 if let Some(function) = entry.get_mut("function").and_then(Value::as_object_mut)
                     && let Some(native_name) = function.get("name").and_then(Value::as_str)
-                    && let Some(&(ns, _)) = unique_bare_aliases.get(native_name)
+                    && let Some(&(ns, bare)) = namespaced_tools.get(native_name)
+                    && (unique_bare_aliases.contains_key(native_name)
+                        || remaining_bare_counts.get(bare).copied().unwrap_or(0) >= 2)
                 {
                     function.insert("namespace".into(), Value::String(ns.to_owned()));
                 }
