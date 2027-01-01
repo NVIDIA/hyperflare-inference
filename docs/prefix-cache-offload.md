@@ -179,7 +179,17 @@ record):
   inputs, one eighth of the warm budget (rounded down to 4 KiB) goes to ordinary
   CPU memory for prepared inputs and the rest holds checkpoint slots (text-only
   cores give all warm bytes to checkpoints), plus a separate bounded CPU input
-  serialization window even at warm `0`. Cache sizing reserves **1/512 of host
+  serialization window even at warm `0`. Setting `--prefix-cache-input-memory`
+  (`[prefix_cache] input_memory`, `0` or at least `4K` / 4096 bytes; requires an
+  active offload tier) overrides that derived share with an explicit ordinary
+  CPU RAM budget (rounded down to 4 KiB) decoupled from `--prefix-cache-memory`:
+  `memory_bytes` remains 100% available for registered KV checkpoints,
+  uncompressed pool-only servers (`--prefix-cache-memory 0 --prefix-cache-pool ...`)
+  can retain prepared multimodal inputs in ordinary unpinned CPU RAM without
+  allocating CUDA-registered checkpoint slabs or disabling zero-copy
+  `PoolOnlyMode::DirectGpu`, and the override adds zero CUDA-mapped page-table
+  overhead. When both resolved input memory and local disk are zero, no idle
+  `InputStore` is spawned. Cache sizing reserves **1/512 of host
   memory mapped into each GPU** (for CUDA VMM page tables: a rank's share of a
   split pool, or the whole registered pool including intake; pageable disk
   intake maps zero bytes into GPU page tables) plus a per-owner

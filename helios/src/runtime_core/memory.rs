@@ -3188,9 +3188,10 @@ pub(super) fn plan_prefix_cache_overhead(
     integrated: Option<u64>,
     max_sequence_pages: Option<NonZeroU64>,
     minimum_pages: u64,
-    initial_host_budget: impl FnOnce(u64) -> Result<u64>,
+    mut initial_host_budget: impl FnMut(u64) -> Result<u64>,
 ) -> Result<PrefixCachePlan> {
     cfg.validate_compression()
+        .and_then(|()| cfg.validate_input_memory())
         .map_err(|error| invalid(error.to_string()))?;
     let capture = cfg.pool_only_uses_capture_buffer() && shard.is_none();
     let compression_requested = cfg.compression != crate::offload::KvCompression::Off;
@@ -3276,14 +3277,35 @@ pub(super) fn plan_prefix_cache_overhead(
     } else {
         0
     };
-    let (device_bytes, offload_host, tier_host) = if cfg.enabled() {
+    let (device_bytes, offload_host, tier_host, extra_input) = if cfg.enabled() {
         let layout = flare_selene::Layout::new(geometry)?;
         let staging = input_window;
-        let initial_budget = initial_host_budget(if capture {
+        let extra_input = cfg.extra_input_host_bytes(staging != 0);
+        let index = if staging == 0 {
             0
         } else {
-            cfg.memory_bytes.unwrap_or(0)
-        })?;
+            flare_selene::input::INDEX_HEADROOM_BYTES
+        };
+        // Deduct fixed non-intake host costs before sizing variable intake slots when explicit
+        // `input_memory_bytes` enforces the total host cap, so tight budgets clamp intake cleanly
+        // rather than overshooting and failing the final `host_future <= total_host_budget` check.
+        let fixed_host_overhead = if extra_input > 0 {
+            index
+                .saturating_add(restore_host)
+                .saturating_add(input_window)
+                .saturating_add(source_window)
+        } else {
+            0
+        };
+        let initial_budget = initial_host_budget(
+            (if capture {
+                0
+            } else {
+                cfg.memory_bytes.unwrap_or(0)
+            })
+            .saturating_add(extra_input)
+            .saturating_add(fixed_host_overhead),
+        )?;
         let (device, tier_host) = cfg.headroom_with_inputs_for_budget(
             rank_count,
             &layout,
@@ -3300,20 +3322,26 @@ pub(super) fn plan_prefix_cache_overhead(
         let device = device
             .checked_add(codec_device)
             .ok_or_else(|| invalid("GPU codec workspace overflows device memory"))?;
-        let index = if staging == 0 {
-            0
-        } else {
-            flare_selene::input::INDEX_HEADROOM_BYTES
-        };
         let host = tier_host
             .checked_add(index)
             .and_then(|n| n.checked_add(restore_host))
             .ok_or_else(|| invalid("prepared input staging overflows host memory"))?;
-        (device, host, tier_host)
+        (device, host, tier_host, extra_input)
     } else {
-        (0, 0, 0)
+        (0, 0, 0, 0)
     };
     let host_future = planned_host_future(offload_host, input_window, source_window)?;
+    if extra_input > 0 {
+        let total_host_budget = initial_host_budget(0)?;
+        if host_future > total_host_budget {
+            return Err(crate::Error::execution(
+                crate::ExecutionError::Capacity,
+                format!(
+                    "prefix cache host memory ({host_future} bytes, including {extra_input} bytes explicit input cache) exceeds available host budget ({total_host_budget} bytes)"
+                ),
+            ));
+        }
+    }
     Ok(PrefixCachePlan {
         codec_profile,
         device_bytes,
@@ -4611,6 +4639,11 @@ impl NativeModel {
         } else {
             vec![0; cores.len()]
         };
+        // `tier_host` includes ordinary CPU `extra_input` RAM for `InputStore`, whereas
+        // capture/intake slab sizing and `headroom_inner(..., budget_override)` budget ONLY
+        // the CUDA-registered KV transfer/capture slab (`extra_input` is added separately).
+        let extra_input = cfg.extra_input_host_bytes(input_window != 0);
+        let slab_tier_host = tier_host.saturating_sub(extra_input);
         let capture_layout = capture
             .then(|| flare_selene::Layout::new(&geometry))
             .transpose()?;
@@ -4622,7 +4655,7 @@ impl NativeModel {
             capture_growth(
                 layout,
                 capture_chain_pages(pages, max_sequence_pages?),
-                tier_host,
+                slab_tier_host,
                 host_free,
                 shared,
             )
@@ -4649,7 +4682,7 @@ impl NativeModel {
                     ceiling.map_or(extent, |limit| limit.maximum.min(extent)),
                     max_sequence_pages,
                 ),
-                tier_host,
+                slab_tier_host,
             )
             .ok_or_else(|| invalid("capture buffer size overflow"))?,
             _ => 0,
@@ -5004,9 +5037,9 @@ impl NativeModel {
             let chain_bytes = capture_chain_pages(pages, max_sequence_pages.unwrap())
                 .saturating_add(layout.row_slots() as u64)
                 .saturating_mul(layout.page_record_bytes);
-            Some(tier_host.max(chain_bytes))
+            Some(slab_tier_host.max(chain_bytes))
         } else if cfg.enabled() {
-            Some(tier_host.saturating_sub(cfg.memory_bytes.unwrap_or(0)))
+            Some(slab_tier_host.saturating_sub(cfg.memory_bytes.unwrap_or(0)))
         } else {
             None
         };
@@ -6330,6 +6363,105 @@ pub(super) mod tests {
         };
         assert!(matches!(plan(required - 1), Err(crate::Error::Execution(crate::ExecutionError::Capacity(_)))));
         assert!(plan(required).is_ok());
+
+        // Explicit `input_memory_bytes` adds ordinary CPU host budget without inflating
+        // CUDA-registered intake/capture slab planning, clamps tight disk intake cleanly
+        // after fixed non-intake overhead, and fails closed on oversized budgets.
+        let mib = 1u64 << 20;
+        let explicit_input = 256 * mib;
+        let input_window = 16 * mib;
+        let index = flare_selene::input::INDEX_HEADROOM_BYTES;
+        let disk_cfg = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(0),
+            input_memory_bytes: Some(explicit_input),
+            disk: Some(std::path::PathBuf::from("/tmp/selene-test-disk")),
+            ..Default::default()
+        };
+        // Tight host budget between minimum intake and target intake for active=64:
+        // fixed overhead (index + input_window) is deducted BEFORE sizing variable intake so
+        // plan_prefix_cache_overhead clamps intake cleanly instead of failing with Capacity.
+        let intake_cap = 200 * layout.page_record_bytes;
+        let total_host = explicit_input + intake_cap + index + input_window;
+        let disk_plan = plan_prefix_cache_overhead(
+            &disk_cfg,
+            &geometry,
+            1,
+            64,
+            input_window,
+            0,
+            None,
+            None,
+            NonZeroU64::new(pages),
+            pages,
+            |future| Ok(total_host.saturating_sub(future)),
+        )
+        .unwrap();
+        assert!(disk_plan.host_future <= total_host);
+        assert_eq!(disk_plan.tier_host, intake_cap + explicit_input);
+        let slab_tier_host = disk_plan
+            .tier_host
+            .saturating_sub(disk_cfg.extra_input_host_bytes(input_window != 0));
+        assert_eq!(slab_tier_host, intake_cap);
+
+        // Compressed pool-only + explicit input: capture_host_growth against slab_tier_host
+        // reflects true slab growth rather than masking it behind `extra_input`.
+        let comp_input_cfg = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(0),
+            input_memory_bytes: Some(explicit_input),
+            compression: crate::offload::KvCompression::Cpu,
+            pool: Some(crate::offload::PoolOptions::new("127.0.0.1:9001")),
+            ..Default::default()
+        };
+        // Budget comfortably covers required capture chain + explicit input + fixed codec/index overhead.
+        let comp_total = explicit_input + required + index + input_window + (64 * mib);
+        let comp_plan = plan_prefix_cache_overhead(
+            &comp_input_cfg,
+            &geometry,
+            1,
+            2,
+            input_window,
+            0,
+            None,
+            None,
+            NonZeroU64::new(pages),
+            pages,
+            |future| Ok(comp_total.saturating_sub(future)),
+        )
+        .unwrap();
+        assert!(comp_plan.host_future <= comp_total);
+        let comp_slab = comp_plan
+            .tier_host
+            .saturating_sub(comp_input_cfg.extra_input_host_bytes(input_window != 0));
+        assert!(comp_slab >= required);
+        let grown_pages = pages + 512;
+        let grown_bytes = (grown_pages + layout.row_slots() as u64) * layout.page_record_bytes;
+        let growth = capture_host_growth(&layout, grown_pages, comp_slab).unwrap();
+        assert_eq!(growth, grown_bytes.saturating_sub(comp_slab));
+
+        // Discrete non-pool oversized explicit input_memory_bytes fails closed with Capacity.
+        let oversized_cfg = crate::offload::PrefixCacheOffload {
+            memory_bytes: Some(1 << 30),
+            input_memory_bytes: Some(300u64 << 30),
+            ..Default::default()
+        };
+        let err = plan_prefix_cache_overhead(
+            &oversized_cfg,
+            &geometry,
+            1,
+            2,
+            input_window,
+            0,
+            None,
+            None,
+            NonZeroU64::new(pages),
+            pages,
+            |future| Ok((200u64 << 30).saturating_sub(future)),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::Error::Execution(crate::ExecutionError::Capacity(_))
+        ));
     }
 
     #[test]

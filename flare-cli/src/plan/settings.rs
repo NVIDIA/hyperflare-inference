@@ -88,6 +88,7 @@ impl Source {
 pub(super) struct PrefixCache {
     pub enabled: bool,
     pub memory_bytes: Option<u64>,
+    pub input_memory_bytes: Option<u64>,
     pub disk: bool,
     pub disk_limit_bytes: Option<u64>,
     pub pool: bool,
@@ -112,6 +113,7 @@ impl From<&LoadOptions> for PrefixCache {
         Self {
             enabled: cfg.enabled(),
             memory_bytes: cfg.memory_bytes,
+            input_memory_bytes: cfg.input_memory_bytes,
             disk: cfg.disk.is_some() && cfg.disk_limit != Some(0),
             disk_limit_bytes: cfg.disk_limit,
             pool: cfg.pool.is_some(),
@@ -212,6 +214,11 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
         (
             "prefix_cache_memory",
             args.prefix_cache_memory.is_some(),
+            "default",
+        ),
+        (
+            "prefix_cache_input_memory",
+            args.prefix_cache_input_memory.is_some(),
             "default",
         ),
         (

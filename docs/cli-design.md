@@ -451,7 +451,12 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 - **Host prefix cache and pool.** See
   [tiered prefix cache offload](prefix-cache-offload.md) and
   `flare-cli/src/cli.rs` for `--lossless-kv-compression off|cpu|gpu`,
-  `--prefix-cache-memory`, `--prefix-cache-disk`, `--prefix-cache-disk-limit`,
+  `--prefix-cache-memory`, `--prefix-cache-input-memory` (`[prefix_cache]
+  input_memory`: `0` or at least `4K`, requires an active offload tier; explicit
+  ordinary CPU RAM budget for prepared multimodal inputs decoupled from
+  `--prefix-cache-memory`, preserving full checkpoint memory and
+  `PoolOnlyMode::DirectGpu` at warm `0`), `--prefix-cache-disk`,
+  `--prefix-cache-disk-limit`,
   `--prefix-cache-max-age`, `--prefix-cache-drain-on-shutdown[=VAL]` (bare
   means `on`; value requires `=`), `--prefix-cache-pool ADDRESS` (`[prefix_cache]
   pool`: `unix:PATH`, `HOST:PORT`, or `tls:HOST:PORT`),

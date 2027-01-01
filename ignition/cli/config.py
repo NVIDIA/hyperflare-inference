@@ -32,7 +32,7 @@ _SECTIONS = {
     "memory": {"reserve": str, "limit": str, "kv_cache_limit": str,
                "pool_vram": str, "pool_ram": str, "kv_cache_extend": str},
     "preparation": {"compile_workers": int, "autotune_effort": str, "checkpoint_token_file": str, "checkout": str},
-    "prefix_cache": {"memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
+    "prefix_cache": {"memory": str, "input_memory": str, "disk_limit": str, "drain_on_shutdown": str, "max_age": str,
                      "compression": str, "background_batch_bytes": str,
                      "pool": str, "pool_ca": str, "pool_cert": str, "pool_key": str,
                      "pool_token_file": str},
@@ -73,7 +73,7 @@ _BUILT_IN = {
     "preparation.autotune_effort": "default",
     "preparation.checkpoint_token_file": "~/.config/flare/agent.token",
     "preparation.checkout": "",
-    "prefix_cache.memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
+    "prefix_cache.memory": "", "prefix_cache.input_memory": "", "prefix_cache.disk_limit": "", "prefix_cache.drain_on_shutdown": "", "prefix_cache.max_age": "off",
     "prefix_cache.compression": "off",
     "prefix_cache.background_batch_bytes": "",
     "prefix_cache.pool": "", "prefix_cache.pool_ca": "",
@@ -416,7 +416,7 @@ class Configuration:
         kv_extend = configuration.get("memory.kv_cache_extend").value
         if _trim_rust(kv_extend):
             _validate_kv_cache_extend(kv_extend, "memory kv_cache_extend")
-        for key in ("prefix_cache.memory", "prefix_cache.disk_limit"):
+        for key in ("prefix_cache.memory", "prefix_cache.input_memory", "prefix_cache.disk_limit"):
             if _trim_rust(configuration.get(key).value):
                 parse_size(configuration.get(key).value, key.replace(".", " "))
         background_batch = configuration.get("prefix_cache.background_batch_bytes").value

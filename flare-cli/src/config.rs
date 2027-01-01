@@ -182,6 +182,12 @@ impl Configuration {
                     "prefix_cache.memory",
                 )?;
             }
+            if serving.prefix_cache_input_memory.is_none() {
+                serving.prefix_cache_input_memory = size(
+                    nonempty(self.prefix_cache.input_memory.as_deref()),
+                    "prefix_cache.input_memory",
+                )?;
+            }
             if serving.prefix_cache_background_batch_bytes.is_none() {
                 serving.prefix_cache_background_batch_bytes = nonempty(
                     self.prefix_cache.background_batch_bytes.as_deref(),

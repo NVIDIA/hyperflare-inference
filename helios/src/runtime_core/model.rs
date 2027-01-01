@@ -3513,6 +3513,10 @@ impl NativeModel {
         integrated: Option<u64>,
         max_sequence_pages: Option<NonZeroU64>,
     ) -> Result<()> {
+        options
+            .prefix_cache
+            .validate_input_memory()
+            .map_err(|error| invalid(error.to_string()))?;
         if !options.prefix_cache.enabled() {
             return Ok(());
         }
@@ -4533,6 +4537,7 @@ mod tests {
             crate::offload::PrefixCacheOffload {
                 compression: Default::default(),
                 memory_bytes: Some(0),
+                input_memory_bytes: None,
                 disk: Some("unopened-prefix-cache".into()),
                 disk_limit: Some(0),
                 drain_on_shutdown: Default::default(),

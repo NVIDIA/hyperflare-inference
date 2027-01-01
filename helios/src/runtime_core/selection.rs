@@ -150,6 +150,7 @@ impl LoadOptions {
     pub(super) fn validate_limits(&self, prefill_chunk_size: Option<u64>) -> Result<()> {
         self.prefix_cache
             .validate_compression()
+            .and_then(|()| self.prefix_cache.validate_input_memory())
             .and_then(|()| self.prefix_cache.validate_topology(self.cluster_rank.is_some()))
             .map_err(|error| invalid(error.to_string()))?;
         if self.mtp_verification_token_budget.is_some()

@@ -861,6 +861,10 @@ impl DeploymentCapabilities {
                 ));
             }
         }
+        options
+            .prefix_cache
+            .validate_input_memory()
+            .map_err(|err| format!("{}: {err}", self.deployment_id))?;
         if options.prefix_cache.compression != crate::offload::KvCompression::Off {
             options
                 .prefix_cache
@@ -1006,7 +1010,7 @@ impl DeploymentCapabilities {
         minimum_pages: u64,
         integrated: Option<u64>,
         options: &LoadOptions,
-        initial_host_budget: impl FnOnce(u64) -> Result<u64>,
+        initial_host_budget: impl FnMut(u64) -> Result<u64>,
     ) -> Result<PrefixCachePlan> {
         let cfg = &options.prefix_cache;
         let shard = self
@@ -1039,15 +1043,27 @@ impl DeploymentCapabilities {
             .all(|rank| rank.state_row_unit_bytes > 0 && !rank.kv_planes.is_empty());
         if !complete_geometry {
             let mem = cfg.memory_bytes.unwrap_or(0);
-            let host_future = mem
+            let extra_input = cfg.extra_input_host_bytes(self.input_window_bytes != 0);
+            let index = if self.input_window_bytes == 0 {
+                0
+            } else {
+                flare_selene::input::INDEX_HEADROOM_BYTES
+            };
+            let tier_host = mem
+                .checked_add(extra_input)
+                .ok_or_else(|| invalid("prefix cache host memory overflows"))?;
+            let offload_host = tier_host
+                .checked_add(index)
+                .ok_or_else(|| invalid("prefix cache host memory overflows"))?;
+            let host_future = offload_host
                 .checked_add(self.input_window_bytes)
                 .and_then(|n| n.checked_add(self.source_window_bytes))
                 .ok_or_else(|| invalid("prefix cache host memory overflows"))?;
             return Ok(PrefixCachePlan {
                 codec_profile: None,
                 device_bytes: 0,
-                offload_host: mem,
-                tier_host: mem,
+                offload_host,
+                tier_host,
                 host_future,
             });
         }
@@ -1864,6 +1880,7 @@ fn evaluate_memory(
     options
         .prefix_cache
         .validate_compression()
+        .and_then(|()| options.prefix_cache.validate_input_memory())
         .map_err(|error| invalid(error.to_string()))?;
     if devices.is_empty() {
         return Ok(Feasibility::Feasible);
