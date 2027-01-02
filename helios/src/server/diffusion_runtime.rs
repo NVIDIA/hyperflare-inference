@@ -2015,6 +2015,12 @@ impl DiffusionWorker {
         }
     }
 
+    fn has_undrained_image_preparation(&self) -> bool {
+        self.image_preparation
+            .as_ref()
+            .is_some_and(super::runtime::ImagePreparation::has_undrained_work)
+    }
+
     fn sleeping_level(&self) -> Option<SleepLevel> {
         let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
         if !status.is_sleeping {
@@ -2246,6 +2252,14 @@ impl DiffusionWorker {
             self.fail_waiting_cohort(&target, &err);
             return Ok(true);
         };
+        if self.has_undrained_image_preparation() {
+            let err = Error::execution(
+                ExecutionError::Drain,
+                "cannot switch dynamic adapter cohort after image preparation left a CUDA stream undrained",
+            );
+            self.fail_waiting_cohort(&target, &err);
+            return Ok(true);
+        }
         executor.synchronize_idle()?;
         let switch_result = {
             let _channel_pause = ChannelPauseGuard::enter(self.adapter_pause_epoch.as_ref());
@@ -2441,11 +2455,7 @@ impl DiffusionWorker {
             }
         }
         self.update_metrics();
-        if self
-            .image_preparation
-            .as_ref()
-            .is_some_and(super::runtime::ImagePreparation::has_undrained_work)
-        {
+        if self.has_undrained_image_preparation() {
             return Err(Error::execution(
                 ExecutionError::Drain,
                 "cannot enter VMM GPU sleep after image preparation left a CUDA stream undrained",
@@ -7406,5 +7416,276 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(pause_epoch.load(Ordering::Acquire) & 1, 0);
+    }
+
+    #[test]
+    fn diffusion_adapter_cohort_switch_fails_closed_after_undrained_image_preparation() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec,
+            AdapterSwitchOutcome, ResolvedAdapter,
+        };
+
+        struct RecordingAdapter {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+        }
+        impl AdapterController for RecordingAdapter {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+            fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                *self.active.lock().unwrap() = target.clone();
+                self.switches.lock().unwrap().push(target.clone());
+                Ok(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: false,
+                    reloaded_bytes: 0,
+                    phases_executed: 1,
+                    elapsed_ms: 0.1,
+                })
+            }
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        struct CountingDiffusionExecutor {
+            inner: MockDiffusionExecutor,
+            peer_adapter_calls: usize,
+        }
+        impl DiffusionExecutor for CountingDiffusionExecutor {
+            fn can_submit_step(
+                &self,
+                graph: usize,
+                requires_empty_queue: bool,
+                blocks_following: bool,
+            ) -> bool {
+                self.inner
+                    .can_submit_step(graph, requires_empty_queue, blocks_following)
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                self.inner.next_fence()
+            }
+            fn submit_step(
+                &mut self,
+                graph: usize,
+                uploads: &[Upload<'_>],
+                requires_empty_queue: bool,
+                blocks_following: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner
+                    .submit_step(graph, uploads, requires_empty_queue, blocks_following)
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn has_async_transfers(&self) -> bool {
+                self.inner.has_async_transfers()
+            }
+            fn synchronize_idle(&self) -> Result<()> {
+                self.inner.synchronize_idle()
+            }
+            fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+                self.inner.validate_peers_sleep(level)
+            }
+            fn sleep_peers(
+                &mut self,
+                level: SleepLevel,
+                timeout: Duration,
+            ) -> Result<Option<SleepOutcome>> {
+                self.inner.sleep_peers(level, timeout)
+            }
+            fn downgrade_peers(&mut self, timeout: Duration) -> Result<Option<SleepOutcome>> {
+                self.inner.downgrade_peers(timeout)
+            }
+            fn wake_peers(
+                &mut self,
+                current_level: SleepLevel,
+                timeout: Duration,
+            ) -> Result<Option<WakeOutcome>> {
+                self.inner.wake_peers(current_level, timeout)
+            }
+            fn apply_adapter_peers(
+                &mut self,
+                _target: &AdapterCohort,
+                _timeout: Duration,
+            ) -> Result<Option<AdapterSwitchOutcome>> {
+                self.peer_adapter_calls += 1;
+                Ok(None)
+            }
+            fn close(&mut self) -> Shutdown {
+                self.inner.close()
+            }
+        }
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        let resolution = catalog.resolutions[0];
+        let scheduler =
+            DiffusionScheduler::new(catalog, DiffusionPolicyConfig::default()).unwrap();
+        let inputs = DiffusionInputs::new(&config, &manifest).unwrap();
+        let (req_tx, req_rx) = mpsc::sync_channel(4);
+        let (_admin_tx, admin_rx) = mpsc::sync_channel(4);
+        let adapter_ctrl = Arc::new(RecordingAdapter {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+        });
+        let adapter_slot: Arc<OnceLock<Arc<dyn AdapterController>>> = Arc::new(OnceLock::new());
+        let _ = adapter_slot.set(adapter_ctrl.clone());
+        let metrics = Arc::new(crate::server::metrics::Metrics::new(0, 0, 0, 0));
+        let mut worker = DiffusionWorker::new(
+            Arc::new(config),
+            scheduler,
+            inputs,
+            None,
+            req_rx,
+            Arc::new(Mutex::new(DiffusionAdmissionGate {
+                accepting: true,
+                sender: req_tx,
+            })),
+            admin_rx,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
+            metrics.clone(),
+            Arc::new(OnceLock::new()),
+            Arc::new(Mutex::new(SleepStatus::default())),
+            Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE)),
+            Arc::new(AtomicU64::new(0)),
+            adapter_slot,
+        );
+        let image_prep = crate::server::runtime::ImagePreparation::new(None);
+        image_prep.note_drain_error(&Error::execution(
+            ExecutionError::Drain,
+            "undrained NVDEC stream",
+        ));
+        worker.image_preparation = Some(image_prep);
+        assert!(worker.has_undrained_image_preparation());
+
+        let mut exec = CountingDiffusionExecutor {
+            inner: MockDiffusionExecutor::new(
+                manifest,
+                Arc::new(|w, h, seed| vec![seed as u8; (w * h * 3) as usize]),
+            ),
+            peer_adapter_calls: 0,
+        };
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "style-a".into(),
+            adapter_name: "style-a".into(),
+            core_id: [0x22; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        let make_incoming = |seed: u64, cohort: AdapterCohort| {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let request = DiffusionRequest {
+                prompt_tokens: vec![1, 2, 3],
+                prompt_positions: Vec::new(),
+                vision_token_indices: Vec::new(),
+                vision_images: Vec::new(),
+                resolution_index: 0,
+                total_steps: 1,
+                seed,
+                partial_images: 0,
+                core_parameters: Default::default(),
+                cohort,
+            };
+            let job = metrics.media.diffusion(&request, resolution);
+            let item = IncomingDiffusion {
+                job,
+                _capacity: None,
+                arrival_ns: 0,
+                request,
+                events: tx,
+                cancelled: cancelled.clone(),
+                failure: Arc::new(Mutex::new(None)),
+            };
+            (item, rx, cancelled)
+        };
+
+        // 1. Active-cohort (Base) request still admits without touching VMM or switching cohorts.
+        let (base_item, _base_rx, _) = make_incoming(1, AdapterCohort::base());
+        let (cohort_item, mut cohort_rx, _) = make_incoming(2, cohort_a.clone());
+        let (cancelled_item, _cancelled_rx, cancelled_flag) = make_incoming(3, cohort_a.clone());
+        worker.waiting.push_back(cohort_item);
+        worker.waiting.push_back(cancelled_item);
+        worker.waiting.push_back(base_item);
+
+        assert!(
+            worker
+                .admit_waiting(&mut exec, crate::server::observation::monotonic_ns())
+                .unwrap()
+        );
+        assert_eq!(worker.active.iter().flatten().count(), 1);
+        assert_eq!(worker.waiting.len(), 2);
+        assert_eq!(exec.inner.sync_idle_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(exec.peer_adapter_calls, 0);
+        assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
+
+        // Drain the active Base request cleanly.
+        assert!(worker.submit_ready(&mut exec).unwrap());
+        assert!(worker.poll_completions(&mut exec).unwrap());
+        assert!(worker.submit_ready(&mut exec).unwrap());
+        assert!(worker.poll_completions(&mut exec).unwrap());
+        assert!(worker.submit_ready(&mut exec).unwrap());
+        assert!(worker.poll_completions(&mut exec).unwrap());
+        assert!(worker.active.iter().all(Option::is_none));
+        assert_eq!(exec.outstanding(), 0);
+
+        // 2. Now quiesced, attempting to switch to Cohort A fails closed with ExecutionError::Drain
+        //    without calling synchronize_idle, apply_adapter_peers, or adapter_controller.apply_cohort.
+        cancelled_flag.store(true, Ordering::Release);
+        let cancelled_before = metrics.cancelled.load(Ordering::Relaxed);
+        assert!(
+            worker
+                .admit_waiting(&mut exec, crate::server::observation::monotonic_ns())
+                .unwrap()
+        );
+        assert!(worker.waiting.is_empty());
+        assert_eq!(worker.active_cohort, AdapterCohort::base());
+        assert_eq!(exec.inner.sync_idle_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(exec.peer_adapter_calls, 0);
+        assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
+        assert_eq!(
+            metrics.cancelled.load(Ordering::Relaxed),
+            cancelled_before + 1
+        );
+        match cohort_rx.try_recv().unwrap() {
+            DiffusionEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
+            other => panic!("expected DiffusionEvent::Error(ExecutionError::Drain), got {other:?}"),
+        }
+
+        // 3. Reverse direction (active_cohort == Cohort A -> queued Base request) also refuses
+        //    in-place base weight reload while image preparation has undrained CUDA work.
+        worker.active_cohort = cohort_a.clone();
+        *adapter_ctrl.active.lock().unwrap() = cohort_a.clone();
+        let (base_after, mut base_after_rx, _) = make_incoming(4, AdapterCohort::base());
+        worker.waiting.push_back(base_after);
+        let sleep_err = worker
+            .drain_for_sleep(&mut exec, Duration::from_secs(1))
+            .unwrap_err();
+        assert!(matches!(sleep_err, Error::Execution(ExecutionError::Drain(_))));
+        assert!(worker.waiting.is_empty());
+        assert_eq!(worker.active_cohort, cohort_a);
+        assert_eq!(exec.inner.sync_idle_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(exec.peer_adapter_calls, 0);
+        assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
+        match base_after_rx.try_recv().unwrap() {
+            DiffusionEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
+            other => panic!("expected DiffusionEvent::Error(ExecutionError::Drain), got {other:?}"),
+        }
     }
 }

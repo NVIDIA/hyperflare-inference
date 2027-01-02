@@ -7307,6 +7307,14 @@ impl<'a> Worker<'a> {
             self.fail_waiting_cohort(&target, &err);
             return Ok(true);
         };
+        if self.has_undrained_image_preparation() {
+            let err = Error::execution(
+                ExecutionError::Drain,
+                "cannot switch dynamic adapter cohort after image preparation left a CUDA stream undrained",
+            );
+            self.fail_waiting_cohort(&target, &err);
+            return Ok(true);
+        }
         executor.synchronize_idle()?;
         let _channel_pause = PromotionEpochGuard::new(self.promotion_epoch);
         match super::models::apply_cohort_coordinated(

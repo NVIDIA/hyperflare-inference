@@ -29753,6 +29753,228 @@ fn handle_sleep_drains_queued_non_active_cohort_request_and_counts_cancelled_wai
     );
 }
 
+#[test]
+fn adapter_cohort_switch_fails_closed_after_undrained_image_preparation() {
+    use crate::execution::{
+        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+        ResolvedAdapter, SleepLevel,
+    };
+    use std::time::Duration;
+
+    struct RecordingAdapter {
+        active: Mutex<AdapterCohort>,
+        switches: Mutex<Vec<AdapterCohort>>,
+    }
+    impl AdapterController for RecordingAdapter {
+        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+            Ok(Vec::new())
+        }
+        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+            Ok(AdapterCohort::base())
+        }
+        fn active_cohort(&self) -> AdapterCohort {
+            self.active.lock().unwrap().clone()
+        }
+        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+            *self.active.lock().unwrap() = target.clone();
+            self.switches.lock().unwrap().push(target.clone());
+            Ok(AdapterSwitchOutcome {
+                switched: true,
+                restored_base: false,
+                reloaded_bytes: 0,
+                phases_executed: 1,
+                elapsed_ms: 0.1,
+            })
+        }
+        fn note_base_weights_restored(&self) {
+            *self.active.lock().unwrap() = AdapterCohort::base();
+        }
+    }
+
+    struct CountingAdapterExecutor {
+        manifest: ExecutionManifest,
+        sync_calls: std::sync::atomic::AtomicUsize,
+        peer_adapter_calls: usize,
+    }
+    impl RuntimeExecutor for CountingAdapterExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn synchronize_idle(&self) -> Result<()> {
+            self.sync_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn apply_adapter_peers(
+            &mut self,
+            _: &AdapterCohort,
+            _: Duration,
+        ) -> Result<Option<AdapterSwitchOutcome>> {
+            self.peer_adapter_calls += 1;
+            Ok(None)
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let mut exec = CountingAdapterExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        sync_calls: std::sync::atomic::AtomicUsize::new(0),
+        peer_adapter_calls: 0,
+    };
+    let sleep_ctrl = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(sleep_ctrl);
+    let adapter_ctrl = Arc::new(RecordingAdapter {
+        active: Mutex::new(AdapterCohort::base()),
+        switches: Mutex::new(Vec::new()),
+    });
+    let _ = worker.adapter_controller.set(adapter_ctrl.clone());
+
+    // 1. Trigger a real ImagePreparation ExecutionError::Drain result through
+    //    complete_image_preparation so preparing_image clears while undrained stays true.
+    let (img_req, mut img_gen) = fixture.incoming(vec![1, 2, 3], 1);
+    worker.enqueue(vec![img_req]);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    let img_handle = worker.active[0].as_ref().unwrap().request;
+    let (_job_tx, _job_rx) = mpsc::sync_channel::<ImagePreparationJob>(1);
+    let (res_tx, res_rx) = mpsc::sync_channel::<ImagePreparationResult>(1);
+    worker.image_preparation = Some(ImagePreparation {
+        sender: Some(_job_tx),
+        receiver: Some(res_rx),
+        stop: Arc::new(AtomicBool::new(false)),
+        undrained: Arc::new(AtomicBool::new(false)),
+        thread: None,
+    });
+    worker.preparing_image = Some(img_handle);
+    res_tx
+        .send((
+            img_handle,
+            Err(Error::execution(
+                ExecutionError::Drain,
+                "unconfirmed CUDA stream drain during image preparation",
+            )),
+        ))
+        .unwrap();
+    assert!(worker.complete_image_preparation().unwrap());
+    assert_eq!(worker.preparing_image, None);
+    assert!(worker.active[0].is_none());
+    assert!(worker.has_undrained_image_preparation());
+    assert!(matches!(
+        img_gen.events.try_recv().unwrap(),
+        GenerationEvent::Error(Error::Admission(AdmissionError::Unavailable(_)))
+    ));
+
+    let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "style-a".into(),
+        adapter_name: "style-a".into(),
+        core_id: [0x11; 32],
+        scale: 1.0,
+    }])
+    .unwrap();
+
+    // 2. While undrained, a matching active-cohort (Base) request still admits cleanly, while
+    //    waiting non-active-cohort requests wait until quiesced and then fail closed with
+    //    ExecutionError::Drain without calling synchronize_idle, apply_adapter_peers, or apply_cohort.
+    let (mut cohort_req, mut cohort_gen) = fixture.incoming(vec![4, 5, 6], 1);
+    cohort_req.prompt.cohort = cohort_a.clone();
+    let (mut cancelled_req, cancelled_gen) = fixture.incoming(vec![7, 8], 1);
+    cancelled_req.prompt.cohort = cohort_a.clone();
+    drop(cancelled_gen);
+    cancelled_req.cancelled.store(true, Ordering::Release);
+    let (base_req, _base_gen) = fixture.incoming(vec![9, 10], 1);
+    worker.enqueue(vec![cohort_req, cancelled_req, base_req]);
+
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert_eq!(worker.active.iter().flatten().count(), 1);
+    assert_eq!(worker.pending.len(), 2);
+    assert_eq!(exec.sync_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(exec.peer_adapter_calls, 0);
+    assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
+
+    // Finish and clear the active Base request so the runtime is quiesced for cohort switching.
+    let base_handle = worker.active[0].as_ref().unwrap().request;
+    worker.scheduler.cancel(base_handle).unwrap();
+    worker.clear_active_slot(0).unwrap();
+    assert!(worker.active.iter().all(Option::is_none));
+
+    let cancelled_before = fixture.metrics.cancelled.load(Ordering::Relaxed);
+    assert!(worker.admit_waiting(Some(&mut exec)).unwrap());
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active_cohort, AdapterCohort::base());
+    assert_eq!(exec.sync_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(exec.peer_adapter_calls, 0);
+    assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.metrics.cancelled.load(Ordering::Relaxed),
+        cancelled_before + 1
+    );
+    match cohort_gen.events.try_recv().unwrap() {
+        GenerationEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
+        other => panic!("expected GenerationEvent::Error(ExecutionError::Drain), got {other:?}"),
+    }
+
+    // 3. Reverse direction (active_cohort == Cohort A -> queued Base request) and handle_sleep:
+    //    handle_sleep drains the queued non-active-cohort request without switching weights and
+    //    then fails closed with ExecutionError::Drain instead of timing out or mutating VMM.
+    worker.active_cohort = cohort_a.clone();
+    *adapter_ctrl.active.lock().unwrap() = cohort_a.clone();
+    let (base_after, mut base_after_gen) = fixture.incoming(vec![11, 12], 1);
+    worker.enqueue(vec![base_after]);
+    let sleep_err = worker
+        .handle_sleep(
+            &mut exec,
+            SleepLevel::Level1,
+            Duration::from_secs(1),
+            None,
+            Some(false),
+        )
+        .unwrap_err();
+    assert!(matches!(sleep_err, Error::Execution(ExecutionError::Drain(_))));
+    assert!(worker.pending.is_empty());
+    assert_eq!(worker.active_cohort, cohort_a);
+    assert_eq!(exec.sync_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(exec.peer_adapter_calls, 0);
+    assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
+    match base_after_gen.events.try_recv().unwrap() {
+        GenerationEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
+        other => panic!("expected GenerationEvent::Error(ExecutionError::Drain), got {other:?}"),
+    }
+}
+
 fn chat_audio_request(fixture: &Fixture, tokens: Vec<u32>) -> (Incoming, Generation, String) {
     let audio = crate::model::PreparedAudioInput {
         sample_rate: 16_000,
