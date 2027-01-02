@@ -3139,10 +3139,53 @@ def test_capture_forwards_binds_target_device_for_probe_graph_capture_and_export
         "empty",
         lambda *args, **kwargs: SimpleNamespace(zero_=lambda: events.append(("probe_zero", active[0]))),
     )
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *a, **kw: None)
+    monkeypatch.setattr(capture, "_seed_capture_cublas_workspaces", lambda *a, **kw: None)
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: [])
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        capture.torch._C,
+        "_cuda_clearCublasWorkspaces",
+        lambda: events.append(("clear_cublas", active[0])),
+    )
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: None)
+
+    graph_pool = SimpleNamespace(id=(target, 70))
+    warmup_pool_obj = SimpleNamespace(id=(target, 71))
+    ws_pool_obj = SimpleNamespace(id=(target, 72))
+
+    @contextmanager
+    def tracking_transient():
+        events.append(("transient_enter", active[0]))
+        try:
+            yield
+        finally:
+            events.append(("transient_exit", active[0]))
+            storage.seal_low_window()
+
+    @contextmanager
+    def tracking_retain():
+        events.append(("retain_enter", active[0]))
+        try:
+            yield
+        finally:
+            events.append(("retain_exit", active[0]))
+
+    def tracking_warmup_pool():
+        events.append(("warmup_pool", active[0]))
+        return warmup_pool_obj
+
+    def tracking_ws_pool():
+        events.append(("cublas_workspace_pool", active[0]))
+        return ws_pool_obj
 
     storage = SimpleNamespace(
-        transient=nullcontext,
-        retain_transient_backing=nullcontext,
+        graph_pool=graph_pool,
+        transient=tracking_transient,
+        retain_transient_backing=tracking_retain,
+        warmup_pool=tracking_warmup_pool,
+        cublas_workspace_pool=tracking_ws_pool,
+        trim_unused=lambda: (events.append(("trim_unused", active[0])), 0)[1],
         integrated=True,
         seal_low_window=lambda: events.append(("seal_low_window", active[0])),
     )
@@ -3152,12 +3195,20 @@ def test_capture_forwards_binds_target_device_for_probe_graph_capture_and_export
         session=_session(),
         device=f"cuda:{target}",
         stream=stream,
-        pool=None,
+        pool=graph_pool,
         warmup_storage=storage,
         retain_graphs=True,
         compile_decoder=False,
     )
     try:
+        assert ("trim_unused", target) in events
+        assert ("warmup_pool", target) in events
+        assert ("cublas_workspace_pool", target) in events
+        assert ("retain_enter", target) in events
+        assert ("retain_exit", target) in events
+        assert ("transient_enter", target) in events
+        assert ("transient_exit", target) in events
+        assert ("clear_cublas", target) in events
         assert ("CUDAGraph", target, True) in events
         assert ("graph_ctx", target) in events
         assert ("record_export_graph", target) in events

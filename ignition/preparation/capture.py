@@ -1136,242 +1136,242 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     if len(set(names)) != len(names) or not set(names) <= functions.keys():
         raise ValueError("capture selection must name distinct prepared forwards")
     _check_capture_stream_available(device=device, stream=stream)
-    _trim_unused_storage(warmup_storage)
-    graphs, compiled = {}, {}
-    warmup = nullcontext if warmup_storage is None else warmup_storage.transient
-    retain = getattr(warmup_storage, "retain_transient_backing", None)
-    if not callable(retain) or getattr(warmup_storage, "_retention_scope", False):
-        retain = nullcontext
-    warm = _warmup_stream(device)
-    warmup_pool = warmup_storage.warmup_pool() if hasattr(warmup_storage, "warmup_pool") else None
-    if warmup_pool is not None:
-        _seed_warmup_workspaces(warm, device, warmup_pool)
-    else:
-        # Keep the 2-argument call for non-export callers and existing test stubs.
-        _seed_warmup_workspaces(warm, device)
-    trim_cublas = _should_trim_cublas_workspaces(warmup_storage, pool)
-    entry_snapshot = _cuda_memory_snapshot(device) if trim_cublas else None
-    pool_populated = (
-        _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=entry_snapshot)
-        if trim_cublas
-        else False
-    )
-    if trim_cublas and warmup_pool is not None and not pool_populated:
-        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage, pool=warmup_pool)
-    elif trim_cublas and pool_populated:
-        _seed_auxiliary_workspaces(
-            session, device, warmup_storage=warmup_storage, pool=warmup_storage.cublas_workspace_pool(),
+    with _cuda_device_scope(device):
+        _trim_unused_storage(warmup_storage)
+        graphs, compiled = {}, {}
+        warmup = nullcontext if warmup_storage is None else warmup_storage.transient
+        retain = getattr(warmup_storage, "retain_transient_backing", None)
+        if not callable(retain) or getattr(warmup_storage, "_retention_scope", False):
+            retain = nullcontext
+        warm = _warmup_stream(device)
+        warmup_pool = warmup_storage.warmup_pool() if hasattr(warmup_storage, "warmup_pool") else None
+        if warmup_pool is not None:
+            _seed_warmup_workspaces(warm, device, warmup_pool)
+        else:
+            # Keep the 2-argument call for non-export callers and existing test stubs.
+            _seed_warmup_workspaces(warm, device)
+        trim_cublas = _should_trim_cublas_workspaces(warmup_storage, pool)
+        entry_snapshot = _cuda_memory_snapshot(device) if trim_cublas else None
+        pool_populated = (
+            _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=entry_snapshot)
+            if trim_cublas
+            else False
         )
-    else:
-        _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
-    side_streams = set(_explicit_side_stream_handles(session, (warm, stream))) if trim_cublas else set()
-    cleared_after_compile = False
-    retired = False
-    try:
-        with ExitStack() as capture_scope:
-            if compile_decoder:
-                forward_ns = getattr(session, "forward_namespace", None)
-                if forward_ns is None:
-                    forward_ns = session.namespace
-                session_compile_gpus = getattr(session, "compile_gpus", None)
-                cache_kwargs = {} if getattr(session, "_hardware_matches", True) else {"shared_hardware": False}
-                if session_compile_gpus is not None:
-                    cache_kwargs["compile_gpus"] = session_compile_gpus
-                cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
-                                     headroom_bytes=getattr(session, "headroom_bytes", 0),
-                                     options=compile_options,
-                                     compile_workers=getattr(session, "requested_compile_workers", None),
-                                     lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune,
-                                     **cache_kwargs)
-                forwards = {name: function for name, function in functions.items()
-                            if name in names and signatures[name].kind in compile_kinds}
-                stream_compiled = not retain_forwards
-                hold_lock = stream_compiled and bool(forwards) and hasattr(cache, "_publication_lock")
-                if hold_lock:
-                    if hasattr(cache, "_catalog_roots"):
-                        capture_scope.enter_context(
-                            cache._publication_lock(coordinator, roots=cache._catalog_roots(forwards))
-                        )
-                    else:
-                        capture_scope.enter_context(cache._publication_lock(coordinator))
-                warm.wait_stream(torch.cuda.current_stream(device))
-                warm.wait_stream(stream)
-                if cycle_compiled_warmup and retain is not nullcontext:
-                    @contextmanager
-                    def _cycled_warmup():
-                        mismatch = None
-                        with retain():
-                            try:
-                                with warmup():
-                                    yield
-                            except BindingMismatch as exc:
-                                # Release stage locals before checking the pool for pinned allocations.
-                                traceback.clear_frames(exc.__traceback__)
-                                mismatch = exc
-                        # An exceptional retention exit permanently aborts native backing reuse.
-                        if mismatch is not None:
-                            raise mismatch
+        if trim_cublas and warmup_pool is not None and not pool_populated:
+            _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage, pool=warmup_pool)
+        elif trim_cublas and pool_populated:
+            _seed_auxiliary_workspaces(
+                session, device, warmup_storage=warmup_storage, pool=warmup_storage.cublas_workspace_pool(),
+            )
+        else:
+            _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
+        side_streams = set(_explicit_side_stream_handles(session, (warm, stream))) if trim_cublas else set()
+        cleared_after_compile = False
+        retired = False
+        try:
+            with ExitStack() as capture_scope:
+                if compile_decoder:
+                    forward_ns = getattr(session, "forward_namespace", None)
+                    if forward_ns is None:
+                        forward_ns = session.namespace
+                    session_compile_gpus = getattr(session, "compile_gpus", None)
+                    cache_kwargs = {} if getattr(session, "_hardware_matches", True) else {"shared_hardware": False}
+                    if session_compile_gpus is not None:
+                        cache_kwargs["compile_gpus"] = session_compile_gpus
+                    cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
+                                         headroom_bytes=getattr(session, "headroom_bytes", 0),
+                                         options=compile_options,
+                                         compile_workers=getattr(session, "requested_compile_workers", None),
+                                         lock_gpu_clocks=getattr(session, "lock_gpu_clocks", False) and session.autotune,
+                                         **cache_kwargs)
+                    forwards = {name: function for name, function in functions.items()
+                                if name in names and signatures[name].kind in compile_kinds}
+                    stream_compiled = not retain_forwards
+                    hold_lock = stream_compiled and bool(forwards) and hasattr(cache, "_publication_lock")
+                    if hold_lock:
+                        if hasattr(cache, "_catalog_roots"):
+                            capture_scope.enter_context(
+                                cache._publication_lock(coordinator, roots=cache._catalog_roots(forwards))
+                            )
+                        else:
+                            capture_scope.enter_context(cache._publication_lock(coordinator))
+                    warm.wait_stream(torch.cuda.current_stream(device))
+                    warm.wait_stream(stream)
+                    if cycle_compiled_warmup and retain is not nullcontext:
+                        @contextmanager
+                        def _cycled_warmup():
+                            mismatch = None
+                            with retain():
+                                try:
+                                    with warmup():
+                                        yield
+                                except BindingMismatch as exc:
+                                    # Release stage locals before checking the pool for pinned allocations.
+                                    traceback.clear_frames(exc.__traceback__)
+                                    mismatch = exc
+                            # An exceptional retention exit permanently aborts native backing reuse.
+                            if mismatch is not None:
+                                raise mismatch
 
-                    compiled_warmup = _cycled_warmup
-                    retention = nullcontext()
-                else:
-                    compiled_warmup = warmup
-                    retention = retain()
-                with retention, _enter_all(warmup_wait(runtime, coordinator) for runtime in collectives):
-                    with torch.cuda.stream(warm):
-                        prepare_kwargs = dict(progress=progress, coordinator=coordinator,
-                                              materialize=materialize, warmup=compiled_warmup, before_run=before_run)
-                        if stream_compiled:
-                            prepare_kwargs["stream"] = True
-                        if hold_lock:
-                            prepare_kwargs["_locked"] = True
-                        compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
-                    warm.synchronize()
-                    if trim_cublas:
-                        compile_snapshot = _cuda_memory_snapshot(device)
+                        compiled_warmup = _cycled_warmup
+                        retention = nullcontext()
+                    else:
+                        compiled_warmup = warmup
+                        retention = retain()
+                    with retention, _enter_all(warmup_wait(runtime, coordinator) for runtime in collectives):
+                        with torch.cuda.stream(warm):
+                            prepare_kwargs = dict(progress=progress, coordinator=coordinator,
+                                                  materialize=materialize, warmup=compiled_warmup, before_run=before_run)
+                            if stream_compiled:
+                                prepare_kwargs["stream"] = True
+                            if hold_lock:
+                                prepare_kwargs["_locked"] = True
+                            compiled = cache.prepare_many(forwards, signatures, **prepare_kwargs)
+                        warm.synchronize()
+                        if trim_cublas:
+                            compile_snapshot = _cuda_memory_snapshot(device)
+                            side_streams.update(_explicit_side_stream_handles(session, (warm, stream)))
+                            side_streams.update(
+                                _active_cublas_workspace_streams(
+                                    device,
+                                    (warm, stream),
+                                    allowed_pool_ids=_allowed_cublas_scan_pools(warmup_storage, pool),
+                                    snapshot=compile_snapshot,
+                                )
+                            )
+                            cleared_after_compile = _clear_warmup_cublas_workspaces(
+                                warm,
+                                device,
+                                pool,
+                                warmup_pool,
+                                warmup_storage=warmup_storage,
+                                snapshot=compile_snapshot,
+                            )
+                            if cleared_after_compile and any(name not in compiled for name in names):
+                                if warmup_pool is not None:
+                                    _seed_auxiliary_workspaces(
+                                        session, device, warmup_storage=warmup_storage, pool=warmup_pool,
+                                    )
+                                else:
+                                    _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
+                    with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
+                        released, counted = 0, set()
+                        for forward in compiled.values():
+                            artifact = id(getattr(forward, "artifact", forward))
+                            size = forward.prepare_capture()
+                            if artifact not in counted:
+                                released += size
+                                counted.add(artifact)
+                            stage.update(advance=1)
+                        stage.update(f"{released >> 20} MiB; guards and kernel owners retained")
+                    release_unused()
+                elif materialize is not None:
+                    materialize()
+                ran_uncompiled_warmup = False
+                with retain(), phase(progress, "Warm serving graphs", total=len(names)) as stage:
+                    for name in names:
+                        function = functions[name]
+                        if coordinator is not None:
+                            coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
+                        warm.wait_stream(torch.cuda.current_stream(device))
+                        warm.wait_stream(stream)
+                        with warmup(), torch.cuda.stream(warm):
+                            if before_run is not None:
+                                before_run(name)
+                            if name not in compiled:
+                                function()
+                                ran_uncompiled_warmup = True
+                        warm.synchronize()
+                        stage.update(advance=1)
+                stream.wait_stream(warm)
+                seal_low = os.name != "nt" and getattr(warmup_storage, "integrated", False)
+                if seal_low:
+                    # On Linux unified-memory GPUs (e.g., Jetson SM87), the first CUDA graph capture trims
+                    # CUDA's pre-init low allocation slab, reopening free spans below EXTERNAL_FLOOR.
+                    # Trigger one minimal probe capture inside transient storage so exiting warmup()
+                    # synchronizes, releases the transient pool, and reseals the low window before
+                    # capturing any serving graph.
+                    with warmup():
+                        probe_buf = torch.empty((1,), dtype=torch.int8, device=device)
+                        probe_graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(probe_graph, stream=stream):
+                            probe_buf.zero_()
+                        del probe_graph, probe_buf
+                _trim_unused_storage(warmup_storage)
+                if trim_cublas:
+                    target_ws_pool = warmup_storage.cublas_workspace_pool()
+                    scratch_pool = warmup_pool if warmup_pool is not None else target_ws_pool
+                    if cleared_after_compile and not ran_uncompiled_warmup and not seal_low:
+                        cleared = True
+                        capture_snapshot = None
+                    else:
+                        capture_snapshot = _cuda_memory_snapshot(device)
                         side_streams.update(_explicit_side_stream_handles(session, (warm, stream)))
                         side_streams.update(
                             _active_cublas_workspace_streams(
                                 device,
                                 (warm, stream),
                                 allowed_pool_ids=_allowed_cublas_scan_pools(warmup_storage, pool),
-                                snapshot=compile_snapshot,
+                                snapshot=capture_snapshot,
                             )
                         )
-                        cleared_after_compile = _clear_warmup_cublas_workspaces(
+                        cleared = _clear_warmup_cublas_workspaces(
                             warm,
                             device,
                             pool,
                             warmup_pool,
                             warmup_storage=warmup_storage,
-                            snapshot=compile_snapshot,
-                        )
-                        if cleared_after_compile and any(name not in compiled for name in names):
-                            if warmup_pool is not None:
-                                _seed_auxiliary_workspaces(
-                                    session, device, warmup_storage=warmup_storage, pool=warmup_pool,
-                                )
-                            else:
-                                _seed_auxiliary_workspaces(session, device, warmup_storage=warmup_storage)
-                with phase(progress, "Release serialized compiler state", total=len(compiled)) as stage:
-                    released, counted = 0, set()
-                    for forward in compiled.values():
-                        artifact = id(getattr(forward, "artifact", forward))
-                        size = forward.prepare_capture()
-                        if artifact not in counted:
-                            released += size
-                            counted.add(artifact)
-                        stage.update(advance=1)
-                    stage.update(f"{released >> 20} MiB; guards and kernel owners retained")
-                release_unused()
-            elif materialize is not None:
-                materialize()
-            ran_uncompiled_warmup = False
-            with retain(), phase(progress, "Warm serving graphs", total=len(names)) as stage:
-                for name in names:
-                    function = functions[name]
-                    if coordinator is not None:
-                        coordinator.barrier(f"capture warmup {name}", coordinator.ranks)
-                    warm.wait_stream(torch.cuda.current_stream(device))
-                    warm.wait_stream(stream)
-                    with warmup(), torch.cuda.stream(warm):
-                        if before_run is not None:
-                            before_run(name)
-                        if name not in compiled:
-                            function()
-                            ran_uncompiled_warmup = True
-                    warm.synchronize()
-                    stage.update(advance=1)
-            stream.wait_stream(warm)
-            seal_low = os.name != "nt" and getattr(warmup_storage, "integrated", False)
-            if seal_low:
-                # On Linux unified-memory GPUs (e.g., Jetson SM87), the first CUDA graph capture trims
-                # CUDA's pre-init low allocation slab, reopening free spans below EXTERNAL_FLOOR.
-                # Trigger one minimal probe capture inside transient storage so exiting warmup()
-                # synchronizes, releases the transient pool, and reseals the low window before
-                # capturing any serving graph.
-                with warmup(), _cuda_device_scope(device):
-                    probe_buf = torch.empty((1,), dtype=torch.int8, device=device)
-                    probe_graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(probe_graph, stream=stream):
-                        probe_buf.zero_()
-                    del probe_graph, probe_buf
-            _trim_unused_storage(warmup_storage)
-            if trim_cublas:
-                target_ws_pool = warmup_storage.cublas_workspace_pool()
-                scratch_pool = warmup_pool if warmup_pool is not None else target_ws_pool
-                if cleared_after_compile and not ran_uncompiled_warmup and not seal_low:
-                    cleared = True
-                    capture_snapshot = None
-                else:
-                    capture_snapshot = _cuda_memory_snapshot(device)
-                    side_streams.update(_explicit_side_stream_handles(session, (warm, stream)))
-                    side_streams.update(
-                        _active_cublas_workspace_streams(
-                            device,
-                            (warm, stream),
-                            allowed_pool_ids=_allowed_cublas_scan_pools(warmup_storage, pool),
                             snapshot=capture_snapshot,
                         )
-                    )
-                    cleared = _clear_warmup_cublas_workspaces(
-                        warm,
-                        device,
-                        pool,
-                        warmup_pool,
-                        warmup_storage=warmup_storage,
-                        snapshot=capture_snapshot,
-                    )
-                if cleared:
-                    seed_streams = tuple(sorted(side_streams))
-                    _seed_capture_cublas_workspaces(
-                        stream, seed_streams, device, target_ws_pool, scratch_pool=scratch_pool,
-                    )
-                else:
-                    # Storage already holds captured workspaces from an earlier capture_forwards call:
-                    # do not clear existing workspaces, but still seed this capture stream and any new
-                    # side streams into cublas_workspace_pool() so they do not fall back into graph_pool.
-                    if capture_snapshot is None:
-                        capture_snapshot = _cuda_memory_snapshot(device)
-                    already_bound = set()
-                    for bound_pool in (pool, target_ws_pool):
-                        for seg in _pool_segments(bound_pool, device=device, snapshot=capture_snapshot) or ():
-                            h = int(seg.get("stream", 0) or 0)
-                            if h and any(b.get("state") == "active_allocated" for b in seg.get("blocks", ())):
-                                already_bound.add(h)
-                    cap_stream_to_seed = None if _stream_handle(stream) in already_bound else stream
-                    new_sides = tuple(sorted(h for h in side_streams if h not in already_bound))
-                    if cap_stream_to_seed is not None or new_sides:
+                    if cleared:
+                        seed_streams = tuple(sorted(side_streams))
                         _seed_capture_cublas_workspaces(
-                            cap_stream_to_seed, new_sides, device, target_ws_pool,
-                            scratch_pool=scratch_pool,
+                            stream, seed_streams, device, target_ws_pool, scratch_pool=scratch_pool,
                         )
-            ordered_names = _capture_order(names, compiled, coordinator)
-            prime_sizes = _staged_pool_prime_sizes(compiled, trim_cublas=trim_cublas)
-            pool_primed = not prime_sizes
-            stage_cache = None if retain_forwards else _capture_stage_template_cache(ordered_names, compiled)
-            stage_scope = nullcontext(None) if stage_cache is None else stage_cache
-            last_step_ran_gen2 = False
-            with stage_scope, phase(progress, label, total=len(names)) as stage:
-                for step, name in enumerate(ordered_names):
-                    function = compiled.get(name, functions[name])
-                    if hasattr(function, "materialize_for_capture"):
-                        materialize_kwargs = (
-                            {"template_cache": stage_cache, "step": step}
-                            if stage_cache is not None and isinstance(function, DeferredCompositeForward)
-                            else {}
-                        )
-                        if before_run is not None:
-                            warm.wait_stream(stream)
-                            with torch.cuda.stream(warm):
+                    else:
+                        # Storage already holds captured workspaces from an earlier capture_forwards call:
+                        # do not clear existing workspaces, but still seed this capture stream and any new
+                        # side streams into cublas_workspace_pool() so they do not fall back into graph_pool.
+                        if capture_snapshot is None:
+                            capture_snapshot = _cuda_memory_snapshot(device)
+                        already_bound = set()
+                        for bound_pool in (pool, target_ws_pool):
+                            for seg in _pool_segments(bound_pool, device=device, snapshot=capture_snapshot) or ():
+                                h = int(seg.get("stream", 0) or 0)
+                                if h and any(b.get("state") == "active_allocated" for b in seg.get("blocks", ())):
+                                    already_bound.add(h)
+                        cap_stream_to_seed = None if _stream_handle(stream) in already_bound else stream
+                        new_sides = tuple(sorted(h for h in side_streams if h not in already_bound))
+                        if cap_stream_to_seed is not None or new_sides:
+                            _seed_capture_cublas_workspaces(
+                                cap_stream_to_seed, new_sides, device, target_ws_pool,
+                                scratch_pool=scratch_pool,
+                            )
+                ordered_names = _capture_order(names, compiled, coordinator)
+                prime_sizes = _staged_pool_prime_sizes(compiled, trim_cublas=trim_cublas)
+                pool_primed = not prime_sizes
+                stage_cache = None if retain_forwards else _capture_stage_template_cache(ordered_names, compiled)
+                stage_scope = nullcontext(None) if stage_cache is None else stage_cache
+                last_step_ran_gen2 = False
+                with stage_scope, phase(progress, label, total=len(names)) as stage:
+                    for step, name in enumerate(ordered_names):
+                        function = compiled.get(name, functions[name])
+                        if hasattr(function, "materialize_for_capture"):
+                            materialize_kwargs = (
+                                {"template_cache": stage_cache, "step": step}
+                                if stage_cache is not None and isinstance(function, DeferredCompositeForward)
+                                else {}
+                            )
+                            if before_run is not None:
+                                warm.wait_stream(stream)
+                                with torch.cuda.stream(warm):
+                                    function = function.materialize_for_capture(**materialize_kwargs)
+                                stream.wait_stream(warm)
+                            else:
                                 function = function.materialize_for_capture(**materialize_kwargs)
-                            stream.wait_stream(warm)
-                        else:
-                            function = function.materialize_for_capture(**materialize_kwargs)
-                    if coordinator is not None:
-                        coordinator.barrier(f"capture {name}", coordinator.ranks)
-                    started = monotonic()
-                    with _cuda_device_scope(device):
+                        if coordinator is not None:
+                            coordinator.barrier(f"capture {name}", coordinator.ranks)
+                        started = monotonic()
                         stream.wait_stream(torch.cuda.current_stream(device))
                         exporting = retain_graphs and warmup_storage is not None
                         graph = (
@@ -1471,36 +1471,36 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         except Exception as error:
                             error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
                             raise
-                    collected_gen = None
-                    if name in compiled and not retain_forwards:
-                        collected_gen = _retire_composite_after_capture(
-                            function, stage_cache=stage_cache, step=step,
+                        collected_gen = None
+                        if name in compiled and not retain_forwards:
+                            collected_gen = _retire_composite_after_capture(
+                                function, stage_cache=stage_cache, step=step,
+                            )
+                            compiled[name] = function
+                            retired = True
+                        stage.update(advance=1)
+                        if progress is not None:
+                            cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
+                            progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
+                        del function
+                        # Reclaim promoted gen-1/gen-2 reference cycles holding graph-pool
+                        # intermediates before the next capture can overflow into new segments.
+                        last_step_ran_gen2 = release_pinned_capture(
+                            lambda: _has_pinned_capture_allocation(
+                                device, pool, allocated_before, trim_cublas=trim_cublas,
+                            ),
+                            collected_generation=collected_gen,
                         )
-                        compiled[name] = function
-                        retired = True
-                    stage.update(advance=1)
-                    if progress is not None:
-                        cached = " (compiled cache hit)" if name in compiled and compiled[name].cache_hit else ""
-                        progress(f"captured {name} in {monotonic() - started:.2f}s{cached}")
-                    del function
-                    # Reclaim promoted gen-1/gen-2 reference cycles holding graph-pool
-                    # intermediates before the next capture can overflow into new segments.
-                    last_step_ran_gen2 = release_pinned_capture(
-                        lambda: _has_pinned_capture_allocation(
-                            device, pool, allocated_before, trim_cublas=trim_cublas,
-                        ),
-                        collected_generation=collected_gen,
-                    )
-        if graphs:
-            _record_captured_pool(device, pool)
-            if trim_cublas:
-                ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
-                if ws_pool is not None:
-                    _record_captured_pool(device, ws_pool)
-        if retired and not last_step_ran_gen2:
-            release_unused()
-        torch.cuda.synchronize(device)
-    except BaseException as error:
-        _cleanup_partial_capture(graphs, device=device, stream=stream, error=error)
-        raise
+            if graphs:
+                _record_captured_pool(device, pool)
+                if trim_cublas:
+                    ws_pool = getattr(warmup_storage, "_cublas_workspace_pool", None)
+                    if ws_pool is not None:
+                        _record_captured_pool(device, ws_pool)
+            if retired and not last_step_ran_gen2:
+                release_unused()
+            torch.cuda.synchronize(device)
+        except BaseException as error:
+            _cleanup_partial_capture(graphs, device=device, stream=stream, error=error)
+            raise
     return graphs, compiled
