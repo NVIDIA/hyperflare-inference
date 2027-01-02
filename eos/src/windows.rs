@@ -240,8 +240,9 @@ pub unsafe fn prefault_writable_range(ptr: *mut u8, len: usize) -> io::Result<()
 
 /// # Safety
 ///
-/// `address` and `bytes` must describe a mapping made by `map_host` that nothing else
-/// references any longer, such as one the driver has already unregistered.
+/// `address` and `bytes` must describe a mapping made by `map_host` or
+/// `map_host_nonblocking_thp` that nothing else references any longer, such as
+/// one the driver has already unregistered.
 pub unsafe fn unmap_host(address: usize, _: usize) {
     unsafe {
         VirtualFree(address as *mut _, 0, MEM_RELEASE);

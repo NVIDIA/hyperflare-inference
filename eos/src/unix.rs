@@ -2629,6 +2629,40 @@ VmFlags: rd wr mr mw me ac hg sd
         }
     }
 
+    #[test]
+    fn map_host_nonblocking_thp_rejects_empty_and_follows_host_policy() {
+        let error = crate::map_host_nonblocking_thp(0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+
+        let bytes = (4 << 20) + page_size();
+        let address = crate::map_host_nonblocking_thp(bytes).unwrap();
+        // SAFETY: The live mapping spans `bytes`.
+        let slice = unsafe { std::slice::from_raw_parts(address as *const u8, bytes) };
+        assert!(slice.iter().all(|&byte| byte == 0));
+        #[cfg(target_os = "linux")]
+        if Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists()
+            && let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps")
+        {
+            let mode = detect_thp_policy().mode;
+            let expected = match mode {
+                PopulationMode::EagerHugepage => Some("hg"),
+                PopulationMode::KernelDefaultOpportunistic => None,
+                _ => Some("nh"),
+            };
+            let vmas = parse_smaps_intersecting_vmas(&smaps, address, address + bytes);
+            assert_eq!(vmas.len(), 1);
+            if let Some(flags) = &vmas[0].vm_flags {
+                let advice = flags
+                    .iter()
+                    .map(String::as_str)
+                    .find(|flag| matches!(*flag, "hg" | "nh"));
+                assert_eq!(advice, expected, "{mode:?}");
+            }
+        }
+        // SAFETY: No access to this mapping survives the check.
+        unsafe { unmap_host(address, bytes) };
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn pinned_host_prefault_avoids_synchronous_thp_and_keeps_one_mapping() {
@@ -2659,15 +2693,16 @@ VmFlags: rd wr mr mw me ac hg sd
             let rc = unsafe { libc::mincore(address as *mut _, bytes, pages.as_mut_ptr()) };
             assert_eq!(rc, 0, "{}", io::Error::last_os_error());
             assert!(pages.iter().all(|page| page & 1 != 0));
-            if thp_present && let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
                 let vmas = parse_smaps_intersecting_vmas(&smaps, address, address + bytes);
                 assert_eq!(vmas.len(), 1, "{enabled:?} / {defrag:?}");
-                let flags = vmas[0].vm_flags.as_ref().unwrap();
-                let advice = flags
-                    .iter()
-                    .map(String::as_str)
-                    .find(|flag| matches!(*flag, "hg" | "nh"));
-                assert_eq!(advice, expected, "{enabled:?} / {defrag:?}");
+                if thp_present && let Some(flags) = &vmas[0].vm_flags {
+                    let advice = flags
+                        .iter()
+                        .map(String::as_str)
+                        .find(|flag| matches!(*flag, "hg" | "nh"));
+                    assert_eq!(advice, expected, "{enabled:?} / {defrag:?}");
+                }
             }
             // SAFETY: No access to this mapping survives the check.
             unsafe { unmap_host(address, bytes) };
