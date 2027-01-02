@@ -50,7 +50,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
            "GRAMMAR_DELIVERY_EDGE ", 20),
           ("MultiRankGrammarDelivery",
            "grammar_delivery::lifecycle_tests::multi_rank_grammar_delivery_matches_tla_model",
-           "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
+           "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 30),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
            "PARALLEL_PROTOCOL_EDGE ", 35)]
@@ -699,6 +699,12 @@ def main():
                  "           retired == (before.frameFinished[p] + aborted) = AllRanksMask",
                  "           retired == before.frameFinished[p] = AllRanksMask",
                  "DisjointFinishAbort"),
+                ("MultiRankGrammarDelivery",
+                 "            !.cancelReleased[p] = TRUE,\n"
+                 "            !.frameNeedsCancelRelease[p] = FALSE,",
+                 "            !.cancelReleased[p] = TRUE,\n"
+                 "            !.frameNeedsCancelRelease[p] = IF before.frameActive[p] THEN FALSE ELSE before.frameNeedsCancelRelease[p],",
+                 "NoUnreleasedWaitAfterCancelRelease"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("CacheOwnership", "before.done, Max(U(before, child), before.done), 0, 0>>,",
@@ -1551,6 +1557,13 @@ def main():
             check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs", CHECKS[3][1], [
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/grammar_delivery.rs",
+                            "grammar_delivery::tests::abort_frame_rank_after_cancel_keeps_generation_visible_for_cancel_release", [
+                ("cancel release skips aborted inactive constrained frame",
+                 "(f.active || f.aborted_mask != 0) && f.generation > 0 && f.dma_rows > 0",
+                 "f.active && f.dma_rows > 0",
+                 "aborted constrained frame must stay visible for CancelRelease"),
             ])
             check_mutations(
                 cargo,
