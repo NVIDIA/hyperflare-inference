@@ -78,6 +78,10 @@ pub struct LoadOptions {
     pub cluster_rank: Option<usize>,
     /// Execution priority hint for `model`, `copy`, `engram`, and `grammar_delivery` CUDA streams.
     pub stream_priority: crate::cuda::StreamPriority,
+    /// Per-rank transient VRAM headroom reserved for dynamic weight-patching adapter cohort
+    /// preparation (`staging`, `scratch`, `private` VMM allocations and CUDA module metadata)
+    /// when no explicit numeric `--memory-limit` overrides the default reserve.
+    pub adapter_transient_headroom_bytes: u64,
 }
 
 impl LoadOptions {

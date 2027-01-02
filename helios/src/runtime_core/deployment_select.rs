@@ -896,6 +896,13 @@ impl DeploymentCapabilities {
             .saturating_add(self.transient_video_headroom_bytes)
     }
 
+    /// Default serving headroom including any per-rank dynamic adapter transient VRAM reserve.
+    /// Matches `memory.rs::headroom_for`.
+    pub fn serving_headroom_bytes_for(&self, options: &LoadOptions) -> u64 {
+        self.serving_headroom_bytes()
+            .saturating_add(options.adapter_transient_headroom_bytes)
+    }
+
     /// Minimum aligned `Capacity::DEVICE_POOL` bytes required on `rank`.
     pub fn min_device_pool_bytes(rank: &RankMemoryProfile) -> Result<u64> {
         rank.device_pools.iter().try_fold(0u64, |acc, pool| {
@@ -1916,7 +1923,7 @@ fn evaluate_memory(
             });
         }
     }
-    let headroom = cap.serving_headroom_bytes();
+    let headroom = cap.serving_headroom_bytes_for(options);
     let local_devices = &devices[..selected_ranks.len()];
     let host_class = super::policy::most_conservative_memory_class(
         local_devices.iter().map(|d| d.memory_class),
@@ -4237,6 +4244,15 @@ mod tests {
 
         cap.reserve_bytes = 2 * GIB;
         assert_eq!(cap.serving_headroom_bytes(), 2 * GIB + HEADROOM_BYTES);
+
+        let adapter_opts = LoadOptions {
+            adapter_transient_headroom_bytes: 512 * MIB,
+            ..Default::default()
+        };
+        assert_eq!(
+            cap.serving_headroom_bytes_for(&adapter_opts),
+            2 * GIB + HEADROOM_BYTES + 512 * MIB
+        );
 
         // Video-input deployments reserve the same 256 MiB NVDEC transient headroom as `memory::headroom`.
         let mut video_dep = pwire::DeploymentBody {

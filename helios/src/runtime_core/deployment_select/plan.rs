@@ -229,7 +229,7 @@ impl ServingProfile<'_> {
         let mut detail = MemoryEstimate {
             device_headroom_bytes: memory::device_headroom(
                 numeric_limit,
-                cap.serving_headroom_bytes(),
+                cap.serving_headroom_bytes_for(options),
             ),
             host_reserve_bytes: budgets.unified.as_ref().map_or(0, |shared| {
                 memory::unified_reserve(shared.memory.total, true, numeric_limit.is_some())
@@ -264,7 +264,7 @@ impl ServingProfile<'_> {
                 memory: shared.memory,
                 memory_limit: options.memory_limit,
                 shared_ceiling: options.shared_ceiling,
-                default_headroom: cap.serving_headroom_bytes(),
+                default_headroom: cap.serving_headroom_bytes_for(options),
                 fixed_model_bytes: shared.fixed,
                 min_device_pool_bytes: shared.pools,
                 kv_concurrency_context_bytes: priority,

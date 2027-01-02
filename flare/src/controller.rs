@@ -3173,6 +3173,56 @@ impl Worker {
         self.shared.update(|s| s.startup = Some(observation));
         let AuthorizedModel { core, lease, .. } = authorized;
         let base_publisher = core.publisher().cloned();
+        let adapter_config = {
+            let mut adapter_roots = self.settings.adapter_directories.clone();
+            adapter_roots.push(self.settings.model_directory.join("adapters"));
+            let mut publishers = Vec::new();
+            if let Some(publisher) = base_publisher {
+                publishers.push(publisher);
+            }
+            if let Ok(accepted) =
+                crate::trust::accepted_profiles(self.settings.trust_store.as_deref())
+            {
+                for profile in accepted {
+                    if !publishers.iter().any(|existing| {
+                        existing.fingerprint() == profile.fingerprint()
+                            && existing.namespace == profile.namespace
+                    }) {
+                        publishers.push(profile);
+                    }
+                }
+            }
+            let session_profiles = self
+                .shared
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .publisher_profiles
+                .clone();
+            for profile in session_profiles {
+                if !publishers.iter().any(|existing| {
+                    existing.fingerprint() == profile.fingerprint()
+                        && existing.namespace == profile.namespace
+                }) {
+                    publishers.push(profile);
+                }
+            }
+            (!adapter_roots.is_empty() && !publishers.is_empty()).then(|| {
+                (
+                    adapter_roots,
+                    flare_helios::runtime_core::AdapterTrustPolicy::new(publishers, Vec::new()),
+                )
+            })
+        };
+        if let Some((ref adapter_roots, ref adapter_trust)) = adapter_config {
+            options.adapter_transient_headroom_bytes =
+                flare_helios::runtime_core::estimate_adapter_transient_headroom_bytes(
+                    &core,
+                    adapter_roots,
+                    adapter_trust,
+                    !self.settings.adapter_directories.is_empty(),
+                );
+        }
         let mut lease = LeaseGuard {
             lease,
             drained: false,
@@ -3216,46 +3266,8 @@ impl Worker {
             Some(self.settings.audio_voices_directory.clone());
         loaded.server_config_mut().audio_default_voice =
             self.settings.audio_default_voice.clone();
-        {
-            let mut adapter_roots = self.settings.adapter_directories.clone();
-            adapter_roots.push(self.settings.model_directory.join("adapters"));
-            let mut publishers = Vec::new();
-            if let Some(publisher) = base_publisher {
-                publishers.push(publisher);
-            }
-            if let Ok(accepted) =
-                crate::trust::accepted_profiles(self.settings.trust_store.as_deref())
-            {
-                for profile in accepted {
-                    if !publishers.iter().any(|existing| {
-                        existing.fingerprint() == profile.fingerprint()
-                            && existing.namespace == profile.namespace
-                    }) {
-                        publishers.push(profile);
-                    }
-                }
-            }
-            let session_profiles = self
-                .shared
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .publisher_profiles
-                .clone();
-            for profile in session_profiles {
-                if !publishers.iter().any(|existing| {
-                    existing.fingerprint() == profile.fingerprint()
-                        && existing.namespace == profile.namespace
-                }) {
-                    publishers.push(profile);
-                }
-            }
-            if !adapter_roots.is_empty() && !publishers.is_empty() {
-                loaded.set_adapter_config(
-                    adapter_roots,
-                    flare_helios::runtime_core::AdapterTrustPolicy::new(publishers, Vec::new()),
-                );
-            }
+        if let Some((adapter_roots, adapter_trust)) = adapter_config {
+            loaded.set_adapter_config(adapter_roots, adapter_trust);
         }
         phase.finish("Tokenizer loaded");
         let served_names = &mut loaded.server_config_mut().served_names;

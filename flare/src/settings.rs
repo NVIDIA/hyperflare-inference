@@ -452,6 +452,11 @@ impl Settings {
             prefix_cache: self.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             stream_priority: self.cuda_stream_priority,
+            adapter_transient_headroom_bytes: if self.adapter_directories.is_empty() {
+                0
+            } else {
+                flare_helios::runtime_core::DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES
+            },
             ..LoadOptions::default()
         };
         Ok(self.runtime.apply_with_embedding_storage(
@@ -646,5 +651,31 @@ mod runtime_tests {
         );
         ram_settings.runtime.embedding_table_cache_size = "1G".into();
         assert!(ram_settings.load_options(&["ram_model"]).is_err());
+    }
+
+    #[test]
+    fn load_options_reserves_default_adapter_headroom_when_adapter_directories_configured() {
+        let default_cfg = Configuration::parse("").unwrap();
+        let default_settings =
+            Settings::resolve(default_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            default_settings
+                .load_options(&["demo"])
+                .unwrap()
+                .adapter_transient_headroom_bytes,
+            0
+        );
+
+        let adapter_cfg =
+            Configuration::parse("[paths]\nadapter_dirs = ['custom-adapters']\n").unwrap();
+        let adapter_settings =
+            Settings::resolve(adapter_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            adapter_settings
+                .load_options(&["demo"])
+                .unwrap()
+                .adapter_transient_headroom_bytes,
+            flare_helios::runtime_core::DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES
+        );
     }
 }

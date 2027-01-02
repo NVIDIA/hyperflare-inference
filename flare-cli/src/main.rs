@@ -709,7 +709,16 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if membership.is_some() {
         cluster::require_transport()?;
     }
-    let options = args.load_options();
+    let mut options = args.load_options();
+    if let Some((ref adapter_roots, ref adapter_trust)) = adapter_config {
+        options.adapter_transient_headroom_bytes =
+            flare_helios::runtime_core::estimate_adapter_transient_headroom_bytes(
+                &authorized,
+                adapter_roots,
+                adapter_trust,
+                !args.adapter_dirs.is_empty(),
+            );
+    }
     let local_devices: Vec<i32> = (0..args.gpus.len() as i32).collect();
     let bypass_performance_check = args.bypass_performance_check;
     let routing = cluster::Routing {

@@ -5980,7 +5980,7 @@ fn plan_deployment_on_pool(
         rank_bytes.push(need.saturating_add(engram_share));
     }
     let reserve_bytes = match options.memory_limit {
-        None | Some(MemoryLimit::Greedy) => cand.serving_headroom_bytes(),
+        None | Some(MemoryLimit::Greedy) => cand.serving_headroom_bytes_for(options),
         Some(MemoryLimit::Reserve(reserve)) => reserve,
         Some(_) => 0,
     };

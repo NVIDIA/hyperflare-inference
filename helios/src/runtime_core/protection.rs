@@ -1082,6 +1082,35 @@ impl VerifiedCore {
             payload_auth::Selection::Deployment { deployment, rank },
         )
     }
+
+    /// Authenticate a payload core's signed catalog, deployment, and rank bodies for
+    /// `tensor_parallel` without opening companion files or decoding `format::Core`.
+    pub(crate) fn verify_tensor_parallel_metadata_only(
+        path: &Path,
+        publishers: &[Publisher],
+        tensor_parallel: u32,
+        rank: Option<u32>,
+    ) -> Result<(String, payload_auth::VerifiedCore)> {
+        if tensor_parallel == 0 {
+            return Err(invalid("tensor-parallel size must be positive"));
+        }
+        let profiles = payload_publisher_profiles(publishers)?;
+        let metadata = payload_reader::Metadata::open(path)?;
+        let catalog = payload_auth::verify_metadata(
+            &metadata,
+            &profiles,
+            payload_auth::Selection::Catalog,
+        )?;
+        let deployment = select_deployment(&catalog, Some(tensor_parallel))?;
+        let verified = payload_auth::verify_metadata(
+            &metadata,
+            &profiles,
+            payload_auth::Selection::Deployment { deployment, rank },
+        )?;
+        let namespace = verified.publisher().namespace.clone();
+        Ok((namespace, verified))
+    }
+
     /// Authenticated deployment ID for payload-format cores, or `None` for legacy cores.
     pub fn deployment_id(&self) -> Option<&str> {
         match self {
