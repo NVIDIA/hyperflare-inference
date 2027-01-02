@@ -12,8 +12,13 @@ use std::{
 
 use crate::{JobId, Layout, PageId, Result, StateSlotId};
 
-/// Jobs a store may have outstanding per rank; `submit` fails when full.
+/// Jobs a store keeps outstanding per rank. Only restores of
+/// [`MemoryStore`](crate::memory::MemoryStore) go beyond it, up to
+/// [`IN_FLIGHT_RESTORE_WINDOWS`](crate::memory::IN_FLIGHT_RESTORE_WINDOWS).
 pub const QUEUE_DEPTH: usize = 16;
+/// Jobs the Helios transfer threads accept per rank; `submit` fails when that many
+/// are outstanding.
+pub const RANK_QUEUE_DEPTH: usize = 128;
 /// Longest `close` waits for outstanding jobs before reporting them.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 

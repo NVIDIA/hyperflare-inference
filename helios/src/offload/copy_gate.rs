@@ -59,6 +59,17 @@ pub const MAX_PEER_STREAK_BACKGROUND: usize = 64;
 /// and background waves alternate strictly.
 pub const MAX_URGENT_WAVES_BEFORE_BACKGROUND: usize = 2;
 
+/// Denominator of a restore wave's length: `1/5` of the time the longest waiting
+/// restore spent at the gate, up to [`MAX_RESTORE_WAVE_DURATION`]. A single batch
+/// per wave leaves a restore at the pace of the graphs: 16 MiB every
+/// [`MAX_PEER_STREAK_URGENT`] graphs, which is a few megabytes per second while
+/// prefill chunks run.
+pub const RESTORE_WAVE_DUTY_DEN: u32 = 5;
+
+/// Longest restore wave, and so the longest pause it adds between two graphs
+/// beyond the batch under way.
+pub const MAX_RESTORE_WAVE_DURATION: Duration = Duration::from_millis(200);
+
 /// Nominal peer-copy step duration used to translate longer peer-copy intervals
 /// (prefill chunks, high-concurrency decode batches) into background streak
 /// credits.
@@ -117,6 +128,10 @@ pub fn validate_background_batch_bytes(bytes: u64) -> Result<usize> {
         .into());
     }
     Ok(bytes as usize)
+}
+
+fn saturating_nanos(duration: Duration) -> u64 {
+    duration.as_nanos().min(u64::MAX as u128) as u64
 }
 
 /// Lock-free snapshot of background D2H gating counters and configured quantum size.
@@ -478,11 +493,52 @@ struct GateInner {
     bg_peer_busy: Duration,
     /// Wall-clock deadline for continuing multi-quantum urgent background waves.
     bg_wave_deadline: Option<Instant>,
+    /// Start of the longest wait among restores that wait for the next wave.
+    restore_wait_started: Option<Instant>,
+    /// Wall-clock end of the restore wave under way, shared by all ranks.
+    restore_wave_deadline: Option<Instant>,
 }
 
 impl GateInner {
     fn is_background_wave(&self) -> bool {
         self.state.turn == Turn::BackgroundOffload && self.state.offload_wave_remaining > 0
+    }
+
+    fn is_restore_wave(&self) -> bool {
+        self.state.turn == Turn::UrgentOffload && self.state.offload_wave_remaining > 0
+    }
+
+    /// Opens the time window of an armed restore wave once, and closes it when its
+    /// last lease ends or the gate is poisoned.
+    fn sync_restore_wave(&mut self) {
+        if self.state.poisoned {
+            self.restore_wait_started = None;
+            self.restore_wave_deadline = None;
+        } else if self.is_restore_wave() {
+            if self.restore_wave_deadline.is_none()
+                && let Some(started) = self.restore_wait_started.take()
+            {
+                let window =
+                    (started.elapsed() / RESTORE_WAVE_DUTY_DEN).min(MAX_RESTORE_WAVE_DURATION);
+                self.restore_wave_deadline = Some(Instant::now() + window);
+            }
+        } else if self.state.urgent_active == 0 {
+            self.restore_wave_deadline = None;
+        }
+    }
+
+    /// Whether an arriving restore may join the wave another rank is running.
+    fn joins_restore_wave(&self, priority: OffloadPriority) -> bool {
+        priority == OffloadPriority::Urgent
+            && self.state.peer_graphs_active == 0
+            && self.state.urgent_active > 0
+            && self
+                .restore_wave_deadline
+                .is_some_and(|deadline| Instant::now() < deadline)
+    }
+
+    fn offload_must_wait(&self, priority: OffloadPriority) -> bool {
+        self.state.offload_must_wait(priority) && !self.joins_restore_wave(priority)
     }
 
     fn clear_bg_timing(&mut self) {
@@ -548,6 +604,9 @@ pub struct CopyEngineGate {
     /// Monotonic nanoseconds since `epoch` until which an urgent background
     /// wave may continue across consecutive quanta (`0` disables continuation).
     bg_wave_deadline_ns: AtomicU64,
+    /// Monotonic nanoseconds since `epoch` until which a restore that waited may
+    /// keep its lease across consecutive batches.
+    restore_wave_deadline_ns: AtomicU64,
     background_wait_ns: AtomicU64,
     background_quanta: AtomicU64,
 }
@@ -619,9 +678,18 @@ impl CopyEngineGate {
             max_bg_deferrals,
             background_batch_bytes,
             bg_wave_deadline_ns: AtomicU64::new(0),
+            restore_wave_deadline_ns: AtomicU64::new(0),
             background_wait_ns: AtomicU64::new(0),
             background_quanta: AtomicU64::new(0),
         }
+    }
+
+    fn publish_restore_wave(&self, inner: &mut GateInner) {
+        inner.sync_restore_wave();
+        let deadline_ns = inner.restore_wave_deadline.map_or(0, |deadline| {
+            saturating_nanos(deadline.saturating_duration_since(self.epoch))
+        });
+        self.restore_wave_deadline_ns.store(deadline_ns, Ordering::Release);
     }
 
     fn publish_bg_wave_deadline(&self, inner: &GateInner) {
@@ -645,6 +713,7 @@ impl CopyEngineGate {
     fn sync_and_publish_bg_wave_deadline(&self, inner: &mut GateInner, was_bg_wave: bool) {
         inner.sync_wave_deadline_after_arm(was_bg_wave);
         self.publish_bg_wave_deadline(inner);
+        self.publish_restore_wave(inner);
     }
 
     /// Configured gated background D2H batch quantum in bytes.
@@ -681,6 +750,7 @@ impl CopyEngineGate {
         let newly_poisoned = inner.state.poison();
         inner.clear_bg_timing();
         self.publish_bg_wave_deadline(&inner);
+        self.publish_restore_wave(&mut inner);
         if inner.poison_reason.is_none() {
             inner.poison_reason = Some(reason.into());
         }
@@ -832,11 +902,12 @@ impl CopyEngineGate {
         if inner.state.poisoned {
             return Err(Self::poisoned_error(&inner));
         }
-        if inner.state.offload_must_wait(priority) {
-            let wait_started = (priority == OffloadPriority::Background).then(Instant::now);
+        if inner.offload_must_wait(priority) {
+            let wait_started = Instant::now();
             let was_bg_idle = inner.state.background_waiting == 0;
             inner.state.inc_waiting(priority);
             if priority == OffloadPriority::Urgent {
+                inner.restore_wait_started.get_or_insert(wait_started);
                 self.publish_bg_wave_deadline(&inner);
             }
             if priority == OffloadPriority::Background
@@ -848,7 +919,7 @@ impl CopyEngineGate {
             }
             #[cfg(test)]
             self.changed.notify_all();
-            while !inner.state.poisoned && inner.state.offload_must_wait(priority) {
+            while !inner.state.poisoned && inner.offload_must_wait(priority) {
                 inner = self.changed.wait(inner).unwrap_or_else(|e| e.into_inner());
             }
             inner.state.dec_waiting(priority);
@@ -856,9 +927,12 @@ impl CopyEngineGate {
                 inner.bg_wait_peer_started = None;
                 inner.bg_wait_peer_entries = 0;
             }
-            if let Some(started) = wait_started {
-                let waited = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                self.background_wait_ns.fetch_add(waited, Ordering::Relaxed);
+            if priority == OffloadPriority::Urgent && inner.state.urgent_waiting == 0 {
+                inner.restore_wait_started = None;
+            }
+            if priority == OffloadPriority::Background {
+                self.background_wait_ns
+                    .fetch_add(saturating_nanos(wait_started.elapsed()), Ordering::Relaxed);
             }
             if inner.state.poisoned {
                 return Err(Self::poisoned_error(&inner));
@@ -987,33 +1061,33 @@ pub struct OffloadBatchGuard<'a> {
 }
 
 impl OffloadBatchGuard<'_> {
-    /// Lock-free check of whether this background offload lease may execute
-    /// another bounded transfer quantum inside the current urgent wave window
+    /// Lock-free check of whether this offload lease may execute
+    /// another bounded transfer quantum inside its wave window
     /// without releasing the gate back to waiting peer-copy graphs.
     ///
+    /// For a restore, `true` until the end of the restore wave under way, which every
+    /// rank shares: `1/`[`RESTORE_WAVE_DUTY_DEN`] of the longest wait before it, at
+    /// most [`MAX_RESTORE_WAVE_DURATION`]. Without an armed wave, `false`.
+    ///
     /// Always returns `false` for non-urgent background transfers (preserving
-    /// single-quantum low-concurrency decode isolation), whenever an inbound
-    /// urgent restore is waiting or active, when the gate is poisoned, or once
-    /// the wave's duty-cycle deadline has elapsed.
+    /// single-quantum low-concurrency decode isolation), for a background transfer
+    /// while an inbound urgent restore is waiting or active, when the gate is
+    /// poisoned, or once the wave's duty-cycle deadline has elapsed.
     pub fn should_continue_wave(&self) -> bool {
-        if self.priority != OffloadPriority::Background {
-            return false;
+        let deadline_ns = match self.priority {
+            OffloadPriority::Urgent => &self.gate.restore_wave_deadline_ns,
+            OffloadPriority::Background => &self.gate.bg_wave_deadline_ns,
         }
-        let deadline_ns = self.gate.bg_wave_deadline_ns.load(Ordering::Acquire);
-        if deadline_ns == 0 {
-            return false;
-        }
-        let now_ns = self
-            .gate
-            .epoch
-            .elapsed()
-            .as_nanos()
-            .min(u64::MAX as u128) as u64;
-        now_ns < deadline_ns
+        .load(Ordering::Acquire);
+        deadline_ns != 0 && saturating_nanos(self.gate.epoch.elapsed()) < deadline_ns
+    }
+
+    pub(super) fn priority(&self) -> OffloadPriority {
+        self.priority
     }
 
     /// Release `lease` unless `has_more` is true and [`Self::should_continue_wave`]
-    /// permits continuing the active urgent background wave.
+    /// permits continuing the active restore wave or urgent background wave.
     pub(super) fn release_unless_continuing(lease: &mut Option<Self>, has_more: bool) {
         if !has_more || lease.as_ref().is_some_and(|l| !l.should_continue_wave()) {
             *lease = None;
@@ -2087,6 +2161,74 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_wave_is_capped_shared_by_late_ranks_and_ends_with_its_last_lease() {
+        let gate = Arc::new(CopyEngineGate::with_limits(1, 64, 2));
+        let enter = |gate: &Arc<CopyEngineGate>| {
+            let gate = Arc::clone(gate);
+            thread::spawn(move || {
+                let lease = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+                std::mem::forget(lease);
+            })
+        };
+        // Releases the lease a helper thread took, as a rank worker does at the end.
+        let release = |gate: &CopyEngineGate| {
+            drop(OffloadBatchGuard { gate, priority: OffloadPriority::Urgent });
+        };
+
+        let graph = gate.enter_peer_graph().unwrap();
+        let rank0 = enter(&gate);
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        // Pretend that the wait took five times the cap and a second.
+        gate.inner.lock().unwrap().restore_wait_started = Instant::now()
+            .checked_sub(MAX_RESTORE_WAVE_DURATION * RESTORE_WAVE_DUTY_DEN + Duration::from_secs(1));
+        let second = gate.enter_peer_graph().unwrap();
+        drop(graph);
+        drop(second);
+        rank0.join().unwrap();
+        let deadline = gate.inner.lock().unwrap().restore_wave_deadline.unwrap();
+        assert!(deadline <= Instant::now() + MAX_RESTORE_WAVE_DURATION);
+
+        // A graph waits now. A second rank still joins the wave, and does not extend it.
+        gate.inner.lock().unwrap().state.peer_graphs_waiting = 1;
+        // Callers that do not wait at the gate, and copy-outs, stay out of the wave.
+        assert!(gate.would_wait_offload(OffloadPriority::Urgent).unwrap());
+        assert!(gate.try_enter_offload_batch(OffloadPriority::Urgent).unwrap().is_none());
+        assert!(gate.inner.lock().unwrap().offload_must_wait(OffloadPriority::Background));
+        let joined = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        assert!(joined.should_continue_wave());
+        assert_eq!(gate.inner.lock().unwrap().restore_wave_deadline, Some(deadline));
+        // After the deadline nobody joins any more.
+        gate.inner.lock().unwrap().restore_wave_deadline =
+            Instant::now().checked_sub(Duration::from_millis(1));
+        assert!(
+            gate.inner.lock().unwrap().offload_must_wait(OffloadPriority::Urgent),
+            "a restore must not join a wave after its deadline"
+        );
+
+        drop(joined);
+        release(&gate);
+        gate.inner.lock().unwrap().state.peer_graphs_waiting = 0;
+        // The next restore meets a free gate and inherits nothing.
+        let free = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        assert!(!free.should_continue_wave());
+        drop(free);
+    }
+
+    #[test]
+    fn poison_ends_a_restore_wave_at_once() {
+        let gate = CopyEngineGate::with_limits(1, 64, 2);
+        let lease = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+        {
+            let mut inner = gate.inner.lock().unwrap();
+            inner.restore_wave_deadline = Some(Instant::now() + Duration::from_secs(60));
+            gate.publish_restore_wave(&mut inner);
+        }
+        assert!(lease.should_continue_wave());
+        gate.poison("test");
+        assert!(!lease.should_continue_wave());
+    }
+
+    #[test]
     fn urgent_wave_continuation_respects_non_urgent_mode_urgent_waiters_and_deadline() {
         let gate = Arc::new(CopyEngineGate::with_limits(2, 4, 2));
 
@@ -2175,7 +2317,7 @@ mod tests {
         use std::collections::{BTreeSet, HashSet};
 
         const MAX_PEERS: usize = 2;
-        const MAX_OFFLOAD: usize = 2;
+        const MAX_OFFLOAD: usize = 3;
         const MODEL_URGENT_STREAK: usize = 2;
         const MODEL_BG_STREAK: usize = 4;
         const MODEL_MAX_BG_DEFERRALS: usize = 2;
@@ -2222,7 +2364,7 @@ mod tests {
         let mut visited: HashSet<GateProjection> = HashSet::new();
         let mut queue: VecDeque<State> = VecDeque::from([initial]);
         let mut edges: BTreeSet<(GateProjection, GateAction, GateProjection)> = BTreeSet::new();
-        let mut seen_actions: [bool; 16] = [false; 16];
+        let mut seen_actions: [bool; 18] = [false; 18];
 
         while let Some(current) = queue.pop_front() {
             let before = project(&current);
@@ -2345,6 +2487,50 @@ mod tests {
                     }
                 }
 
+                // Actions 16 / 17: a restore joins the wave of another rank while a
+                // peer graph waits, on arrival or out of its own wait.
+                let joinable = || GateInner {
+                    state: current.clone(),
+                    restore_wave_deadline: Some(Instant::now() + Duration::from_secs(60)),
+                    ..Default::default()
+                };
+                let joins = current.offload_must_wait(OffloadPriority::Urgent)
+                    && !joinable().offload_must_wait(OffloadPriority::Urgent);
+                assert_eq!(
+                    joins,
+                    current.offload_must_wait(OffloadPriority::Urgent)
+                        && current.peer_graphs_active == 0
+                        && current.urgent_active > 0,
+                    "a restore joins a wave only while another restore holds the gate"
+                );
+                if joins {
+                    *gate.inner.lock().unwrap() = joinable();
+                    assert!(gate.would_wait_offload(OffloadPriority::Urgent).unwrap());
+                    assert!(
+                        gate.try_enter_offload_batch(OffloadPriority::Urgent).unwrap().is_none(),
+                        "try_enter_offload_batch must not join a wave"
+                    );
+                    *gate.inner.lock().unwrap() = GateInner::default();
+                    let total_offload = current.offload_active()
+                        + current.urgent_waiting
+                        + current.background_waiting;
+                    if total_offload < MAX_OFFLOAD {
+                        *gate.inner.lock().unwrap() = joinable();
+                        let guard = gate.enter_offload_batch(OffloadPriority::Urgent).unwrap();
+                        std::mem::forget(guard);
+                        let after_state = gate.inner.lock().unwrap().state.clone();
+                        *gate.inner.lock().unwrap() = GateInner::default();
+                        record(16, 0, after_state);
+                    }
+                    if current.urgent_waiting > 0 {
+                        let mut inner = joinable();
+                        inner.state.dec_waiting(OffloadPriority::Urgent);
+                        let guard = gate.take_offload_lease(&mut inner, OffloadPriority::Urgent);
+                        std::mem::forget(guard);
+                        record(17, 0, inner.state);
+                    }
+                }
+
                 // Action 11: toggle background_urgent.
                 {
                     let next_urgent = !current.background_urgent;
@@ -2433,7 +2619,7 @@ mod tests {
             }
         }
 
-        for code in 1..=15 {
+        for code in 1..=17 {
             assert!(
                 seen_actions[code],
                 "CopyEngineGate conformance test missed action {code}"

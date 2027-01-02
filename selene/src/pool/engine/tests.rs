@@ -159,6 +159,33 @@ impl crate::HostRegistrar for NoRegistrar {
     }
 }
 
+#[test]
+fn jobs_beyond_the_queue_depth_wait_where_a_restore_can_pass_them() {
+    let fake = Arc::new(Mutex::new(FakeCopier::new()));
+    let copier: crate::SharedCopier = fake.clone();
+    let (mut next, mut pending, mut jobs) = (0, VecDeque::new(), HashMap::new());
+    for window in 0..crate::QUEUE_DEPTH as u32 + 3 {
+        let job = Job {
+            id: crate::JobId(0),
+            window,
+            codec: None,
+            direction: Direction::Out,
+            replication: crate::record::Replication::default(),
+            pages: Vec::new(),
+            row: None,
+        };
+        super::queue_job(&mut next, &mut pending, job, window);
+    }
+    assert!(super::submit_pending(&copier, &mut pending, &mut jobs).is_empty());
+    assert_eq!(fake.lock().unwrap().queued(), crate::QUEUE_DEPTH);
+    assert_eq!(pending.len(), 3);
+
+    fake.lock().unwrap().complete_all();
+    assert_eq!(super::poll_jobs(&copier, &mut jobs).len(), crate::QUEUE_DEPTH);
+    assert!(super::submit_pending(&copier, &mut pending, &mut jobs).is_empty());
+    assert!(pending.is_empty());
+}
+
 // ---- the rig ----------------------------------------------------------------
 
 pub(super) struct Rig {
