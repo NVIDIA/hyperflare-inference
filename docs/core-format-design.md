@@ -83,7 +83,8 @@ and byte-distinct TP layouts occupy separate payloads.
 Offloaded embedding tables store each full two-plane table in
 `weights/engram-<index>-weights.safetensors` and
 `weights/engram-<index>-scales.safetensors` (single-plane encodings such as
-`BF16` and `FP8_E4M3_GLOBAL` omit `-scales`), independent of TP size so every
+`BF16`, `FP8_E4M3_GLOBAL`, and `EXL3_NGRAM_4BIT` omit `-scales`), independent of
+TP size so every
 host receives the full table. Local ranks share the resident table storage and
 row cache; when an unpartitioned GPU-request table uses compact per-rank head
 staging (`staged_heads = heads / world`, `per_rank = true`), each local rank
