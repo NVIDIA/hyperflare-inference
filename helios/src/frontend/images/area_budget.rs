@@ -173,14 +173,13 @@ impl Processor {
         let grid_w = target_width / self.patch_size;
         let patches = grid_h * grid_w;
         check_image_patches(self.limits, patches)?;
-        const MAX_RESIZE_WORKING_BYTES: usize = 64 * 1024 * 1024;
-        if super::resize::working_memory_bytes(width, height, target_width, target_height)
-            .is_none_or(|bytes| bytes > MAX_RESIZE_WORKING_BYTES)
-        {
-            return Err(Error::frontend(FrontendError::Input(Failure::new(
-                "area-budget image resize exceeds working memory budget",
-            ))));
-        }
+        super::resize::check_working_memory(
+            width,
+            height,
+            target_width,
+            target_height,
+            "area-budget image resize exceeds working memory budget",
+        )?;
         Ok(ImageGeometry {
             height: target_height,
             width: target_width,

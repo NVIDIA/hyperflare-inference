@@ -24,10 +24,18 @@ fn extent(width: usize, height: usize) -> (usize, usize) {
 
 pub(super) fn geometry(limits: ImageLimits, width: usize, height: usize) -> Result<ImageGeometry> {
     check_input_extent(limits, width, height)?;
-    let (w, h) = extent(width, height);
+    let (input_width, input_height) = (width, height);
+    let (w, h) = extent(input_width, input_height);
     let (width, height) = (w.div_ceil(28) * 28, h.div_ceil(28) * 28);
     let patches = width / 14 * (height / 14);
     check_image_patches(limits, patches)?;
+    resize::check_working_memory(
+        input_width,
+        input_height,
+        w,
+        h,
+        "MoonViT image resize exceeds working memory budget",
+    )?;
     Ok(ImageGeometry {
         width,
         height,
@@ -212,4 +220,29 @@ fn position(index: usize, extent: usize) -> ([i64; 2], [f32; 2]) {
     let lo = source as i64;
     let fraction = source - lo as f32;
     ([lo, (lo + 1).min(63)], [1.0 - fraction, fraction])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Error, FrontendError};
+
+    #[test]
+    fn geometry_rejects_oversized_resize_working_memory_and_allows_large_photos() {
+        let limits = ImageLimits {
+            max_patches_per_image: 65_536,
+            max_total_patches: 65_536,
+            ..ImageLimits::default()
+        };
+        for (w, h) in [(67_108_864, 1), (1, 67_108_864)] {
+            let err = geometry(limits, w, h).unwrap_err();
+            assert!(
+                matches!(err, Error::Frontend(FrontendError::Input(_)))
+                    && err.to_string().contains("working memory"),
+                "{w}x{h}: {err}"
+            );
+        }
+        assert!(geometry(limits, 8192, 8192).is_ok());
+        assert!(geometry(limits, 65_536, 1024).is_ok());
+    }
 }

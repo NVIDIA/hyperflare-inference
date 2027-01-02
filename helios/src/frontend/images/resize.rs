@@ -72,6 +72,7 @@
 use std::collections::VecDeque;
 
 use super::RgbImage;
+use crate::{Error, Failure, FrontendError, Result};
 
 struct Axis {
     taps: Vec<(usize, Vec<i32>)>,
@@ -184,7 +185,14 @@ pub(super) fn composite_sample(pixel: u8, alpha: u8) -> u8 {
     ((u32::from(pixel) * a + 255 * (255 - a) + 127) / 255) as u8
 }
 
+/// Maximum working memory (output RGB buffer, vertical tap window, and axis filter tables)
+/// permitted for one streamed resize pass.
+pub(super) const MAX_WORKING_BYTES: usize = 64 * 1024 * 1024;
+
 fn max_taps(input: usize, output: usize) -> Option<usize> {
+    if input == 0 || output == 0 {
+        return None;
+    }
     let scale = (input as f64 / output as f64).max(1.0);
     let support = 2.0 * scale;
     Some(
@@ -205,13 +213,16 @@ fn axis_table_bytes(input: usize, output: usize) -> Option<usize> {
 
 /// Estimates working memory for a streamed resize pass (output RGB buffer, vertical tap
 /// window, and filter tables). Lives here because it depends on private `Axis` tap-table
-/// sizing; used by `area_budget` to bound resize memory before allocation.
+/// sizing; used by image preprocessing profiles to bound resize memory before allocation.
 pub(super) fn working_memory_bytes(
     input_width: usize,
     input_height: usize,
     output_width: usize,
     output_height: usize,
 ) -> Option<usize> {
+    if input_width == 0 || input_height == 0 || output_width == 0 || output_height == 0 {
+        return None;
+    }
     let output = output_width.checked_mul(output_height)?.checked_mul(3)?;
     let intermediate = if output_width == input_width || output_height == input_height {
         0
@@ -235,6 +246,23 @@ pub(super) fn working_memory_bytes(
     };
     let tables = horizontal_table.checked_add(vertical_table)?;
     output.checked_add(intermediate)?.checked_add(tables)
+}
+
+/// Rejects any resize whose estimated streamed working memory overflows or exceeds
+/// [`MAX_WORKING_BYTES`].
+pub(super) fn check_working_memory(
+    input_width: usize,
+    input_height: usize,
+    output_width: usize,
+    output_height: usize,
+    message: &'static str,
+) -> Result<()> {
+    if working_memory_bytes(input_width, input_height, output_width, output_height)
+        .is_none_or(|bytes| bytes > MAX_WORKING_BYTES)
+    {
+        return Err(Error::frontend(FrontendError::Input(Failure::new(message))));
+    }
+    Ok(())
 }
 
 fn resample_horizontal_row(
@@ -508,7 +536,21 @@ mod tests {
         // A tall strip stays under 64 MiB and well below storing the full 300k-row horizontal plane.
         let streamed = working_memory_bytes(20, 300_000, 48, 13_440).unwrap();
         let full_plane = 300_000 * 48 * 3;
-        assert!(streamed < 64 * 1024 * 1024 && streamed < full_plane, "streamed={streamed} full_plane={full_plane}");
+        assert!(streamed < MAX_WORKING_BYTES && streamed < full_plane, "streamed={streamed} full_plane={full_plane}");
         assert!(axis_table_bytes(100, 100).unwrap() > 100 * 64);
+
+        // Zero dimensions fail closed, and single-axis slivers exceeding 64 MiB are rejected.
+        assert!(working_memory_bytes(0, 10, 10, 10).is_none());
+        assert!(working_memory_bytes(10, 10, 0, 10).is_none());
+        assert!(matches!(
+            check_working_memory(67_108_864, 1, 28, 1, "too large"),
+            Err(Error::Frontend(FrontendError::Input(_)))
+        ));
+        assert!(matches!(
+            check_working_memory(1, 67_108_864, 1, 7896, "too large"),
+            Err(Error::Frontend(FrontendError::Input(_)))
+        ));
+        assert!(check_working_memory(8192, 8192, 3584, 3584, "ok").is_ok());
+        assert!(check_working_memory(65_536, 1024, 7168, 112, "ok").is_ok());
     }
 }
