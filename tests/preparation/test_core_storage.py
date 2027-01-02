@@ -5,6 +5,7 @@
 """Core storage keeps only requested allocator bytes and, on unified memory, library
 allocations above the addresses a serving context occupies."""
 
+from contextlib import contextmanager, nullcontext
 import ctypes
 import mmap
 import os
@@ -275,6 +276,7 @@ def test_host_vmm_region_respects_pre_reserved_flag(monkeypatch, reserved):
 
     monkeypatch.setitem(sys.modules, "b12x", None)
     monkeypatch.setitem(sys.modules, "b12x.sequence", None)
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(persistent_mod, "tensor_from_pointer", lambda ptr, **kw: (ptr, kw["device"].type))
 
     region = HostVmmRegion(StubCuda(), address, 4096, (64,), torch.int64, 0, reserved=reserved)
@@ -389,8 +391,10 @@ def test_warmup_pool_reuses_one_core_allocator_pool(monkeypatch):
 
     sentinel_alloc = object()
     storage = CoreStorage.__new__(CoreStorage)
+    storage.device = 0
     storage._allocator = SimpleNamespace(allocator=lambda: sentinel_alloc)
     storage._preparation_pools = set()
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "MemPool", FakeMemPool)
 
     first = storage.warmup_pool()
@@ -553,6 +557,7 @@ def test_transient_exit_clears_ephemeral_cublas_workspace_before_capture(monkeyp
     storage._retention_scope = False
     monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {32 << 20})
     monkeypatch.setattr(capture, "_has_live_captured_workspaces", fake_guard)
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "memory_snapshot", snapshot)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
     monkeypatch.setattr(torch._C, "_cuda_clearCublasWorkspaces", clear_cublas)
@@ -669,6 +674,7 @@ def test_retain_transient_backing_teardown_clears_pre_capture_cublas_workspace(m
 
     monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {32 << 20})
     monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "memory_snapshot", fake_snapshot)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
@@ -1028,6 +1034,7 @@ def hibernation(monkeypatch):
             return True
 
     syncs = []
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: syncs.append(device))
 
     region = DeviceRegion.__new__(DeviceRegion)
@@ -1240,6 +1247,7 @@ def test_core_storage_trim_unused_rejects_transient_retained_and_capture_scopes(
         storage.trim_unused()
 
     storage._nested_pool_depth = 0
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     with pytest.raises(RuntimeError, match="CUDA graph capture"):
         storage.trim_unused()
@@ -1271,6 +1279,16 @@ def test_core_storage_trim_unused_ignores_partially_occupied_segments_and_binds_
     storage.library = SimpleNamespace(flare_core_error=lambda: None)
     storage.seal_low_window = lambda: None
 
+    @contextmanager
+    def fake_device(dev):
+        previous = current_dev[0]
+        current_dev[0] = dev
+        try:
+            yield
+        finally:
+            current_dev[0] = previous
+
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: current_dev[0])
@@ -1482,3 +1500,532 @@ def test_core_storage_trim_unused_reclaims_inactive_segments_and_preserves_expor
         assert torch.equal(out, keep + 1.0)
         graph.reset()
         assert storage.error is None
+
+
+def _install_device_switcher(monkeypatch, initial_device):
+    active = [initial_device]
+
+    @contextmanager
+    def fake_device(device):
+        previous = active[0]
+        active[0] = device
+        try:
+            yield
+        finally:
+            active[0] = previous
+
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
+    return active
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_core_storage_trim_unused_scopes_capture_check_and_seal_to_storage_device(
+    monkeypatch, ambient, target
+):
+    from types import SimpleNamespace
+
+    active = _install_device_switcher(monkeypatch, ambient)
+    capturing_by_device = {ambient: False, target: True}
+    checked_devices = []
+    mem_pool_devices = []
+    seal_driver_devices = []
+
+    def fake_capturing():
+        checked_devices.append(active[0])
+        return capturing_by_device[active[0]]
+
+    class FakeCuda:
+        def call(self, name, *args):
+            seal_driver_devices.append((name, active[0]))
+            if name == "cuMemAddressReserve":
+                # Report the whole window as busy so seal_low_window exits after one probe.
+                args[0]._obj.value = args[3].value + args[1].value
+
+    pool_a = SimpleNamespace(id=(0, 101))
+    pool_b = SimpleNamespace(id=(0, 102))
+
+    def fake_mem_pool(_alloc):
+        mem_pool_devices.append(active[0])
+        return pool_b
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = target
+    storage.integrated = True
+    storage.granularity = 1 << 30
+    storage.LOW_SCAN_START = 1 << 30
+    storage.EXTERNAL_FLOOR = 2 << 30
+    storage.low_reservations = []
+    storage.cuda = FakeCuda()
+    storage.pool = pool_a
+    storage._snapshot = lambda: {"mappings": {}}
+    storage.persistent_regions = []
+    storage.dynamic_regions = []
+    storage._preparation_pools = {pool_a.id}
+    storage._active_scopes = []
+    storage._nested_pool_depth = 0
+    storage._retention_scope = False
+    storage._retained_storage_depth = 0
+    storage._allocator = SimpleNamespace(allocator=lambda: "alloc")
+    storage.library = SimpleNamespace(flare_core_error=lambda: None)
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", fake_capturing)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "MemPool", fake_mem_pool)
+
+    # False-negative guard: ambient device is idle while target device is capturing.
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        storage.trim_unused()
+    assert checked_devices == [target]
+    assert active[0] == ambient
+
+    # False-positive guard + seal_low_window scoping: ambient device is capturing, target is idle.
+    checked_devices.clear()
+    capturing_by_device[ambient] = True
+    capturing_by_device[target] = False
+    inactive_snapshot = [
+        {
+            "device": target,
+            "segment_pool_id": pool_a.id,
+            "address": 0x1000,
+            "total_size": 20 << 20,
+            "blocks": [{"state": "inactive", "size": 20 << 20}],
+        }
+    ]
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda include_traces=False: inactive_snapshot)
+
+    assert storage.trim_unused() == 0
+    assert checked_devices == [target]
+    assert mem_pool_devices == [target]
+    if os.name != "nt":
+        assert seal_driver_devices
+        assert all(dev == target for _, dev in seal_driver_devices)
+    assert storage.pool is pool_b
+    assert active[0] == ambient
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_core_storage_close_scopes_sync_and_arena_unmap_to_storage_device(
+    monkeypatch, ambient, target
+):
+    from ignition.preparation.core_storage import DeviceRegion
+    from ignition.preparation.persistent import PersistentTensorArena
+
+    active = _install_device_switcher(monkeypatch, ambient)
+    calls = []
+    fail_sync = [True]
+
+    class FakeCuda:
+        def call(self, name, *args):
+            calls.append((name, active[0]))
+            if name == "cuCtxSynchronize" and fail_sync[0]:
+                raise RuntimeError("sync failed")
+
+    region = DeviceRegion.__new__(DeviceRegion)
+    region.cuda = FakeCuda()
+    region.device = target
+    region.address = 0x10000
+    region.nbytes = 4096
+    region.gpudirect = False
+    region.closed = False
+    region.mappings = [(0x10000, 4096)]
+    region._hibernated_mappings = set()
+    arena = PersistentTensorArena(region, 4096, 4096)
+
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = target
+    storage.cuda = region.cuda
+    storage._persistent_closed = False
+    storage._persistent_arenas = [arena]
+    storage._persistent_arena = arena
+    storage._hibernated_persistent = []
+
+    with pytest.raises(RuntimeError, match="sync failed"):
+        storage.close()
+    assert calls == [("cuCtxSynchronize", target)]
+    assert storage._persistent_closed is False
+    assert region.closed is False
+    assert active[0] == ambient
+
+    calls.clear()
+    fail_sync[0] = False
+    storage.close()
+    assert calls == [("cuCtxSynchronize", target), ("cuMemUnmap", target)]
+    assert storage._persistent_closed is True
+    assert region.closed is True
+    assert active[0] == ambient
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_host_region_init_close_and_rollback_scope_to_region_device(
+    monkeypatch, ambient, target
+):
+    from ignition.preparation import core_storage as core_storage_mod
+    from ignition.preparation import persistent as persistent_mod
+    from ignition.preparation.core_storage import HostRegion, close_host_regions
+
+    active = _install_device_switcher(monkeypatch, ambient)
+    buf = ctypes.create_string_buffer(4096)
+    address = ctypes.addressof(buf)
+    calls = []
+    munmaps = []
+    fail_get_ptr = [False]
+
+    class FakeLibc:
+        def __init__(self, *_args, **_kwargs):
+            def _mmap(addr, length, *_rest):
+                return addr.value
+
+            self.mmap = _mmap
+
+        def munmap(self, addr, length):
+            munmaps.append((addr.value, length.value))
+            return 0
+
+        def mlock(self, *_args):
+            return 0
+
+    class FakeCuda:
+        def call(self, name, *args):
+            calls.append((name, active[0]))
+            if name == "cuMemHostGetDevicePointer_v2":
+                if fail_get_ptr[0]:
+                    raise RuntimeError("get device pointer failed")
+                args[0]._obj.value = args[1].value
+
+    monkeypatch.setattr(core_storage_mod.C, "CDLL", FakeLibc)
+    monkeypatch.setattr(
+        persistent_mod,
+        "tensor_from_pointer",
+        lambda ptr, **kw: (ptr, kw["device"]),
+    )
+
+    region = HostRegion(FakeCuda(), address, 4096, (64,), torch.int64, target)
+    assert region.device == target
+    assert region.device_view == (address, torch.device("cuda", target))
+    assert calls == [
+        ("cuMemHostRegister_v2", target),
+        ("cuMemHostGetDevicePointer_v2", target),
+    ]
+    assert active[0] == ambient
+
+    calls.clear()
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.host_regions = [region]
+    close_host_regions(storage)
+    assert calls == [
+        ("cuCtxSynchronize", target),
+        ("cuMemHostUnregister", target),
+    ]
+    assert munmaps == [(address, 4096)]
+    assert region.closed is True
+    assert active[0] == ambient
+
+    # Failure after cuMemHostRegister_v2 rolls back on target device and restores ambient device.
+    calls.clear()
+    munmaps.clear()
+    fail_get_ptr[0] = True
+    with pytest.raises(RuntimeError, match="get device pointer failed"):
+        HostRegion(FakeCuda(), address, 4096, (64,), torch.int64, target)
+    assert calls == [
+        ("cuMemHostRegister_v2", target),
+        ("cuMemHostGetDevicePointer_v2", target),
+        ("cuCtxSynchronize", target),
+        ("cuMemHostUnregister", target),
+    ]
+    assert munmaps == [(address, 4096)]
+    assert active[0] == ambient
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_host_vmm_region_init_and_close_scope_to_region_device(
+    monkeypatch, ambient, target
+):
+    import sys
+    from ignition.preparation import persistent as persistent_mod
+    from ignition.preparation.core_storage import HostVmmRegion, close_host_regions
+
+    active = _install_device_switcher(monkeypatch, ambient)
+    buf = ctypes.create_string_buffer(4096)
+    address = ctypes.addressof(buf)
+    calls = []
+
+    class StubCuda:
+        def call(self, name, *args):
+            calls.append((name, active[0]))
+            if name == "cuDeviceGetAttribute":
+                out, attr, _device = args
+                out._obj.value = 1 if attr.value == 141 else 0
+            elif name == "cuMemGetAllocationGranularity":
+                args[0]._obj.value = 4096
+            elif name == "cuMemAddressReserve":
+                args[0]._obj.value = args[3].value
+            elif name == "cuMemCreate":
+                args[0]._obj.value = 7
+
+    monkeypatch.setitem(sys.modules, "b12x", None)
+    monkeypatch.setitem(sys.modules, "b12x.sequence", None)
+    monkeypatch.setattr(persistent_mod, "tensor_from_pointer", lambda ptr, **kw: (ptr, kw["device"]))
+
+    region = HostVmmRegion(StubCuda(), address, 4096, (64,), torch.int64, target, reserved=False)
+    assert region.device == target
+    vmm_init_calls = [(name, dev) for name, dev in calls if name != "cuDeviceGetAttribute"]
+    assert vmm_init_calls
+    assert all(dev == target for _, dev in vmm_init_calls)
+    assert active[0] == ambient
+
+    calls.clear()
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.host_regions = [region]
+    close_host_regions(storage)
+    assert calls == [
+        ("cuCtxSynchronize", target),
+        ("cuMemUnmap", target),
+        ("cuMemAddressFree", target),
+    ]
+    assert region.closed is True
+    assert active[0] == ambient
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_core_storage_pools_and_scratch_pool_bind_storage_device(
+    monkeypatch, ambient, target
+):
+    from types import SimpleNamespace
+    from ignition.preparation.core_storage import ScratchPool
+
+    active = _install_device_switcher(monkeypatch, ambient)
+    created = []
+
+    class FakeMemPool:
+        def __init__(self, allocator):
+            self.allocator = allocator
+            self.id = (target, 200 + len(created))
+            created.append((allocator, active[0]))
+
+    main_alloc = object()
+    transient_alloc = object()
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = target
+    storage._allocator = SimpleNamespace(allocator=lambda: main_alloc)
+    storage._transient_allocator = SimpleNamespace(allocator=lambda: transient_alloc)
+    storage._preparation_pools = set()
+    storage._trial_graph_pools = set()
+    storage._retention_scope = False
+    storage._retention_pool = None
+    storage._warmup_pool = None
+    storage._cublas_workspace_pool = None
+    storage._retained_pool = None
+    storage._retained_storage_depth = 0
+    storage._nested_pool_depth = 0
+    storage.seal_low_window = lambda: None
+    storage.numeric_storage = SimpleNamespace(record=lambda _t: None)
+
+    monkeypatch.setattr(torch.cuda, "MemPool", FakeMemPool)
+    monkeypatch.setattr(torch.cuda, "use_mem_pool", lambda pool, device=None: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_snapshot", lambda include_traces=False: [])
+
+    # ScratchPool
+    scratch = ScratchPool(storage)
+    assert scratch.pool.allocator is main_alloc
+    assert active[0] == ambient
+
+    # transient() outside retention
+    with storage.transient():
+        pass
+    assert active[0] == ambient
+
+    # transient() inside retention uses _transient_allocator
+    storage._retention_scope = True
+    with storage.transient():
+        pass
+    storage._retention_scope = False
+    assert active[0] == ambient
+
+    # isolated_zero_buffer()
+    fake_tensor = SimpleNamespace(data_ptr=lambda: 0x5000)
+    monkeypatch.setattr(torch, "zeros", lambda *a, **kw: fake_tensor)
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_snapshot",
+        lambda include_traces=False: [
+            {
+                "device": target,
+                "segment_pool_id": (target, 203),
+                "address": 0x5000,
+                "total_size": 4096,
+            }
+        ],
+    )
+    tensor, span, iso_pool = storage.isolated_zero_buffer((4,), torch.uint8)
+    assert tensor is fake_tensor and span == (0x5000, 4096) and iso_pool.allocator is main_alloc
+    assert active[0] == ambient
+
+    # trial_graph_pool(), warmup_pool(), cublas_workspace_pool(), retained_storage()
+    storage.trial_graph_pool()
+    storage.warmup_pool()
+    storage.cublas_workspace_pool()
+    with storage.retained_storage():
+        pass
+    assert active[0] == ambient
+
+    assert created == [
+        (main_alloc, target),       # ScratchPool
+        (main_alloc, target),       # transient (non-retention)
+        (transient_alloc, target),  # transient (retention)
+        (main_alloc, target),       # isolated_zero_buffer
+        (main_alloc, target),       # trial_graph_pool
+        (main_alloc, target),       # warmup_pool
+        (main_alloc, target),       # cublas_workspace_pool
+        (main_alloc, target),       # retained_storage
+    ]
+
+    # Ambient device is restored even if MemPool creation raises.
+    monkeypatch.setattr(
+        torch.cuda,
+        "MemPool",
+        lambda _alloc: (_ for _ in ()).throw(RuntimeError("mempool failed")),
+    )
+    with pytest.raises(RuntimeError, match="mempool failed"):
+        ScratchPool(storage)
+    assert active[0] == ambient
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_core_storage_sibling_context_bound_calls_bind_storage_device(
+    monkeypatch, ambient, target
+):
+    from types import SimpleNamespace
+    import ignition.preparation.capture as capture
+    from ignition.preparation.core_storage import DeviceRegion
+
+    active = _install_device_switcher(monkeypatch, ambient)
+
+    # 1. _release_ephemeral_cublas_workspaces binds self.device around _cuda_clearCublasWorkspaces.
+    clear_devices = []
+    storage = CoreStorage.__new__(CoreStorage)
+    storage.device = target
+    storage.graph_pool = SimpleNamespace(id=(target, 10))
+    storage._warmup_pool = None
+    storage._retention_scope = False
+    monkeypatch.setattr(capture, "_cublas_workspace_sizes", lambda: {32 << 20})
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(
+        torch._C,
+        "_cuda_clearCublasWorkspaces",
+        lambda: clear_devices.append(active[0]),
+    )
+    cleared, skipped = storage._release_ephemeral_cublas_workspaces(
+        [(0x1000, 32 << 20, "active_allocated")], snapshot=[]
+    )
+    assert (cleared, skipped) == (True, False)
+    assert clear_devices == [target]
+    assert active[0] == ambient
+
+    # 2. DeviceRegion.grow binds self.device around current_stream and cuMemsetD8Async.
+    grow_events = []
+
+    class GrowCuda:
+        def call(self, name, *args):
+            grow_events.append((name, active[0]))
+            if name == "cuMemCreate":
+                args[0]._obj.value = 1
+
+    def fake_current_stream(device=None):
+        grow_events.append(("current_stream", active[0], device))
+        return SimpleNamespace(cuda_stream=0xCAFE)
+
+    monkeypatch.setattr(torch.cuda, "current_stream", fake_current_stream)
+    region = DeviceRegion.__new__(DeviceRegion)
+    region.cuda = GrowCuda()
+    region.device = target
+    region.address = 0x20000
+    region.nbytes = 0
+    region.gpudirect = False
+    region.closed = False
+    region.mappings = []
+    region._hibernated_mappings = set()
+    region.grow(4096)
+    assert ("current_stream", target, target) in grow_events
+    assert ("cuMemsetD8Async", target) in grow_events
+    assert all(ev[1] == target for ev in grow_events)
+    assert active[0] == ambient
+
+    # 3. hibernate_persistent_tensors and restore_hibernated_persistent bind self.device.
+    hib_events = []
+    backing = {0x20000: bytes([0x5A]) * 4096}
+
+    class HibCuda:
+        def call(self, name, *args):
+            hib_events.append((name, active[0]))
+            if name == "cuMemcpyDtoH_v2":
+                ctypes.memmove(args[0].value, backing[args[1].value], args[2].value)
+            elif name == "cuMemUnmap":
+                del backing[args[0].value]
+            elif name == "cuMemMap":
+                backing[args[0].value] = bytes(args[1].value)
+            elif name == "cuMemcpyHtoD_v2":
+                backing[args[0].value] = ctypes.string_at(args[1].value, args[2].value)
+
+    class FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, ptr, nbytes):
+            obj = torch.Tensor._make_subclass(cls, torch.empty(1, dtype=torch.uint8))
+            obj._fake_ptr = ptr
+            obj._fake_nbytes = nbytes
+            return obj
+
+        @property
+        def is_cuda(self):
+            return True
+
+        def data_ptr(self):
+            return self._fake_ptr
+
+        def numel(self):
+            return self._fake_nbytes
+
+        def element_size(self):
+            return 1
+
+        def is_contiguous(self, memory_format=torch.contiguous_format):
+            return True
+
+    region.cuda = HibCuda()
+    storage.cuda = region.cuda
+    storage.persistent_regions = [region]
+    storage._persistent_arenas = []
+    storage._hibernated_persistent = []
+    storage._hibernation_poisoned = False
+
+    assert storage.hibernate_persistent_tensors([FakeCudaTensor(0x20000, 4096)]) == 4096
+    assert ("cuMemcpyDtoH_v2", target) in hib_events
+    assert ("cuMemUnmap", target) in hib_events
+    assert all(dev == target for _, dev in hib_events)
+    assert active[0] == ambient
+
+    hib_events.clear()
+    assert storage.restore_hibernated_persistent() == 4096
+    assert ("cuMemcpyHtoD_v2", target) in hib_events
+    assert all(dev == target for _, dev in hib_events)
+    assert backing[0x20000] == bytes([0x5A]) * 4096
+    assert active[0] == ambient
+
+    # 4. _reserve_low_window binds self.device around seal_low_window and cuMemAlloc_v2/cuMemFree_v2.
+    probe_events = []
+
+    class ProbeCuda:
+        def call(self, name, *args):
+            probe_events.append((name, active[0]))
+            if name == "cuMemAlloc_v2":
+                args[0]._obj.value = storage.EXTERNAL_FLOOR
+
+    storage.integrated = False
+    storage.granularity = 4096
+    storage.cuda = ProbeCuda()
+    storage._reserve_low_window()
+    assert probe_events == [("cuMemAlloc_v2", target), ("cuMemFree_v2", target)]
+    assert active[0] == ambient

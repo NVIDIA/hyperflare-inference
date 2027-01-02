@@ -4,11 +4,13 @@
 
 """Sealing the low device window keeps every free span below the external floor reserved."""
 
+from contextlib import nullcontext
 import ctypes as C
 import os
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from ignition.preparation.core_storage import CoreStorage
 
@@ -44,12 +46,14 @@ class AddressSpace:
 
 def storage(space):
     owner = object.__new__(CoreStorage)
+    owner.device = 0
     owner.integrated, owner.granularity, owner.cuda, owner.low_reservations = True, GRANULE, space, []
     return owner
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows retains its low device allocation pool")
-def test_every_free_span_below_the_floor_is_reserved_and_frees_are_resealed():
+def test_every_free_span_below_the_floor_is_reserved_and_frees_are_resealed(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     floor, start = CoreStorage.EXTERNAL_FLOOR, CoreStorage.LOW_SCAN_START
     context = (0x327c00000, 0x32ee00000 - 0x327c00000)
     scratch = (0x380000000, 64 << 20)
@@ -74,7 +78,8 @@ def test_every_free_span_below_the_floor_is_reserved_and_frees_are_resealed():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows retains its low device allocation pool")
-def test_setup_seals_the_window_and_verifies_allocations_land_above_the_floor():
+def test_setup_seals_the_window_and_verifies_allocations_land_above_the_floor(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     space = AddressSpace([(0x327c00000, 0x32ee00000 - 0x327c00000)])
     owner = storage(space)
     owner._reserve_low_window()

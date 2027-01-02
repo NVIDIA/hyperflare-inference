@@ -242,11 +242,14 @@ class CoreStorage:
         between processes, so a serving process could not reserve the addresses those allocations
         had here. Reserving every free span below EXTERNAL_FLOOR moves them above it.
         """
+        import torch
+
         self.seal_low_window()
         probe = C.c_uint64()
-        self.cuda.call("cuMemAlloc_v2", C.byref(probe), C.c_size_t(self.granularity))
-        above = probe.value
-        self.cuda.call("cuMemFree_v2", probe)
+        with torch.cuda.device(self.device):
+            self.cuda.call("cuMemAlloc_v2", C.byref(probe), C.c_size_t(self.granularity))
+            above = probe.value
+            self.cuda.call("cuMemFree_v2", probe)
         if above < self.EXTERNAL_FLOOR:
             raise RuntimeError(f"device allocations still start at {above:#x} below {self.EXTERNAL_FLOOR:#x}")
 
@@ -276,26 +279,29 @@ class CoreStorage:
         """
         if not self.integrated or os.name == "nt":
             return
+        import torch
+
         granule = self.granularity
         address = -(-self.LOW_SCAN_START // granule) * granule
-        while address < self.EXTERNAL_FLOOR:
-            held = next((start + length for start, length in self.low_reservations
-                         if start <= address < start + length), None)
-            if held is not None:
-                address = held
-                continue
-            # A taken granule costs one probe; a free one starts the longest free run found by halving.
-            if not self._reserve_at(address, granule):
-                address += granule
-                continue
-            self._release_last()
-            end = min((start for start, _ in self.low_reservations if start > address),
-                      default=self.EXTERNAL_FLOOR)
-            size = end - address
-            while not self._reserve_at(address, size) and size > granule:
-                size = max(granule, size // 2 // granule * granule)
-            # A granule taken since the probe is skipped.
-            address += size
+        with torch.cuda.device(self.device):
+            while address < self.EXTERNAL_FLOOR:
+                held = next((start + length for start, length in self.low_reservations
+                             if start <= address < start + length), None)
+                if held is not None:
+                    address = held
+                    continue
+                # A taken granule costs one probe; a free one starts the longest free run found by halving.
+                if not self._reserve_at(address, granule):
+                    address += granule
+                    continue
+                self._release_last()
+                end = min((start for start, _ in self.low_reservations if start > address),
+                          default=self.EXTERNAL_FLOOR)
+                size = end - address
+                while not self._reserve_at(address, size) and size > granule:
+                    size = max(granule, size // 2 // granule * granule)
+                # A granule taken since the probe is skipped.
+                address += size
 
     def _snapshot(self):
         pointer = self.library.flare_core_snapshot()
@@ -400,7 +406,8 @@ class CoreStorage:
             cuda_device, getattr(self, "graph_pool", None), self, snapshot=snapshot
         ):
             return False, True
-        torch._C._cuda_clearCublasWorkspaces()
+        with torch.cuda.device(self.device):
+            torch._C._cuda_clearCublasWorkspaces()
         torch.cuda.synchronize(self.device)
         if warmup_pool is not None:
             capture._seed_warmup_workspaces(
@@ -476,11 +483,11 @@ class CoreStorage:
         if shared:
             pool = self._retention_pool
             if pool is None:
-                pool = torch.cuda.MemPool(self._transient_allocator.allocator())
+                pool = self._create_pool(self._transient_allocator)
                 self._retention_pool = pool
                 self._preparation_pools.add(pool.id)
         else:
-            pool = torch.cuda.MemPool(self._allocator.allocator())
+            pool = self._create_pool()
             self._preparation_pools.add(pool.id)
         failed = False
         try:
@@ -555,23 +562,24 @@ class CoreStorage:
         torch.cuda.synchronize(self.device)
         freed = 0
         try:
-            for region in self.persistent_regions:
-                if region.closed or not region.mappings:
-                    continue
-                for addr, size in region.mappings:
-                    index = bisect_right(spans, addr, key=lambda span: span[0]) - 1
-                    if index >= 0 and addr + size <= spans[index][1]:
-                        cpu_buf = torch.empty(size, dtype=torch.uint8, device="cpu")
-                        self.cuda.call(
-                            "cuMemcpyDtoH_v2",
-                            C.c_void_p(cpu_buf.data_ptr()),
-                            C.c_uint64(addr),
-                            C.c_size_t(size),
-                        )
-                        self.cuda.call("cuMemUnmap", C.c_uint64(addr), C.c_size_t(size))
-                        region._hibernated_mappings.add((addr, size))
-                        self._hibernated_persistent.append((region, addr, size, cpu_buf))
-                        freed += size
+            with torch.cuda.device(self.device):
+                for region in self.persistent_regions:
+                    if region.closed or not region.mappings:
+                        continue
+                    for addr, size in region.mappings:
+                        index = bisect_right(spans, addr, key=lambda span: span[0]) - 1
+                        if index >= 0 and addr + size <= spans[index][1]:
+                            cpu_buf = torch.empty(size, dtype=torch.uint8, device="cpu")
+                            self.cuda.call(
+                                "cuMemcpyDtoH_v2",
+                                C.c_void_p(cpu_buf.data_ptr()),
+                                C.c_uint64(addr),
+                                C.c_size_t(size),
+                            )
+                            self.cuda.call("cuMemUnmap", C.c_uint64(addr), C.c_size_t(size))
+                            region._hibernated_mappings.add((addr, size))
+                            self._hibernated_persistent.append((region, addr, size, cpu_buf))
+                            freed += size
         except BaseException as exc:
             try:
                 self.restore_hibernated_persistent()
@@ -588,14 +596,15 @@ class CoreStorage:
             raise RuntimeError("persistent restore rollback failed; close the storage")
         restored = 0
         try:
-            while self._hibernated_persistent:
-                region, addr, size, cpu_buf = self._hibernated_persistent[-1]
-                if region.closed:
-                    raise RuntimeError("cannot restore a closed persistent region")
-                self._restore_persistent_mapping(region, addr, size, cpu_buf)
-                region._hibernated_mappings.remove((addr, size))
-                self._hibernated_persistent.pop()
-                restored += size
+            with torch.cuda.device(self.device):
+                while self._hibernated_persistent:
+                    region, addr, size, cpu_buf = self._hibernated_persistent[-1]
+                    if region.closed:
+                        raise RuntimeError("cannot restore a closed persistent region")
+                    self._restore_persistent_mapping(region, addr, size, cpu_buf)
+                    region._hibernated_mappings.remove((addr, size))
+                    self._hibernated_persistent.pop()
+                    restored += size
         finally:
             if restored:
                 torch.cuda.synchronize(self.device)
@@ -647,7 +656,7 @@ class CoreStorage:
         import torch
         from ignition.errors import PreparationError
 
-        pool = torch.cuda.MemPool(self._allocator.allocator())
+        pool = self._create_pool()
         cuda_dev = torch.device("cuda", self.device)
         with torch.cuda.use_mem_pool(pool, device=self.device):
             tensor = torch.zeros(shape, dtype=dtype, device=cuda_dev)
@@ -666,20 +675,16 @@ class CoreStorage:
         ``torch.cuda.empty_cache`` returns its segments. It is registered as a preparation pool and
         tracked in ``_trial_graph_pools`` so live trial captures block premature cuBLAS workspace clears.
         """
-        import torch
-
-        pool = torch.cuda.MemPool(self._allocator.allocator())
+        pool = self._create_pool()
         self._preparation_pools.add(pool.id)
         self._trial_graph_pools.add(tuple(pool.id))
         return pool
 
     def warmup_pool(self):
         """Own a persistent pool for cuBLAS warmup workspaces inside core mappings."""
-        import torch
-
         pool = getattr(self, "_warmup_pool", None)
         if pool is None:
-            pool = torch.cuda.MemPool(self._allocator.allocator())
+            pool = self._create_pool()
             self._warmup_pool = pool
             self._preparation_pools.add(pool.id)
         return pool
@@ -697,9 +702,7 @@ class CoreStorage:
         """
         pool = getattr(self, "_cublas_workspace_pool", None)
         if pool is None:
-            import torch
-
-            pool = torch.cuda.MemPool(self._allocator.allocator())
+            pool = self._create_pool()
             self._preparation_pools.add(pool.id)
             self._cublas_workspace_pool = pool
         return pool
@@ -721,7 +724,7 @@ class CoreStorage:
             return
         pool = getattr(self, "_retained_pool", None)
         if pool is None:
-            pool = torch.cuda.MemPool(self._allocator.allocator())
+            pool = self._create_pool()
             self._retained_pool = pool
             self._preparation_pools.add(pool.id)
         self._retained_storage_depth = depth + 1
@@ -855,17 +858,20 @@ class CoreStorage:
     def close(self):
         """Release persistent mappings after every referencing graph and tensor has drained."""
         if not self._persistent_closed:
-            self.cuda.call("cuCtxSynchronize")
-            self.discard_hibernated_persistent()
-            scope = getattr(self, "_device_constant_scope", None)
-            if scope is not None:
-                scope.clear()
-            arenas = getattr(self, "_persistent_arenas", None)
-            if arenas:
-                for arena in arenas:
-                    arena.close()
-            elif self._persistent_arena is not None:
-                self._persistent_arena.close()
+            import torch
+
+            with torch.cuda.device(self.device):
+                self.cuda.call("cuCtxSynchronize")
+                self.discard_hibernated_persistent()
+                scope = getattr(self, "_device_constant_scope", None)
+                if scope is not None:
+                    scope.clear()
+                arenas = getattr(self, "_persistent_arenas", None)
+                if arenas:
+                    for arena in arenas:
+                        arena.close()
+                elif self._persistent_arena is not None:
+                    self._persistent_arena.close()
             self._persistent_closed = True
 
     def host_allocate(self, name, shape, dtype):
@@ -933,17 +939,12 @@ class CoreStorage:
                 size = (units * region.unit_bytes + self.granularity - 1) // self.granularity * self.granularity
                 region.grow(size)
 
-    def _create_pool(self):
+    def _create_pool(self, allocator=None):
         import torch
 
-        previous_device = torch.cuda.current_device()
-        try:
-            if previous_device != self.device:
-                torch.cuda.set_device(self.device)
-            return torch.cuda.MemPool(self._allocator.allocator())
-        finally:
-            if previous_device != self.device:
-                torch.cuda.set_device(previous_device)
+        target_allocator = self._allocator if allocator is None else allocator
+        with torch.cuda.device(self.device):
+            return torch.cuda.MemPool(target_allocator.allocator())
 
     def _enter_pool_scope(self):
         import torch
@@ -997,7 +998,9 @@ class CoreStorage:
                 or getattr(self, "_retained_storage_depth", 0) > 0
                 or getattr(self, "_nested_pool_depth", 0) > 0):
             raise RuntimeError("cannot trim preparation storage inside a transient or retained scope")
-        if torch.cuda.is_current_stream_capturing():
+        with torch.cuda.device(self.device):
+            capturing = torch.cuda.is_current_stream_capturing()
+        if capturing:
             raise RuntimeError("cannot trim preparation storage during CUDA graph capture")
         if self.pool is None:
             return 0
@@ -1107,7 +1110,7 @@ class HostRegion:
         import torch
         from .persistent import tensor_from_pointer
 
-        self.cuda, self.address, self.extent = cuda, address, extent
+        self.cuda, self.address, self.extent, self.device = cuda, address, extent, device
         self.nbytes = math.prod(shape) * dtype.itemsize
         self.closed = True
         self.libc = C.CDLL(None, use_errno=True)
@@ -1119,18 +1122,20 @@ class HostRegion:
         try:
             if lock and self.libc.mlock(C.c_void_p(address), C.c_size_t(extent)):
                 raise OSError(C.get_errno(), f"cannot lock {extent} bytes of mapped host storage; raise RLIMIT_MEMLOCK")
-            cuda.call("cuMemHostRegister_v2", C.c_void_p(address), C.c_size_t(extent), C.c_uint(2))
+            with torch.cuda.device(self.device):
+                cuda.call("cuMemHostRegister_v2", C.c_void_p(address), C.c_size_t(extent), C.c_uint(2))
         except BaseException:
             self.libc.munmap(C.c_void_p(address), C.c_size_t(extent))
             raise
         self.closed = False
         try:
             gpu = C.c_uint64()
-            cuda.call("cuMemHostGetDevicePointer_v2", C.byref(gpu), C.c_void_p(address), C.c_uint(0))
+            with torch.cuda.device(self.device):
+                cuda.call("cuMemHostGetDevicePointer_v2", C.byref(gpu), C.c_void_p(address), C.c_uint(0))
             if gpu.value != address:
                 raise RuntimeError("mapped host storage requires identical CPU and CUDA addresses")
-            views = [tensor_from_pointer(address, shape=shape, dtype=dtype, device=device, nbytes=self.nbytes)
-                     for device in (torch.device("cpu"), torch.device("cuda", device))]
+            views = [tensor_from_pointer(address, shape=shape, dtype=dtype, device=view_device, nbytes=self.nbytes)
+                     for view_device in (torch.device("cpu"), torch.device("cuda", self.device))]
             self.host_view, self.device_view = views
         except BaseException:
             self.close()
@@ -1138,8 +1143,11 @@ class HostRegion:
 
     def close(self):
         if not self.closed:
-            self.cuda.call("cuCtxSynchronize")
-            self.cuda.call("cuMemHostUnregister", C.c_void_p(self.address))
+            import torch
+
+            with torch.cuda.device(self.device):
+                self.cuda.call("cuCtxSynchronize")
+                self.cuda.call("cuMemHostUnregister", C.c_void_p(self.address))
             if self.libc.munmap(C.c_void_p(self.address), C.c_size_t(self.extent)):
                 raise OSError(C.get_errno(), "cannot unmap native core host storage")
             self.closed = True
@@ -1162,7 +1170,7 @@ class HostVmmRegion:
     """Host-backed CUDA VMM storage at one recorded CPU/GPU virtual address."""
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, reserved=False):
-        self.cuda, self.address, self.reserved = cuda, address, bool(reserved)
+        self.cuda, self.address, self.device, self.reserved = cuda, address, device, bool(reserved)
         self.nbytes = math.prod(shape) * dtype.itemsize
         self.closed = True
         supported = C.c_int()
@@ -1176,43 +1184,47 @@ class HostVmmRegion:
         cuda.call("cuDeviceGetAttribute", C.byref(numa), C.c_int(134), C.c_int(device))
         properties = _Properties(1, 0, _Location(3, max(0, numa.value)), None, (C.c_ubyte * 8)())
         granularity = C.c_size_t()
-        cuda.call("cuMemGetAllocationGranularity", C.byref(granularity), C.byref(properties), C.c_int(0))
-        self.extent = -(-extent // granularity.value) * granularity.value
-        pointer = C.c_uint64(address)
-        if not self.reserved:
-            cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
-                      C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
-        mapped = False
-        try:
-            if pointer.value != address:
-                raise RuntimeError(f"cannot reserve mapped host CUDA address {address:#x}")
-            physical = C.c_uint64()
-            cuda.call("cuMemCreate", C.byref(physical), C.c_size_t(self.extent), C.byref(properties), C.c_uint64(0))
-            try:
-                cuda.call("cuMemMap", pointer, C.c_size_t(self.extent), C.c_size_t(0), physical, C.c_uint64(0))
-                mapped = True
-            finally:
-                cuda.call("cuMemRelease", physical)
-            access = (_Access * 2)(_Access(properties.location, 3), _Access(_Location(1, device), 3))
-            cuda.call("cuMemSetAccess", pointer, C.c_size_t(self.extent), access, C.c_size_t(2))
-            C.memset(address, 0, self.extent)
-            self.host_view, self.device_view = [
-                tensor_from_pointer(address, shape=shape, dtype=dtype, device=location, nbytes=self.nbytes)
-                for location in (torch.device("cpu"), torch.device("cuda", device))]
-        except BaseException:
-            if mapped:
-                cuda.call("cuMemUnmap", pointer, C.c_size_t(self.extent))
+        with torch.cuda.device(self.device):
+            cuda.call("cuMemGetAllocationGranularity", C.byref(granularity), C.byref(properties), C.c_int(0))
+            self.extent = -(-extent // granularity.value) * granularity.value
+            pointer = C.c_uint64(address)
             if not self.reserved:
-                cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
-            raise
+                cuda.call("cuMemAddressReserve", C.byref(pointer), C.c_size_t(self.extent),
+                          C.c_size_t(granularity.value), C.c_uint64(address), C.c_uint64(0))
+            mapped = False
+            try:
+                if pointer.value != address:
+                    raise RuntimeError(f"cannot reserve mapped host CUDA address {address:#x}")
+                physical = C.c_uint64()
+                cuda.call("cuMemCreate", C.byref(physical), C.c_size_t(self.extent), C.byref(properties), C.c_uint64(0))
+                try:
+                    cuda.call("cuMemMap", pointer, C.c_size_t(self.extent), C.c_size_t(0), physical, C.c_uint64(0))
+                    mapped = True
+                finally:
+                    cuda.call("cuMemRelease", physical)
+                access = (_Access * 2)(_Access(properties.location, 3), _Access(_Location(1, device), 3))
+                cuda.call("cuMemSetAccess", pointer, C.c_size_t(self.extent), access, C.c_size_t(2))
+                C.memset(address, 0, self.extent)
+                self.host_view, self.device_view = [
+                    tensor_from_pointer(address, shape=shape, dtype=dtype, device=location, nbytes=self.nbytes)
+                    for location in (torch.device("cpu"), torch.device("cuda", device))]
+            except BaseException:
+                if mapped:
+                    cuda.call("cuMemUnmap", pointer, C.c_size_t(self.extent))
+                if not self.reserved:
+                    cuda.call("cuMemAddressFree", pointer, C.c_size_t(self.extent))
+                raise
         self.closed = False
 
     def close(self):
         if not self.closed:
-            self.cuda.call("cuCtxSynchronize")
-            self.cuda.call("cuMemUnmap", C.c_uint64(self.address), C.c_size_t(self.extent))
-            if not self.reserved:
-                self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
+            import torch
+
+            with torch.cuda.device(self.device):
+                self.cuda.call("cuCtxSynchronize")
+                self.cuda.call("cuMemUnmap", C.c_uint64(self.address), C.c_size_t(self.extent))
+                if not self.reserved:
+                    self.cuda.call("cuMemAddressFree", C.c_uint64(self.address), C.c_size_t(self.extent))
             self.closed = True
 
 
@@ -1228,7 +1240,8 @@ class ScratchPool:
         import torch
 
         self.storage = storage
-        self.pool = torch.cuda.MemPool(storage._allocator.allocator())
+        with torch.cuda.device(storage.device):
+            self.pool = torch.cuda.MemPool(storage._allocator.allocator())
         self.pool_id = self.pool.id
         self.unbacked = []
         self.scope = None
@@ -1404,9 +1417,16 @@ class DeviceRegion:
         address, size = self.address + self.nbytes, nbytes - self.nbytes
         import torch
 
-        stream = torch.cuda.current_stream(self.device).cuda_stream
-        with self._mapped_span(address, size):
-            self.cuda.call("cuMemsetD8Async", C.c_uint64(address), C.c_ubyte(0), C.c_size_t(size), C.c_void_p(stream))
+        with torch.cuda.device(self.device):
+            stream = torch.cuda.current_stream(self.device).cuda_stream
+            with self._mapped_span(address, size):
+                self.cuda.call(
+                    "cuMemsetD8Async",
+                    C.c_uint64(address),
+                    C.c_ubyte(0),
+                    C.c_size_t(size),
+                    C.c_void_p(stream),
+                )
         self.nbytes = nbytes
         self.mappings.append((address, size))
 
