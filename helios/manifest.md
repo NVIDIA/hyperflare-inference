@@ -725,11 +725,16 @@ the two-frame staging ring (once per shared rank group or per rank when
 64-byte-aligned pinned host staging slices for `Memory::Device` planes (omitted
 on Windows single-engine WDDM).
 
-Captured graphs that use `request_buffer` delivery must publish every Engram
-request mailbox before any cross-rank peer or RoCE transport node; Heliopause
-rejects exports where a request-mailbox write depends transitively on a peer,
-imported-peer, RoCE transport `region`/`counters` byte span, or indirect
-pointer-table node targeting those allocations or spans.
+In multi-rank captured graphs that use `request_buffer` delivery, all Engram
+request mailboxes must be published without intervening cross-rank peer or RoCE
+transport work and without depending on an Engram readiness `EventWait`.
+Pre-publish collectives that precede every Engram request-mailbox write and
+readiness wait (such as batch-agreement validation or speculative draft rounds)
+are permitted; Heliopause rejects exports where a request-mailbox write depends
+transitively on an Engram readiness `EventWait` or on a peer, imported-peer,
+RoCE transport `region`/`counters` byte span, or indirect pointer-table node
+that itself lies downstream of an earlier Engram request-mailbox write or
+readiness `EventWait`.
 
 An `EngramTable` using GPU `request_buffer` delivery may optionally declare
 `prefetch_buffer` (field `16`, unique buffer name up to 64 bytes). Every rank

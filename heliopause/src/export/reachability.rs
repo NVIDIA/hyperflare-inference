@@ -357,6 +357,12 @@ impl Reachability {
     /// Resolves a raw 64-bit address to `(allocation_name, offset)` when it lies
     /// inside a live recorded allocation and outside every inactive range.
     pub(crate) fn resolve_address(&self, value: u64) -> Option<(&str, u64)> {
+        if self.intervals.is_empty()
+            || value < self.intervals[0].0
+            || value >= self.intervals.last().unwrap().1
+        {
+            return None;
+        }
         let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
         if inactive > 0 && value < self.inactive[inactive - 1].1 {
             return None;
@@ -2395,5 +2401,28 @@ mod tests {
                 "expanded span overlaps numeric slice [{num_start:#x}, {num_end:#x}): {spans:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_address_enforces_envelope_and_inactive_bounds() {
+        let empty = Reachability::new(&[], &[], &[], &[]).unwrap();
+        assert_eq!(empty.resolve_address(0x1000), None);
+
+        let allocs = vec![
+            allocation("low", 0x1000),
+            allocation("high", 0x4000),
+        ];
+        let reach = Reachability::new(&allocs, &[], &[(0x1040, 0x1080)], &[]).unwrap();
+        assert_eq!(reach.resolve_address(0x0fff), None);
+        assert_eq!(reach.resolve_address(0x1000), Some(("low", 0)));
+        assert_eq!(reach.resolve_address(0x103f), Some(("low", 0x3f)));
+        assert_eq!(reach.resolve_address(0x1040), None);
+        assert_eq!(reach.resolve_address(0x107f), None);
+        assert_eq!(reach.resolve_address(0x1080), Some(("low", 0x80)));
+        assert_eq!(reach.resolve_address(0x1100), None);
+        assert_eq!(reach.resolve_address(0x3fff), None);
+        assert_eq!(reach.resolve_address(0x4000), Some(("high", 0)));
+        assert_eq!(reach.resolve_address(0x40ff), Some(("high", 0xff)));
+        assert_eq!(reach.resolve_address(0x4100), None);
     }
 }

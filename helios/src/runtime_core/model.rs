@@ -1792,7 +1792,6 @@ impl NativeModel {
                             codec_gpu_module.as_deref(),
                         )?;
                     }
-                    (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
                 }
             }
             let has_engram = !engram.is_empty();
