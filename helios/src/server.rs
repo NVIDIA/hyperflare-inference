@@ -180,6 +180,10 @@ pub struct ServerConfig {
     /// Directory storing `/v1/audio/voices` uploaded reference audio and metadata.
     /// Defaults to a per-process temporary directory when unset by the caller.
     pub audio_voices_dir: Option<std::path::PathBuf>,
+    /// Optional default reference WAV file (`[paths].audio_default_voice`) used by `/v1/audio/speech`
+    /// on voice-cloning cores when `ref_audio` and `voice` are omitted or `"voice": "default"` is
+    /// selected.
+    pub audio_default_voice: Option<std::path::PathBuf>,
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
     /// Put the server to sleep automatically after this idle duration with no active requests.
@@ -215,6 +219,7 @@ impl Default for ServerConfig {
             capacity_hint: String::new(),
             video_dir: None,
             audio_voices_dir: None,
+            audio_default_voice: None,
             scheduling_policy: crate::scheduler::PolicyConfig::default(),
             diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig::default(),
             sleep_on_idle: None,
@@ -586,9 +591,15 @@ pub(crate) struct HttpState {
     started: Instant,
     generated: Mutex<VecDeque<(Instant, u64)>>,
     accepting: Mutex<bool>,
-    /// True only when `sleep_handler` or idle auto-sleep paused admission, so `wake_up_handler`
-    /// and wake-on-request never override an explicit operator `Server::pause_admission()`.
+    /// True when `sleep_handler` or idle auto-sleep paused admission, or when
+    /// `Server::resume_admission()` deferred restoration during sleep or sleep
+    /// drain, so `wake_up_handler`, wake-on-request, and drain rollback never
+    /// override an active operator `Server::pause_admission()`.
     sleep_paused_admission: AtomicBool,
+    /// True while `sleep_handler` or `idle_sleep_loop` is draining HTTP ingress and handing off
+    /// to `runtime.sleep(...)`, covering the window before `runtime.sleep_or_transitioning()`
+    /// becomes true. Written while holding `accepting`.
+    sleep_draining: AtomicBool,
     sleep_on_idle: Option<Duration>,
     sleep_on_idle_level: IdleSleepLevel,
     wake_on_request: bool,
@@ -1275,11 +1286,18 @@ impl Server {
         } else {
             None
         };
-        let voice_store = if capabilities.speech.as_ref().is_some_and(|s| s.voice_cloning) {
+        let voice_store = if let Some(speech) = capabilities.speech.as_ref().filter(|s| s.voice_cloning) {
             let dir = config.audio_voices_dir.clone().unwrap_or_else(|| {
                 std::env::temp_dir().join(format!("flare-voices-{}-{run:x}", std::process::id()))
             });
-            Some(Arc::new(audio::VoiceStore::new(dir)?))
+            let default_voice = match config.audio_default_voice.as_deref() {
+                Some(path) => Some(audio::load_default_voice_file(speech, path)?),
+                None => None,
+            };
+            Some(Arc::new(audio::VoiceStore::with_default_voice(
+                dir,
+                default_voice,
+            )?))
         } else {
             None
         };
@@ -1418,6 +1436,7 @@ impl Server {
             generated: Mutex::new(VecDeque::new()),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
+            sleep_draining: AtomicBool::new(false),
             sleep_on_idle: config.sleep_on_idle,
             sleep_on_idle_level: config.sleep_on_idle_level,
             wake_on_request: config.wake_on_request,
@@ -1660,7 +1679,9 @@ impl Server {
                 .store(false, Ordering::Release);
             return;
         }
-        if self.runtime.sleep_or_transitioning() {
+        if self.runtime.sleep_or_transitioning()
+            || self.state.sleep_draining.load(Ordering::Acquire)
+        {
             // Defer reopening HTTP admission until the sleep lifecycle returns to awake.
             self.state
                 .sleep_paused_admission
@@ -1854,10 +1875,39 @@ pub(crate) fn router(state: Arc<HttpState>, served_names: &[String], max_body_by
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/worker", get(worker_telemetry))
-        .with_state(state);
+        .with_state(state.clone());
     authed
         .merge(public)
+        .fallback(
+            unmatched_route.layer(middleware::from_fn_with_state(state, authorize)),
+        )
         .layer(DefaultBodyLimit::max(max_body_bytes))
+}
+
+fn is_grpc_request(headers: &HeaderMap) -> bool {
+    const GRPC_PREFIX: &[u8] = b"application/grpc";
+    headers.get(header::CONTENT_TYPE).is_some_and(|value| {
+        let trimmed = value.as_bytes().trim_ascii_start();
+        trimmed.len() >= GRPC_PREFIX.len()
+            && trimmed[..GRPC_PREFIX.len()].eq_ignore_ascii_case(GRPC_PREFIX)
+            && matches!(
+                trimmed.get(GRPC_PREFIX.len()),
+                None | Some(b'+' | b';' | b' ' | b'\t')
+            )
+    })
+}
+
+async fn unmatched_route(request: Request) -> Response {
+    if is_grpc_request(request.headers()) {
+        return tonic::Status::unimplemented("").into_http::<axum::body::Body>();
+    }
+    let path = request.uri().path();
+    let protocol = protocol::Protocol::from_path(path);
+    http::error(
+        protocol,
+        StatusCode::NOT_FOUND,
+        format!("unknown route {path}"),
+    )
 }
 
 async fn health(State(state): State<Arc<HttpState>>) -> Response {
@@ -2137,9 +2187,8 @@ async fn wait_for_ingress_drain(state: &HttpState, timeout: Duration) -> bool {
     }
 }
 
-fn restore_sleep_paused_admission(state: &HttpState) {
-    let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
-    if state.runtime.sleep_or_transitioning() {
+fn restore_sleep_paused_admission_locked(state: &HttpState, accepting: &mut bool) {
+    if state.runtime.sleep_or_transitioning() || state.sleep_draining.load(Ordering::Acquire) {
         return;
     }
     if state
@@ -2152,16 +2201,52 @@ fn restore_sleep_paused_admission(state: &HttpState) {
     }
 }
 
-struct RestoreAdmissionOnDrop {
+fn restore_sleep_paused_admission(state: &HttpState) {
+    let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+    restore_sleep_paused_admission_locked(state, &mut accepting);
+}
+
+struct SleepDrainGuard {
     state: Arc<HttpState>,
     armed: bool,
 }
 
-impl Drop for RestoreAdmissionOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            restore_sleep_paused_admission(&self.state);
+impl SleepDrainGuard {
+    fn disarmed(state: Arc<HttpState>) -> Self {
+        Self {
+            state,
+            armed: false,
         }
+    }
+
+    fn armed(state: Arc<HttpState>) -> Self {
+        Self { state, armed: true }
+    }
+
+    fn finish(&mut self, restore_if_awake: bool) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let mut accepting = self
+            .state
+            .accepting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.state.sleep_draining.store(false, Ordering::Release);
+        if restore_if_awake {
+            restore_sleep_paused_admission_locked(&self.state, &mut accepting);
+        }
+    }
+
+    fn complete_sleeping(&mut self) {
+        self.finish(false);
+    }
+}
+
+impl Drop for SleepDrainGuard {
+    fn drop(&mut self) {
+        self.finish(true);
     }
 }
 
@@ -2244,16 +2329,14 @@ async fn sleep_handler(
     }
     let started = Instant::now();
     let already_sleeping = state.runtime.sleep_status().is_sleeping;
-    let mut rollback_on_cancel = RestoreAdmissionOnDrop {
-        state: state.clone(),
-        armed: false,
-    };
+    let mut sleep_drain = SleepDrainGuard::disarmed(state.clone());
     if !already_sleeping {
         let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
+        state.sleep_draining.store(true, Ordering::Release);
+        sleep_drain.armed = true;
         if *accepting {
             *accepting = false;
             state.sleep_paused_admission.store(true, Ordering::Release);
-            rollback_on_cancel.armed = true;
         }
     }
     if !already_sleeping && !wait_for_ingress_drain(&state, params.timeout).await {
@@ -2262,10 +2345,9 @@ async fn sleep_handler(
             "timed out waiting for active requests to finish before sleep",
         );
     }
-    // Native sleep is now starting and cannot be cancelled; transfer admin_lock
-    // and failure-rollback ownership into a detached task so client disconnect
-    // cannot drop admin_lock early or wedge admission on failure.
-    rollback_on_cancel.armed = false;
+    // Native sleep is now starting and cannot be cancelled; transfer admin_lock,
+    // sleep_draining ownership, and failure-rollback into a detached task so client
+    // disconnect cannot drop admin_lock early or wedge admission on failure.
     let remaining = params
         .timeout
         .saturating_sub(started.elapsed())
@@ -2275,19 +2357,23 @@ async fn sleep_handler(
     let sleep_chunk_bytes = params.host_vmm_chunk_bytes;
     let result = tokio::spawn(async move {
         let _admin = admin;
+        let mut sleep_drain = sleep_drain;
         let runtime = sleep_state.runtime.clone();
         match tokio::task::spawn_blocking(move || {
             runtime.sleep(sleep_level, remaining, sleep_chunk_bytes, params.warm_index)
         })
         .await
         {
-            Ok(Ok(report)) => Ok(report),
+            Ok(Ok(report)) => {
+                sleep_drain.complete_sleeping();
+                Ok(report)
+            }
             Ok(Err(err)) => {
-                restore_sleep_paused_admission(&sleep_state);
+                drop(sleep_drain);
                 Err((status(&err), err.to_string()))
             }
             Err(_) => {
-                restore_sleep_paused_admission(&sleep_state);
+                drop(sleep_drain);
                 Err((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "sleep task panicked before completion".to_owned(),
@@ -2515,7 +2601,7 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
             state.touch_activity();
             continue;
         }
-        {
+        let mut sleep_drain = {
             let mut accepting = state.accepting.lock().unwrap_or_else(|e| e.into_inner());
             if !*accepting {
                 // Respect explicit operator admission pause instead of overriding it.
@@ -2530,21 +2616,23 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
             }
             *accepting = false;
             state.sleep_paused_admission.store(true, Ordering::Release);
-        }
+            state.sleep_draining.store(true, Ordering::Release);
+            SleepDrainGuard::armed(state.clone())
+        };
         let drain_timeout = Duration::from_secs(DEFAULT_SLEEP_TIMEOUT_SECS);
         if !wait_for_ingress_drain(&state, drain_timeout).await {
-            restore_sleep_paused_admission(&state);
+            drop(sleep_drain);
             state.touch_activity();
             continue;
         }
         let runtime = state.runtime.clone();
         let result = tokio::task::spawn_blocking(move || runtime.sleep(level, drain_timeout, None, None)).await;
         match result {
-            Ok(Ok(_report)) => {}
+            Ok(Ok(_report)) => {
+                sleep_drain.complete_sleeping();
+            }
             Ok(Err(err)) => {
-                if !state.runtime.sleep_status().is_sleeping {
-                    restore_sleep_paused_admission(&state);
-                }
+                drop(sleep_drain);
                 if state.log_to_stderr {
                     eprintln!("warning: idle sleep (level {}) failed: {err}", level.as_u8());
                 }
@@ -2554,9 +2642,7 @@ pub(crate) async fn idle_sleep_loop(state: Arc<HttpState>, idle_timeout: Duratio
                 state.touch_activity();
             }
             Err(_) => {
-                if !state.runtime.sleep_status().is_sleeping {
-                    restore_sleep_paused_admission(&state);
-                }
+                drop(sleep_drain);
                 state.touch_activity();
             }
         }
@@ -2789,6 +2875,8 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     };
     let (stats, preparation) = state.input_stats();
     let input_metrics = metrics::input_metrics(stats, preparation);
+    let ws_metrics = state.websockets.metrics_snapshot();
+    let video_metrics = state.videos.as_ref().map(|store| store.metrics_snapshot());
     if format == metrics::Format::Json {
         let learned_drafter = state.runtime.config().has_learned_drafts();
         let snapshot = state.runtime.metrics().snapshot(learned_drafter);
@@ -2801,6 +2889,10 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
             }
             for (name, _, _, count) in input_metrics {
                 object.insert(name.into(), count.into());
+            }
+            object.insert("websocket".into(), serde_json::to_value(ws_metrics).unwrap());
+            if let Some(videos) = video_metrics {
+                object.insert("videos".into(), serde_json::to_value(videos).unwrap());
             }
             if let Some(worker) = state.runtime.persistent_worker_snapshot() {
                 object.insert("persistent_worker".into(), serde_json::to_value(worker).unwrap());
@@ -2830,6 +2922,76 @@ async fn metrics(State(state): State<Arc<HttpState>>, uri: Uri, headers: HeaderM
     }
     for (name, kind, help, value) in input_metrics {
         metrics::metric(&mut text, name, kind, help, value);
+    }
+    for (name, kind, help, value) in [
+        (
+            "websocket_active_connections",
+            "gauge",
+            "Active upgraded WebSocket connections.",
+            ws_metrics.active_connections,
+        ),
+        (
+            "websocket_connection_capacity",
+            "gauge",
+            "Maximum simultaneous upgraded WebSocket connections.",
+            ws_metrics.connection_capacity,
+        ),
+        (
+            "websocket_connections_total",
+            "counter",
+            "Accepted WebSocket upgrades since server start.",
+            ws_metrics.connections_total,
+        ),
+        (
+            "websocket_rejections_total",
+            "counter",
+            "WebSocket upgrades rejected because concurrent connection capacity was full.",
+            ws_metrics.rejections_total,
+        ),
+        (
+            "websocket_cache_bytes",
+            "gauge",
+            "Bytes retained across connection-local store:false WebSocket continuation caches.",
+            ws_metrics.cache_bytes,
+        ),
+        (
+            "websocket_cache_capacity_bytes",
+            "gauge",
+            "Maximum combined bytes retained across connection-local WebSocket continuation caches.",
+            ws_metrics.cache_capacity_bytes,
+        ),
+    ] {
+        metrics::metric(&mut text, name, kind, help, value);
+    }
+    if let Some(videos) = video_metrics {
+        use std::fmt::Write;
+        for (name, help, value) in [
+            (
+                "video_jobs_active",
+                "Queued or in-progress background /v1/videos generation jobs.",
+                videos.active_jobs,
+            ),
+            (
+                "video_store_bytes",
+                "On-disk MP4 and metadata bytes tracked by the /v1/videos job store.",
+                videos.store_bytes,
+            ),
+            (
+                "video_store_capacity_bytes",
+                "Configured on-disk retention byte cap for the /v1/videos job store.",
+                videos.store_capacity_bytes,
+            ),
+        ] {
+            metrics::metric(&mut text, name, "gauge", help, value);
+        }
+        text.push_str("# HELP flare_video_jobs_total Terminal /v1/videos background job outcomes and deletions.\n# TYPE flare_video_jobs_total counter\n");
+        for (status, count) in [
+            ("completed", videos.completed_jobs_total),
+            ("failed", videos.failed_jobs_total),
+            ("deleted", videos.deleted_jobs_total),
+        ] {
+            let _ = writeln!(text, "flare_video_jobs_total{{status=\"{status}\"}} {count}");
+        }
     }
     for (name, help, value) in [
         (
@@ -2946,12 +3108,7 @@ async fn authorize(State(state): State<Arc<HttpState>>, request: Request, next: 
         }
         let valid = auth_header_valid && presented > 0 && all_match;
         if !valid {
-            if request
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.starts_with("application/grpc"))
-            {
+            if is_grpc_request(request.headers()) {
                 return tonic::Status::unauthenticated("missing or invalid API key")
                     .into_http::<axum::body::Body>();
             }
@@ -3152,6 +3309,7 @@ pub(crate) fn test_pure_diffusion_http_state(
         generated: Mutex::new(VecDeque::new()),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle,
         sleep_on_idle_level,
         wake_on_request,

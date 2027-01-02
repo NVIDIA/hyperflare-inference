@@ -294,7 +294,9 @@ impl Fixture {
                 record: Default::default(),
                 host_lookup: true,
                 image_slot_required: None,
+                audio_slot_required: None,
                 readmitted: false,
+                audio_input_observed: false,
                 prompt_score_end: 0,
                 prompt_scored: 0,
                 blocked: None,
@@ -2486,10 +2488,17 @@ fn mixed_speculative_aliases_clip_partial_lanes_and_skip_terminal_noops() {
     }
 }
 
-#[test]
-fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
+fn packed_worker(fixture: &mut Fixture, receiver: mpsc::Receiver<WorkerMessage>) -> Worker<'_> {
+    packed_worker_declaring(fixture, receiver, |_| ())
+}
+
+/// `declare` changes the config that admission reads, after the graph inputs are laid out.
+fn packed_worker_declaring(
+    fixture: &mut Fixture,
+    receiver: mpsc::Receiver<WorkerMessage>,
+    declare: impl FnOnce(&mut ModelConfig),
+) -> Worker<'_> {
     use crate::model::contract::{GraphOperation, ValueSource};
-    let mut fixture = Fixture::new();
     fixture.config.speculative_widths = (1..=8).collect();
     let mut manifest = crate::model::testing::manifest(&fixture.config);
     let name = "Speculative-4-8";
@@ -2511,6 +2520,8 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
             input.source = ValueSource::SpeculativePrefixLimit;
         }
     }
+    let inputs = crate::model::Inputs::new(&fixture.config, &manifest).unwrap();
+    declare(&mut fixture.config);
     let mut scheduler = RequestScheduler::new(
         fixture.config.identity,
         fixture.config.limits,
@@ -2536,13 +2547,6 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     scheduler
         .enable_speculation(&(1..=8).collect::<Vec<_>>())
         .unwrap();
-    let (sender, receiver) = mpsc::channel();
-    let mut generations = Vec::new();
-    for token in 0..3 {
-        let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
-        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
-        generations.push(generation);
-    }
     let (_admin_tx, admin_rx) = mpsc::channel();
     let mut worker = Worker::new(
         &fixture.config,
@@ -2556,7 +2560,212 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
         Arc::new(Mutex::new(SleepRuntimeState::default())),
         4,
     );
-    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    worker.inputs = Some(inputs);
+    worker
+}
+
+#[test]
+fn packed_sampling_seed_separates_prompts_and_repeats_across_slots() {
+    for packed in [false, true] {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for last in [1, 2, 1] {
+            let (incoming, generation) = fixture.incoming(vec![0, last], 4);
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = if packed {
+            packed_worker(&mut fixture, receiver)
+        } else {
+            fixture.worker(receiver)
+        };
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        planned(&mut worker, GraphKind::Init, 1);
+        let uploads = worker.inputs.as_ref().unwrap().uploads();
+        let keys: Vec<_> = uploads
+            .iter()
+            .filter(|upload| upload.buffer == "admission_seed_bits")
+            .flat_map(|upload| upload.bytes.chunks_exact(8))
+            .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0], keys[2]);
+        if packed {
+            assert_ne!(keys[0], keys[1]);
+        } else {
+            assert_eq!(keys, [0; 3]);
+        }
+    }
+}
+
+#[test]
+fn packed_sampling_seed_for_text_is_independent_of_audio_outputs() {
+    let [text_only, with_audio] = [false, true].map(|audio| {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for last in [1, 2, 1] {
+            let (incoming, generation) = fixture.incoming(vec![0, last], 4);
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = packed_worker(&mut fixture, receiver);
+        if audio {
+            worker.audio_outputs.push(crate::model::AudioOutputVariant {
+                graph_name: "diffusion_audio".into(),
+                graph_index: 0,
+                buffer: "audio_out".into(),
+                sample_rate: 48_000,
+                channels: 2,
+                max_samples_per_step: 64,
+                streaming: false,
+                diffusion: true,
+                patch_tokens: 1,
+                default_variant: true,
+            });
+        }
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        [0, 1, 2].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed)
+    });
+    assert_ne!(with_audio[0], with_audio[1]);
+    assert_eq!(with_audio[0], with_audio[2]);
+    assert_eq!(with_audio, text_only);
+}
+
+#[test]
+fn packed_sampling_seed_distinguishes_conditioning_identity_and_position() {
+    let mut fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut generations = Vec::new();
+    for (position, id) in [(0, 1), (0, 2), (1, 1), (0, 1)] {
+        let (mut incoming, generation) = fixture.incoming(vec![0, 0], 4);
+        incoming.prompt.conditioning.push(ConditioningEvent {
+            position,
+            identity: [id; 32],
+        });
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        generations.push(generation);
+    }
+    let mut worker = packed_worker(&mut fixture, receiver);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let keys = [0, 1, 2, 3].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed);
+    assert_ne!(keys[0], keys[1]);
+    assert_ne!(keys[0], keys[2]);
+    assert_eq!(keys[0], keys[3]);
+}
+
+#[test]
+fn packed_sampling_seed_distinguishes_core_parameters_and_speech_inputs() {
+    fn audio(sample: f32) -> crate::model::PreparedAudioInput {
+        crate::model::PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            planar: vec![sample; 4],
+            samples_per_channel: 4,
+        }
+    }
+    fn keys(edit: impl Fn(&mut Prompt, usize)) -> [u64; 4] {
+        let mut fixture = Fixture::new();
+        let (sender, receiver) = mpsc::channel();
+        let mut generations = Vec::new();
+        for slot in 0..4 {
+            let (mut incoming, generation) = fixture.incoming(vec![0, 0], 4);
+            incoming.prompt.core_parameters.insert("gain".into(), 0.0);
+            edit(&mut incoming.prompt, slot);
+            incoming.derived_cache_salt = incoming.prompt.derive_cache_salt();
+            sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+            generations.push(generation);
+        }
+        let mut worker = packed_worker_declaring(&mut fixture, receiver, |config| {
+            enable_core_parameter(config);
+            config.contract.audio_input = crate::model::contract::AudioInputCapabilities {
+                max_samples: 16,
+                sample_rate: 24_000,
+                channels: 1,
+                feature_slots: 4,
+                supports_ref_text: false,
+            };
+            config.contract.frontend.speech =
+                Some(crate::model::contract::SpeechFrontendContract {
+                    languages: vec!["English".into(), "French".into()],
+                    default_language: "English".into(),
+                    ..Default::default()
+                });
+        });
+        worker.scheduler.set_audio_input_slots(4);
+        assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+        [0, 1, 2, 3].map(|slot| worker.admissions[slot].as_ref().unwrap().sampling.seed)
+    }
+    let parameters = keys(|prompt, slot| {
+        prompt
+            .core_parameters
+            .insert("gain".into(), [0.0, 0.5, 1.0, 0.0][slot]);
+    });
+    let languages = keys(|prompt, slot| {
+        prompt.data.language_index = [None, Some(0), Some(1), None][slot];
+    });
+    let voices = keys(|prompt, slot| {
+        prompt.data.audio_reference = [Some(0.0), Some(0.5), None, Some(0.0)][slot].map(audio);
+    });
+    // With reference audio, the caller's cache salt is part of the key.
+    let salted_voices = keys(|prompt, slot| {
+        prompt.data.audio_reference = Some(audio(0.5));
+        prompt.cache_salt = [None, Some("a"), Some("b"), None][slot].map(Into::into);
+    });
+    for keys in [parameters, languages, voices, salted_voices] {
+        assert_ne!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+        assert_ne!(keys[1], keys[2]);
+        assert_eq!(keys[0], keys[3]);
+    }
+    // A text caller's cache salt only isolates the prefix cache.
+    let salts = keys(|prompt, slot| {
+        prompt.cache_salt = [None, Some("a"), Some("b"), None][slot].map(Into::into);
+    });
+    assert_eq!(salts, [salts[0]; 4]);
+}
+
+#[tokio::test]
+async fn packed_sampling_seed_preserves_choice_seeds_and_separates_continuations() {
+    let (_response, incoming) = http_generation_request(
+        "/v1/completions",
+        serde_json::json!({"prompt": [[1], [2]], "n": 2, "seed": u64::MAX, "max_tokens": 4}),
+    )
+    .await;
+    let mut fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = packed_worker(&mut fixture, receiver);
+    worker.enqueue(incoming);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let mut keys = HashSet::new();
+    for (slot, seed) in [u64::MAX, 0, 1, 2].into_iter().enumerate() {
+        let prompt = &worker.active[slot].as_ref().unwrap().incoming.prompt;
+        assert_eq!(serde_json::json!(prompt.sampling)["seed"], seed);
+        let key = worker.admissions[slot].as_ref().unwrap().sampling.seed;
+        assert!(keys.insert(key));
+        assert_ne!(key, seed);
+    }
+    worker.park_with_tokens(0, vec![1, 3], 1, 3, false).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let resumed = worker.admissions[0].as_ref().unwrap();
+    assert!(keys.insert(resumed.sampling.seed));
+    let active = worker.active[0].as_ref().unwrap();
+    assert_eq!(active.carried.seed, Some(u64::MAX));
+    assert_eq!(active.incoming.prompt.sampling.seed, u64::MAX);
+}
+
+#[test]
+fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
+    let mut fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let mut generations = Vec::new();
+    for token in 0..3 {
+        let (incoming, generation) = fixture.incoming(vec![token; 13], 16);
+        sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+        generations.push(generation);
+    }
+    let mut worker = packed_worker(&mut fixture, receiver);
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
     let mut sequence = 0;
     let step = loop {
@@ -2598,14 +2807,14 @@ fn packed_dashboard_depth_uses_allocated_prefixes_and_live_request_count() {
     worker
         .complete(GraphKind::Speculative, frame)
         .unwrap();
-    let metrics = fixture.metrics.snapshot(true);
+    let metrics = worker.metrics.snapshot(true);
     assert_eq!(
         (metrics.verification_drafts, metrics.verification_rounds),
         (6, 3)
     );
     assert_eq!((metrics.accepted_drafts, metrics.draft_rounds), (0, 2));
     assert_eq!((metrics.draft_steps, metrics.verify_steps), (7, 1));
-    assert_draft_aliases(&fixture.metrics.render(), &[2, 1, 1, 1, 1], &[0; 5]);
+    assert_draft_aliases(&worker.metrics.render(), &[2, 1, 1, 1, 1], &[0; 5]);
     let start = std::time::Instant::now();
     let mut history = super::super::dashboard::History::new(start, Default::default());
     history.sample(start + std::time::Duration::from_secs(1), metrics);
@@ -5798,6 +6007,7 @@ fn http_state_for_manifest(
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -7022,6 +7232,71 @@ async fn chat_stream_failure_before_first_token_emits_only_error() {
         assert!(!body.contains("[DONE]"), "{body}");
         assert!(incoming[0].cancelled.load(Ordering::Acquire));
     }
+}
+
+#[tokio::test]
+async fn chat_stream_zero_token_finish_completes_without_error_or_cancelling_sibling() {
+    let (response, mut incoming) = http_generation_request(
+        "/v1/chat/completions",
+        serde_json::json!({
+            "messages": [{"role": "user", "content": "a"}],
+            "max_tokens": 2,
+            "n": 2,
+            "stream": true,
+        }),
+    )
+    .await;
+    let response = response.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+
+    let sibling = incoming.pop().unwrap();
+    let choice0 = incoming.pop().unwrap();
+    choice0.notify_admission(Ok(()));
+    sibling.notify_admission(Ok(()));
+    // Choice 0 terminates cleanly with 0 emitted tokens (e.g. TmlGuard stop) and drops.
+    choice0.emit_finished(GenerationEvent::Finished {
+        prompt_tokens: 4,
+        generated_tokens: 0,
+        reused_prompt_tokens: 2,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::ProtocolStop,
+    });
+    drop(choice0);
+
+    // Yield so the streaming task observes choice 0's completion; sibling choice 1
+    // must remain uncancelled while still generating.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(
+        !sibling.cancelled.load(Ordering::Acquire),
+        "sibling choice was unexpectedly cancelled after zero-token finish on choice 0"
+    );
+
+    // Sibling choice 1 completes with a token and appears in the SSE response.
+    sibling.observe_token(1, 2);
+    sibling.emit_token(1);
+    sibling.emit_finished(GenerationEvent::Finished {
+        prompt_tokens: 4,
+        generated_tokens: 1,
+        reused_prompt_tokens: 2,
+        reason: "stop",
+        stop_sequence: None,
+        termination: crate::output::Termination::ProtocolStop,
+    });
+    drop(sibling);
+
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        axum::body::to_bytes(response.into_body(), 65536),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert!(!body.contains("server_error"), "{body}");
+    assert!(!body.contains("without a terminal completion"), "{body}");
+    assert!(body.contains("\"index\":1"), "{body}");
+    assert!(body.contains("[DONE]"), "{body}");
 }
 
 #[tokio::test]
@@ -17057,6 +17332,7 @@ async fn http_sleep_wake_and_cache_reset_enforce_auth_state_transitions_and_drai
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -17432,6 +17708,7 @@ async fn http_sleep_worker_conflict_returns_409_and_capacity_preserves_state() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -17934,6 +18211,7 @@ async fn wake_on_request_coalesces_concurrent_requests_and_idle_sleep_uses_defau
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(Duration::from_millis(80)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: true,
@@ -18339,6 +18617,7 @@ async fn websocket_responses_wakes_sleeping_server_and_tracks_activity() {
         generated: Default::default(),
         accepting: Mutex::new(false),
         sleep_paused_admission: AtomicBool::new(true),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(Duration::from_secs(60)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: true,
@@ -18533,6 +18812,7 @@ async fn idle_sleep_loop_exits_once_on_permanent_feature_error() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(Duration::from_millis(50)),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
         wake_on_request: false,
@@ -19769,6 +20049,7 @@ async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: Some(idle_timeout),
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Level1,
         wake_on_request: true,
@@ -20410,6 +20691,7 @@ impl ControlledWakeHarness {
             generated: Default::default(),
             accepting: Mutex::new(true),
             sleep_paused_admission: AtomicBool::new(false),
+            sleep_draining: AtomicBool::new(false),
             sleep_on_idle: None,
             sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
             wake_on_request,
@@ -20992,6 +21274,244 @@ async fn restore_sleep_paused_admission_preserves_flag_while_sleep_transitioning
     assert!(*harness.state.accepting.lock().unwrap());
     assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
 
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_resume_admission_during_sleep_drain_stays_deferred() {
+    use super::super::{HttpControl, Server};
+    use std::time::{Duration, Instant};
+
+    let harness = ControlledWakeHarness::start(true).await;
+    let server = Server {
+        address: harness.addr,
+        runtime: harness.state.runtime.clone(),
+        control: Mutex::new(HttpControl {
+            stop: None,
+            thread: None,
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: harness.state.clone(),
+        http_alive: Arc::new(AtomicBool::new(true)),
+    };
+
+    // Part A: POST /v1/sleep pauses admission and waits for ingress drain. A cancelled
+    // model switch calling pause_admission() + resume_admission() (or resume_admission()
+    // alone) during the drain window must NOT reopen admission before native sleep starts.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let sleep_task = tokio::spawn({
+        let addr = harness.addr;
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let body = r#"{"level":1,"timeout_seconds":30}"#;
+            let request = format!(
+                "POST /v1/sleep HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while *harness.state.accepting.lock().unwrap() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!*harness.state.accepting.lock().unwrap());
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Direct resume_admission() during drain must stay deferred.
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "resume_admission must not reopen HTTP admission during sleep ingress drain"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Cancelled model switch (pause_admission -> resume_admission) during drain must also
+    // stay deferred and restore deferred wake ownership.
+    server.pause_admission();
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "pause_admission + resume_admission must not reopen HTTP admission during sleep drain"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Release the active permit so POST /v1/sleep enters native sleep cleanly.
+    drop(active_permit);
+    let sleep_response = tokio::time::timeout(Duration::from_secs(3), sleep_task)
+        .await
+        .expect("POST /v1/sleep must finish after active permit drops")
+        .unwrap();
+    assert!(
+        sleep_response.starts_with("HTTP/1.1 200 "),
+        "POST /v1/sleep should succeed, got: {sleep_response}"
+    );
+    assert!(harness.model.sleep_status().is_sleeping);
+    assert!(!server.snapshot().accepting);
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Waking restores admission because resume_admission requested deferred restore.
+    let wake_task = tokio::spawn({
+        let addr = harness.addr;
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = "POST /v1/wake_up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            response
+        }
+    });
+    harness
+        .entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("POST /v1/wake_up must enter native wake_up()");
+    harness.release_tx.send(()).unwrap();
+    let wake_response = tokio::time::timeout(Duration::from_secs(3), wake_task)
+        .await
+        .expect("POST /v1/wake_up must complete")
+        .unwrap();
+    assert!(
+        wake_response.starts_with("HTTP/1.1 200 "),
+        "POST /v1/wake_up should succeed, got: {wake_response}"
+    );
+    assert!(!harness.model.sleep_status().is_sleeping);
+    assert!(server.snapshot().accepting);
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // Part B: Operator pauses admission BEFORE POST /v1/sleep starts draining, then
+    // resume_admission() is called during the drain window, and the sleep client
+    // disconnects so drain rolls back. Admission must stay paused during drain and
+    // reopen cleanly when the sleep drain cancels.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    server.pause_admission();
+    assert!(!server.snapshot().accepting);
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    let drain_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1,"timeout_seconds":30}"#)
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.state.admin_lock.try_lock().is_ok() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        harness.state.admin_lock.try_lock().is_err(),
+        "POST /v1/sleep should be holding admin_lock during ingress drain"
+    );
+    // Give sleep_handler a brief moment past validate_sleep to enter wait_for_ingress_drain.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !harness.state.sleep_draining.load(Ordering::Acquire) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(harness.state.sleep_draining.load(Ordering::Acquire));
+
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "resume_admission must stay deferred while sleep is draining even when initially paused"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    // restore_sleep_paused_admission must also preserve the flag while sleep_draining is true.
+    super::super::restore_sleep_paused_admission(&harness.state);
+    assert!(!server.snapshot().accepting);
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    drop(drain_stream);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (!server.snapshot().accepting || harness.state.admin_lock.try_lock().is_err())
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        server.snapshot().accepting,
+        "cancelling sleep drain after deferred resume_admission must restore admission"
+    );
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    drop(active_permit);
+
+    // Part C: Operator pauses admission mid-drain without calling resume_admission;
+    // cancelling the drain must respect the operator pause.
+    let active_permit = harness.state.ingress_slots.clone().try_acquire_owned().unwrap();
+    let drain_stream = harness
+        .send_without_reading("POST", "/v1/sleep", r#"{"level":1,"timeout_seconds":30}"#)
+        .await;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while *harness.state.accepting.lock().unwrap() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!*harness.state.accepting.lock().unwrap());
+    server.pause_admission();
+    drop(drain_stream);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while harness.state.admin_lock.try_lock().is_err() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !server.snapshot().accepting,
+        "cancelling sleep drain must preserve explicit operator pause_admission()"
+    );
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(!harness.state.sleep_paused_admission.load(Ordering::Acquire));
+    drop(active_permit);
+
+    // Once awake and no longer draining, resume_admission() reopens normally.
+    server.resume_admission();
+    assert!(server.snapshot().accepting);
+
+    // Part D: idle_sleep_loop sets sleep_draining through handoff to runtime.sleep() so
+    // pause_admission() + resume_admission() during idle sleep cannot reopen admission.
+    let (sleep_entered_tx, sleep_entered_rx) = std::sync::mpsc::sync_channel(4);
+    let (sleep_release_tx, sleep_release_rx) = std::sync::mpsc::sync_channel(4);
+    *harness.mock.sleep_gate.lock().unwrap() = Some((sleep_entered_tx, sleep_release_rx));
+    let idle_task = tokio::spawn(super::super::idle_sleep_loop(
+        harness.state.clone(),
+        Duration::from_millis(40),
+    ));
+    sleep_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("idle_sleep_loop must enter native sleep()");
+    assert!(
+        harness.state.sleep_draining.load(Ordering::Acquire),
+        "idle_sleep_loop must hold sleep_draining until runtime.sleep() finishes"
+    );
+    server.pause_admission();
+    server.resume_admission();
+    assert!(
+        !server.snapshot().accepting,
+        "resume_admission must stay deferred while idle_sleep_loop is entering sleep"
+    );
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    sleep_release_tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while (harness.state.sleep_draining.load(Ordering::Acquire)
+        || !harness.model.sleep_status().is_sleeping)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(harness.model.sleep_status().is_sleeping);
+    assert!(!harness.state.sleep_draining.load(Ordering::Acquire));
+    assert!(!server.snapshot().accepting);
+    assert!(harness.state.sleep_paused_admission.load(Ordering::Acquire));
+
+    *harness.mock.sleep_gate.lock().unwrap() = None;
+    drop(sleep_release_tx);
+    let _ = harness.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), idle_task).await;
+    drop(server);
     harness.shutdown().await;
 }
 
@@ -26021,6 +26541,7 @@ async fn http_cache_capacity_endpoint_enforces_auth_validation_and_round_trip() 
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -28552,6 +29073,7 @@ async fn http_progressive_host_vmm_sleep_wake_and_status_lifecycle() {
         generated: Default::default(),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -29229,4 +29751,222 @@ fn handle_sleep_drains_queued_non_active_cohort_request_and_counts_cancelled_wai
         fixture.metrics.cancelled.load(Ordering::Relaxed),
         cancelled_before + 1
     );
+}
+
+fn chat_audio_request(fixture: &Fixture, tokens: Vec<u32>) -> (Incoming, Generation, String) {
+    let audio = crate::model::PreparedAudioInput {
+        sample_rate: 16_000,
+        channels: 1,
+        planar: vec![0.125; 64],
+        samples_per_channel: 64,
+    };
+    let salt = super::compute_speech_cache_salt(None, None, Some(&audio));
+    let (mut incoming, generation) = fixture.incoming(tokens, 2);
+    incoming.prompt.data.audio_reference = Some(audio);
+    incoming.prompt.data.audio_token_span = Some(10..26);
+    incoming.derived_cache_salt = Some(salt.clone());
+    (incoming, generation, salt)
+}
+
+fn unpinned_salted_checkpoint(
+    worker: &mut Worker<'_>,
+    token: u32,
+    end: usize,
+    salt: &str,
+) -> crate::cache::CheckpointId {
+    let spec = RequestSpec {
+        prompt: vec![token; end + 1],
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+    let plan = worker
+        .scheduler
+        .plan_admission_with_core_parameters_and_salt(&spec, &Default::default(), Some(salt))
+        .unwrap();
+    let key = plan.history().key_at(end as u64).unwrap();
+    let pages = (end as u64 - plan.resident_tokens()) as usize / 64;
+    let admitted = worker
+        .scheduler
+        .admit_planned(
+            spec,
+            plan,
+            Some(crate::scheduler::InboundRequest {
+                key,
+                consumed_tokens: end as u64,
+                pages,
+                split_child: None,
+                ephemeral: false,
+            }),
+        )
+        .unwrap();
+    worker.scheduler.finish_inbound(key, true).unwrap();
+    let id = worker
+        .scheduler
+        .request(admitted.handle)
+        .unwrap()
+        .prefix()
+        .unwrap();
+    worker.scheduler.cancel(admitted.handle).unwrap();
+    id
+}
+
+fn audio_slot_fixture() -> (Fixture, ExecutionManifest) {
+    use crate::execution::{BufferDescriptor, Dtype};
+    use crate::model::contract::{
+        AudioInputCapabilities, GraphContract, GraphOperation, InputIndexing, ValueSource,
+    };
+
+    let mut fixture = Fixture::new();
+    fixture.config.contract.audio_input = AudioInputCapabilities {
+        feature_slots: 1,
+        sample_rate: 16_000,
+        channels: 1,
+        max_samples: 16_000,
+        supports_ref_text: false,
+    };
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    fixture.config.contract.graphs.push(GraphContract {
+        graph: "audio_encode".into(),
+        kind: GraphOperation::AudioEncode,
+        state_rows_per_request: 1,
+        inputs: vec![
+            crate::model::testing::binding("ae_slot", ValueSource::RequestSlot, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_gen", ValueSource::RequestGeneration, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_feature_slot", ValueSource::AudioFeatureSlot, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_length", ValueSource::AudioLength, InputIndexing::Scalar, 0, 0),
+            crate::model::testing::binding("ae_tensor", ValueSource::AudioTensor, InputIndexing::Scalar, 0, 0),
+        ],
+        outputs: vec![],
+        state: vec![],
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        tuned_bindings: vec![],
+    });
+    let align = |off: usize, a: usize| (off + a - 1) & !(a - 1);
+    let mut cursor = align(manifest.input_frame_bytes, 8);
+    let mut add_buf = |name: &str, dtype: Dtype, shape: Vec<usize>| -> crate::execution::InputBinding {
+        let elems: usize = shape.iter().product();
+        let nbytes = elems * dtype.size();
+        cursor = align(cursor, dtype.size());
+        let off = cursor;
+        cursor += nbytes;
+        let mut strides = vec![1usize; shape.len()];
+        for i in (0..shape.len().saturating_sub(1)).rev() {
+            strides[i] = strides[i + 1] * shape[i + 1];
+        }
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            dtype,
+            shape,
+            strides,
+            nbytes,
+            address: 0x1000_0000usize + off,
+        });
+        crate::execution::InputBinding {
+            buffer_name: name.into(),
+            host_offset: off,
+            nbytes,
+        }
+    };
+    let reserved = manifest.graphs[0].input_bindings[..2].to_vec();
+    let ae_bindings = vec![
+        reserved[0].clone(),
+        reserved[1].clone(),
+        add_buf("ae_slot", Dtype::Int32, vec![1]),
+        add_buf("ae_gen", Dtype::Int64, vec![1]),
+        add_buf("ae_feature_slot", Dtype::Int32, vec![1]),
+        add_buf("ae_length", Dtype::Int32, vec![1]),
+        add_buf("ae_tensor", Dtype::Float32, vec![1, 16_000]),
+    ];
+    manifest.input_frame_bytes = align(cursor, 8);
+    let max_handle = manifest.graphs.iter().map(|g| g.handle).max().unwrap_or(1);
+    manifest.graphs.push(crate::execution::GraphDescriptor {
+        name: "audio_encode".into(),
+        kind: GraphKind::AudioEncode,
+        handle: max_handle + 1,
+        batch_capacity: 1,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        input_bindings: ae_bindings,
+        output_bindings: vec![],
+        ..manifest.graphs[0].clone()
+    });
+    for (i, g) in manifest.graphs.iter_mut().enumerate() {
+        g.handle = i + 1;
+    }
+    (fixture, manifest)
+}
+
+#[test]
+fn queued_audio_request_readmits_when_checkpoint_publications_change() {
+    let (fixture, manifest) = audio_slot_fixture();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker_with_manifest(receiver, &manifest);
+    worker.scheduler.set_audio_input_slots(1);
+
+    let (first, _first_generation, _first_salt) = chat_audio_request(&fixture, vec![7; 70]);
+    worker.enqueue(vec![first]);
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let first_handle = worker.active[0].as_ref().unwrap().request;
+    assert!(!worker.scheduler.has_available_audio_slot());
+
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let (waiting, _waiting_generation, waiting_salt) = chat_audio_request(&fixture, vec![0; 70]);
+    worker.enqueue(vec![waiting]);
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    let publications = worker.scheduler.snapshot_publications();
+    assert_eq!(worker.pending[0].audio_slot_required, Some(publications));
+    assert!(matches!(
+        worker.pending[0].blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+
+    // Without a new checkpoint publication or freed audio slot, `admit()` short-circuits
+    // before repeating any host-store lookup.
+    advance(&mut worker, GraphKind::Init, 1, None);
+    assert!(!worker.scheduler.has_available_audio_slot());
+    let lookups_before = fake_store(&mut worker).lookup_calls;
+    let _ = worker.admit().unwrap();
+    assert_eq!(worker.pending.len(), 1);
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    assert_eq!(worker.pending[0].audio_slot_required, Some(publications));
+
+    // Publishing a salted prefix checkpoint covering `0..70` (past `audio_token_span = 10..26`)
+    // advances `snapshot_publications()` and allows `waiting` to admit and skip `AUDIO_ENCODE`
+    // while the single audio feature slot remains occupied by `first`.
+    unpinned_salted_checkpoint(&mut worker, 0, 70, &waiting_salt);
+    assert_eq!(worker.scheduler.snapshot_publications(), publications + 1);
+    assert_eq!(
+        worker.admit().unwrap(),
+        ControlFlow::Continue(true),
+        "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"
+    );
+    assert!(
+        worker.pending.is_empty(),
+        "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"
+    );
+    assert_eq!(worker.active.iter().flatten().count(), 2);
+    assert!(!worker.scheduler.has_available_audio_slot());
+    assert_eq!(fake_store(&mut worker).lookup_calls, lookups_before);
+    let waiting_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .map(|active| active.request)
+        .find(|handle| *handle != first_handle)
+        .unwrap();
+    let waiting_live = worker.scheduler.request(waiting_handle).unwrap();
+    assert_eq!(waiting_live.phase, RequestPhase::Restore);
+    assert_eq!(waiting_live.consumed_tokens, 70);
+    assert_eq!(waiting_live.reused_prompt_tokens(), 70);
 }

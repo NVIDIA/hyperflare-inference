@@ -304,12 +304,18 @@ pub struct ImagePrompt {
 struct PreparationCounters {
     decoded: std::sync::atomic::AtomicU64,
     prepared: std::sync::atomic::AtomicU64,
+    decoded_videos: std::sync::atomic::AtomicU64,
+    decoded_video_frames: std::sync::atomic::AtomicU64,
+    prepared_video_chunks: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImagePreparationCounts {
     pub decoded_images: u64,
     pub prepared_images: u64,
+    pub decoded_videos: u64,
+    pub decoded_video_frames: u64,
+    pub prepared_video_chunks: u64,
     pub decoded_source_capacity: u64,
     pub decoded_source_bytes: u64,
 }
@@ -790,9 +796,13 @@ impl ImageProcessor {
             min_needed,
             max_keep,
         )?;
+        let frame_count = frames.len() as u64;
         self.counts
             .decoded
-            .fetch_add(frames.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            .fetch_add(frame_count, std::sync::atomic::Ordering::Relaxed);
+        self.counts
+            .decoded_video_frames
+            .fetch_add(frame_count, std::sync::atomic::Ordering::Relaxed);
         Ok(frames)
     }
 
@@ -875,6 +885,9 @@ impl ImageProcessor {
         self.counts
             .prepared
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.counts
+            .prepared_video_chunks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(processed)
     }
 
@@ -928,10 +941,15 @@ impl ImageProcessor {
 
     pub fn preparation_counts(&self) -> ImagePreparationCounts {
         use std::sync::atomic::Ordering::Relaxed;
-        ImagePreparationCounts { decoded_images: self.counts.decoded.load(Relaxed),
+        ImagePreparationCounts {
+            decoded_images: self.counts.decoded.load(Relaxed),
             prepared_images: self.counts.prepared.load(Relaxed),
+            decoded_videos: self.counts.decoded_videos.load(Relaxed),
+            decoded_video_frames: self.counts.decoded_video_frames.load(Relaxed),
+            prepared_video_chunks: self.counts.prepared_video_chunks.load(Relaxed),
             decoded_source_capacity: self.decoded_budget.capacity,
-            decoded_source_bytes: self.decoded_budget.used.load(Relaxed) }
+            decoded_source_bytes: self.decoded_budget.used.load(Relaxed),
+        }
     }
 
     fn check_input_extent(&self, width: usize, height: usize) -> Result<()> {

@@ -123,15 +123,47 @@ fn plain_parts(value: &Value, protocol: Protocol) -> Result<Vec<Part>> {
             "input_image" => Ok(Part::Image(field(part, "image_url")?.into())),
             "video_url" => Ok(Part::Video(field(&part["video_url"], "url")?.into())),
             "input_audio" => {
-                let ia = &part["input_audio"];
+                let ia = if present(part, "input_audio") {
+                    &part["input_audio"]
+                } else {
+                    part
+                };
                 let data = field(ia, "data")?;
                 let fmt = field(ia, "format")?.trim().to_ascii_lowercase();
-                if !matches!(fmt.as_str(), "wav" | "x-wav" | "wave" | "audio/wav") {
+                if !matches!(
+                    fmt.as_str(),
+                    "wav"
+                        | "x-wav"
+                        | "wave"
+                        | "audio/wav"
+                        | "audio/x-wav"
+                        | "audio/wave"
+                        | "audio/vnd.wave"
+                ) {
                     return Err(unsupported("input_audio format must be wav"));
                 }
                 Ok(Part::Audio(format!("data:audio/wav;base64,{data}")))
             }
             "audio_url" => Ok(Part::Audio(field(&part["audio_url"], "url")?.into())),
+            "audio" if protocol == Protocol::Messages => {
+                let source = &part["source"];
+                if field(source, "type")? != "base64" {
+                    return Err(unsupported("audio requires base64 WAV"));
+                }
+                let media = field(source, "media_type")?.trim().to_ascii_lowercase();
+                if !matches!(
+                    media.as_str(),
+                    "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave"
+                ) {
+                    return Err(unsupported(
+                        "audio requires WAV media_type (audio/wav, audio/x-wav, audio/wave, or audio/vnd.wave)",
+                    ));
+                }
+                Ok(Part::Audio(format!(
+                    "data:audio/wav;base64,{}",
+                    field(source, "data")?
+                )))
+            }
             "image" if protocol == Protocol::Messages => {
                 let source = &part["source"];
                 if field(source, "type")? != "base64" {
@@ -326,7 +358,7 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
                     && present(block, "cache_control")
                     && matches!(
                         block["type"].as_str(),
-                        Some("text" | "image" | "tool_result")
+                        Some("text" | "image" | "tool_result" | "audio" | "input_audio" | "audio_url")
                     )
                 {
                     hints.push((messages.len(), parts.len()));
@@ -3001,6 +3033,35 @@ mod native_prompt_tests {
     }
 
     #[test]
+    fn native_encoders_render_continuations_without_chat_template_options() {
+        let conversation = [json!({"role":"user","content":"Hi"})];
+        for (encoder, frontend) in [
+            (
+                PromptEncoder::DeepseekV4,
+                native(PromptEncoder::DeepseekV4).0,
+            ),
+            (
+                PromptEncoder::DeepseekV41,
+                native(PromptEncoder::DeepseekV41).0,
+            ),
+            (PromptEncoder::TmlV0, tml_frontend(true)),
+        ] {
+            let mut options = serde_json::Map::new();
+            frontend.retain_reasoning_history(&mut options);
+            frontend
+                .render_chat(&conversation, &options)
+                .unwrap_or_else(|error| panic!("{encoder:?} rejects {options:?}: {error}"));
+
+            // A chat-template option reaching one of these encoders would fail every turn.
+            options.insert("preserve_thinking".into(), true.into());
+            assert!(
+                frontend.render_chat(&conversation, &options).is_err(),
+                "{encoder:?}"
+            );
+        }
+    }
+
+    #[test]
     fn responses_tool_result_is_error_matches_chat_and_messages_across_prompt_encoders() {
         let tml_frontend = tml_frontend(true);
         let jinja_template = concat!(
@@ -5063,6 +5124,278 @@ SOURCE: /[\s\S]+/
             false,
             Some(crate::output::tagged::OutputStart::RecipientHeader),
         ));
+    }
+
+    #[test]
+    fn empty_allowed_tools_compiles_no_tool_grammar_and_preserves_prefix_and_opt_outs() {
+        let (frontend, compiler, config) = delimited_args_renderer();
+        let eos = config.eos_token_ids[0];
+        let accepts = |grammar: &crate::grammar::RequestGrammar, text: &str| {
+            let mut grammar = grammar.clone();
+            frontend
+                .encode(text, false)
+                .unwrap()
+                .into_iter()
+                .chain([eos])
+                .all(|id| grammar.advance(id).is_ok())
+        };
+        let auto_decoded = decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+        let auto_prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &auto_decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+
+        for strict in [false, true] {
+            let mut decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), strict), false).unwrap();
+            decoded.request.tool_choice = ToolChoice::Allowed {
+                tools: Vec::new(),
+                required: false,
+            };
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert_eq!(
+                prepared.rendered_prompt, auto_prepared.rendered_prompt,
+                "empty ToolChoice::Allowed must preserve rendered prompt prefix (strict={strict})"
+            );
+            assert_eq!(prepared.prompt.tokens, auto_prepared.prompt.tokens);
+            assert!(prepared.output.as_ref().unwrap().content.tools.is_empty());
+            let grammar = prepared
+                .prompt
+                .grammar
+                .as_ref()
+                .expect("empty ToolChoice::Allowed must compile a no-tool wire grammar");
+            assert!(accepts(grammar, "Plain synthesis without tools."));
+            assert!(accepts(grammar, "[THINK]Plan[/THINK]\nFinal answer."));
+            assert!(!accepts(
+                grammar,
+                r#"[TOOL_CALLS]get_weather[ARGS]{"city":"Tokyo"}"#
+            ));
+            assert!(!accepts(
+                grammar,
+                r#"[THINK]Plan[/THINK][TOOL_CALLS]get_weather[ARGS]{"city":"Tokyo"}"#
+            ));
+
+            // count_only skips throwaway grammar compilation.
+            let counted = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                true,
+            )
+            .unwrap();
+            assert!(counted.prompt.grammar.is_none());
+        }
+
+        // Standard servability opt-outs skip the no-tool grammar.
+        for case in 0..3 {
+            let mut decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+            decoded.request.tool_choice = ToolChoice::Allowed {
+                tools: Vec::new(),
+                required: false,
+            };
+            match case {
+                0 => decoded.request.options.token_stops.push(vec![eos]),
+                1 => decoded.request.options.ignore_eos = true,
+                _ => {
+                    decoded
+                        .request
+                        .options
+                        .template
+                        .insert("continue_final_message".into(), json!(true));
+                }
+            }
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+            assert!(prepared.prompt.grammar.is_none());
+        }
+
+        // ToolChoice::None retains its prompt-stripping, no-grammar contract.
+        let none_decoded =
+            decode(Protocol::Chat, weather_request(json!("none"), false), false).unwrap();
+        let none_prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &none_decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert_ne!(none_prepared.rendered_prompt, auto_prepared.rendered_prompt);
+        assert!(none_prepared.prompt.grammar.is_none());
+    }
+
+    #[test]
+    fn empty_allowed_tools_qwen_and_glm_block_tool_call_inside_open_reasoning() {
+        use crate::model::contract::{
+            ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind,
+        };
+        use crate::output::tagged::OutputStart;
+
+        const TEMPLATE: &str = concat!(
+            "{% if tools %}<tools>{{ tools | tojson }}</tools>{% endif %}",
+            "{% for m in messages %}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{% mark %}{% endfor %}",
+            "<assistant><think>\n"
+        );
+        let (frontend, _base_compiler, base_config) =
+            renderer(PromptEncoder::Jinja, Some(TEMPLATE), TemplateEncoding::Text);
+        let eos = base_config.eos_token_ids[0];
+        let think_open = frontend.tokenizer().token_to_id("<think>").unwrap();
+        let think_close = frontend.tokenizer().token_to_id("</think>").unwrap();
+        let delimiters = vec![
+            (think_open, "<think>".to_owned()),
+            (think_close, "</think>".to_owned()),
+        ];
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            base_config.contract.vocabulary,
+            &base_config.eos_token_ids,
+            &delimiters,
+        )
+        .unwrap();
+        let accepts = |grammar: &crate::grammar::RequestGrammar, text: &str| {
+            let mut grammar = grammar.clone();
+            frontend
+                .encode(text, false)
+                .unwrap()
+                .into_iter()
+                .chain([eos])
+                .all(|id| grammar.advance(id).is_ok())
+        };
+
+        for (kind, in_reasoning_call, post_reasoning_call) in [
+            (
+                ToolParserKind::QwenCoder,
+                "plan<tool_call><function=get_weather></function></tool_call></think>Final answer.",
+                "plan</think><tool_call><function=get_weather><parameter=city>Tokyo</parameter></function></tool_call>",
+            ),
+            (
+                ToolParserKind::GlmArgumentTags,
+                "plan<tool_call>get_weather</tool_call></think>Final answer.",
+                "plan</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value></tool_call>",
+            ),
+        ] {
+            let mut config = base_config.clone();
+            config.contract.frontend.assistant_marker = "<assistant>".into();
+            config.contract.frontend.tools = Some(ToolParser {
+                kind,
+                wrapping_newlines: 0,
+                tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
+                args_marker: String::new(),
+                call_id_marker: String::new(),
+            });
+            config.contract.frontend.reasoning = Some(ReasoningParser {
+                kind: ReasoningParserKind::ThinkTags,
+                open: "<think>".into(),
+                close: "</think>".into(),
+                wrapping_newlines: 0,
+                terminal_markers: vec!["<tool_call>".into()],
+            });
+
+            let mut auto_decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+            auto_decoded
+                .request
+                .options
+                .template
+                .insert("add_generation_prompt".into(), json!(true));
+            let auto_prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &auto_decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+
+            let mut decoded =
+                decode(Protocol::Chat, weather_request(json!("auto"), false), false).unwrap();
+            decoded
+                .request
+                .options
+                .template
+                .insert("add_generation_prompt".into(), json!(true));
+            decoded.request.tool_choice = ToolChoice::Allowed {
+                tools: Vec::new(),
+                required: false,
+            };
+            let prepared = crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap();
+
+            assert_eq!(prepared.rendered_prompt, auto_prepared.rendered_prompt);
+            assert_eq!(prepared.prompt.tokens, auto_prepared.prompt.tokens);
+            let output = prepared.output.as_ref().unwrap();
+            assert_eq!(output.content.start, OutputStart::Reasoning);
+            assert!(output.content.tools.is_empty());
+            let envelope = crate::output::OutputPipeline::grammar_envelope(output).unwrap();
+            assert!(envelope.tool.is_none());
+            assert!(
+                envelope.tool_ends_reasoning,
+                "empty ToolChoice::Allowed must preserve tool_ends_reasoning for {kind:?}"
+            );
+
+            let grammar = prepared
+                .prompt
+                .grammar
+                .as_ref()
+                .expect("empty ToolChoice::Allowed must compile a no-tool wire grammar");
+            assert!(
+                accepts(grammar, "plan</think>Final answer."),
+                "{kind:?} no-tool grammar must accept normal reasoning + answer"
+            );
+            assert!(
+                accepts(grammar, "plan</think>Mentioning <tool_call> in prose works."),
+                "{kind:?} no-tool grammar must allow non-call <tool_call> prose mentions"
+            );
+            assert!(
+                !accepts(grammar, in_reasoning_call),
+                "{kind:?} no-tool grammar must block <tool_call> inside open reasoning before </think>"
+            );
+            assert!(
+                !accepts(grammar, post_reasoning_call),
+                "{kind:?} no-tool grammar must block tool calls after </think>"
+            );
+        }
     }
 
     #[test]
@@ -7171,5 +7504,182 @@ SOURCE: /[\s\S]+/
             renderer(PromptEncoder::Jinja, Some(opaque_tmpl), TemplateEncoding::Text);
         assert!(opaque_fe.renders_response_format_json_schema());
         assert!(!opaque_fe.generation_prompt_is_prefix_invariant(&gen_rf_opts));
+    }
+
+    #[test]
+    fn decode_input_audio_nested_flat_anthropic_audio_and_cache_control_hints() {
+        // 1. Nested and flat `input_audio` succeed across Chat, Responses (message + agent_message), and Messages.
+        for part in [
+            json!({"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}),
+            json!({"type": "input_audio", "data": "UklGRg==", "format": "WAV"}),
+            json!({"type": "input_audio", "data": "UklGRg==", "format": "audio/x-wav"}),
+            json!({"type": "input_audio", "data": "UklGRg==", "format": "audio/vnd.wave"}),
+        ] {
+            let chat = decode(
+                Protocol::Chat,
+                json!({"messages": [{"role": "user", "content": [part.clone()]}]}),
+                false,
+            )
+            .unwrap();
+            let Input::Conversation(chat_msgs) = &chat.request.input else {
+                panic!("expected conversation");
+            };
+            assert_eq!(
+                chat_msgs[0].parts,
+                vec![Part::Audio("data:audio/wav;base64,UklGRg==".into())]
+            );
+
+            let resp = decode(
+                Protocol::Responses,
+                json!({
+                    "input": [
+                        {"type": "message", "role": "user", "content": [part.clone()]},
+                        {"type": "agent_message", "content": [part.clone()]}
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            let Input::Conversation(resp_msgs) = &resp.request.input else {
+                panic!("expected conversation");
+            };
+            assert_eq!(resp_msgs.len(), 2);
+            assert_eq!(
+                resp_msgs[0].parts,
+                vec![Part::Audio("data:audio/wav;base64,UklGRg==".into())]
+            );
+            assert_eq!(
+                resp_msgs[1].parts,
+                vec![Part::Audio("data:audio/wav;base64,UklGRg==".into())]
+            );
+        }
+
+        // Non-WAV formats on nested and flat `input_audio` fail closed with AdmissionError::Feature.
+        for bad_part in [
+            json!({"type": "input_audio", "input_audio": {"data": "AA==", "format": "mp3"}}),
+            json!({"type": "input_audio", "data": "AA==", "format": "pcm16"}),
+            json!({"type": "input_audio", "data": "AA==", "format": ""}),
+        ] {
+            let Err(err) = decode(
+                Protocol::Responses,
+                json!({"input": [{"type": "message", "role": "user", "content": [bad_part]}]}),
+                false,
+            ) else {
+                panic!("expected non-WAV input_audio error");
+            };
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected AdmissionError::Feature, got {err:?}"
+            );
+        }
+
+        // Missing data/format on flat `input_audio` returns an invalid-request error.
+        assert!(
+            decode(
+                Protocol::Responses,
+                json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_audio", "format": "wav"}]}]}),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            decode(
+                Protocol::Responses,
+                json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_audio", "data": "AA=="}]}]}),
+                false,
+            )
+            .is_err()
+        );
+
+        // 2. Native Anthropic `type: "audio"` blocks on `/v1/messages` (+ count_tokens) and `cache_control` hints.
+        for media_type in ["audio/wav", "audio/x-wav", "audio/wave", "AUDIO/VND.WAVE"] {
+            for count_only in [false, true] {
+                let decoded = decode(
+                    Protocol::Messages,
+                    json!({
+                        "max_tokens": 32,
+                        "messages": [{
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "audio",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": media_type,
+                                        "data": "UklGRg=="
+                                    },
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                {
+                                    "type": "input_audio",
+                                    "data": "UklGRg==",
+                                    "format": "wav",
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                {
+                                    "type": "audio_url",
+                                    "audio_url": {"url": "data:audio/wav;base64,UklGRg=="},
+                                    "cache_control": {"type": "ephemeral"}
+                                },
+                                {"type": "text", "text": "describe"}
+                            ]
+                        }]
+                    }),
+                    count_only,
+                )
+                .unwrap();
+                let Input::Conversation(msgs) = &decoded.request.input else {
+                    panic!("expected conversation");
+                };
+                assert_eq!(
+                    msgs[0].parts,
+                    vec![
+                        Part::Audio("data:audio/wav;base64,UklGRg==".into()),
+                        Part::Audio("data:audio/wav;base64,UklGRg==".into()),
+                        Part::Audio("data:audio/wav;base64,UklGRg==".into()),
+                        Part::Text("describe".into()),
+                    ]
+                );
+                assert_eq!(
+                    decoded.request.checkpoint_hints,
+                    vec![(0, 1), (0, 2), (0, 3)]
+                );
+            }
+        }
+
+        // Unsupported `source.type`, unsupported `media_type`, and Anthropic `audio` on Chat/Responses fail closed.
+        for bad_source in [
+            json!({"type": "url", "url": "https://example.com/a.wav"}),
+            json!({"type": "base64", "media_type": "audio/mpeg", "data": "AA=="}),
+            json!({"type": "base64", "media_type": "audio/ogg", "data": "AA=="}),
+        ] {
+            let Err(err) = decode(
+                Protocol::Messages,
+                json!({
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": [{"type": "audio", "source": bad_source}]}]
+                }),
+                false,
+            ) else {
+                panic!("expected unsupported Anthropic audio source error");
+            };
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected AdmissionError::Feature, got {err:?}"
+            );
+        }
+        assert!(
+            decode(
+                Protocol::Chat,
+                json!({
+                    "messages": [{
+                        "role": "user",
+                        "content": [{"type": "audio", "source": {"type": "base64", "media_type": "audio/wav", "data": "AA=="}}]
+                    }]
+                }),
+                false,
+            )
+            .is_err()
+        );
     }
 }

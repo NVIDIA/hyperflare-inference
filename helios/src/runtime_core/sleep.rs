@@ -9279,6 +9279,7 @@ stamp:
                 peer_copy_graphs: vec![],
                 video_outputs: vec![],
                 audio_output_graphs: vec![],
+                stream_priority: Default::default(),
                 offload: None,
             };
             manifest.validate().unwrap();

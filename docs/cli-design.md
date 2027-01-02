@@ -39,7 +39,13 @@ and mDNS records, see [native inference APIs](api.md).
   including `kv_codec` cubins when `[paths] kernel_cache` is unset/unwritable);
   `LD_PRELOAD`, `LD_LIBRARY_PATH` (`PATH` on Windows), `CUDA_HOME`, and
   `CUDA_PATH` solely to locate `libnvJitLink` for export-time fat-cubin linking
-  ([core format](core-format-design.md));
+  ([core format](core-format-design.md)); `PYTORCH_CUDA_ALLOC_CONF` and
+  `PYTORCH_ALLOC_CONF` solely for rejecting `expandable_segments:True` before
+  native core export or rebuild (`ignition export`, `ignition rebuild`, and
+  exporting `ignition join` peer handshakes) and attaching a diagnostic note in
+  `RuntimeCore._capture` when capture rejects a null-context VMM pointer
+  (VMM-backed PyTorch allocator pointers carry a null
+  `CU_POINTER_ATTRIBUTE_CONTEXT` during native core capture);
   and on Unix, `HOME` solely as a home-directory fallback when the running UID
   has no system user-database entry (validated as a non-empty absolute path
   without `..` components; see
@@ -298,7 +304,14 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   fairness; `interactive` uses `balanced` coefficients with a `50 ms`
   first-token wait target (`ttft_target_ms = 50`). Internal scheduler utility,
   TTFT, and prefill-merge coefficients live in code and
-  `scripts/scheduling_sim/` rather than CLI flags. `[server]
+  `scripts/scheduling_sim/` rather than CLI flags. `--cuda-stream-priority
+  normal|high|low` (`[server] cuda_stream_priority`, default `normal`) sets the
+  CUDA stream priority hint passed to `cuStreamCreateWithPriority` for the
+  executor's critical-path `model`, `copy`, `engram`, and `grammar_delivery`
+  streams (`normal` keeps default `cuStreamCreate`); background offload and
+  KV-migration copy streams remain at the lowest driver priority (while the
+  async-transfer worker independently opens its demand H2D stream at greatest
+  priority and its D2H stream at least priority). `[server]
   scheduler_checkpoint_extra_work_fraction` (default `0.05`, finite `[0,1]`)
   remains accepted in `config.toml` for backward compatibility, and
   `--no-scheduler-cost-cache` stays hidden for profiling runs.
@@ -835,27 +848,29 @@ below; additional optional keys are accepted when added manually:
 | Section | Emitted by `write_initial()` | Additional optional keys |
 | --- | --- | --- |
 | `[publishing]` | *(empty table header)* | `signing_key`, `namespace`, `official_source` |
-| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
+| `[server]` | `host`, `port`, `api_key`, `thinking_token_budget` | `api_key_file` (exclusive with `api_key`), `allowed_origins` (list of exact `http://` or `https://` browser origins), `advertise` (`flare run` disables mDNS if `false`; desktop advertises only if `true`), `scheduler_policy` (`balanced`, `throughput`, `interactive`), `cuda_stream_priority` (`normal`, `high`, `low`), `scheduler_checkpoint_extra_work_fraction` (backward compat), `sleep_on_idle`, `sleep_on_idle_level`, `wake_on_request`, `prefill_servers` (list of `http://` or `https://` Prefill URLs), `prefill_handoff_policy` (`fallback`, `strict`), `prefill_api_key_file` |
 | `[defaults]` | `model`, `max_concurrency` | `embedding_table_storage` (`auto`, `ram`, `disk`) |
 | `[preparation]` | `compile_workers`, `autotune_effort` | `checkpoint_token_file`, `checkout` |
 | `[memory]` | `reserve` | `limit` (size, reserve, fraction, or `greedy`, exclusive with `reserve`), `kv_cache_limit` (`auto`, `memory`, `context`, `concurrency`, or tokens), `pool_vram`, `pool_ram` (`0`, `12G`, `-8G`, `0.25`), `kv_cache_extend` (`off`, `auto`, `ram`, `512k`, `2M`) |
 | `[prefix_cache]` | *(omitted)* | `memory`, `background_batch_bytes` (`1M..=16M`), `disk_limit`, `drain_on_shutdown`, `max_age`, `compression`, `pool`, `pool_ca`, `pool_cert`, `pool_key`, `pool_token_file` (`deny_unknown_fields` in native Flare) |
 | `[models.<name>]` | *(omitted)* | `max_concurrency`, `served_model_name`, `embedding_table_storage` |
-| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `adapter_dirs` (list of additional non-cache-managed adapter directories scanned alongside `<core_cache>/adapters`), `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
+| `[paths]` | `hub_cache`, `kernel_cache`, `core_cache`, `export_staging`, `cuda` | `prefix_cache`, `video_dir`, `audio_voices_dir`, `audio_default_voice` (default reference WAV for `voice_cloning: true` speech cores), `adapter_dirs` (list of additional non-cache-managed adapter directories scanned alongside `<core_cache>/adapters`), `embedding_table_share` (and alias `package_cache` only when `core_cache` is absent) |
 | `[roce]` | *(omitted)* | `devices` (at most 4 RDMA device names; absent: every eligible device), `traffic_class` (`0..=255`, DSCP << 2 \| ECN; absent: 0) (`deny_unknown_fields` in native Flare) |
 | `[updates]` | *(omitted)* | `auto` (`true` or `false`; overrides standalone background auto-updates for installations carrying `install.json`; `deny_unknown_fields` in native Flare) |
+| `[doctor]` | *(omitted)* | `disable_pcie_relaxed_ordering_failure` (boolean, default `false`; `deny_unknown_fields` in native Flare) |
 
 Ignition enforces this static schema strictly and rejects unknown sections or
 keys. Native Flare reads `[server]`, `[memory]`, `[defaults]`
 (`max_concurrency`, `embedding_table_storage`), `[models.<name>]`
 (`max_concurrency`, `served_model_name`, `embedding_table_storage`),
 `[prefix_cache]`, `[paths]` (`prefix_cache`, `core_cache`, `video_dir`,
-`audio_voices_dir`, `adapter_dirs`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
-and `[updates]`, ignoring unused keys
-everywhere except `[prefix_cache]`, `[roce]`, and `[updates]`, which enforce
+`audio_voices_dir`, `audio_default_voice` on `voice_cloning: true` speech cores,
+`adapter_dirs`, `embedding_table_share`, read-only `hub_cache`), `[roce]`,
+`[updates]`, and `[doctor]`, ignoring unused keys everywhere except
+`[prefix_cache]`, `[roce]`, `[updates]`, and `[doctor]`, which enforce
 `deny_unknown_fields`. The desktop `flare` controller (`flare/src/settings.rs`,
 `flare/src/controller.rs`) parses and validates the full schema and forwards
-`[server] scheduler_policy`, `[memory]`, `[defaults] embedding_table_storage`,
+`[server] scheduler_policy`, `[server] cuda_stream_priority`, `[memory]`, `[defaults] embedding_table_storage`,
 the advisory `[paths] embedding_table_share` (attached only when effective
 storage is `ram`), `[models.<name>] served_model_name`, and `[models.<name>]
 embedding_table_storage`. `[roce]` applies to multi-host serving ranks, core
@@ -870,6 +885,15 @@ when neither flags nor a saved group set `--memory-limit` and never persists
 into saved group definitions. Sampling defaults and bounds, and any declared
 reasoning-effort vocabulary with its served default, come from core metadata
 (only `[server] thinking_token_budget` is configurable).
+
+To suppress the PCIe Relaxed Ordering preflight failure in `flare doctor` and
+`flare run` on a host where PCIe Relaxed Ordering is enabled intentionally, add
+this table to `config.toml`:
+
+```toml
+[doctor]
+disable_pcie_relaxed_ordering_failure = true
+```
 
 ### 3.4 Configuration boundaries
 
@@ -1025,14 +1049,38 @@ Checks Linux host preflight readiness (`flare doctor [--gpus N[,N...]] [--json |
 via NVML without creating a CUDA context:
 
 - **Linux PCIe `TP > 1`** (`not_applicable` if all selected pairs have NVLink):
-  `/proc/driver/nvidia/params` (`EnablePCIERelaxedOrderingMode: 1`,
-  `EnableResizableBar: 1`, `RegistryDwords` with `ForceP2P=0x11`,
-  `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`, `GrdmaPciTopoCheckOverride=1`);
+  `/proc/driver/nvidia/params` (`EnableResizableBar: 1`, `RegistryDwords` with
+  `ForceP2P=0x11`, `RMForceP2PType=1`, `RMPcieP2PType=1` or `2`,
+  `GrdmaPciTopoCheckOverride=1`);
   IOMMU `off` or `identity` (`/sys/bus/pci/devices/<bdf>/iommu_group/type`,
   fallback kernel cmdline); and PCIe ACS (`0x000d`: `ReqRedir`, `CmpltRedir`,
   `UpstreamFwd`, `EgressCtrl` disabled on bridges from selected GPUs' lowest
   common ancestor downward; reading `/sys/bus/pci/devices/<bdf>/config` needs
   `CAP_SYS_ADMIN`, else `unverified` suggesting `sudo flare doctor`).
+- **Optional PCIe Relaxed Ordering.** When the NVIDIA parameters are readable,
+  `EnablePCIERelaxedOrderingMode` set to a non-zero or unrecognized value can
+  cause stale GPU-to-host reads on some platforms. `flare doctor` fails and
+  recommends setting `options nvidia NVreg_EnablePCIERelaxedOrderingMode=0` and
+  reloading the driver or rebooting, and `flare run` Linux PCIe `TP > 1`
+  preflight rejects the host unless the setting is disabled, suppressed in
+  `config.toml`, or bypassed with `--bypass-performance-check`. If enabled
+  intentionally, set `disable_pcie_relaxed_ordering_failure = true` under
+  `[doctor]` in `config.toml` (default `false`). This suppresses only the
+  failure status, not the observation.
+
+  In `--json`, the `checks` entry with `id` `nvidia.enable_pcie_relaxed_ordering_mode`
+  has `expected: null` and `actual` equal to the observed non-empty string (for
+  example, `"1"`, `"0x1"`, or `"0"`), or `null` if the key is absent or empty.
+  A non-zero or unparseable value yields `status: "fail"` and a `remediation`
+  string (pointing to `flare doctor`, the `NVreg_EnablePCIERelaxedOrderingMode=0`
+  modprobe option, and the `[doctor]` opt-out snippet) unless suppressed, which
+  sets `ok: false` and exits nonzero under the unchanged `ok` (no `Fail`)
+  exit-code contract. When the value is `0`, absent/empty, or suppressed by
+  config, the status is `"not_applicable"` and `remediation` is `null`;
+  `detail` identifies an absent key or a suppressed failure. With all required
+  checks passing and no warnings, the human summary is `FAIL` when unsuppressed
+  (exiting nonzero) and `PASS` (with `ok: true`, exiting 0) when `0`, absent,
+  or suppressed.
 - **Linux GB10 / RTX Spark N1X ConnectX-7** (independent of `--gpus`;
   `not_applicable` without PF `15b3:1021`): checks driver, active links,
   RoCEv2 GIDs, IPv4 prefixes, and MTUs (warns on missing driver/link/GID,

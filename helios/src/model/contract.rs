@@ -2328,7 +2328,7 @@ mod tests {
             }, buffer],
             async_transfer_channels: 0,
             queued_upload_module: None,
-            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![],
+            graphs: vec![], peer_copy_graphs: vec![], tuning_graphs: vec![], persistent_workers: vec![], video_outputs: vec![], audio_output_graphs: vec![], stream_priority: Default::default(),
         };
         view.validate(&manifest).unwrap();
         let mut missing = view.clone();
@@ -2878,7 +2878,7 @@ mod tests {
                     input_bindings: base_bindings, tuned_bindings: vec![],
                 },
             ],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), tuning_graphs: vec![], persistent_workers: vec![],
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(), tuning_graphs: vec![], persistent_workers: vec![],
         };
 
         let contract = PreparedContract {

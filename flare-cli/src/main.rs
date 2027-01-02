@@ -313,7 +313,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::Doctor(args) => {
-            return Ok(if doctor::run(args, &configuration.roce_selection())? {
+            let ok = doctor::run(args, &configuration.roce_selection(), configuration.doctor)?;
+            return Ok(if ok {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
@@ -721,6 +722,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let owner = unsafe {
         struct LocalAgreement {
             bypass_performance_check: bool,
+            doctor: flare::configuration::Doctor,
         }
         impl flare_helios::runtime_core::CacheAgreement for LocalAgreement {
             fn caches(&mut self, local: (u64, u64)) -> flare_helios::Result<(u64, u64)> {
@@ -729,7 +731,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
 
             fn after_gpu_init(&mut self, pci_bus_ids: &[String]) -> flare_helios::Result<()> {
                 if !self.bypass_performance_check && pci_bus_ids.len() > 1 {
-                    doctor::check_pcie_tp_after_gpu_init(pci_bus_ids)
+                    doctor::check_pcie_tp_after_gpu_init(pci_bus_ids, self.doctor)
                         .map_err(flare_helios::Error::from)?;
                 }
                 Ok(())
@@ -737,6 +739,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         let mut local = LocalAgreement {
             bypass_performance_check,
+            doctor: configuration.doctor,
         };
         let agreement: &mut dyn flare_helios::runtime_core::CacheAgreement =
             match membership.as_mut() {
@@ -818,6 +821,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     }
     if let Some(dir) = &args.audio_voices_dir {
         config["audio_voices_dir"] = dir.to_string_lossy().into_owned().into();
+    }
+    if let Some(wav) = configuration.audio_default_voice(&home) {
+        config["audio_default_voice"] = wav.to_string_lossy().into_owned().into();
     }
     phase.finish(config["model_id"].as_str().unwrap_or_default());
     serve(

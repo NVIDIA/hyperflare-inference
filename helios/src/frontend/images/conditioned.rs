@@ -669,6 +669,9 @@ impl ImageProcessor {
             seek_plan: Arc::new(probe.seek_plan),
             window: Mutex::new(VecDeque::new()),
         }));
+        self.counts
+            .decoded_videos
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(ImageInput {
             description,
             source,

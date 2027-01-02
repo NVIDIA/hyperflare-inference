@@ -319,6 +319,7 @@ impl Root {
 /// One exclusive staging lock keeps every hardlinked blob reachable to [`Root::collect`]
 /// without holding per-blob lock or data file descriptors open during network transfer.
 struct PlanPins {
+    publication_lock: PathBuf,
     directory: PathBuf,
     _transaction: Transaction,
 }
@@ -329,6 +330,7 @@ impl PlanPins {
         let directory = transaction.staging_file("trees")?;
         fs::create_dir_all(&directory).map_err(failure)?;
         Ok(Self {
+            publication_lock: root.publication_lock(),
             directory,
             _transaction: transaction,
         })
@@ -346,12 +348,14 @@ impl PlanPins {
 
 impl Drop for PlanPins {
     fn drop(&mut self) {
-        if let Ok(items) = read_dir(&self.directory) {
-            for item in items {
-                let _ = remove_file(&item);
+        if let Ok(_publication) = Lock::shared(&self.publication_lock) {
+            if let Ok(items) = read_dir(&self.directory) {
+                for item in items {
+                    let _ = remove_file(&item);
+                }
             }
+            let _ = remove_tree(&self.directory);
         }
-        let _ = remove_tree(&self.directory);
     }
 }
 
@@ -3185,11 +3189,8 @@ impl Root {
         let _lease = Lock::try_exclusive(self.entry_lock(model, entry))?
             .ok_or_else(|| format!("model entry {model}/{entry} is leased"))?;
         let directory = self.root.join("models").join(model).join(entry);
-        if directory.is_dir() {
-            remove_tree(&directory)?;
-            syncdir(&self.root.join("models").join(model))?;
-        }
-        self.remove_origin(model, entry)?;
+        // Clear the default ref before deleting the entry: a failure must leave the
+        // entry intact rather than a ref naming a directory that no longer exists.
         if self.ref_entry(model)?.as_deref() == Some(entry) {
             match fs::remove_file(self.root.join("refs").join(model)) {
                 Ok(()) => syncdir(&self.root.join("refs"))?,
@@ -3197,6 +3198,11 @@ impl Root {
                 Err(error) => return Err(failure(error)),
             }
         }
+        if directory.is_dir() {
+            remove_tree(&directory)?;
+            syncdir(&self.root.join("models").join(model))?;
+        }
+        self.remove_origin(model, entry)?;
         self.remove_empty_model_dir(&self.root.join("models").join(model))?;
         Ok(())
     }
@@ -4691,7 +4697,9 @@ impl Staging {
             return Err(failure(error));
         }
         syncdir(parent)?;
-        let _ = remove_tree(&self.directory);
+        if let Ok(_publication) = Lock::shared(self.root.publication_lock()) {
+            let _ = remove_tree(&self.directory);
+        }
         self.published = true;
         Ok(())
     }
@@ -6367,6 +6375,75 @@ mod tests {
         drop(entry);
         root.evict("model-h", "only").unwrap();
         assert!(root.entry("model-h", "only").is_err());
+    }
+
+    #[test]
+    fn plan_pins_drop_waits_for_collection_coordination() {
+        let temporary = Temporary::new();
+        let root = Arc::new(temporary.root());
+        let bytes = b"cached tensor blob".repeat(8);
+        let id = PayloadId::of(&bytes);
+        let obj = install(&root, &bytes);
+
+        let pins = PlanPins::new(&root).unwrap();
+        let pinned_dir = pins.directory.clone();
+        let pinned_path = pins.pin(id, obj.path()).unwrap();
+        assert!(pinned_path.is_file());
+
+        let held = Lock::exclusive(root.publication_lock()).unwrap();
+        let (send, receive) = mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(pins);
+            send.send(()).unwrap();
+        });
+
+        assert!(
+            receive.recv_timeout(Duration::from_millis(200)).is_err(),
+            "PlanPins::drop must wait for exclusive publication_lock before unlinking staging pins"
+        );
+        let mut live = HashSet::new();
+        collect_inodes(&pinned_path, &mut live)
+            .expect("collect_inodes must succeed while exclusive publication_lock is held");
+        assert!(!live.is_empty());
+
+        drop(held);
+        receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        dropper.join().unwrap();
+        assert!(!pinned_dir.exists());
+        drop(obj);
+        assert_eq!(root.collect().unwrap().objects, 1);
+    }
+
+    #[test]
+    fn staging_commit_standalone_waits_for_collection_coordination() {
+        let temporary = Temporary::new();
+        let root = Arc::new(temporary.root());
+        let obj = install(&root, b"standalone coordination payload");
+        let mut staging = root.stage("model-standalone", "v1").unwrap();
+        let staging_dir = staging.directory.clone();
+        staging.copy(&obj, "weights/layer.safetensors").unwrap();
+        let destination = temporary.0.join("standalone-out");
+
+        let held = Lock::exclusive(root.publication_lock()).unwrap();
+        let (send, receive) = mpsc::channel();
+        let committer = std::thread::spawn(move || {
+            send.send(staging.commit_standalone(&destination).is_ok())
+                .unwrap();
+        });
+
+        assert!(
+            receive.recv_timeout(Duration::from_millis(200)).is_err(),
+            "commit_standalone must wait for exclusive publication_lock before removing staging tree"
+        );
+        let mut live = HashSet::new();
+        collect_inodes(&staging_dir, &mut live)
+            .expect("collect_inodes must succeed while exclusive publication_lock is held");
+        assert!(!live.is_empty());
+
+        drop(held);
+        assert!(receive.recv_timeout(Duration::from_secs(5)).unwrap());
+        committer.join().unwrap();
+        assert!(!staging_dir.exists());
     }
 
     #[test]
@@ -10524,6 +10601,43 @@ mod selection_tests {
         root.remove("model", "v2", true).unwrap();
         assert_eq!(root.ref_entry("model").unwrap(), None);
         assert!(root.versions("model").unwrap().is_empty());
+        let _ = fs::remove_dir_all(path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn evict_failed_default_clear_keeps_the_selected_entry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (path, root) = scratch();
+        publish_dir(&root, "model", "v1");
+        root.publish("model", "v1").unwrap();
+        let entry_dir = root.path().join("models/model/v1");
+        let refs = root.path().join("refs");
+        let restore = fs::metadata(&refs).unwrap().permissions();
+        struct RestorePerms(PathBuf, fs::Permissions);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, self.1.clone());
+            }
+        }
+        let guard = RestorePerms(refs.clone(), restore);
+        fs::set_permissions(&refs, fs::Permissions::from_mode(0o555)).unwrap();
+
+        // The default ref cannot be cleared, so the entry directory must remain intact.
+        let error = root.evict("model", "v1").unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert!(
+            entry_dir.is_dir(),
+            "evict deleted entry directory before clearing default ref"
+        );
+        assert_eq!(root.ref_entry("model").unwrap().as_deref(), Some("v1"));
+        assert!(root.resolve("model").is_ok());
+
+        drop(guard);
+        root.evict("model", "v1").unwrap();
+        assert!(!entry_dir.exists());
+        assert_eq!(root.ref_entry("model").unwrap(), None);
         let _ = fs::remove_dir_all(path);
     }
 

@@ -23,6 +23,7 @@ pub struct Settings {
     pub adapter_directories: Vec<PathBuf>,
     pub video_directory: PathBuf,
     pub audio_voices_directory: PathBuf,
+    pub audio_default_voice: Option<PathBuf>,
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
@@ -41,6 +42,7 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_policy: Option<String>,
+    pub cuda_stream_priority: flare_helios::StreamPriority,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
@@ -230,6 +232,7 @@ impl Settings {
         let audio_voices_directory = configuration
             .audio_voices_dir(home)
             .unwrap_or_else(|| crate::cache_support::default_audio_voices_root(home));
+        let audio_default_voice = configuration.audio_default_voice(home);
         let hub = HubOptions {
             core_cache: Some(model_directory.clone()),
             hub_cache: Some(
@@ -285,6 +288,7 @@ impl Settings {
         };
         let thinking_token_budget = configuration.thinking_token_budget();
         let scheduler_policy = configuration.scheduler_policy()?.map(str::to_owned);
+        let cuda_stream_priority = configuration.cuda_stream_priority()?.unwrap_or_default();
         let sleep_on_idle = configuration
             .sleep_on_idle()?
             .filter(|d| !d.is_zero());
@@ -353,6 +357,7 @@ impl Settings {
             adapter_directories,
             video_directory,
             audio_voices_directory,
+            audio_default_voice,
             state_file: selected.with_file_name("desktop-state.json"),
             bind: SocketAddr::new(
                 configuration
@@ -376,6 +381,7 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_policy,
+            cuda_stream_priority,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
             sleep_on_idle,
             sleep_on_idle_level,
@@ -445,6 +451,7 @@ impl Settings {
             embedding_table_share_from_config: self.embedding_table_share_directory.is_some(),
             prefix_cache: self.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
+            stream_priority: self.cuda_stream_priority,
             ..LoadOptions::default()
         };
         Ok(self.runtime.apply_with_embedding_storage(

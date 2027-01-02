@@ -11289,6 +11289,7 @@ fn proto_message_bytes(msg: &ConversationMessage) -> usize {
                 total += tr.name.len() + tr.content.len();
             }
             Some(message_part::Part::ImageUrl(u)) => total += u.len(),
+            Some(message_part::Part::AudioUrl(u)) => total += u.len(),
             None => {}
         }
     }

@@ -3214,6 +3214,8 @@ impl Worker {
         loaded.server_config_mut().video_dir = Some(self.settings.video_directory.clone());
         loaded.server_config_mut().audio_voices_dir =
             Some(self.settings.audio_voices_directory.clone());
+        loaded.server_config_mut().audio_default_voice =
+            self.settings.audio_default_voice.clone();
         {
             let mut adapter_roots = self.settings.adapter_directories.clone();
             adapter_roots.push(self.settings.model_directory.join("adapters"));

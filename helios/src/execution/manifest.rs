@@ -724,6 +724,9 @@ pub struct ExecutionManifest {
     /// Non-diffusion graph indices whose `output_bindings` include an `AUDIO_PCM_F32`
     /// buffer and therefore encode per-step `output_samples` in `CompletionRecord` word 7.
     pub audio_output_graphs: Vec<usize>,
+    /// Execution stream priority hint applied when opening `model`, `copy`, `engram`, and
+    /// `grammar_delivery` streams.
+    pub stream_priority: crate::cuda::StreamPriority,
 }
 
 /// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,

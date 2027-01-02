@@ -2982,6 +2982,7 @@ async fn responses_compaction_real_prefix_cache_reuses_cached_tokens_over_http_s
         generated: Mutex::new(VecDeque::new()),
         accepting: Mutex::new(true),
         sleep_paused_admission: AtomicBool::new(false),
+        sleep_draining: AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -4090,6 +4091,7 @@ async fn text_http_endpoints_route_and_validate_dynamic_adapters() {
         generated: Mutex::new(VecDeque::new()),
         accepting: Mutex::new(true),
         sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+        sleep_draining: std::sync::atomic::AtomicBool::new(false),
         sleep_on_idle: None,
         sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
         wake_on_request: false,
@@ -4208,4 +4210,101 @@ async fn text_http_endpoints_route_and_validate_dynamic_adapters() {
     let shutdown = model.close();
     assert!(shutdown.drained);
     assert!(shutdown.error.is_none());
+}
+
+#[tokio::test]
+async fn unmatched_routes_return_http_404_json_while_preserving_grpc_unimplemented() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn raw_http1_exchange(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    let (sender, _receiver) = mpsc::sync_channel::<WorkerMessage>(2);
+    let state = ws_test_state(sender, Some("test-key".to_string()));
+    let app = router(state.clone(), &[], 1024 * 1024);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Unauthenticated unmatched WebSocket/GET route returns HTTP 401 JSON rather than gRPC status 12.
+    let raw_unauth = raw_http1_exchange(
+        addr,
+        "GET /v1/realtime HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        raw_unauth.starts_with("HTTP/1.1 401 "),
+        "expected HTTP 401, got: {raw_unauth}"
+    );
+    assert!(!raw_unauth.to_ascii_lowercase().contains("grpc-status:"));
+
+    // 2. Authenticated unmatched WebSocket/GET route returns HTTP 404 JSON (`application/json`).
+    let raw_ws_404 = raw_http1_exchange(
+        addr,
+        "GET /v1/realtime HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-key\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        raw_ws_404.starts_with("HTTP/1.1 404 "),
+        "expected HTTP 404, got: {raw_ws_404}"
+    );
+    assert!(!raw_ws_404.to_ascii_lowercase().contains("grpc-status:"));
+    assert!(raw_ws_404.to_ascii_lowercase().contains("content-type: application/json"));
+    let (_, body_ws) = raw_ws_404.split_once("\r\n\r\n").unwrap();
+    let err_json: Value = serde_json::from_str(body_ws).unwrap();
+    assert_eq!(err_json["error"]["type"], "not_found_error");
+    assert!(
+        err_json["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("/v1/realtime")),
+        "{err_json}"
+    );
+
+    // 3. Authenticated unmatched POST REST route returns HTTP 404 JSON.
+    let raw_post_404 = raw_http1_exchange(
+        addr,
+        "POST /v1/nonexistent HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    assert!(
+        raw_post_404.starts_with("HTTP/1.1 404 "),
+        "expected HTTP 404, got: {raw_post_404}"
+    );
+    assert!(!raw_post_404.to_ascii_lowercase().contains("grpc-status:"));
+
+    // 4. Unauthenticated unmatched gRPC call returns gRPC UNAUTHENTICATED (status 16).
+    let raw_grpc_unauth = raw_http1_exchange(
+        addr,
+        "POST /unknown.v1.UnknownService/Call HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/grpc+proto\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        raw_grpc_unauth.to_ascii_lowercase().contains("grpc-status: 16"),
+        "expected grpc-status: 16, got: {raw_grpc_unauth}"
+    );
+
+    // 5. Authenticated unmatched gRPC call preserves Tonic UNIMPLEMENTED (HTTP 200, grpc-status 12).
+    let raw_grpc_unimpl = raw_http1_exchange(
+        addr,
+        "POST /unknown.v1.UnknownService/Call HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-key\r\nContent-Type: application/grpc\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        raw_grpc_unimpl.starts_with("HTTP/1.1 200 "),
+        "expected HTTP 200, got: {raw_grpc_unimpl}"
+    );
+    assert!(
+        raw_grpc_unimpl.to_ascii_lowercase().contains("grpc-status: 12"),
+        "expected grpc-status: 12, got: {raw_grpc_unimpl}"
+    );
+
+    let _ = state.shutdown_tx.send(true);
+    server_task.abort();
 }

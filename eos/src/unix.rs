@@ -1088,6 +1088,31 @@ pub fn raise_open_file_limit(desired: u64) -> Option<u64> {
     Some(current)
 }
 
+/// Lock this process's resident pages, and pages later faulted into its existing mappings, when
+/// `vm.compact_unevictable_allowed` is `0`. With that setting the kernel's memory compaction
+/// skips locked pages. Returns `false` without locking for any other or unreadable value, because
+/// compaction still tries to migrate locked pages then.
+///
+/// Mappings created after the call are not locked and do not count toward `RLIMIT_MEMLOCK`.
+#[cfg(target_os = "linux")]
+pub fn lock_memory_against_compaction() -> io::Result<bool> {
+    lock_memory_if_compaction_skips_locked(Path::new("/proc/sys/vm/compact_unevictable_allowed"))
+}
+
+#[cfg(target_os = "linux")]
+fn lock_memory_if_compaction_skips_locked(setting: &Path) -> io::Result<bool> {
+    if !std::fs::read_to_string(setting).is_ok_and(|value| value.trim() == "0") {
+        return Ok(false);
+    }
+    // `malloc_trim` cannot release free pages inside locked heap mappings.
+    crate::trim_host_heap();
+    // SAFETY: `mlockall` changes page residency and never the contents or addresses of mappings.
+    if unsafe { libc::mlockall(libc::MCL_CURRENT | libc::MCL_ONFAULT) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(true)
+}
+
 #[cfg(target_os = "linux")]
 fn parse_cgroup_v2_path(proc_self_cgroup: &str) -> Option<&str> {
     proc_self_cgroup
@@ -1767,6 +1792,99 @@ pub fn unpin_current_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn status_kib(field: &str) -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix(field))
+            .and_then(|value| value.trim().strip_suffix(" kB")?.parse().ok())
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn locked_kib() -> u64 {
+        status_kib("VmLck:")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resident_kib() -> u64 {
+        status_kib("VmRSS:")
+    }
+
+    /// Runs in its own process because the lock covers every mapping of the calling process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "started by memory_locks_only_when_compaction_skips_locked_pages"]
+    fn lock_memory_child_process() {
+        let setting = std::env::temp_dir().join(format!("eos-compaction-{}", std::process::id()));
+        assert!(!lock_memory_if_compaction_skips_locked(&setting).unwrap());
+        for value in ["1\n", "2\n", ""] {
+            std::fs::write(&setting, value).unwrap();
+            assert!(!lock_memory_if_compaction_skips_locked(&setting).unwrap());
+        }
+        assert_eq!(locked_kib(), 0);
+
+        // Free heap chunks below a live one stay resident until they are trimmed.
+        let freed_kib = 32 << 10;
+        let chunks: Vec<_> = (0..freed_kib / 64).map(|_| vec![1u8; 64 << 10]).collect();
+        let live = std::hint::black_box(vec![1u8; 64 << 10]);
+        drop(std::hint::black_box(chunks));
+        let resident = resident_kib();
+
+        std::fs::write(&setting, "0\n").unwrap();
+        let outcome = lock_memory_if_compaction_skips_locked(&setting);
+        std::fs::remove_file(&setting).unwrap();
+        #[cfg(target_env = "gnu")]
+        assert!(resident_kib() + freed_kib / 2 < resident);
+        drop(live);
+        let locked = locked_kib();
+        match outcome {
+            Ok(applied) => {
+                assert!(applied);
+                assert!(locked > 0);
+                let bytes = 64 << 20;
+                let later = map_host(bytes).unwrap();
+                // SAFETY: `later` is a private writable mapping of `bytes` bytes.
+                unsafe {
+                    std::ptr::write_bytes(later as *mut u8, 1, bytes);
+                    assert!(locked_kib() < locked + (bytes as u64 >> 10));
+                    unmap_host(later, bytes);
+                }
+                println!("lock outcome: applied");
+            }
+            Err(error) => {
+                assert!(matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOMEM | libc::EPERM)
+                ));
+                assert_eq!(locked, 0);
+                println!("lock outcome: refused by RLIMIT_MEMLOCK");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_locks_only_when_compaction_skips_locked_pages() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "unix::tests::lock_memory_child_process",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("lock outcome: "),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        println!("{stdout}");
+    }
 
     #[test]
     fn dirfd_for_each_entry_supports_early_exit() {

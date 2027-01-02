@@ -389,11 +389,32 @@ impl OutputPipeline {
                 }
             }
         }
+        let tool_open = envelope
+            .tool
+            .as_ref()
+            .map(|(open, _)| open.as_ref())
+            .or_else(|| {
+                let tool = config.syntax.tools.as_ref()?;
+                use super::tagged::ToolDialect;
+                match tool.kind {
+                    ToolParserKind::QwenCoder => Some(super::chatml::FunctionTags::<true>::OPEN),
+                    ToolParserKind::GlmArgumentTags => {
+                        Some(super::argument_tags::ArgumentTags::OPEN)
+                    }
+                    ToolParserKind::MiniMaxXml => Some(super::minimax_xml::MiniMaxXml::OPEN),
+                    ToolParserKind::GemmaCall => Some(super::gemma_call::GemmaCall::OPEN),
+                    ToolParserKind::XmlFunctionElements => {
+                        Some(super::xml_function::XmlFunctionElements::OPEN)
+                    }
+                    ToolParserKind::TaggedJson | ToolParserKind::DelimitedArgsJson => {
+                        (!tool.open.is_empty()).then_some(tool.open.as_str())
+                    }
+                    ToolParserKind::Xtml => Some(super::xtml::TOOLS_OPEN),
+                    ToolParserKind::Dsml | ToolParserKind::Atem | ToolParserKind::TmlJson => None,
+                }
+            });
         envelope.tool_ends_reasoning = config.syntax.reasoning.as_ref().is_some_and(|r| {
-            envelope
-                .tool
-                .as_ref()
-                .is_some_and(|(open, _)| r.terminal_markers.iter().any(|m| m == open.as_ref()))
+            tool_open.is_some_and(|open| r.terminal_markers.iter().any(|m| m == open))
         });
         Some(envelope)
     }

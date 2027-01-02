@@ -1,5 +1,6 @@
 //! Typed host configuration independent of frontend argument parsing.
 use flare_helios::{
+    StreamPriority,
     engram::Storage,
     execution::{IdleSleepLevel, parse_sleep_on_idle, roce_fabric},
     offload::{
@@ -28,6 +29,7 @@ pub struct Configuration {
     pub prefix_cache: PrefixCache,
     pub paths: Paths,
     pub roce: Roce,
+    pub doctor: Doctor,
     pub preparation: Preparation,
     pub updates: Updates,
 }
@@ -45,6 +47,7 @@ pub struct Server {
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
     pub scheduler_policy: Option<String>,
+    pub cuda_stream_priority: Option<String>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<String>,
@@ -109,6 +112,14 @@ pub struct Roce {
     pub traffic_class: u8,
 }
 
+/// Host-specific diagnostics for `flare doctor` and `flare run` preflight.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Doctor {
+    /// Suppress the PCIe Relaxed Ordering failure without changing the driver setting or required checks.
+    pub disable_pcie_relaxed_ordering_failure: bool,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Paths {
@@ -118,6 +129,7 @@ pub struct Paths {
     pub hub_cache: Option<String>,
     pub video_dir: Option<String>,
     pub audio_voices_dir: Option<String>,
+    pub audio_default_voice: Option<String>,
     /// Additional non-cache-managed directories of prepared adapter cores scanned alongside `<core_cache>/adapters`.
     pub adapter_dirs: Vec<String>,
     /// Private host directory through which local replicas share RAM-resident embedding tables.
@@ -181,6 +193,7 @@ impl Configuration {
             );
         }
         configuration.scheduler_policy()?;
+        configuration.cuda_stream_priority()?;
         if configuration
             .server
             .scheduler_checkpoint_extra_work_fraction
@@ -326,6 +339,12 @@ impl Configuration {
     pub fn audio_voices_dir(&self, home: &Path) -> Option<PathBuf> {
         nonempty(self.paths.audio_voices_dir.as_deref()).map(|path| expand(home, Path::new(path)))
     }
+    /// Default reference WAV file used by `/v1/audio/speech` on voice-cloning cores when a request
+    /// omits `ref_audio` and `voice` or selects `"voice": "default"`.
+    pub fn audio_default_voice(&self, home: &Path) -> Option<PathBuf> {
+        nonempty(self.paths.audio_default_voice.as_deref())
+            .map(|path| expand(home, Path::new(path)))
+    }
     /// Additional directories of prepared adapter cores scanned alongside `<core_cache>/adapters`.
     pub fn adapter_dirs(&self, home: &Path) -> Result<Vec<PathBuf>, Failure> {
         let mut dirs = Vec::with_capacity(self.paths.adapter_dirs.len());
@@ -448,6 +467,17 @@ impl Configuration {
             )
             .into()),
         }
+    }
+
+    pub fn cuda_stream_priority(&self) -> Result<Option<StreamPriority>, Failure> {
+        let Some(raw) = nonempty(self.server.cuda_stream_priority.as_deref()) else {
+            return Ok(None);
+        };
+        let normalized = raw.trim();
+        normalized
+            .parse::<StreamPriority>()
+            .map(Some)
+            .map_err(|error| format!("server.cuda_stream_priority: {error}").into())
     }
 
     pub fn memory_limit(&self) -> Result<Option<MemoryLimit>, Failure> {
@@ -784,5 +814,29 @@ embedding_table_storage = "disk"
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
         );
+        let prio_cfg =
+            Configuration::parse("[server]\ncuda_stream_priority = \" high \"\n").unwrap();
+        assert_eq!(
+            prio_cfg.cuda_stream_priority().unwrap(),
+            Some(StreamPriority::High)
+        );
+        assert!(Configuration::parse("[server]\ncuda_stream_priority = \"HIGH\"\n").is_err());
+        assert_eq!(
+            Configuration::parse("[server]\ncuda_stream_priority = \"\"\n")
+                .unwrap()
+                .cuda_stream_priority()
+                .unwrap(),
+            None
+        );
+        // `[paths].audio_default_voice` expands leading `~` and treats blank strings as unset.
+        let with_voice =
+            Configuration::parse("[paths]\naudio_default_voice = \"~/voices/default.wav\"\n")
+                .unwrap();
+        assert_eq!(
+            with_voice.audio_default_voice(Path::new("/home/alice")),
+            Some(PathBuf::from("/home/alice/voices/default.wav"))
+        );
+        let blank_voice = Configuration::parse("[paths]\naudio_default_voice = \"  \"\n").unwrap();
+        assert_eq!(blank_voice.audio_default_voice(Path::new("/home/alice")), None);
     }
 }
