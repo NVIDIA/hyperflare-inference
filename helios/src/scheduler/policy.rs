@@ -157,9 +157,14 @@ impl PolicyConfig {
         Ok(())
     }
 
-    /// Balanced service, but a prompt waiting 50 ms for its first token takes the next round.
+    /// Balanced service, with a 50 ms first-token wait target serving the shortest overdue
+    /// prompt first and alternating back to the oldest overdue prompt.
     pub fn interactive() -> Self {
-        Self { ttft_target_ms: 50.0, ..Self::default() }
+        Self {
+            ttft_target_ms: 50.0,
+            ttft_order: TtftOrder::Shortest,
+            ..Self::default()
+        }
     }
 
     /// Adaptive verification exponent for a physical round batch capacity.

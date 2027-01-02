@@ -1473,21 +1473,14 @@ mod tests {
         let loaded = Bootstrap::load(&legacy.to_string(), &manifest).unwrap();
         assert_eq!(loaded.frontend.prompt_encoder(), PromptEncoder::Jinja);
         assert_eq!(loaded.server.scheduling_policy.adaptive_verification_alpha, 1.0);
-        for preference in ["balanced", "throughput"] {
+        for preference in ["balanced", "throughput", "interactive"] {
             let mut configured = legacy.clone();
             configured["scheduler_policy"] = preference.into();
             let defaults = Bootstrap::load(&configured.to_string(), &manifest).unwrap();
             assert_eq!(defaults.server.scheduling_policy.terminal_value, 256.0);
             assert_eq!(defaults.server.scheduling_policy.terminal_age_price, 1.0);
             assert_eq!(defaults.server.scheduling_policy.checkpoint_extra_work_fraction, 0.05);
-            if preference == "balanced" {
-                assert_eq!(
-                    defaults.server.diffusion_scheduling_policy,
-                    crate::scheduler::DiffusionPolicyConfig::default()
-                );
-                assert!(defaults.server.diffusion_scheduling_policy.delivery_fairness > 0.0);
-                assert!(defaults.server.diffusion_scheduling_policy.step_age_price > 0.0);
-            } else {
+            if preference == "throughput" {
                 assert_eq!(
                     defaults.server.diffusion_scheduling_policy,
                     crate::scheduler::DiffusionPolicyConfig::throughput()
@@ -1495,6 +1488,27 @@ mod tests {
                 assert_eq!(defaults.server.diffusion_scheduling_policy.delivery_fairness, 0.0);
                 assert_eq!(defaults.server.diffusion_scheduling_policy.step_age_price, 0.0);
                 assert!(defaults.server.diffusion_scheduling_policy.fairness > 0.0);
+            } else {
+                assert_eq!(
+                    defaults.server.diffusion_scheduling_policy,
+                    crate::scheduler::DiffusionPolicyConfig::default()
+                );
+                assert!(defaults.server.diffusion_scheduling_policy.delivery_fairness > 0.0);
+                assert!(defaults.server.diffusion_scheduling_policy.step_age_price > 0.0);
+            }
+            if preference == "interactive" {
+                assert_eq!(defaults.server.scheduling_policy.ttft_target_ms, 50.0);
+                assert_eq!(
+                    defaults.server.scheduling_policy.ttft_order,
+                    crate::scheduler::TtftOrder::Shortest
+                );
+                let mut oldest = configured.clone();
+                oldest["scheduler_ttft_order"] = "oldest".into();
+                let overridden = Bootstrap::load(&oldest.to_string(), &manifest).unwrap();
+                assert_eq!(
+                    overridden.server.scheduling_policy.ttft_order,
+                    crate::scheduler::TtftOrder::Oldest
+                );
             }
             for fraction in [0.0, 0.05, 1.0] {
                 let mut overrides = configured.clone();

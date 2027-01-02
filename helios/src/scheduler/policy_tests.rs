@@ -16866,6 +16866,54 @@ fn ttft_interleave_ordinary_non_overdue_steps_decrement_even_without_age_price()
 }
 
 #[test]
+fn interactive_serves_shortest_overdue_prompt_first_and_alternates_back_to_oldest() {
+    for (policy, short_first) in [
+        (PolicyConfig::interactive(), true),
+        (
+            PolicyConfig {
+                ttft_target_ms: 50.0,
+                ..PolicyConfig::default()
+            },
+            false,
+        ),
+    ] {
+        let mut s = interactive_engine(8, false);
+        s.configure_policy(policy).unwrap();
+        let chunk = s.limits.prefill_chunk_size;
+        let long = add(&mut s, 1, 3 * chunk, 8);
+        initialize(&mut s, long);
+        s.advance_to(s.now_ns + 5 * MS).unwrap();
+        let short1 = add(&mut s, 2, chunk / 2, 8);
+        initialize(&mut s, short1);
+        s.advance_to(s.now_ns + 5 * MS).unwrap();
+        let short2 = add(&mut s, 3, chunk / 2, 8);
+        initialize(&mut s, short2);
+        s.advance_to(s.now_ns + 100 * MS).unwrap();
+
+        assert_eq!(
+            s.ttft_overdue().unwrap().handle,
+            if short_first { short1 } else { long }
+        );
+        if short_first {
+            // Forced round 1 serves short1 and owes the next guarded round to the oldest (long).
+            let forced1 = step(&mut s, 0);
+            assert!(forced1.kind.is_prefill());
+            assert_eq!(forced1.lanes[0].request, short1);
+            assert!(s.ttft_owe_oldest);
+            // Even with short2 still overdue, the owed guarded round goes to long (no starvation).
+            assert_eq!(s.ttft_overdue().unwrap().handle, long);
+            s.ttft_interleave = 0;
+            let forced2 = step(&mut s, 0);
+            assert!(forced2.kind.is_prefill());
+            assert_eq!(forced2.lanes[0].request, long);
+            assert!(!s.ttft_owe_oldest);
+            // Next guarded round returns to shortest remaining overdue prompt (short2).
+            assert_eq!(s.ttft_overdue().unwrap().handle, short2);
+        }
+    }
+}
+
+#[test]
 fn partial_terminal_prefill_sibling_does_not_lock_out_prefill_discovery() {
     let mut s = prefill_catalog_engine(
         SchedulerLimits {

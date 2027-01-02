@@ -903,7 +903,7 @@ resizable range stay mapped outside the hole.
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables); an image request waiting for image preparation or a window handoff is skipped until it can run |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Ordinary non-forced rounds permitted between two forced rounds of one overdue prompt (refresh, acceptance, and discovery rounds do not consume the count) |
-| `ttft_order` | `oldest` | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
+| `ttft_order` | `oldest` (`interactive`: `shortest`) | Overdue prompt tie-break: `oldest` (arrival order) or `shortest` (fewest remaining chunks, alternating back to oldest) |
 | `prefill_tail_merge` | `false` | Absorb a tiny final message tail (`<= chunk/16`, clamped 64–512 tokens) across a message-checkpoint boundary into the preceding chunk when `!preserve_message_anchor` |
 | `prefill_tail_balance` | `false` | Rebalance the penultimate chunk of a single-request non-terminal prefill across two balanced page-aligned catalog chunks when `chunk_size >= 12288` and `chunk_size < remaining < chunk_size + min(4096, chunk_size / 4)` (preserving atomic `prefill_spans`, checkpoint cuts, and interactive age-priced streams) |
 | `prefill_merge_min_rows` | 0 | Merge interior message pieces shorter than `ROWS` into the following piece when starting from the request's own checkpoint (`0` disables) |
@@ -916,7 +916,7 @@ Coefficients express throughput/cadence preferences, not hard latency guarantees
 fairness, output-token value, and terminal terms) and
 `DiffusionPolicyConfig::throughput()` (zeroing `delivery_fairness` and
 `step_age_price`); `--scheduler-policy interactive` keeps `balanced`
-coefficients with `ttft_target_ms = 50`. The CLI selects among these three named
+coefficients with `ttft_target_ms = 50` and `ttft_order = shortest`. The CLI selects among these three named
 presets through `--scheduler-policy` (`balanced`, `throughput`, `interactive`)
 while `[server] scheduler_checkpoint_extra_work_fraction` remains configurable
 in `config.toml`; individual internal utility coefficients are configured only
