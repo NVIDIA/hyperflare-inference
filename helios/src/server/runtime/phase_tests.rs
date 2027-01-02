@@ -29159,3 +29159,540 @@ fn queued_vision_request_readmits_after_a_successful_handoff_store() {
             });
     });
 }
+
+#[test]
+fn worker_proactive_snapshot_reclamation_latches_exhaustion_and_respects_sleep_and_migration() {
+    use crate::scheduler::PolicyConfig;
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 10;
+    fixture.config.limits.snapshots = 10;
+    fixture.config.limits.max_sequence_tokens = 256;
+
+    let (_tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    set_measured_prefill_ns(&fixture, &mut worker, 30_000_000_000);
+    worker
+        .scheduler
+        .configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.8,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut fence = 1u64;
+    let mut publish_req = |worker: &mut Worker<'_>, tok: u32| -> crate::cache::CheckpointId {
+        let h = worker
+            .scheduler
+            .admit(RequestSpec {
+                prompt: vec![tok; 64],
+                message_boundaries: vec![],
+                conditioning: vec![],
+                max_new_tokens: 1,
+                grammar_constrained: false,
+                prompt_logprobs: false,
+                prefill_only: false,
+                growable_output: false,
+                preserve_message_anchor: false,
+                cache_write_policy: Default::default(),
+            })
+            .unwrap();
+        let init = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&init, Fence(fence)).unwrap();
+        worker
+            .scheduler
+            .complete(
+                Fence(fence),
+                &completion(worker, &init, fence, None).records,
+                Default::default(),
+            )
+            .unwrap();
+        fence += 1;
+        let prefill = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&prefill, Fence(fence)).unwrap();
+        for out in worker
+            .scheduler
+            .complete(
+                Fence(fence),
+                &completion(worker, &prefill, fence, Some(2)).records,
+                Default::default(),
+            )
+            .unwrap()
+        {
+            worker
+                .scheduler
+                .published_output(out.request, Fence(fence))
+                .unwrap();
+        }
+        fence += 1;
+        let snap = worker.scheduler.plan().unwrap();
+        worker.scheduler.commit(&snap, Fence(fence)).unwrap();
+        worker
+            .scheduler
+            .complete(
+                Fence(fence),
+                &completion(worker, &snap, fence, None).records,
+                Default::default(),
+            )
+            .unwrap();
+        fence += 1;
+        worker.scheduler.finish(h).unwrap().unwrap()
+    };
+
+    // Publish 9 single-page checkpoints (9/10 = 90% > 80%), offer to store, and pin all of them.
+    let mut cps = Vec::new();
+    for i in 0..9u32 {
+        let cp = publish_req(&mut worker, 100 + i);
+        worker.scheduler.pin_checkpoint(cp).unwrap();
+        cps.push(cp);
+    }
+    let _ = worker.service_store().unwrap();
+    assert_eq!(worker.scheduler.free_writable_page_count(), 1);
+    let evicted_key = worker.scheduler.cache().checkpoint(cps[0]).unwrap().prefix();
+
+    // Draining for sleep skips maintenance without attempting or recording exhaustion.
+    worker.draining_for_sleep = true;
+    assert!(
+        !worker.maybe_reclaim_proactive_snapshot().unwrap(),
+        "sleep drain must skip snapshot reclamation"
+    );
+    assert_eq!(
+        worker.scheduler.proactive_snapshot_attempts, 0,
+        "sleep drain must skip snapshot reclamation"
+    );
+    assert!(
+        worker.proactive_snapshot_exhausted_at.is_none(),
+        "sleep drain must skip snapshot reclamation"
+    );
+    worker.draining_for_sleep = false;
+
+    // Sleeping worker also skips maintenance without attempting or recording exhaustion.
+    worker.set_sleep_and_progressive_status(
+        crate::execution::SleepStatus {
+            is_sleeping: true,
+            level: Some(1),
+            ..Default::default()
+        },
+        crate::execution::ProgressivePromotionStatus::default(),
+    );
+    assert!(
+        !worker.maybe_reclaim_proactive_snapshot().unwrap(),
+        "sleeping worker must skip snapshot reclamation"
+    );
+    assert_eq!(
+        worker.scheduler.proactive_snapshot_attempts, 0,
+        "sleeping worker must skip snapshot reclamation"
+    );
+    assert!(
+        worker.proactive_snapshot_exhausted_at.is_none(),
+        "sleeping worker must skip snapshot reclamation"
+    );
+    worker.set_sleep_and_progressive_status(
+        crate::execution::SleepStatus::default(),
+        crate::execution::ProgressivePromotionStatus::default(),
+    );
+
+    // Active KV migration also skips maintenance without attempting or recording exhaustion.
+    worker.kv_migration = Some(InFlightKvMigration::Demotion {
+        batch: crate::scheduler::KvPageMigrationBatch {
+            plans: Vec::new(),
+            pairs: Vec::new(),
+            required_fence: Fence(0),
+        },
+        priority: crate::offload::OffloadPriority::Background,
+        balloon_resize_id: None,
+    });
+    assert!(
+        !worker.maybe_reclaim_proactive_snapshot().unwrap(),
+        "KV migration must skip snapshot reclamation"
+    );
+    assert_eq!(
+        worker.scheduler.proactive_snapshot_attempts, 0,
+        "KV migration must skip snapshot reclamation"
+    );
+    assert!(
+        worker.proactive_snapshot_exhausted_at.is_none(),
+        "KV migration must skip snapshot reclamation"
+    );
+    worker.kv_migration = None;
+
+    // First awake attempt hits the O(1) ready==direct_pinned fast path (0 prefix scans) and
+    // records the current scheduler revision.
+    let expected_rev = worker.scheduler.proactive_snapshot_revision();
+    assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+    assert_eq!(worker.scheduler.proactive_snapshot_attempts, 1);
+    assert_eq!(worker.scheduler.proactive_snapshot_scans, 0);
+    assert_eq!(
+        worker.proactive_snapshot_exhausted_at,
+        Some(expected_rev),
+        "failed reclamation must record its revision"
+    );
+
+    // Repeated calls at an unchanged revision must skip in O(1) without attempting reclamation.
+    for _ in 0..5 {
+        assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+    }
+    assert_eq!(
+        worker.scheduler.proactive_snapshot_attempts, 1,
+        "unchanged revision must suppress reclamation attempts"
+    );
+    assert_eq!(worker.scheduler.proactive_snapshot_scans, 0);
+
+    // Unpinning advances candidate_revision, reopening reclamation automatically without any
+    // manual latch reset or worker progress flag: retires coldest unpinned leaf, brings occupancy
+    // to 8/10 == 0.8, delivers the host-store eviction notice immediately, and clears
+    // proactive_demotion_exhausted.
+    worker.scheduler.unpin_checkpoint(cps[0]).unwrap();
+    worker.proactive_demotion_exhausted = true;
+    assert!(
+        worker.maybe_reclaim_proactive_snapshot().unwrap(),
+        "unpin must reopen reclamation without worker progress"
+    );
+    assert_eq!(worker.scheduler.proactive_snapshot_attempts, 2);
+    assert_eq!(worker.scheduler.proactive_snapshot_scans, 1);
+    assert!(worker.proactive_snapshot_exhausted_at.is_none());
+    assert!(!worker.proactive_demotion_exhausted);
+    assert!(worker.scheduler.cache().checkpoint(cps[0]).is_err());
+    assert_eq!(worker.scheduler.free_writable_page_count(), 2);
+    assert!(
+        fake_store(&mut worker)
+            .evicted
+            .iter()
+            .any(|(key, _, _)| *key == evicted_key),
+        "proactive reclamation must flush eviction notices to attached host store"
+    );
+
+    // Next pass sees 8/10 == 0.8 and records the new revision without scanning the prefix tree.
+    let scans_before = worker.scheduler.proactive_snapshot_scans;
+    let rev_at_watermark = worker.scheduler.proactive_snapshot_revision();
+    assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+    assert_eq!(worker.scheduler.proactive_snapshot_scans, scans_before);
+    assert_eq!(
+        worker.proactive_snapshot_exhausted_at,
+        Some(rev_at_watermark),
+        "failed reclamation must record its revision"
+    );
+}
+
+#[test]
+fn worker_proactive_snapshot_reclamation_stays_exhausted_across_active_steps() {
+    use crate::scheduler::PolicyConfig;
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 256;
+
+    let (tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(8);
+    worker.scheduler.set_shared_host_kv(true);
+    worker
+        .scheduler
+        .configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.05,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Publish one checkpoint on device VRAM, then migrate its tail page to read-only host VMM
+    // so the sole removable leaf has 0 writable-page gain.
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let (seed_inc, _seed_gen) = fixture.incoming(vec![7; 64], 1);
+    tx.send(WorkerMessage::Text(vec![seed_inc])).unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(true)
+    ));
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(2));
+    let _ = worker.publish().unwrap();
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Snapshot, None);
+    let _ = worker.publish().unwrap();
+    let seed_cp = worker
+        .scheduler
+        .cache()
+        .lookup(&{
+            let mut h = crate::cache::PrefixHistory::new(fixture.config.identity);
+            h.append(&vec![7u32; 64], &[]).unwrap();
+            h
+        })
+        .unwrap()
+        .checkpoint
+        .expect("seed checkpoint published");
+    let batch = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(1, None)
+        .unwrap()
+        .expect("demotion plan");
+    worker
+        .scheduler
+        .commit_device_demotion_batch_lenient(batch)
+        .unwrap();
+    assert!(worker.scheduler.cache().checkpoint(seed_cp).unwrap().tail_pages()[0].0 >= 8);
+
+    // Admit a short active NoStore request staying within one 64-token page (13 prompt + 6 decode).
+    let (mut active_inc, _active_gen) = fixture.incoming(vec![99; 13], 6);
+    active_inc.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    tx.send(WorkerMessage::Text(vec![active_inc])).unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(true)
+    ));
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+
+    // Prime an exhausted reclamation pass: occupancy is 1/8 (12.5% > 5%), only removable leaf is
+    // host-only -> 1 attempt, 1 scan, revision latched.
+    assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+    let rev_latched = worker.scheduler.proactive_snapshot_revision();
+    assert_eq!(worker.proactive_snapshot_exhausted_at, Some(rev_latched));
+    let attempts_before = worker.scheduler.proactive_snapshot_attempts;
+    let scans_before = worker.scheduler.proactive_snapshot_scans;
+
+    // Drive active prefill + 4 decode steps; revision, attempts, and scans must stay completely
+    // unchanged across every step!
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(10));
+    let _ = worker.publish().unwrap();
+    assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+    assert_eq!(worker.scheduler.proactive_snapshot_revision(), rev_latched);
+    assert_eq!(worker.scheduler.proactive_snapshot_attempts, attempts_before);
+    assert_eq!(worker.scheduler.proactive_snapshot_scans, scans_before);
+
+    for tok in 11..15u32 {
+        submit_and_complete(&mut worker, &mut executor, GraphKind::Decode, Some(tok));
+        let _ = worker.publish().unwrap();
+        assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+        assert_eq!(worker.scheduler.proactive_snapshot_revision(), rev_latched);
+        assert_eq!(worker.scheduler.proactive_snapshot_attempts, attempts_before);
+        assert_eq!(worker.scheduler.proactive_snapshot_scans, scans_before);
+    }
+
+    // Also run the real Worker::run loop through active decode iterations while the request stays
+    // live to prove generic `progress = true` inside Worker::run never clears
+    // `proactive_snapshot_exhausted_at`.
+    struct ScriptedRunExecutor {
+        manifest: ExecutionManifest,
+        next_fence: u64,
+        pending: std::collections::VecDeque<FrameCompletion>,
+        decode_steps: usize,
+        limit: usize,
+        next_tok: u32,
+        consumed: i64,
+        generated: i64,
+        slot: usize,
+        generation: i64,
+    }
+    impl RuntimeExecutor for ScriptedRunExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _graph: usize, _empty: bool, _feedback: bool) -> bool {
+            self.pending.is_empty() && self.decode_steps < self.limit
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(self.next_fence))
+        }
+        fn submit_step(
+            &mut self,
+            graph: usize,
+            _uploads: &[crate::execution::Upload<'_>],
+            _empty: bool,
+            _feedback: bool,
+        ) -> Result<Option<Fence>> {
+            let fence = self.next_fence;
+            self.next_fence += 1;
+            self.consumed += 1;
+            self.generated += 1;
+            let tok = self.next_tok;
+            self.next_tok += 1;
+            let mut records = vec![CompletionRecord::default(); 4];
+            records[self.slot] = CompletionRecord {
+                generation: self.generation,
+                submission_sequence: fence as i64,
+                consumed_tokens: self.consumed,
+                generated_tokens: self.generated,
+                token_id: i64::from(tok),
+                status: 1,
+                ..Default::default()
+            };
+            self.pending.push_back(FrameCompletion {
+                logprobs: None,
+                prompt_logprobs: None,
+                proposal_confidence: None,
+                speculative_survival: None,
+                outputs: Vec::new(),
+                video_outputs: Vec::new(),
+                fence: Fence(fence),
+                graph_index: graph,
+                timing: Default::default(),
+                records: records.into(),
+            });
+            self.decode_steps += 1;
+            Ok(Some(Fence(fence)))
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            if let Some(item) = self.pending.pop_front() {
+                return Ok(Some(item));
+            }
+            if self.decode_steps >= self.limit {
+                return Err(crate::Error::execution(
+                    crate::ExecutionError::State,
+                    "stop scripted run",
+                ));
+            }
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            self.pending.len()
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _urgent: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+    let active_handle = worker
+        .active
+        .iter()
+        .flatten()
+        .next()
+        .expect("active decode request")
+        .request;
+    let live = worker.scheduler.request(active_handle).unwrap();
+    let mut run_exec = ScriptedRunExecutor {
+        manifest: crate::model::testing::manifest(&fixture.config),
+        next_fence: executor.next_fence,
+        pending: std::collections::VecDeque::new(),
+        decode_steps: 0,
+        limit: 1,
+        next_tok: 20,
+        consumed: live.consumed_tokens as i64,
+        generated: live.generated_tokens as i64,
+        slot: active_handle.slot as usize,
+        generation: active_handle.generation as i64,
+    };
+    let err = worker.run(&mut run_exec).unwrap_err().to_string();
+    assert!(err.contains("stop scripted run"), "unexpected run error: {err}");
+    assert_eq!(run_exec.decode_steps, 1);
+    assert_eq!(worker.scheduler.proactive_snapshot_revision(), rev_latched);
+    assert_eq!(worker.scheduler.proactive_snapshot_attempts, attempts_before);
+    assert_eq!(worker.scheduler.proactive_snapshot_scans, scans_before);
+}
+
+#[test]
+fn worker_proactive_snapshot_reclamation_ignores_capacity_blocked_admission_retries() {
+    use crate::scheduler::PolicyConfig;
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 16;
+    fixture.config.limits.snapshots = 16;
+    fixture.config.limits.max_sequence_tokens = 256;
+    fixture.config.prepared_sequence_tokens = 256;
+
+    let (tx, rx) = mpsc::channel();
+    let mut worker = fixture.worker(rx);
+    worker.scheduler.set_device_pages(2);
+    worker.scheduler.set_shared_host_kv(true);
+    worker
+        .scheduler
+        .configure_policy(PolicyConfig {
+            snapshot_high_watermark: 0.25,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Publish one checkpoint on [7; 64], then migrate its tail page to read-only host VMM so it is
+    // an unpinned zero-gain leaf matching any incoming request starting with [7; 64].
+    let mut executor = TimingStubExecutor::new(&fixture.config);
+    let (seed_inc, _seed_gen) = fixture.incoming(vec![7; 64], 1);
+    tx.send(WorkerMessage::Text(vec![seed_inc])).unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(true)
+    ));
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(2));
+    let _ = worker.publish().unwrap();
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Snapshot, None);
+    let _ = worker.publish().unwrap();
+    let batch = worker
+        .scheduler
+        .begin_device_demotion_batch_excluding(1, None)
+        .unwrap()
+        .expect("demotion plan");
+    worker
+        .scheduler
+        .commit_device_demotion_batch_lenient(batch)
+        .unwrap();
+
+    // Admit a single-chunk NoStore active request reserving 1 writable device page (1/2 = 50% >
+    // 25% watermark; 1 free writable device page remaining).
+    let (mut active_inc, _active_gen) = fixture.incoming(vec![9; 13], 20);
+    active_inc.prompt.cache_write_policy = PrefixCacheWritePolicy::NoStore;
+    tx.send(WorkerMessage::Text(vec![active_inc])).unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(true)
+    ));
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Init, None);
+    let _ = worker.publish().unwrap();
+    assert_eq!(worker.scheduler.free_writable_page_count(), 1);
+
+    // Exhaust proactive reclamation once: the sole unpinned leaf lives on read-only host VMM.
+    assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+    let rev_latched = worker.scheduler.proactive_snapshot_revision();
+    assert_eq!(worker.proactive_snapshot_exhausted_at, Some(rev_latched));
+    let attempts_before = worker.scheduler.proactive_snapshot_attempts;
+    let scans_before = worker.scheduler.proactive_snapshot_scans;
+
+    // Queue a request matching the unpinned host-only checkpoint ([7; 64] + [8; 65]) that needs 2
+    // writable pages (> 1 remaining free device page, <= writable_page_limit 2), forcing repeated
+    // provisional pin + Capacity rollback on every GPU completion.
+    let mut blocked_prompt = vec![7u32; 64];
+    blocked_prompt.extend(std::iter::repeat_n(8u32, 65));
+    let (blocked_inc, _blocked_gen) = fixture.incoming(blocked_prompt, 20);
+    tx.send(WorkerMessage::Text(vec![blocked_inc])).unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(true)
+    ));
+    assert_eq!(worker.pending.len(), 1);
+    assert!(matches!(
+        worker.pending.front().unwrap().blocked,
+        Some(AdmissionBlock::Capacity(_))
+    ));
+    assert_eq!(worker.scheduler.proactive_snapshot_revision(), rev_latched);
+
+    submit_and_complete(&mut worker, &mut executor, GraphKind::Prefill, Some(10));
+    let _ = worker.publish().unwrap();
+    assert!(matches!(
+        worker.admit().unwrap(),
+        std::ops::ControlFlow::Continue(false)
+    ));
+    assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+    assert_eq!(worker.scheduler.proactive_snapshot_revision(), rev_latched);
+    assert_eq!(worker.scheduler.proactive_snapshot_attempts, attempts_before);
+    assert_eq!(worker.scheduler.proactive_snapshot_scans, scans_before);
+
+    for tok in 11..15u32 {
+        submit_and_complete(&mut worker, &mut executor, GraphKind::Decode, Some(tok));
+        let _ = worker.publish().unwrap();
+        assert!(matches!(
+            worker.admit().unwrap(),
+            std::ops::ControlFlow::Continue(false)
+        ));
+        assert!(!worker.maybe_reclaim_proactive_snapshot().unwrap());
+        assert_eq!(worker.scheduler.proactive_snapshot_revision(), rev_latched);
+        assert_eq!(worker.scheduler.proactive_snapshot_attempts, attempts_before);
+        assert_eq!(worker.scheduler.proactive_snapshot_scans, scans_before);
+    }
+}

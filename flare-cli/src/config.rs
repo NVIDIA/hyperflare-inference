@@ -559,6 +559,31 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_high_watermark_configuration_is_retained_without_cli_flag() {
+        assert_eq!(
+            Configuration::parse("")
+                .unwrap()
+                .server
+                .scheduler_snapshot_high_watermark,
+            None
+        );
+        for watermark in [0.0, 0.25, 0.8, 0.999] {
+            let text = format!("[server]\nscheduler_snapshot_high_watermark={watermark}");
+            assert_eq!(
+                Configuration::parse(&text)
+                    .unwrap()
+                    .server
+                    .scheduler_snapshot_high_watermark,
+                Some(watermark)
+            );
+        }
+        for invalid in ["-0.01", "1.0", "1.01", "nan", "inf", "'0.8'", "true"] {
+            let text = format!("[server]\nscheduler_snapshot_high_watermark={invalid}");
+            assert!(Configuration::parse(&text).is_err());
+        }
+    }
+
+    #[test]
     fn advertisement_is_on_unless_the_configuration_or_the_flag_disables_it() {
         let args = ["flare", "run", "model.safetensors"];
         let flag = ["flare", "run", "model.safetensors", "--no-advertise"];

@@ -1066,10 +1066,18 @@ impl RequestScheduler {
             shared_host_kv: false,
             free_snapshots: BTreeSet::new(),
             snapshot_pages: Vec::new(),
+            has_aliased_snapshot_pages: false,
             page_snapshot_refs: Vec::new(),
             shared_writable_snapshot_pages: 0,
             freeable_prefix_scratch: std::cell::RefCell::new(Vec::new()),
             projection_scratch: std::cell::RefCell::new(cache_memory::ProjectionScratch::default()),
+            pending_projection: std::cell::RefCell::new(cache_memory::PendingProjection::default()),
+            writable_revision: 0,
+            backing_revision: 0,
+            #[cfg(test)]
+            proactive_snapshot_attempts: 0,
+            #[cfg(test)]
+            proactive_snapshot_scans: 0,
             rounds_scratch: std::cell::RefCell::new(rounds::RoundsScratch::default()),
             visited_checkpoints_scratch: std::cell::RefCell::new(std::collections::HashSet::new()),
             prefix_topology_epoch: 0,

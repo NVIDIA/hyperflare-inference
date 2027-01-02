@@ -692,7 +692,8 @@ one physical host allocation across local ranks
 (`RequestScheduler::set_shared_host_kv`), peer ranks map the shared host pages
 read-only, so writable request and inbound-restore allocations stay within
 `[0, device_pages)`, and peer ranks skip migration copy bytes that land in
-shared host ranges, which local rank zero writes. Page-pressure eviction and
+shared host ranges, which local rank zero writes. Page-pressure eviction,
+proactive writable-pool snapshot reclamation (`reclaim_proactive_snapshot`), and
 snapshot quoting (`evict_for_pressure_cached`, `SnapshotQuotePool`, and
 `RequestScheduler::evict` via `PrefixCheckpointCache::evict_within_page_limit`)
 filter victims and count freed tail pages strictly below `writable_page_id_end()`
@@ -773,6 +774,19 @@ accepts, so rejected requests never mutate VRAM:
   evict, is not repeated until the worker loop makes progress, handles an admin
   command, or enters sleep, so waiting on in-flight frames does not rescan the
   prefix tree.
+- **Proactive writable-pool snapshot reclamation:** when `[server]
+  scheduler_snapshot_high_watermark` (`PolicyConfig::snapshot_high_watermark`)
+  is configured in `(0.0, 1.0)` on a text-KV core, awake worker maintenance
+  (`Worker::maybe_reclaim_proactive_snapshot` ->
+  `RequestScheduler::reclaim_proactive_snapshot`) skips sleep, sleep drain, and
+  active KV migration, compares projected writable KV occupancy `(cap - E) / cap`
+  (where `cap` is writable page capacity and `E` is projected free writable pages
+  after pending retirements drain) against the watermark, and retires at most one
+  ready, removable positive-gain checkpoint per pass. An exhausted check records
+  the scheduler's `ProactiveSnapshotRevision` so unchanged active decode/prefill
+  steps return in O(1) without rescanning or refilling backing bitmaps until
+  free writable pages, retirement queues, alias ownership, checkpoint
+  candidates, or the watermark change.
 - **Lenient commit:** when a batch completes, each checkpoint is remapped
   (`remap_tail_pages`) only if the batch holds its sole pin and every use
   recorded on it has completed. A checkpoint that a reader still pins, or
@@ -900,6 +914,7 @@ resizable range stay mapped outside the hole.
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates (`> 0`) |
 | `adaptive_verification_alpha_by_batch` | `[]` | Optional ascending `(max_batch, alpha)` schedule overriding `adaptive_verification_alpha` per physical batch |
 | `checkpoint_extra_work_fraction` | 0.05 | Fraction (`0..=1`) of prefill/decode time budgeted for optional checkpoint splits and copies (mandatory anchors and intra-batch fan-out leader prompt-end captures are uncharged) |
+| `snapshot_high_watermark` | 0.0 | Projected writable KV occupancy above which awake maintenance retires at most one positive-gain checkpoint per pass (`0.0` disables; finite `(0.0, 1.0)` enables) |
 | `ttft_target_ms` | 0 (`interactive`: 50) | First-token wait threshold (ms) after which an overdue prompt forces the next round (`0` disables); an image request waiting for image preparation or a window handoff is skipped until it can run |
 | `ttft_max_chunk` | 0 | Maximum prefill chunk size on a TTFT-forced round (`0` allows largest prepared) |
 | `ttft_decode_interleave` | 1 | Ordinary non-forced rounds permitted between two forced rounds of one overdue prompt (refresh, acceptance, and discovery rounds do not consume the count) |

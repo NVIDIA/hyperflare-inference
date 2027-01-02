@@ -47,6 +47,7 @@ pub struct Server {
     pub scheduler_policy: Option<String>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub scheduler_snapshot_high_watermark: Option<f64>,
     pub sleep_on_idle: Option<String>,
     pub sleep_on_idle_level: Option<String>,
     pub wake_on_request: Option<bool>,
@@ -187,6 +188,16 @@ impl Configuration {
             .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
         {
             return Err("server.scheduler_checkpoint_extra_work_fraction must be finite and between zero and one".into());
+        }
+        if configuration
+            .server
+            .scheduler_snapshot_high_watermark
+            .is_some_and(|value| !value.is_finite() || !(0.0..1.0).contains(&value))
+        {
+            return Err(
+                "server.scheduler_snapshot_high_watermark must be finite and at least zero and less than one"
+                    .into(),
+            );
         }
         configuration.sleep_on_idle()?;
         configuration.sleep_on_idle_level()?;

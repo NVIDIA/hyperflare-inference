@@ -105,6 +105,10 @@ impl Fixture {
                 ready_tail_pages: cache.ready_tail_pages,
                 pinned_tail_pages: cache.pinned_tail_pages,
                 direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
+                unpinned_ready_leaves: cache.unpinned_ready_leaves,
+                candidate_revision: cache.candidate_revision,
+                retirement_revision: cache.retirement_revision,
+                retirement_drain_revision: cache.retirement_drain_revision,
                 inflation_l: cache.inflation_l,
                 reclaim_epoch: cache.reclaim_epoch,
                 balloon_evacuation_scans: std::cell::Cell::new(cache.balloon_evacuation_scans.get()),
@@ -410,6 +414,16 @@ impl Fixture {
     }
 
     fn assert_ownership(&self) {
+        let expected_unpinned_ready_leaves = self
+            .cache
+            .nodes
+            .values()
+            .filter(|node| node.ready && node.pins == 0 && node.child_count == 0)
+            .count();
+        assert_eq!(
+            self.cache.unpinned_ready_leaves, expected_unpinned_ready_leaves,
+            "unpinned_ready_leaves drifted from independent cache scan"
+        );
         let mut pages = HashSet::new();
         let mut snapshots = HashSet::new();
         for checkpoint in self.cache.nodes.values() {

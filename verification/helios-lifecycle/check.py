@@ -1405,6 +1405,80 @@ def main():
                      "proactive demotion rescanned the prefix tree without worker progress"),
                 ],
             )
+            snapshot_worker_test = (
+                "server::runtime::phase_tests::"
+                "worker_proactive_snapshot_reclamation_latches_exhaustion_and_respects_sleep_and_migration"
+            )
+            snapshot_guards = (
+                "        if !self.scheduler.proactive_snapshot_reclamation_enabled()\n"
+                "            || self.draining_for_sleep\n"
+                "            || self.sleeping_level().is_some()\n"
+                "            || self.kv_migration.is_some()\n"
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                snapshot_worker_test,
+                [
+                    ("snapshot reclamation ignores exhausted revision",
+                     "        if self.proactive_snapshot_exhausted_at == Some(revision) {\n",
+                     "        if false {\n",
+                     "unchanged revision must suppress reclamation attempts"),
+                    ("snapshot reclamation never records exhaustion",
+                     "        self.proactive_snapshot_exhausted_at = (!retired).then_some(revision);\n",
+                     "        self.proactive_snapshot_exhausted_at = None;\n",
+                     "failed reclamation must record its revision"),
+                    ("snapshot reclamation ignores changed revision",
+                     "        if self.proactive_snapshot_exhausted_at == Some(revision) {\n",
+                     "        if self.proactive_snapshot_exhausted_at.is_some() {\n",
+                     "unpin must reopen reclamation without worker progress"),
+                    ("snapshot reclamation ignores sleep drain",
+                     snapshot_guards,
+                     snapshot_guards.replace("            || self.draining_for_sleep\n", ""),
+                     "sleep drain must skip snapshot reclamation"),
+                    ("snapshot reclamation ignores sleeping worker",
+                     snapshot_guards,
+                     snapshot_guards.replace("            || self.sleeping_level().is_some()\n", ""),
+                     "sleeping worker must skip snapshot reclamation"),
+                    ("snapshot reclamation ignores KV migration",
+                     snapshot_guards,
+                     snapshot_guards.replace("            || self.kv_migration.is_some()\n", ""),
+                     "KV migration must skip snapshot reclamation"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::cache_memory::tests::proactive_snapshot_shared_host_kv_skips_host_only_and_zero_gain_victims",
+                [
+                    ("snapshot reclamation accepts zero-gain victims",
+                     "                can_free_page.then_some((id, freeable_snap))",
+                     "                Some((id, freeable_snap))",
+                     "proactive reclamation must reject zero-gain host-only victims"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::cache_memory::tests::proactive_snapshot_pinned_ancestor_skips_candidate_scan",
+                [
+                    ("snapshot reclamation ignores empty leaf set",
+                     "        if !self.has_aliased_snapshot_pages && !has_leaf {",
+                     "        if false {",
+                     "pinned chain must not scan eviction candidates"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::cache_memory::tests::proactive_snapshot_zero_marginal_alias_skips_candidate_scan",
+                [
+                    ("snapshot reclamation ignores zero marginal aliases",
+                     "                if !has_leaf && marginal_count == 0 {",
+                     "                if false {",
+                     "zero marginal aliases must not scan eviction candidates"),
+                ],
+            )
             check_mutations(cargo, ROOT / "helios/src/cache.rs", CHECKS[7][1], [
                 ("unbounded endpoint leaf eviction",
                  """                        let cost_ns = if role_preserving

@@ -41,6 +41,7 @@ pub struct Settings {
     pub thinking_token_budget: Option<u32>,
     pub scheduler_policy: Option<String>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub scheduler_snapshot_high_watermark: Option<f64>,
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
     pub wake_on_request: bool,
@@ -105,6 +106,20 @@ mod tests {
             let configuration = Configuration::parse(&text).unwrap();
             let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
             assert_eq!(settings.scheduler_checkpoint_extra_work_fraction, fraction);
+        }
+    }
+
+    #[test]
+    fn snapshot_high_watermark_reaches_application_settings() {
+        for watermark in [None, Some(0.0), Some(0.8)] {
+            let text = watermark
+                .map(|value| format!("[server]\nscheduler_snapshot_high_watermark={value}"))
+                .unwrap_or_default();
+            let configuration = Configuration::parse(&text).unwrap();
+            let settings =
+                Settings::resolve(configuration, Path::new("user"), Path::new("config.toml"))
+                    .unwrap();
+            assert_eq!(settings.scheduler_snapshot_high_watermark, watermark);
         }
     }
 
@@ -370,6 +385,7 @@ impl Settings {
             thinking_token_budget,
             scheduler_policy,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            scheduler_snapshot_high_watermark: configuration.server.scheduler_snapshot_high_watermark,
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,

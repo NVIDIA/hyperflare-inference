@@ -2718,3 +2718,119 @@ fn try_remap_tail_pages_returns_false_without_mutation_when_pages_moved() {
     assert!(cache.owned_pages.contains(&PageId(11)));
     let _ = cache.stats();
 }
+
+#[test]
+fn unpinned_ready_leaves_track_publication_pinning_compaction_and_split() {
+    let mut cache = cache();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    assert!(!cache.has_unpinned_ready_leaf());
+    let _ = cache.stats();
+
+    let h1 = history(2, 0);
+    let root = created(&mut cache, &h1, &proposal(None, 64, &[0], 0, 0));
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    assert!(cache.has_unpinned_ready_leaf());
+    let _ = cache.stats();
+
+    // Pending child immediately turns its ready parent into a non-leaf while staying unready.
+    let child = created(&mut cache, &h1, &proposal(Some(root), 128, &[1], 1, 5));
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    let _ = cache.stats();
+
+    // Advance before ready fence: still 0 unpinned ready leaves.
+    cache.advance_completed(Fence(4)).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    let _ = cache.stats();
+
+    // Advance through ready fence: child becomes an unpinned ready leaf.
+    cache.advance_completed(Fence(5)).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    let _ = cache.stats();
+
+    // Pinning child twice and releasing once keeps leaf count at 0; final unpin restores 1.
+    let rev_before_pin = cache.candidate_revision();
+    cache.pin(child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    assert_ne!(cache.candidate_revision(), rev_before_pin);
+    let rev_after_first_pin = cache.candidate_revision();
+    cache.pin(child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    assert_eq!(cache.candidate_revision(), rev_after_first_pin);
+    cache.unpin(child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    assert_eq!(cache.candidate_revision(), rev_after_first_pin);
+    cache.unpin(child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    assert_ne!(cache.candidate_revision(), rev_after_first_pin);
+    let _ = cache.stats();
+
+    // Publish second ready branch off root -> 2 unpinned ready leaves.
+    let mut h2 = history(1, 0);
+    h2.append(&(0..64).map(|t| t + 500).collect::<Vec<_>>(), &[])
+        .unwrap();
+    let branch2 = created(&mut cache, &h2, &proposal(Some(root), 128, &[2], 2, 5));
+    assert_eq!(cache.unpinned_ready_leaves(), 2);
+    let _ = cache.stats();
+
+    // Pin child -> 1 unpinned ready leaf; evict branch2 -> 0 (root is pinned via child).
+    cache.pin(child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    cache.evict_checkpoint(branch2).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    let _ = cache.stats();
+
+    // Compact root into pinned child -> still 0 unpinned ready leaves; split root back out -> 0.
+    cache.evict_checkpoint(root).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    let rev_before_split = cache.candidate_revision();
+    let restored_root = match cache
+        .split_compacted_ancestor(
+            child,
+            &h1,
+            64,
+            StateSnapshot {
+                id: SnapshotId(3),
+                consumed_tokens: 64,
+            },
+            Fence(5),
+            RetentionRole::Message,
+            5,
+            true,
+            CheckpointCost::default(),
+            false,
+        )
+        .unwrap()
+    {
+        PublishResult::Created { id, .. } => id,
+        other => panic!("expected split ancestor creation, got {other:?}"),
+    };
+    assert_ne!(cache.candidate_revision(), rev_before_split);
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    let _ = cache.stats();
+
+    // Unpin child -> 1; evict child -> restored_root becomes the sole unpinned ready leaf -> 1;
+    // evict restored_root -> 0.
+    cache.unpin(child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    cache.evict_checkpoint(child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    cache.evict_checkpoint(restored_root).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    let _ = cache.stats();
+
+    // Pending-child cancellation restores ready unpinned parent to leaf count 1.
+    let p_root = created(&mut cache, &h1, &proposal(None, 64, &[4], 4, 5));
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    let p_child = created(&mut cache, &h1, &proposal(Some(p_root), 128, &[5], 5, 9));
+    assert_eq!(cache.unpinned_ready_leaves(), 0);
+    cache.cancel_publication(p_child).unwrap();
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    // Advance past p_child's fence so p_root is GPU-quiescent before remapping.
+    cache.advance_completed(Fence(9)).unwrap();
+    // Remapping updates candidate_revision without altering leaf count.
+    let rev_before_remap = cache.candidate_revision();
+    assert!(cache.try_remap_tail_pages(p_root, &[(PageId(4), PageId(6))]).unwrap());
+    assert_ne!(cache.candidate_revision(), rev_before_remap);
+    assert_eq!(cache.unpinned_ready_leaves(), 1);
+    let _ = cache.stats();
+}
