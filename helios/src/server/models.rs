@@ -552,6 +552,58 @@ pub(super) async fn resolve_request_cohort(
         })?
 }
 
+/// Reconcile dynamic adapter weights onto `AdapterCohort::base()` after a recoverable Level-2
+/// VMM sleep rollback on a multi-host cluster.
+///
+/// - When `peers_need_base_sync` is `true` (`sleep_peers(Level2)` itself returned a recoverable
+///   `Error::Admission(_)`), restores both peer ranks and rank 0 to Base via
+///   [`apply_cohort_coordinated`] so every rank converges onto Base regardless of whether any peer
+///   slept and woke onto Base before rejecting.
+/// - When `peers_need_base_sync` is `false` (all peers already woke from Level-2 onto Base after
+///   rank 0 rejected sleep), restores only rank 0's local [`AdapterController`] to Base.
+///
+/// Any reconciliation failure returns `Error::Execution(ExecutionError::Worker)` so the caller
+/// fails closed rather than resuming serving with mismatched adapter weights across ranks.
+pub(super) fn reconcile_level2_sleep_rollback_adapters(
+    adapter_controller: Option<&dyn crate::execution::AdapterController>,
+    peers_need_base_sync: bool,
+    cause: &Error,
+    mut apply_peers: impl FnMut(
+        &AdapterCohort,
+        std::time::Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>>,
+) -> Result<()> {
+    let Some(controller) = adapter_controller else {
+        return Ok(());
+    };
+    if controller.active_cohort().is_base() {
+        return Ok(());
+    }
+    let base = AdapterCohort::base();
+    if peers_need_base_sync {
+        if let Err((rb_err, _)) =
+            apply_cohort_coordinated(controller, &base, |target, timeout| {
+                apply_peers(target, timeout)
+            })
+        {
+            return Err(Error::execution(
+                crate::ExecutionError::Worker,
+                format!(
+                    "level-2 sleep rollback failed to reconcile adapter weights to base after peer rejection ({cause}): {rb_err}"
+                ),
+            ));
+        }
+    } else if let Err(rb_err) = controller.apply_cohort(&base) {
+        return Err(Error::execution(
+            crate::ExecutionError::Worker,
+            format!(
+                "level-2 sleep rollback failed to restore rank 0 adapter weights to base after rank 0 rejected ({cause}): {rb_err}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Apply `target` across peer ranks (when multi-host) and local ranks with symmetric rollback to
 /// `AdapterCohort::base()` on recoverable failure so all ranks stay on the same cohort.
 ///

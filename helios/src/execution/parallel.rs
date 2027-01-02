@@ -1916,6 +1916,20 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
                     self.poison = Some(fatal.clone());
                     return Err(fatal);
                 }
+                // Level-2 wake reloads clean Base weights from disk on peers that had slept while
+                // peers that rejected sleep stayed awake with any active dynamic adapter cohort.
+                // Reconcile every peer onto Base weights so no subset of peers diverges.
+                if level == SleepLevel::Level2 {
+                    if let Err(adapter_err) =
+                        self.apply_adapter_peers_inner(&AdapterCohort::base(), WAKE_TIMEOUT, false)
+                    {
+                        let fatal = invalid(format!(
+                            "level-2 sleep rollback failed to reconcile peer adapters to base: {adapter_err}"
+                        ));
+                        self.poison = Some(fatal.clone());
+                        return Err(fatal);
+                    }
+                }
             }
             return Err(err);
         }

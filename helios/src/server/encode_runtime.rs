@@ -963,6 +963,13 @@ impl<E: EncodeExecutor> ZeroKvSleepExecutor for EncodeSleepAdapter<'_, E> {
     ) -> Result<Option<WakeOutcome>> {
         self.0.wake_peers(current_level, timeout)
     }
+    fn apply_adapter_peers(
+        &mut self,
+        target: &crate::execution::AdapterCohort,
+        timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        self.0.apply_adapter_peers(target, timeout)
+    }
     fn coordinates_wake_tuning(&self) -> bool {
         self.0.coordinates_wake_tuning()
     }
@@ -1841,6 +1848,8 @@ impl EncodeWorker {
             if let Some(controller) = self.adapter_controller.get() {
                 controller.note_base_weights_restored();
             }
+        } else if let Some(controller) = self.adapter_controller.get() {
+            self.active_cohort = controller.active_cohort();
         }
         result
     }
@@ -2158,6 +2167,7 @@ impl EncodeRuntime {
                 let worker_sleep_handles = ZeroKvSleepHandles {
                     admission_gate: worker_admission_gate,
                     sleep_controller: worker_sleep_controller,
+                    adapter_controller: worker_adapter_controller.clone(),
                     sleep_state: worker_sleep_state,
                     sleep_phase: worker_sleep_phase,
                     adapter_pause_epoch: worker_adapter_pause_epoch,
@@ -4186,12 +4196,14 @@ pub(crate) mod tests {
             config.decode_weight_bytes,
             config.completion_token_capacity,
         ));
+        let adapter_controller = Arc::new(OnceLock::new());
         let sleep_handles = ZeroKvSleepHandles {
             admission_gate: Arc::new(Mutex::new(EncodeAdmissionGate {
                 accepting: true,
                 sender,
             })),
             sleep_controller: Arc::new(OnceLock::new()),
+            adapter_controller: adapter_controller.clone(),
             sleep_state: Arc::new(Mutex::new(SleepStatus::default())),
             sleep_phase: Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE)),
             adapter_pause_epoch: Arc::new(AtomicU64::new(0)),
@@ -4205,7 +4217,7 @@ pub(crate) mod tests {
             admin_rx,
             Arc::new(AtomicBool::new(false)),
             sleep_handles,
-            Arc::new(OnceLock::new()),
+            adapter_controller,
         );
         let (exec, _, _, _) =
             FakeEncodeExecutor::new(manifest, OutputKind::EmbeddingF32, output_dim);
@@ -4624,5 +4636,229 @@ pub(crate) mod tests {
         assert!(worker.dispatch_next(&mut exec).unwrap());
         assert!(worker.poll_completion(&mut exec).unwrap());
         assert_eq!(rx_a.try_recv().unwrap().unwrap().values[0], 99.0);
+    }
+
+    #[tokio::test]
+    async fn encode_sleep_level2_rollback_reconciles_adapter_cohort_and_fails_closed() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+            ResolvedAdapter,
+        };
+
+        struct MockEncAdapter {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+            fail_base: AtomicBool,
+        }
+        impl AdapterController for MockEncAdapter {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+            fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                if target.is_base() && self.fail_base.load(Ordering::Acquire) {
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        "simulated encode rank-0 base restore failure",
+                    ));
+                }
+                let mut active = self.active.lock().unwrap();
+                let switched = *active != *target;
+                let restored_base = switched && !active.is_base();
+                *active = target.clone();
+                if switched {
+                    self.switches.lock().unwrap().push(target.clone());
+                }
+                Ok(AdapterSwitchOutcome {
+                    switched,
+                    restored_base,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(switched),
+                    elapsed_ms: 0.1,
+                })
+            }
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        struct PeerAdapterEncodeExecutor {
+            inner: FakeEncodeExecutor,
+            peer_sleep_reject: Arc<AtomicBool>,
+            peer_adapter_targets: Arc<Mutex<Vec<AdapterCohort>>>,
+        }
+        impl EncodeExecutor for PeerAdapterEncodeExecutor {
+            fn can_submit_step(&self, g: usize, e: bool, b: bool) -> bool {
+                self.inner.can_submit_step(g, e, b)
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                self.inner.next_fence()
+            }
+            fn submit_step(
+                &mut self,
+                g: usize,
+                u: &[Upload<'_>],
+                e: bool,
+                b: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner.submit_step(g, u, e, b)
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn has_async_transfers(&self) -> bool {
+                false
+            }
+            fn synchronize_idle(&self) -> Result<()> {
+                self.inner.synchronize_idle()
+            }
+            fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+                self.inner.validate_peers_sleep(level)
+            }
+            fn sleep_peers(
+                &mut self,
+                level: SleepLevel,
+                timeout: Duration,
+            ) -> Result<Option<SleepOutcome>> {
+                if self.peer_sleep_reject.load(Ordering::Acquire) {
+                    Err(Error::admission(
+                        AdmissionError::Capacity,
+                        "simulated peer sleep OOM rollback",
+                    ))
+                } else {
+                    self.inner.sleep_peers(level, timeout)
+                }
+            }
+            fn downgrade_peers(&mut self, timeout: Duration) -> Result<Option<SleepOutcome>> {
+                self.inner.downgrade_peers(timeout)
+            }
+            fn wake_peers(
+                &mut self,
+                level: SleepLevel,
+                timeout: Duration,
+            ) -> Result<Option<WakeOutcome>> {
+                self.inner.wake_peers(level, timeout)
+            }
+            fn apply_adapter_peers(
+                &mut self,
+                target: &AdapterCohort,
+                _timeout: Duration,
+            ) -> Result<Option<AdapterSwitchOutcome>> {
+                self.peer_adapter_targets.lock().unwrap().push(target.clone());
+                Ok(Some(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: target.is_base(),
+                    reloaded_bytes: 0,
+                    phases_executed: 1,
+                    elapsed_ms: 0.1,
+                }))
+            }
+            fn close(&mut self) -> Shutdown {
+                self.inner.close()
+            }
+        }
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "embed-a".into(),
+            adapter_name: "embed-a".into(),
+            core_id: [0x33; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        let (config, manifest) = encode_fixture(&[(2, 16, 32)], OutputKind::EmbeddingF32, 4, false, None);
+        let (mut inner, _, _, _) =
+            FakeEncodeExecutor::new(manifest.clone(), OutputKind::EmbeddingF32, 4);
+        inner.has_peers = true;
+        let peer_sleep_reject = Arc::new(AtomicBool::new(false));
+        let peer_targets = Arc::new(Mutex::new(Vec::new()));
+        let exec = PeerAdapterEncodeExecutor {
+            inner,
+            peer_sleep_reject: peer_sleep_reject.clone(),
+            peer_adapter_targets: peer_targets.clone(),
+        };
+        let runtime =
+            EncodeRuntime::start_with_executor(&manifest, config, 16, move || Ok(exec)).unwrap();
+        let sleep_ctrl = Arc::new(FakeEncodeSleepController::new());
+        let adapter_ctrl = Arc::new(MockEncAdapter {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+            fail_base: AtomicBool::new(false),
+        });
+        runtime.attach_sleep_controller(sleep_ctrl.clone());
+        runtime.attach_adapter_controller(adapter_ctrl.clone());
+
+        let submit_cohort = |cohort: AdapterCohort| {
+            runtime
+                .submit(EncodeRequest {
+                    items: vec![EncodeItem {
+                        tokens: vec![1, 2],
+                        shared_prefix_len: 0,
+                    }],
+                    output: EncodeOutputSelection::Embedding,
+                    core_parameters: Default::default(),
+                    cohort,
+                })
+                .unwrap()
+        };
+
+        // Activate cohort_a on rank 0 + peers.
+        assert!(submit_cohort(cohort_a.clone()).wait().await.is_ok());
+        assert_eq!(adapter_ctrl.active_cohort(), cohort_a);
+
+        // 1. Trigger A: rank-0 rejects Level-2 sleep after peers slept -> rank 0 restores Base
+        //    and resets active_cohort so the next cohort_a request re-applies cohort_a.
+        sleep_ctrl.fail_sleep_admission.store(true, Ordering::Release);
+        let err = runtime
+            .sleep(SleepLevel::Level2, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Conflict(_))));
+        assert!(runtime.healthy());
+        assert_eq!(adapter_ctrl.active_cohort(), AdapterCohort::base());
+
+        let switches_before = adapter_ctrl.switches.lock().unwrap().len();
+        let peer_len_before = peer_targets.lock().unwrap().len();
+        assert!(submit_cohort(cohort_a.clone()).wait().await.is_ok());
+        assert_eq!(adapter_ctrl.active_cohort(), cohort_a);
+        assert_eq!(adapter_ctrl.switches.lock().unwrap().len(), switches_before + 1);
+        assert_eq!(peer_targets.lock().unwrap().len(), peer_len_before + 1);
+
+        // 2. Trigger B: sleep_peers(Level2) rejects with Admission -> reconciles peers + rank 0
+        //    to Base and stays healthy.
+        peer_sleep_reject.store(true, Ordering::Release);
+        let peer_len_before_b = peer_targets.lock().unwrap().len();
+        let err_b = runtime
+            .sleep(SleepLevel::Level2, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(matches!(err_b, Error::Admission(AdmissionError::Capacity(_))));
+        assert!(runtime.healthy());
+        assert_eq!(adapter_ctrl.active_cohort(), AdapterCohort::base());
+        assert_eq!(
+            peer_targets.lock().unwrap()[peer_len_before_b],
+            AdapterCohort::base()
+        );
+
+        // 3. Re-activate cohort_a, then fail local Base restore on Level-2 rollback -> fail closed.
+        assert!(submit_cohort(cohort_a.clone()).wait().await.is_ok());
+        peer_sleep_reject.store(false, Ordering::Release);
+        sleep_ctrl.fail_sleep_admission.store(true, Ordering::Release);
+        adapter_ctrl.fail_base.store(true, Ordering::Release);
+        let fatal = runtime
+            .sleep(SleepLevel::Level2, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(matches!(fatal, Error::Execution(_)), "{fatal:?}");
+        assert!(!runtime.healthy());
+        assert!(runtime.close().drained);
     }
 }

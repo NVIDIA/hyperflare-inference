@@ -2313,6 +2313,19 @@ def main():
             )
             check_mutations(
                 cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::socket_tests::peer_level2_sleep_partial_rollback_reconciles_all_peers_to_base_and_poisons_on_restore_failure",
+                [
+                    ("level-2 partial sleep rollback skips reconciling un-slept peers to Base",
+                     "                if level == SleepLevel::Level2 {\n"
+                     "                    if let Err(adapter_err) =",
+                     "                if false && level == SleepLevel::Level2 {\n"
+                     "                    if let Err(adapter_err) =",
+                     "un-slept peer 2 must be reconciled to Base after Level-2 partial sleep rollback"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
                 ROOT / "helios/src/core/schema.rs",
                 "core::schema::tests::base_span_metadata_commitment_handles_strided_initializers_and_rejects_relocations",
                 [

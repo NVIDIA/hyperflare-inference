@@ -19934,6 +19934,302 @@ fn handle_sleep_peer_rejection_rollback_invalidates_device_caches() {
     );
 }
 
+#[test]
+fn handle_sleep_level2_rollback_reconciles_rank0_adapter_cohort_and_fails_closed() {
+    use crate::error::AdmissionError;
+    use crate::execution::{
+        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+        ResolvedAdapter, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+
+    struct ConfigurableSleep {
+        reject_local: AtomicBool,
+    }
+    impl SleepController for ConfigurableSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            SleepStatus::default()
+        }
+        fn sleep(&self, _level: SleepLevel) -> Result<SleepOutcome> {
+            if self.reject_local.load(Ordering::Acquire) {
+                Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "synthetic rank-0 sleep OOM",
+                ))
+            } else {
+                unreachable!("local sleep should not run when sleep_peers fails")
+            }
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            Ok(WakeOutcome { restored_bytes: 0 })
+        }
+    }
+
+    struct TrackingAdapter {
+        active: Mutex<AdapterCohort>,
+        fail_base: AtomicBool,
+    }
+    impl AdapterController for TrackingAdapter {
+        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+            Ok(Vec::new())
+        }
+        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+            Ok(AdapterCohort::base())
+        }
+        fn active_cohort(&self) -> AdapterCohort {
+            self.active.lock().unwrap().clone()
+        }
+        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+            if target.is_base() && self.fail_base.load(Ordering::Acquire) {
+                return Err(Error::execution(
+                    ExecutionError::Worker,
+                    "synthetic rank-0 base restore failure",
+                ));
+            }
+            let mut active = self.active.lock().unwrap();
+            let switched = *active != *target;
+            let restored_base = switched && !active.is_base();
+            *active = target.clone();
+            Ok(AdapterSwitchOutcome {
+                switched,
+                restored_base,
+                reloaded_bytes: 0,
+                phases_executed: usize::from(switched),
+                elapsed_ms: 0.1,
+            })
+        }
+        fn note_base_weights_restored(&self) {
+            *self.active.lock().unwrap() = AdapterCohort::base();
+        }
+    }
+
+    struct MultiHostAdapterRollbackExecutor {
+        manifest: ExecutionManifest,
+        reject_peer_sleep: bool,
+        peer_wakes: Arc<AtomicUsize>,
+        peer_adapter_targets: Arc<Mutex<Vec<AdapterCohort>>>,
+    }
+    impl RuntimeExecutor for MultiHostAdapterRollbackExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.manifest
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn is_multi_host(&self) -> bool {
+            true
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn sleep_peers(
+            &mut self,
+            level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<SleepOutcome>> {
+            if self.reject_peer_sleep {
+                Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "synthetic peer sleep OOM rollback",
+                ))
+            } else {
+                Ok(Some(SleepOutcome {
+                    level: level.as_u8(),
+                    reclaimed_bytes: 1 << 20,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                }))
+            }
+        }
+        fn wake_peers(
+            &mut self,
+            _current_level: SleepLevel,
+            _timeout: Duration,
+        ) -> Result<Option<WakeOutcome>> {
+            self.peer_wakes.fetch_add(1, Ordering::AcqRel);
+            Ok(Some(WakeOutcome {
+                restored_bytes: 1 << 20,
+            }))
+        }
+        fn apply_adapter_peers(
+            &mut self,
+            target: &AdapterCohort,
+            _timeout: Duration,
+        ) -> Result<Option<AdapterSwitchOutcome>> {
+            self.peer_adapter_targets.lock().unwrap().push(target.clone());
+            Ok(Some(AdapterSwitchOutcome {
+                switched: true,
+                restored_base: target.is_base(),
+                reloaded_bytes: 0,
+                phases_executed: 1,
+                elapsed_ms: 0.1,
+            }))
+        }
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "a".into(),
+        adapter_name: "a".into(),
+        core_id: [0x11; 32],
+        scale: 1.0,
+    }])
+    .unwrap();
+
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let manifest = crate::model::testing::manifest(&fixture.config);
+    let sleep_ctrl = Arc::new(ConfigurableSleep {
+        reject_local: AtomicBool::new(true),
+    });
+    let adapter_ctrl = Arc::new(TrackingAdapter {
+        active: Mutex::new(cohort_a.clone()),
+        fail_base: AtomicBool::new(false),
+    });
+    *worker.sleep_controller.lock().unwrap() = Some(sleep_ctrl.clone());
+    let _ = worker.adapter_controller.set(adapter_ctrl.clone());
+    worker.active_cohort = cohort_a.clone();
+
+    let peer_wakes = Arc::new(AtomicUsize::new(0));
+    let peer_targets = Arc::new(Mutex::new(Vec::new()));
+    let mut executor = MultiHostAdapterRollbackExecutor {
+        manifest: manifest.clone(),
+        reject_peer_sleep: false,
+        peer_wakes: peer_wakes.clone(),
+        peer_adapter_targets: peer_targets.clone(),
+    };
+
+    // 1. Level-1 rank-0 rejection after peers slept preserves cohort_a on rank 0.
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level1,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(peer_wakes.load(Ordering::Acquire), 1);
+    assert_eq!(adapter_ctrl.active_cohort(), cohort_a);
+    assert_eq!(worker.active_cohort, cohort_a);
+
+    // 2. Trigger A: Level-2 rank-0 rejection after peers slept -> peers woke onto Base, so
+    //    rank 0 must restore local weights to Base and reset worker.active_cohort to Base.
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(peer_wakes.load(Ordering::Acquire), 2);
+    assert!(peer_targets.lock().unwrap().is_empty());
+    assert_eq!(adapter_ctrl.active_cohort(), AdapterCohort::base());
+    assert_eq!(worker.active_cohort, AdapterCohort::base());
+
+    // 3. Trigger B: sleep_peers(Level2) itself returns recoverable Admission -> rank 0 reconciles
+    //    both peers and rank 0 onto Base via apply_cohort_coordinated.
+    *adapter_ctrl.active.lock().unwrap() = cohort_a.clone();
+    worker.active_cohort = cohort_a.clone();
+    sleep_ctrl.reject_local.store(false, Ordering::Release);
+    executor.reject_peer_sleep = true;
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Admission(AdmissionError::Capacity(_))
+    ));
+    assert_eq!(*peer_targets.lock().unwrap(), vec![AdapterCohort::base()]);
+    assert_eq!(adapter_ctrl.active_cohort(), AdapterCohort::base());
+    assert_eq!(worker.active_cohort, AdapterCohort::base());
+
+    // 4. Local Base restoration failure during Level-2 rollback must fail closed with Execution.
+    *adapter_ctrl.active.lock().unwrap() = cohort_a.clone();
+    worker.active_cohort = cohort_a;
+    sleep_ctrl.reject_local.store(true, Ordering::Release);
+    executor.reject_peer_sleep = false;
+    adapter_ctrl.fail_base.store(true, Ordering::Release);
+    let (tx, rx_rep) = mpsc::sync_channel(1);
+    let fatal = worker
+        .handle_admin_command(
+            &mut executor,
+            AdminCommand::Sleep {
+                level: SleepLevel::Level2,
+                timeout: Duration::from_secs(5),
+                host_vmm_chunk_bytes: None,
+                warm_index: None,
+                reply: tx,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(fatal, Error::Execution(_)), "{fatal:?}");
+    assert!(matches!(
+        rx_rep.recv().unwrap().unwrap_err(),
+        Error::Execution(_)
+    ));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_sleep_loop_rechecks_ingress_and_activity_inside_accepting_lock() {
     use super::super::{HttpState, ServingRuntime, admit_generation_with_wake};
