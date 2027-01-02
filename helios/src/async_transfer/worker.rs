@@ -267,8 +267,8 @@ impl PinnedHostRegion {
                 cuda_registered: false,
             });
         }
-        let address =
-            crate::os::map_host(nbytes).map_err(|err| PinFailure::mapping(nbytes, err))?;
+        let address = crate::os::map_host_nonblocking_thp(nbytes)
+            .map_err(|err| PinFailure::mapping(nbytes, err))?;
         let ptr = address as *mut u8;
         let mut region = Self {
             ptr,

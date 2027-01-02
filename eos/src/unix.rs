@@ -930,6 +930,28 @@ fn population_mode_allows_nonblocking_thp_prefault(mode: PopulationMode) -> bool
     )
 }
 
+#[cfg(target_os = "linux")]
+fn populate_nonblocking_thp(guard: &MappingGuard, mut policy: ThpPolicy) -> io::Result<()> {
+    if !population_mode_allows_nonblocking_thp_prefault(policy.mode) {
+        // A long-term pin can migrate huge pages even after adaptive
+        // population falls back. Changing the advice after a fault does
+        // not split the huge pages already backing this mapping.
+        advise_range(guard.ptr().cast(), guard.bytes, libc::MADV_NOHUGEPAGE);
+        policy.mode = PopulationMode::BasePages;
+    }
+    populate_linux(guard, &policy)
+}
+
+/// Populate a host mapping for pinning. Only use transparent huge pages
+/// when the kernel can fault them without synchronous compaction.
+/// Base-page allocation and pinning can still block under memory pressure.
+#[cfg(target_os = "linux")]
+pub fn map_host_nonblocking_thp(bytes: usize) -> io::Result<usize> {
+    map_host_with(bytes, |guard| {
+        populate_nonblocking_thp(guard, detect_thp_policy())
+    })
+}
+
 /// Reports whether Linux transparent huge page faults are non-blocking and active on this host,
 /// meaning eager hugepage-strided pre-faulting can populate PMDs without triggering synchronous
 /// direct reclaim or compaction stalls. Always returns `false` on non-Linux targets.
@@ -1010,8 +1032,9 @@ pub unsafe fn advise_hugepage_if_nonblocking(address: usize, bytes: usize, share
 
 /// # Safety
 ///
-/// `address` and `bytes` must describe a mapping made by `map_host` that nothing else
-/// references any longer, such as one the driver has already unregistered.
+/// `address` and `bytes` must describe a mapping made by `map_host` or
+/// `map_host_nonblocking_thp` that nothing else references, such as one the
+/// driver has already unregistered.
 pub unsafe fn unmap_host(address: usize, bytes: usize) {
     unsafe {
         libc::munmap(address as *mut _, bytes);
@@ -2720,6 +2743,86 @@ VmFlags: rd wr mr mw me ac hg sd
                     );
                 }
             }
+            unsafe { unmap_host(address, bytes) };
+        }
+    }
+
+    #[test]
+    fn map_host_nonblocking_thp_rejects_empty_and_follows_host_policy() {
+        let error = crate::map_host_nonblocking_thp(0).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EINVAL));
+
+        let bytes = (4 << 20) + page_size();
+        let address = crate::map_host_nonblocking_thp(bytes).unwrap();
+        // SAFETY: The live mapping spans `bytes`.
+        let slice = unsafe { std::slice::from_raw_parts(address as *const u8, bytes) };
+        assert!(slice.iter().all(|&byte| byte == 0));
+        #[cfg(target_os = "linux")]
+        if Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists()
+            && let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps")
+        {
+            let mode = detect_thp_policy().mode;
+            let expected = match mode {
+                PopulationMode::EagerHugepage => Some("hg"),
+                PopulationMode::KernelDefaultOpportunistic => None,
+                _ => Some("nh"),
+            };
+            let vmas = parse_smaps_intersecting_vmas(&smaps, address, address + bytes);
+            assert_eq!(vmas.len(), 1);
+            if let Some(flags) = &vmas[0].vm_flags {
+                let advice = flags
+                    .iter()
+                    .map(String::as_str)
+                    .find(|flag| matches!(*flag, "hg" | "nh"));
+                assert_eq!(advice, expected, "{mode:?}");
+            }
+        }
+        // SAFETY: No access to this mapping survives the check.
+        unsafe { unmap_host(address, bytes) };
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinned_host_prefault_avoids_synchronous_thp_and_keeps_one_mapping() {
+        let page_size = page_size();
+        let bytes = (4 << 20) + page_size;
+        let hpage_pmd_size = Some(2 << 20);
+        let thp_present = Path::new("/sys/kernel/mm/transparent_hugepage/enabled").exists();
+        for (enabled, defrag, expected) in [
+            (ThpEnabled::Madvise, ThpDefrag::Madvise, Some("nh")),
+            (ThpEnabled::Madvise, ThpDefrag::DeferPlusMadvise, Some("nh")),
+            (ThpEnabled::Always, ThpDefrag::Always, Some("nh")),
+            (ThpEnabled::Unknown, ThpDefrag::Unknown, Some("nh")),
+            (ThpEnabled::Never, ThpDefrag::Never, Some("nh")),
+            (ThpEnabled::Always, ThpDefrag::Madvise, None),
+            (ThpEnabled::Madvise, ThpDefrag::Defer, Some("hg")),
+            (ThpEnabled::Madvise, ThpDefrag::Never, Some("hg")),
+        ] {
+            let policy = ThpPolicy {
+                page_size,
+                hpage_pmd_size,
+                mode: select_population_mode(enabled, defrag, hpage_pmd_size),
+            };
+            let address =
+                map_host_with(bytes, |guard| populate_nonblocking_thp(guard, policy)).unwrap();
+            // Check residency before touching the mapping so the test cannot fault it in itself.
+            let mut pages = vec![0u8; bytes.div_ceil(page_size)];
+            // SAFETY: The live mapping spans `bytes` and `pages` holds one byte per page.
+            let rc = unsafe { libc::mincore(address as *mut _, bytes, pages.as_mut_ptr()) };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+            assert!(pages.iter().all(|page| page & 1 != 0));
+            if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+                let vmas = parse_smaps_intersecting_vmas(&smaps, address, address + bytes);
+                assert_eq!(vmas.len(), 1, "{enabled:?} / {defrag:?}");
+                if thp_present && let Some(flags) = &vmas[0].vm_flags {
+                    let advice = flags
+                        .iter()
+                        .map(String::as_str)
+                        .find(|flag| matches!(*flag, "hg" | "nh"));
+                    assert_eq!(advice, expected, "{enabled:?} / {defrag:?}");
+                }
+            }
+            // SAFETY: No access to this mapping survives the check.
             unsafe { unmap_host(address, bytes) };
         }
     }
