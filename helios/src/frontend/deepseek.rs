@@ -174,6 +174,18 @@ fn conversation(
         if options.contains_key("thinking_mode") {
             merged.remove("enable_thinking");
         }
+        // Per-request explicit output format overrides any inherited server template default
+        // (while still rejecting conflicting response_format + json_schema within the same request).
+        if options.get("json_schema").is_some_and(|v| !v.is_null())
+            && options.get("response_format").is_none_or(Json::is_null)
+        {
+            merged.remove("response_format");
+        }
+        if options.get("response_format").is_some_and(|v| !v.is_null())
+            && options.get("json_schema").is_none_or(Json::is_null)
+        {
+            merged.remove("json_schema");
+        }
         merged.extend(options.clone());
         merged
     };
@@ -189,6 +201,7 @@ fn conversation(
                 | "tools"
                 | "tool_choice"
                 | "response_format"
+                | "json_schema"
                 | "documents"
                 | "bos_token"
                 | "eos_token"
@@ -296,11 +309,52 @@ fn conversation(
     } else {
         tool_choice
     };
+    let option_schema = options.get("json_schema").filter(|v| !v.is_null());
+    if let Some(schema) = option_schema
+        && !(schema.is_object() || schema.is_boolean())
+    {
+        return Err(invalid("DeepSeek json_schema must be a JSON object or boolean"));
+    }
     let response_format = match options.get("response_format").filter(|v| !v.is_null()) {
-        None => ResponseFormat::Text,
-        Some(value) if value == "text" || value["type"] == "text" => ResponseFormat::Text,
+        None => match option_schema {
+            Some(schema) => ResponseFormat::JsonSchema(schema.clone()),
+            None => ResponseFormat::Text,
+        },
+        Some(value) if value == "text" || value["type"] == "text" => {
+            if option_schema.is_some() {
+                return Err(invalid(
+                    "DeepSeek response_format text conflicts with json_schema",
+                ));
+            }
+            ResponseFormat::Text
+        }
         Some(value) if value == "json_object" || value["type"] == "json_object" => {
+            if option_schema.is_some() {
+                return Err(invalid(
+                    "DeepSeek response_format json_object conflicts with json_schema",
+                ));
+            }
             ResponseFormat::JsonObject
+        }
+        Some(value) if value["type"] == "json_schema" => {
+            let schema = value
+                .get("json_schema")
+                .and_then(|v| v.get("schema"))
+                .or_else(|| value.get("schema"))
+                .filter(|v| !v.is_null())
+                .or(option_schema)
+                .ok_or_else(|| invalid("DeepSeek json_schema response_format requires a schema"))?;
+            if !(schema.is_object() || schema.is_boolean()) {
+                return Err(invalid("DeepSeek json_schema must be a JSON object or boolean"));
+            }
+            if let Some(extra) = option_schema
+                && extra != schema
+            {
+                return Err(invalid(
+                    "DeepSeek response_format json_schema conflicts with json_schema option",
+                ));
+            }
+            ResponseFormat::JsonSchema(schema.clone())
         }
         _ => return Err(invalid("unsupported DeepSeek response_format")),
     };
@@ -416,7 +470,7 @@ fn conversation(
     ))
 }
 
-/// Named reasoning efforts a request may pass to either DeepSeek prompt encoder.
+/// Named reasoning efforts a request may pass to a DeepSeek prompt encoder.
 pub(super) fn effort_levels() -> &'static [&'static str] {
     &["low", "high", "xhigh", "max"]
 }
@@ -829,5 +883,81 @@ mod tests {
             {"type": "image_url", "image_url": {"url": "éééééééééééé"}}
         ]);
         assert!(content(&non_ascii, &[]).is_err());
+    }
+
+    fn make_deepseek_frontend(encoder: PromptEncoder) -> Frontend {
+        let mut frontend = crate::frontend::tests::role_frontend("- ");
+        frontend.prompt_encoder = encoder;
+        frontend
+    }
+
+    #[test]
+    fn deepseek_v41_renders_native_json_schema_prompt() {
+        let frontend = make_deepseek_frontend(PromptEncoder::DeepseekV41);
+        assert!(frontend.renders_json_schema());
+        assert!(frontend.renders_json_object_format());
+
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "integer"}},
+            "required": ["answer"]
+        });
+        let messages = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+        // 1. Direct `json_schema` template option (passed by server/request.rs when renders_json_schema() is true).
+        let mut opts = Map::new();
+        opts.insert("add_generation_prompt".into(), Json::Bool(true));
+        opts.insert("json_schema".into(), schema.clone());
+        let (conv, _, _) = conversation(&frontend, &messages, &opts).unwrap();
+        assert!(matches!(
+            conv.response_format,
+            ResponseFormat::JsonSchema(ref s) if s == &schema
+        ));
+        let rendered = official(PromptEncoder::DeepseekV41, &conv, None).unwrap();
+        assert!(rendered.prompt.contains("## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n"));
+        assert!(rendered.prompt.contains("\"answer\""));
+
+        // 2. OpenAI-style response_format object with type=json_schema.
+        let mut rf_opts = Map::new();
+        rf_opts.insert("add_generation_prompt".into(), Json::Bool(true));
+        rf_opts.insert(
+            "response_format".into(),
+            serde_json::json!({"type": "json_schema", "json_schema": {"name": "out", "schema": schema}}),
+        );
+        let (conv2, _, _) = conversation(&frontend, &messages, &rf_opts).unwrap();
+        assert!(matches!(
+            conv2.response_format,
+            ResponseFormat::JsonSchema(ref s) if s == &schema
+        ));
+
+        // 3. Conflicting response_format + json_schema and non-object/non-bool schemas are rejected.
+        let mut conflict = Map::new();
+        conflict.insert("add_generation_prompt".into(), Json::Bool(true));
+        conflict.insert("response_format".into(), Json::String("json_object".into()));
+        conflict.insert("json_schema".into(), schema.clone());
+        assert!(conversation(&frontend, &messages, &conflict).is_err());
+
+        conflict.insert("response_format".into(), Json::String("text".into()));
+        assert!(conversation(&frontend, &messages, &conflict).is_err());
+
+        let mut bad_schema = Map::new();
+        bad_schema.insert("add_generation_prompt".into(), Json::Bool(true));
+        bad_schema.insert("json_schema".into(), serde_json::json!(123));
+        assert!(conversation(&frontend, &messages, &bad_schema).is_err());
+
+        // 4. Per-request json_schema overrides inherited template_defaults.response_format = "text".
+        let mut with_text_default = make_deepseek_frontend(PromptEncoder::DeepseekV41);
+        with_text_default
+            .defaults
+            .insert("response_format".into(), Json::String("text".into()));
+        let mut req_opts = Map::new();
+        req_opts.insert("add_generation_prompt".into(), Json::Bool(true));
+        req_opts.insert("json_schema".into(), serde_json::json!({"type": "object"}));
+        let (conv_override, _, _) =
+            conversation(&with_text_default, &messages, &req_opts).unwrap();
+        assert!(matches!(
+            conv_override.response_format,
+            ResponseFormat::JsonSchema(_)
+        ));
     }
 }
