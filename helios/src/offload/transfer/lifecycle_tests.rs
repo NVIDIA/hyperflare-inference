@@ -26,10 +26,12 @@ impl Fixture {
                 parks.push(park);
                 RankThread {
                     sender: None,
-                    thread: Some(std::thread::spawn(move || {
+                    worker: WorkerThread::Running(std::thread::spawn(move || {
                         let _ = parked.recv();
                     })),
                     outstanding: 0,
+                    exit_drained: None,
+                    reaped: false,
                 }
             })
             .collect();
@@ -422,4 +424,517 @@ fn a_failed_packed_decode_fences_the_other_two_ranks_before_release() {
     assert_eq!(replies.len(), 1);
     assert!(replies.pop().unwrap().result.is_err());
     assert_eq!(f.transfers.in_flight(), 0);
+}
+
+#[test]
+fn single_rank_worker_panic_is_detected_by_poll_without_stranding_pending() {
+    let mut fixture = Fixture::new(2);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    fixture.transfers.ranks[1].worker = WorkerThread::Running(std::thread::spawn(move || {
+        let _ = panic_rx.recv();
+        panic!("simulated rank 1 offload panic");
+    }));
+
+    let j = job(0, false);
+    fixture.submit(j.clone(), 0b11, false).unwrap();
+    panic_tx.send(()).unwrap();
+    while !fixture.transfers.ranks[1].is_stopped() {
+        std::thread::yield_now();
+    }
+
+    fixture
+        .replies
+        .send(RankReply {
+            id: j.id,
+            window: j.window,
+            rank: 0,
+            result: Ok(()),
+            bytes: 4096,
+            active_elapsed: Duration::from_micros(10),
+        })
+        .unwrap();
+
+    let mut replies = Vec::new();
+    fixture.transfers.poll(&mut replies);
+
+    assert_eq!(
+        fixture.transfers.in_flight(),
+        0,
+        "pending job stranded after single-rank panic (replies={})",
+        replies.len()
+    );
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].result.is_err());
+    assert_eq!(fixture.transfers.ranks[0].outstanding, 0);
+    assert_eq!(fixture.transfers.ranks[1].outstanding, 0);
+}
+
+#[test]
+fn single_rank_worker_panic_fences_pending_until_healthy_sibling_replies() {
+    let mut fixture = Fixture::new(2);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    fixture.transfers.ranks[1].worker = WorkerThread::Running(std::thread::spawn(move || {
+        let _ = panic_rx.recv();
+        panic!("simulated rank 1 offload panic");
+    }));
+
+    let j = job(0, false);
+    fixture.submit(j.clone(), 0b11, false).unwrap();
+    panic_tx.send(()).unwrap();
+    while !fixture.transfers.ranks[1].is_stopped() {
+        std::thread::yield_now();
+    }
+
+    // Repeated polls (and any duplicate rank-1 reply) while rank 0 is still copying
+    // must keep the job in flight (preserving slab/page ownership) and must not
+    // double-decrement remaining.
+    let mut replies = Vec::new();
+    fixture.transfers.poll(&mut replies);
+    fixture
+        .replies
+        .send(RankReply {
+            id: j.id,
+            window: j.window,
+            rank: 1,
+            result: Ok(()),
+            bytes: 0,
+            active_elapsed: Duration::ZERO,
+        })
+        .unwrap();
+    fixture.transfers.poll(&mut replies);
+    assert!(replies.is_empty());
+    assert_eq!(fixture.transfers.in_flight(), 1);
+    assert_eq!(fixture.transfers.ranks[0].outstanding, 1);
+    assert_eq!(fixture.transfers.ranks[1].outstanding, 0);
+
+    // Once rank 0 finishes its copy, the merged failed reply is emitted.
+    fixture
+        .replies
+        .send(RankReply {
+            id: j.id,
+            window: j.window,
+            rank: 0,
+            result: Ok(()),
+            bytes: 4096,
+            active_elapsed: Duration::from_micros(10),
+        })
+        .unwrap();
+    fixture.transfers.poll(&mut replies);
+    assert_eq!(fixture.transfers.in_flight(), 0);
+    assert_eq!(replies.len(), 1);
+    let err = replies[0].result.as_ref().unwrap_err().to_string();
+    assert!(err.contains("rank 1"), "{err}");
+    assert_eq!(fixture.transfers.ranks[0].outstanding, 0);
+    assert_eq!(fixture.transfers.ranks[1].outstanding, 0);
+}
+
+#[test]
+fn single_rank_worker_panic_does_not_stall_close_and_reports_panicked_rank() {
+    let (reply_tx, receiver) = mpsc::channel();
+    let geometry = geometry(64, &[("k", 8192)], 4096);
+    let layout = Layout::new(&[geometry.clone(), geometry]).unwrap();
+
+    // Rank 0 behaves like a real healthy worker: replies to jobs and stays parked
+    // in `jobs.recv()`, keeping its `Sender<RankReply>` alive until `close()` drops
+    // its job sender.
+    let (tx0, rx0) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+    let replies0 = reply_tx.clone();
+    let thread0 = std::thread::spawn(move || {
+        while let Ok(job) = rx0.recv() {
+            let _ = replies0.send(RankReply {
+                id: job.id,
+                window: job.window,
+                rank: 0,
+                result: Ok(()),
+                bytes: 4096,
+                active_elapsed: Duration::from_micros(10),
+            });
+        }
+    });
+
+    // Rank 1 panics after close() begins waiting on pending jobs.
+    let (tx1, rx1) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    let replies1 = reply_tx;
+    let thread1 = std::thread::spawn(move || {
+        let _keep_sender_until_panic = replies1;
+        let _job = rx1.recv();
+        let _ = panic_rx.recv();
+        panic!("simulated rank 1 mid-close panic");
+    });
+
+    let mut transfers = Transfers {
+        decode: None,
+        profile: None,
+        receive_profiles: Vec::new(),
+        async_host_codec: None,
+        layout,
+        ranks: vec![
+            RankThread {
+                sender: Some(tx0),
+                worker: WorkerThread::Running(thread0),
+                outstanding: 0,
+                exit_drained: None,
+                reaped: false,
+            },
+            RankThread {
+                sender: Some(tx1),
+                worker: WorkerThread::Running(thread1),
+                outstanding: 0,
+                exit_drained: None,
+                reaped: false,
+            },
+        ],
+        receiver,
+        pending: HashMap::new(),
+    };
+
+    transfers.submit(job(0, false)).unwrap();
+    // Release rank 1 to panic shortly after close() enters its wait loop.
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = panic_tx.send(());
+    });
+
+    let started = Instant::now();
+    let error = transfers.close().unwrap_err();
+    let elapsed = started.elapsed();
+    releaser.join().unwrap();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "close() stalled for {elapsed:?} instead of detecting rank 1 panic promptly"
+    );
+    assert_eq!(transfers.in_flight(), 0);
+    assert!(
+        error.to_string().contains("ranks [1] panicked"),
+        "expected panicked rank 1 error, got: {error}"
+    );
+}
+
+#[test]
+fn single_rank_worker_panic_resolves_multiple_queued_jobs_and_rejects_resubmit() {
+    let mut fixture = Fixture::new(2);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    fixture.transfers.ranks[1].worker = WorkerThread::Running(std::thread::spawn(move || {
+        let _ = panic_rx.recv();
+        panic!("simulated rank 1 multi-job panic");
+    }));
+
+    let (tx0, _rx0) = mpsc::sync_channel(QUEUE_DEPTH);
+    let (tx1, _rx1) = mpsc::sync_channel(QUEUE_DEPTH);
+    fixture.transfers.ranks[0].sender = Some(tx0);
+    fixture.transfers.ranks[1].sender = Some(tx1);
+
+    let j0 = job(0, true);
+    let j1 = job(1, true);
+    fixture.transfers.submit(j0.clone()).unwrap();
+    fixture.transfers.submit(j1.clone()).unwrap();
+    assert_eq!(fixture.transfers.in_flight(), 2);
+    assert_eq!(fixture.transfers.ranks[1].outstanding, 2);
+
+    panic_tx.send(()).unwrap();
+    while !fixture.transfers.ranks[1].is_stopped() {
+        std::thread::yield_now();
+    }
+
+    for j in [&j0, &j1] {
+        fixture
+            .replies
+            .send(RankReply {
+                id: j.id,
+                window: j.window,
+                rank: 0,
+                result: Ok(()),
+                bytes: 4096,
+                active_elapsed: Duration::from_micros(5),
+            })
+            .unwrap();
+    }
+
+    let mut replies = Vec::new();
+    fixture.transfers.poll(&mut replies);
+    assert_eq!(fixture.transfers.in_flight(), 0);
+    assert_eq!(replies.len(), 2);
+    assert!(replies.iter().all(|r| r.result.is_err()));
+    assert_eq!(fixture.transfers.ranks[0].outstanding, 0);
+    assert_eq!(fixture.transfers.ranks[1].outstanding, 0);
+
+    // Subsequent submissions must be rejected immediately once rank 1 stopped.
+    let err = fixture.transfers.submit(job(0, false)).unwrap_err();
+    assert!(err.to_string().contains("rank 1 has stopped"), "{err}");
+}
+
+#[test]
+fn single_rank_worker_panic_with_unconfirmed_stream_drain_retains_pending_and_fails_close() {
+    let (reply_tx, receiver) = mpsc::channel();
+    let geometry = geometry(64, &[("k", 8192)], 4096);
+    let layout = Layout::new(&[geometry.clone(), geometry]).unwrap();
+
+    let (tx0, rx0) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+    let replies0 = reply_tx.clone();
+    let thread0 = std::thread::spawn(move || {
+        while let Ok(job) = rx0.recv() {
+            let _ = replies0.send(RankReply {
+                id: job.id,
+                window: job.window,
+                rank: 0,
+                result: Ok(()),
+                bytes: 4096,
+                active_elapsed: Duration::from_micros(10),
+            });
+        }
+    });
+
+    let (tx1, rx1) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    let replies1 = reply_tx;
+    // Simulates a CUDA worker whose unwind `Drop` drain could NOT be confirmed.
+    let exit_drained1 = Arc::new(AtomicBool::new(false));
+    let thread1 = std::thread::spawn(move || {
+        let _keep_sender_until_panic = replies1;
+        let _job = rx1.recv();
+        let _ = panic_rx.recv();
+        panic!("simulated rank 1 panic with unconfirmed stream drain");
+    });
+
+    let mut transfers = Transfers {
+        decode: None,
+        profile: None,
+        receive_profiles: Vec::new(),
+        async_host_codec: None,
+        layout,
+        ranks: vec![
+            RankThread {
+                sender: Some(tx0),
+                worker: WorkerThread::Running(thread0),
+                outstanding: 0,
+                exit_drained: Some(Arc::new(AtomicBool::new(false))),
+                reaped: false,
+            },
+            RankThread {
+                sender: Some(tx1),
+                worker: WorkerThread::Running(thread1),
+                outstanding: 0,
+                exit_drained: Some(exit_drained1),
+                reaped: false,
+            },
+        ],
+        receiver,
+        pending: HashMap::new(),
+    };
+
+    transfers.submit(job(0, false)).unwrap();
+    panic_tx.send(()).unwrap();
+    while !transfers.ranks[1].is_stopped() {
+        std::thread::yield_now();
+    }
+
+    // Even after healthy rank 0 replies, `poll()` must NOT release the pending job
+    // because rank 1's CUDA stream drain was unconfirmed (preventing slab/page UAF).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut replies = Vec::new();
+    while transfers.ranks[0].outstanding > 0 && Instant::now() < deadline {
+        transfers.poll(&mut replies);
+        std::thread::yield_now();
+    }
+    transfers.poll(&mut replies);
+    assert_eq!(transfers.ranks[0].outstanding, 0);
+    assert!(
+        replies.is_empty(),
+        "unconfirmed stream drain must not release pending job to caller"
+    );
+    assert_eq!(transfers.in_flight(), 1);
+
+    // `close()` must not stall 30s once every remaining pending job awaits only
+    // stopped ranks; it shuts down healthy rank 0, joins panicked rank 1, leaves
+    // the unconfirmed job pinned, and reports the panic + unconfirmed drain.
+    let started = Instant::now();
+    let error = transfers.close().unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "close() stalled for {elapsed:?} on unconfirmed-drain panic"
+    );
+    assert_eq!(transfers.in_flight(), 1);
+    let message = error.to_string();
+    assert!(message.contains("ranks [1] panicked"), "{message}");
+    assert!(message.contains("unconfirmed stream drain"), "{message}");
+}
+
+#[test]
+fn single_rank_worker_ok_reply_before_next_job_panic_preserves_completed_job() {
+    let mut fixture = Fixture::new(2);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    let replies1 = fixture.replies.clone();
+    let j0 = job(0, true);
+    let j1 = job(1, true);
+    let j0_for_rank1 = j0.clone();
+    fixture.transfers.ranks[1].worker = WorkerThread::Running(std::thread::spawn(move || {
+        let _ = panic_rx.recv();
+        // Send a normal Ok reply for job 0 immediately before panicking on job 1.
+        replies1
+            .send(RankReply {
+                id: j0_for_rank1.id,
+                window: j0_for_rank1.window,
+                rank: 1,
+                result: Ok(()),
+                bytes: 2048,
+                active_elapsed: Duration::from_micros(7),
+            })
+            .unwrap();
+        panic!("simulated rank 1 panic on second job");
+    }));
+
+    let (tx0, _rx0) = mpsc::sync_channel(QUEUE_DEPTH);
+    let (tx1, _rx1) = mpsc::sync_channel(QUEUE_DEPTH);
+    fixture.transfers.ranks[0].sender = Some(tx0);
+    fixture.transfers.ranks[1].sender = Some(tx1);
+    fixture.transfers.ranks[1].exit_drained = Some(Arc::new(AtomicBool::new(true)));
+
+    fixture.transfers.submit(j0.clone()).unwrap();
+    fixture.transfers.submit(j1.clone()).unwrap();
+    for j in [&j0, &j1] {
+        fixture
+            .replies
+            .send(RankReply {
+                id: j.id,
+                window: j.window,
+                rank: 0,
+                result: Ok(()),
+                bytes: 2048,
+                active_elapsed: Duration::from_micros(5),
+            })
+            .unwrap();
+    }
+    panic_tx.send(()).unwrap();
+    while !fixture.transfers.ranks[1].is_stopped() {
+        std::thread::yield_now();
+    }
+
+    let mut replies = Vec::new();
+    fixture.transfers.poll(&mut replies);
+    assert_eq!(fixture.transfers.in_flight(), 0);
+    assert_eq!(replies.len(), 2);
+    let r0 = replies.iter().find(|r| r.id == j0.id).unwrap();
+    let r1 = replies.iter().find(|r| r.id == j1.id).unwrap();
+    assert!(
+        r0.result.is_ok(),
+        "job 0 completed before rank 1 panicked and must stay Ok, got: {:?}",
+        r0.result
+    );
+    assert_eq!(r0.bytes, 4096);
+    assert!(r1.result.is_err());
+}
+
+#[test]
+fn single_rank_worker_single_gpu_close_confirmed_drain_reaps_after_disconnected_and_join() {
+    let (reply_tx, receiver) = mpsc::channel();
+    let geometry = geometry(64, &[("k", 8192)], 4096);
+    let layout = Layout::new(&[geometry]).unwrap();
+    let (tx0, rx0) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    let exit_drained0 = Arc::new(AtomicBool::new(false));
+    let worker_drained0 = exit_drained0.clone();
+
+    // Mirrors `RankWorker::serve`: `replies` drops during unwind BEFORE
+    // `RankWorker::drop` finishes stream drain and stores `exit_drained = true`.
+    let thread0 = std::thread::spawn(move || {
+        struct SimulatedRankWorkerDrop(Arc<AtomicBool>);
+        impl Drop for SimulatedRankWorkerDrop {
+            fn drop(&mut self) {
+                std::thread::sleep(Duration::from_millis(40));
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _worker_drop = SimulatedRankWorkerDrop(worker_drained0);
+        let _keep_replies = reply_tx;
+        let _job = rx0.recv();
+        let _ = panic_rx.recv();
+        drop(_keep_replies);
+        panic!("simulated single-rank panic with delayed confirmed drain");
+    });
+
+    let mut transfers = Transfers {
+        decode: None,
+        profile: None,
+        receive_profiles: Vec::new(),
+        async_host_codec: None,
+        layout,
+        ranks: vec![RankThread {
+            sender: Some(tx0),
+            worker: WorkerThread::Running(thread0),
+            outstanding: 0,
+            exit_drained: Some(exit_drained0),
+            reaped: false,
+        }],
+        receiver,
+        pending: HashMap::new(),
+    };
+
+    transfers.submit(job(0, false)).unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        let _ = panic_tx.send(());
+    });
+
+    let error = transfers.close().unwrap_err();
+    releaser.join().unwrap();
+    let message = error.to_string();
+    assert!(message.contains("ranks [0] panicked"), "{message}");
+    assert!(
+        !message.contains("unconfirmed stream drain"),
+        "confirmed-drain single-rank panic must not be misreported as unconfirmed: {message}"
+    );
+    assert_eq!(
+        transfers.in_flight(),
+        0,
+        "confirmed-drain single-rank panic must clear pending after join"
+    );
+    assert_eq!(transfers.ranks[0].outstanding, 0);
+}
+
+#[test]
+fn single_rank_worker_joined_stopped_rank_stays_visible_to_poll_and_close() {
+    let mut fixture = Fixture::new(2);
+    let (panic_tx, panic_rx) = mpsc::sync_channel::<()>(1);
+    fixture.transfers.ranks[1].worker = WorkerThread::Running(std::thread::spawn(move || {
+        let _ = panic_rx.recv();
+        panic!("simulated rank 1 panic joined on timeout");
+    }));
+
+    let j = job(0, false);
+    fixture.submit(j.clone(), 0b11, false).unwrap();
+    panic_tx.send(()).unwrap();
+    while !fixture.transfers.ranks[1].is_stopped() {
+        std::thread::yield_now();
+    }
+
+    // Simulate the timeout branch joining rank 1 before a subsequent poll()/close().
+    assert!(fixture.transfers.ranks[1].join_if_finished());
+    assert!(fixture.transfers.ranks[1].is_stopped());
+    assert!(!fixture.transfers.ranks[1].reaped);
+
+    fixture
+        .replies
+        .send(RankReply {
+            id: j.id,
+            window: j.window,
+            rank: 0,
+            result: Ok(()),
+            bytes: 4096,
+            active_elapsed: Duration::from_micros(5),
+        })
+        .unwrap();
+
+    let mut replies = Vec::new();
+    fixture.transfers.poll(&mut replies);
+    assert_eq!(fixture.transfers.in_flight(), 0);
+    assert_eq!(replies.len(), 1);
+    assert!(replies[0].result.is_err());
+
+    // Subsequent close() still reports rank 1's recorded panic without stalling.
+    fixture.parks.clear();
+    let error = fixture.transfers.close().unwrap_err();
+    assert!(error.to_string().contains("ranks [1] panicked"), "{error}");
 }

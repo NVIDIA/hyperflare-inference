@@ -1552,6 +1552,20 @@ def main():
                 ("premature transfer aggregation", "if pending.remaining > 0 {", "if pending.remaining > 1 {",
                  "accepted rank replies must retain pending ownership until the final reply"),
             ])
+            check_mutations(cargo, ROOT / "helios/src/offload/transfer.rs", "offload::transfer::lifecycle_tests::single_rank_worker_", [
+                ("skip reap_stopped_ranks in poll",
+                 "        self.reap_stopped_ranks(replies);",
+                 "        // mutated: skipped reap_stopped_ranks in poll",
+                 "pending job stranded after single-rank panic"),
+                ("skip awaiting_ranks deduplication in absorb",
+                 "        if pending.awaiting_ranks & bit == 0 {\n            return;\n        }\n        pending.awaiting_ranks &= !bit;",
+                 "        let _ = pending.awaiting_ranks & bit;",
+                 "assertion failed: replies.is_empty()"),
+                ("skip exit_drain_confirmed gate in reap_stopped_ranks",
+                 "                if thread.exit_drain_confirmed() {\n                    drained_ranks |= bit;\n                }",
+                 "                let _ = thread.exit_drain_confirmed();\n                drained_ranks |= bit;",
+                 "unconfirmed stream drain must not release pending job to caller"),
+            ])
             check_mutations(
                 cargo,
                 ROOT / "helios/src/offload/copy_gate.rs",

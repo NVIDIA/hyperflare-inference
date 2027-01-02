@@ -34,6 +34,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
     },
     thread::JoinHandle,
@@ -56,6 +57,7 @@ use crate::cuda::{D2hTailFenceBatch, Event, Stream};
 pub use crate::cuda::{BATCH_BYTES, BATCH_ENTRIES};
 
 pub const NICE: i32 = 10;
+const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub struct Transfers {
     decode: Option<flare_selene::codec_copy::DecodeCounters>,
@@ -68,11 +70,24 @@ pub struct Transfers {
     pending: HashMap<(JobId, u32), Pending>,
 }
 
+enum WorkerThread {
+    /// Threadless CPU test fixture (`detached()`).
+    Detached,
+    Running(JoinHandle<()>),
+    Stopped { panicked: bool },
+}
+
 struct RankThread {
     sender: Option<SyncSender<Job>>,
-    thread: Option<JoinHandle<()>>,
+    worker: WorkerThread,
     /// Jobs sent to this rank whose replies have not been received.
     outstanding: usize,
+    /// Set to `true` by [`RankWorker::drop`] once CUDA stream drain is confirmed
+    /// before thread exit; `None` in CPU test fixtures without a CUDA stream.
+    exit_drained: Option<Arc<AtomicBool>>,
+    /// Set once `reap_stopped_ranks` has dropped this exited rank's sender and
+    /// handled its post-exit reply drain / synthesis.
+    reaped: bool,
 }
 
 struct RankReply {
@@ -87,6 +102,10 @@ struct RankReply {
 struct Pending {
     direction: Direction,
     remaining: usize,
+    /// Bitmask of ranks that accepted this job and have not yet delivered a
+    /// reply (or been resolved after confirmed worker exit). `remaining` equals
+    /// `awaiting_ranks.count_ones() as usize`.
+    awaiting_ranks: u64,
     bytes: u64,
     error: Option<Error>,
     started: Instant,
@@ -363,12 +382,14 @@ fn lower_priority() {
     crate::os::lower_priority(NICE);
 }
 
-/// Wait for every copy issued on `stream` so far, sleeping on `event` where it
-/// can be recorded and spinning on the stream otherwise.
-pub(super) fn drain_stream(stream: &Stream, event: &Event) {
-    if stream.record(event).is_err() || event.synchronize().is_err() {
-        let _ = stream.synchronize();
+/// Wait for every copy issued on `stream` so far, sleeping on the blocking
+/// `event` where it can be recorded and falling back to `stream.synchronize()`
+/// otherwise. Returns `true` only when the CUDA driver confirms quiescence.
+pub(super) fn drain_stream(stream: &Stream, event: &Event) -> bool {
+    if stream.record(event).is_ok() && event.synchronize().is_ok() {
+        return true;
     }
+    stream.synchronize().is_ok()
 }
 
 /// Per-worker view of [`super::CopyEngineGate`] that accumulates time spent
@@ -544,6 +565,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
             } else {
                 self.lease = Some(gate.enter_offload_batch(self.priority)?);
             }
+            self.needs_drain = true;
             let result = (|| -> Result<()> {
                 unsafe {
                     self.issue_batch(destinations, sources, sizes)?;
@@ -553,8 +575,9 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
                 Ok(())
             })();
             if result.is_err() {
-                drain_stream(self.stream, self.event);
+                let _ = drain_stream(self.stream, self.event);
             }
+            self.needs_drain = false;
             super::copy_gate::OffloadBatchGuard::release_unless_continuing(
                 &mut self.lease,
                 result.is_ok(),
@@ -589,7 +612,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
 impl Drop for GatedCopies<'_, '_> {
     fn drop(&mut self) {
         if self.needs_drain {
-            drain_stream(self.stream, self.event);
+            let _ = drain_stream(self.stream, self.event);
         }
         self.lease = None;
     }
@@ -612,6 +635,16 @@ struct RankWorker {
     destinations: Vec<u64>,
     sources: Vec<u64>,
     sizes: Vec<usize>,
+    stream_drained: Arc<AtomicBool>,
+}
+
+impl Drop for RankWorker {
+    fn drop(&mut self) {
+        // Runs before any field (codec pinned staging, event, stream) drops and
+        // strictly happens-before `JoinHandle::is_finished()` becomes true.
+        let drained = self.drain();
+        self.stream_drained.store(drained, Ordering::Release);
+    }
 }
 
 impl RankWorker {
@@ -629,6 +662,7 @@ impl RankWorker {
         gpu_cubin: Option<std::sync::Arc<Vec<u8>>>,
         shared_gpu: Option<codec::SharedGpuCodecs>,
         copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+        stream_drained: Arc<AtomicBool>,
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
@@ -676,6 +710,7 @@ impl RankWorker {
             destinations: Vec::with_capacity(BATCH_ENTRIES),
             sources: Vec::with_capacity(BATCH_ENTRIES),
             sizes: Vec::with_capacity(BATCH_ENTRIES),
+            stream_drained,
         })
     }
 
@@ -759,8 +794,8 @@ impl RankWorker {
 
     /// Wait for every copy issued so far, sleeping on the blocking event where
     /// it can be recorded and spinning on the stream otherwise.
-    fn drain(&self) {
-        drain_stream(&self.stream, &self.event);
+    fn drain(&self) -> bool {
+        drain_stream(&self.stream, &self.event)
     }
 
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
@@ -772,13 +807,13 @@ impl RankWorker {
                 Err(error) => {
                     // Drain the stream before reporting, so destination ids
                     // are quiescent when the caller frees them.
-                    self.drain();
+                    let _ = self.drain();
                     *carried = None;
                     (Err(error), 0)
                 }
             }
         });
-        self.drain();
+        // Final stream drain and `stream_drained` publication run in `Drop`.
     }
 }
 
@@ -872,6 +907,13 @@ impl Transfers {
                 geometry.len()
             )));
         }
+        if contexts.len() > u64::BITS as usize {
+            return Err(invalid(format!(
+                "transfer threads support at most {} ranks; got {}",
+                u64::BITS,
+                contexts.len()
+            )));
+        }
         debug_assert_eq!(parts.len(), geometry.len());
         let (reply_sender, receiver) = mpsc::channel();
         let profile = flare_selene::codec_copy::profile(&geometry);
@@ -925,12 +967,23 @@ impl Transfers {
             let shared_gpu = shared_gpu.clone();
             let copy_gate = copy_gate.clone();
             let replies = reply_sender.clone();
+            let exit_drained = Arc::new(AtomicBool::new(false));
+            let worker_drained = exit_drained.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("flare-offload-{rank}"))
                 .spawn(move || {
                     let worker = match RankWorker::open(
-                        rank, context, device, geometry, layout, part, decode, gpu_cubin,
-                        shared_gpu, copy_gate,
+                        rank,
+                        context,
+                        device,
+                        geometry,
+                        layout,
+                        part,
+                        decode,
+                        gpu_cubin,
+                        shared_gpu,
+                        copy_gate,
+                        worker_drained,
                     ) {
                         Ok(worker) => worker,
                         Err(error) => {
@@ -952,8 +1005,10 @@ impl Transfers {
                 })?;
             let worker = RankThread {
                 sender: Some(sender),
-                thread: Some(thread),
+                worker: WorkerThread::Running(thread),
                 outstanding: 0,
+                exit_drained: Some(exit_drained),
+                reaped: false,
             };
             match ready.recv() {
                 Ok(Ok(())) => {}
@@ -1008,8 +1063,7 @@ impl PageCopier for Transfers {
             )));
         }
         for (rank, thread) in self.ranks.iter().enumerate() {
-            if thread.sender.is_none() || thread.thread.as_ref().is_none_or(JoinHandle::is_finished)
-            {
+            if thread.is_unavailable_for_submit() {
                 return Err(invalid(format!(
                     "offload thread for rank {rank} has stopped"
                 )));
@@ -1023,6 +1077,7 @@ impl PageCopier for Transfers {
         let mut pending = Pending {
             direction: job.direction,
             remaining: self.ranks.len(),
+            awaiting_ranks: 0,
             bytes: 0,
             error: None,
             started: Instant::now(),
@@ -1049,6 +1104,7 @@ impl PageCopier for Transfers {
         while let Ok(reply) = self.receiver.try_recv() {
             self.absorb(reply, replies);
         }
+        self.reap_stopped_ranks(replies);
     }
 
     fn in_flight(&self) -> usize {
@@ -1062,34 +1118,72 @@ impl PageCopier for Transfers {
     fn close(&mut self) -> Result<()> {
         let deadline = Instant::now() + CLOSE_TIMEOUT;
         let mut discarded = Vec::new();
+        let mut timed_out = false;
         while !self.pending.is_empty() {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            match self.receiver.recv_timeout(wait) {
+            while let Ok(reply) = self.receiver.try_recv() {
+                self.absorb(reply, &mut discarded);
+            }
+            self.reap_stopped_ranks(&mut discarded);
+            if self.pending.is_empty() || self.all_pending_await_only_stopped_ranks() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            match self.receiver.recv_timeout(remaining.min(CLOSE_POLL_INTERVAL)) {
                 Ok(reply) => self.absorb(reply, &mut discarded),
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(invalid(format!(
-                        "{} transfer jobs did not complete within {:?}",
-                        self.pending.len(),
-                        CLOSE_TIMEOUT
-                    )));
-                }
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
+        }
+        if timed_out {
+            // Do not block joining still-running workers whose copies may be
+            // hung, but join already-finished threads so panicked ranks are
+            // surfaced instead of hidden behind the timeout error and remain
+            // marked `Stopped` for any subsequent `poll()` / `close()`.
+            let mut stopped = Vec::new();
+            for (rank, thread) in self.ranks.iter_mut().enumerate() {
+                if thread.join_if_finished() {
+                    stopped.push(rank);
+                }
+            }
+            self.reap_stopped_ranks(&mut discarded);
+            let mut message = format!(
+                "{} transfer jobs did not complete within {:?}",
+                self.pending.len(),
+                CLOSE_TIMEOUT
+            );
+            if !stopped.is_empty() {
+                message.push_str(&format!(" (offload threads for ranks {stopped:?} panicked)"));
+            }
+            return Err(invalid(message));
         }
         for rank in &mut self.ranks {
             rank.sender.take();
         }
         let mut stopped = Vec::new();
         for (rank, thread) in self.ranks.iter_mut().enumerate() {
-            if thread
-                .thread
-                .take()
-                .is_some_and(|thread| thread.join().is_err())
-            {
+            if thread.join() {
                 stopped.push(rank);
             }
         }
+        // Joining above guarantees every `RankWorker::drop` has finished and
+        // published `exit_drained`, even when the wait loop exited early via
+        // `RecvTimeoutError::Disconnected` (for example on single-rank or
+        // all-ranks panics where `replies` dropped before `RankWorker::drop`).
+        while let Ok(reply) = self.receiver.try_recv() {
+            self.absorb(reply, &mut discarded);
+        }
+        self.reap_stopped_ranks(&mut discarded);
         if !stopped.is_empty() {
+            if !self.pending.is_empty() {
+                return Err(invalid(format!(
+                    "offload threads for ranks {stopped:?} panicked with {} transfer jobs still pinned after unconfirmed stream drain",
+                    self.pending.len()
+                )));
+            }
             return Err(invalid(format!(
                 "offload threads for ranks {stopped:?} panicked"
             )));
@@ -1105,14 +1199,98 @@ impl PageCopier for Transfers {
 }
 
 impl Transfers {
-    fn absorb(&mut self, reply: RankReply, replies: &mut Vec<Reply>) {
-        if let Some(thread) = self.ranks.get_mut(reply.rank) {
-            thread.outstanding = thread.outstanding.saturating_sub(1);
+    fn all_pending_await_only_stopped_ranks(&self) -> bool {
+        if self.pending.is_empty() {
+            return false;
         }
+        for pending in self.pending.values() {
+            for (rank, thread) in self.ranks.iter().enumerate() {
+                if (pending.awaiting_ranks & (1u64 << rank)) != 0 && !thread.is_stopped() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn reap_stopped_ranks(&mut self, replies: &mut Vec<Reply>) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let mut newly_stopped = 0u64;
+        let mut drained_ranks = 0u64;
+        for (rank, thread) in self.ranks.iter().enumerate() {
+            if !thread.reaped && thread.is_stopped() {
+                let bit = 1u64 << rank;
+                newly_stopped |= bit;
+                if thread.exit_drain_confirmed() {
+                    drained_ranks |= bit;
+                }
+            }
+        }
+        if newly_stopped == 0 {
+            return;
+        }
+        // Release job senders for newly exited workers so queued jobs drop once.
+        for (rank, thread) in self.ranks.iter_mut().enumerate() {
+            if (newly_stopped & (1u64 << rank)) != 0 {
+                thread.sender.take();
+                thread.reaped = true;
+            }
+        }
+        // A finished thread can no longer enqueue replies, so draining once after
+        // observing exit collects every reply sent before exit and avoids
+        // synthesizing a failure for a rank reply already in flight.
+        while let Ok(reply) = self.receiver.try_recv() {
+            self.absorb(reply, replies);
+        }
+        if self.pending.is_empty() || drained_ranks == 0 {
+            return;
+        }
+        let mut synthetic = Vec::new();
+        for (&(id, window), pending) in &self.pending {
+            let mut mask = pending.awaiting_ranks & drained_ranks;
+            while mask != 0 {
+                let rank = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                synthetic.push((id, window, rank));
+            }
+        }
+        synthetic.sort_unstable_by_key(|&(id, window, rank)| (id.0, window, rank));
+        for (id, window, rank) in synthetic {
+            self.absorb(
+                RankReply {
+                    id,
+                    window,
+                    rank,
+                    result: Err(invalid(format!(
+                        "offload thread for rank {rank} stopped before completing transfer job {} window {window}",
+                        id.0
+                    ))),
+                    bytes: 0,
+                    active_elapsed: Duration::ZERO,
+                },
+                replies,
+            );
+        }
+    }
+
+    fn absorb(&mut self, reply: RankReply, replies: &mut Vec<Reply>) {
         let key = (reply.id, reply.window);
         let Some(pending) = self.pending.get_mut(&key) else {
             return;
         };
+        if reply.rank >= u64::BITS as usize {
+            return;
+        }
+        let bit = 1u64 << reply.rank;
+        if pending.awaiting_ranks & bit == 0 {
+            return;
+        }
+        pending.awaiting_ranks &= !bit;
+        if let Some(thread) = self.ranks.get_mut(reply.rank) {
+            thread.outstanding = thread.outstanding.saturating_sub(1);
+        }
         pending.bytes += reply.bytes;
         match reply.result {
             Ok(()) => {
@@ -1146,11 +1324,57 @@ impl Transfers {
 }
 
 impl RankThread {
+    fn is_stopped(&self) -> bool {
+        match &self.worker {
+            WorkerThread::Detached => false,
+            WorkerThread::Running(handle) => handle.is_finished(),
+            WorkerThread::Stopped { .. } => true,
+        }
+    }
+
+    fn is_unavailable_for_submit(&self) -> bool {
+        self.sender.is_none()
+            || matches!(self.worker, WorkerThread::Detached)
+            || self.is_stopped()
+    }
+
+    fn join_if_finished(&mut self) -> bool {
+        match &self.worker {
+            WorkerThread::Detached => false,
+            WorkerThread::Stopped { panicked } => *panicked,
+            WorkerThread::Running(handle) if !handle.is_finished() => false,
+            WorkerThread::Running(_) => self.join(),
+        }
+    }
+
+    fn join(&mut self) -> bool {
+        self.sender.take();
+        match std::mem::replace(&mut self.worker, WorkerThread::Detached) {
+            WorkerThread::Detached => false,
+            WorkerThread::Stopped { panicked } => {
+                self.worker = WorkerThread::Stopped { panicked };
+                panicked
+            }
+            WorkerThread::Running(handle) => {
+                let panicked = handle.join().is_err();
+                self.worker = WorkerThread::Stopped { panicked };
+                panicked
+            }
+        }
+    }
+
+    fn exit_drain_confirmed(&self) -> bool {
+        self.exit_drained
+            .as_ref()
+            .is_none_or(|drained| drained.load(Ordering::Acquire))
+    }
+
     /// Send without blocking; a refusal is recorded on `pending` as this rank's reply.
     fn offer(&mut self, rank: usize, job: Job, pending: &mut Pending) -> bool {
         let refusal = match self.sender.as_ref().map(|sender| sender.try_send(job)) {
             Some(Ok(())) => {
                 self.outstanding += 1;
+                pending.awaiting_ranks |= 1u64 << rank;
                 return true;
             }
             Some(Err(TrySendError::Full(_))) => "its queue is full",
@@ -1168,13 +1392,14 @@ impl RankThread {
 
 impl Drop for Transfers {
     fn drop(&mut self) {
+        // Callers invoke `close()` before dropping (retaining the store in
+        // `ManuallyDrop` on `close()` error); `Drop` still tears down any
+        // remaining workers if `Transfers` is abandoned directly.
         for rank in &mut self.ranks {
             rank.sender.take();
         }
         for rank in &mut self.ranks {
-            if let Some(thread) = rank.thread.take() {
-                let _ = thread.join();
-            }
+            let _ = rank.join();
         }
     }
 }
@@ -1775,8 +2000,10 @@ mod tests {
             ranks: (0..ranks)
                 .map(|_| RankThread {
                     sender: None,
-                    thread: None,
+                    worker: WorkerThread::Detached,
                     outstanding: 1,
+                    exit_drained: None,
+                    reaped: false,
                 })
                 .collect(),
             receiver,
@@ -1794,6 +2021,7 @@ mod tests {
                 Pending {
                     direction: Direction::Out,
                     remaining: 2,
+                    awaiting_ranks: 0b11,
                     bytes: 0,
                     error: None,
                     started: Instant::now(),
@@ -1865,6 +2093,7 @@ mod tests {
             Pending {
                 direction: Direction::In,
                 remaining: 1,
+                awaiting_ranks: 0b1,
                 bytes: 0,
                 error: None,
                 started: Instant::now(),
@@ -1908,8 +2137,10 @@ mod tests {
         drop(gone);
         let mut rank = |sender| RankThread {
             sender: Some(sender),
-            thread: Some(spawn()),
+            worker: WorkerThread::Running(spawn()),
             outstanding: 0,
+            exit_drained: None,
+            reaped: false,
         };
         let mut transfers = Transfers {
             decode: None,
@@ -2008,8 +2239,10 @@ mod tests {
             });
             ranks.push(RankThread {
                 sender: Some(sender),
-                thread: Some(thread),
+                worker: WorkerThread::Running(thread),
                 outstanding: 0,
+                exit_drained: None,
+                reaped: false,
             });
         }
         Arc::new(std::sync::Mutex::new(Transfers {
