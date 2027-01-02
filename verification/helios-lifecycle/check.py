@@ -51,6 +51,9 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("MultiRankGrammarDelivery",
            "grammar_delivery::lifecycle_tests::multi_rank_grammar_delivery_matches_tla_model",
            "MULTI_RANK_GRAMMAR_DELIVERY_EDGE ", 28),
+          ("EngramDelivery",
+           "engram::lifecycle_tests::engram_delivery_matches_tla_model",
+           "ENGRAM_DELIVERY_EDGE ", 16),
           ("ParallelProtocol",
            "execution::parallel::tests::coordinator_tests::parallel_protocol_matches_model_edges",
            "PARALLEL_PROTOCOL_EDGE ", 39)]
@@ -699,6 +702,27 @@ def main():
                  "           retired == (before.frameFinished[p] + aborted) = AllRanksMask",
                  "           retired == before.frameFinished[p] = AllRanksMask",
                  "DisjointFinishAbort"),
+                ("EngramDelivery",
+                 "WorkerFailAndSignal(before, after, p) ==\n"
+                 "    /\\ p \\in Parities\n"
+                 "    /\\ before.frameActive[p]\n"
+                 "    /\\ before.workerStage[p] = WorkerPending\n"
+                 "    /\\ EarlierWorkerDone(before, p)\n"
+                 "    /\\ before.freeWord >= before.frameSeq[p]",
+                 "WorkerFailAndSignal(before, after, p) ==\n"
+                 "    /\\ p \\in Parities\n"
+                 "    /\\ before.frameActive[p]\n"
+                 "    /\\ before.workerStage[p] = WorkerPending\n"
+                 "    /\\ EarlierWorkerDone(before, p)",
+                 "ReadyWordMonotonicOwnership"),
+                ("EngramDelivery",
+                 "Cancel(before, after) ==\n"
+                 "    /\\ ~before.cancelled\n"
+                 "    /\\ after = [before EXCEPT !.cancelled = TRUE]",
+                 "Cancel(before, after) ==\n"
+                 "    /\\ ~before.cancelled\n"
+                 "    /\\ after = [before EXCEPT !.cancelled = TRUE, !.readyWord = 1]",
+                 "ReadyWordMonotonicOwnership"),
                 ("CacheOwnership", "!.nodes[child][6] = Max(U(before, child), Max(U(before, n), R(before, n)))]",
                  "!.nodes[child][6] = U(before, child)]", "InheritedLastUse"),
                 ("CacheOwnership", "before.done, Max(U(before, child), before.done), 0, 0>>,",
@@ -1138,6 +1162,31 @@ def main():
                  "                }",
                  "                let _ = migration_error;",
                  "close must report the drained KV migration error"),
+                ("poisoned close drains peers before abandoning rank 0",
+                 "                let shutdown = self.local.abandon(error);\n"
+                 "                self.watchdog_state.record_progress();\n"
+                 "                // Best-effort drain and join of any peers that can still exit cleanly so live\n"
+                 "                // peer threads are not detached on poisoned teardown.\n"
+                 "                best_effort_drain_peers(\n"
+                 "                    &self.ring,\n"
+                 "                    &mut self.peers,\n"
+                 "                    self.started,\n"
+                 "                    self.timeout,\n"
+                 "                    Some(&self.watchdog_state),\n"
+                 "                );\n"
+                 "                self.watchdog_state.record_progress();\n"
+                 "                shutdown",
+                 "                self.watchdog_state.record_progress();\n"
+                 "                best_effort_drain_peers(\n"
+                 "                    &self.ring,\n"
+                 "                    &mut self.peers,\n"
+                 "                    self.started,\n"
+                 "                    self.timeout,\n"
+                 "                    Some(&self.watchdog_state),\n"
+                 "                );\n"
+                 "                self.watchdog_state.record_progress();\n"
+                 "                self.local.abandon(error)",
+                 "poisoned rank 0 must retire Engram targets before draining so healthy peer 1 joins cleanly"),
                 ("threaded poll_ranks enforces deadline before draining completions",
                  "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
                  "        if let Some(completion) = self.local.poll()? {\n"
@@ -2616,6 +2665,43 @@ def main():
                      "                    || incoming.audio_slot_required == Some(self.scheduler.snapshot_publications()));",
                      "            let precheck_audio_slot = incoming.prompt.data.audio_reference.is_some();",
                      "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/engram.rs",
+                "engram::tests::pipelined_engram_error_and_cancel_wait_past_50ms_without_deadlock",
+                [
+                    ("signal_ready_words skips waiting for free_word on failure",
+                     "            let free_reached = seen != 0 && (seen.wrapping_sub(expected) as i32) >= 0;",
+                     "            let free_reached = true;",
+                     "ready_word must stay 0 while preceding frame has not reset and advanced free_word"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/engram.rs",
+                "engram::tests::multi_lane_error_signaling_releases_ready_lane_without_blocking_on_slower_lane",
+                [
+                    ("signal_ready_words returns before releasing pending ready words",
+                     "            if free_reached || retired.load(Ordering::Acquire) {\n"
+                     "                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);",
+                     "            if free_reached && retired.load(Ordering::Acquire) {\n"
+                     "                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);",
+                     "lane 1 must release immediately once its free_word reaches sequence"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/engram.rs",
+                "engram::tests::retiring_abandoned_rank_unblocks_signal_ready_and_sibling_unregister_and_drain",
+                [
+                    ("retire_rank omits setting target.retired before forgetting resources",
+                     "        if let Some(Some(target)) = slots.get(rank) {\n"
+                     "            target.retired.store(true, Ordering::Release);\n"
+                     "        }",
+                     "        let _ = (slots, rank);",
+                     "worker did not exit after retire_rank(1)"),
                 ],
             )
             restored_bin = build_test_binary(cargo)

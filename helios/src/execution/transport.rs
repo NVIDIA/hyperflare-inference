@@ -2494,6 +2494,9 @@ impl GraphExecutor {
             std::mem::forget(worker);
         }
         if let Some(resources) = self.resources.take() {
+            if let Some(engram) = &resources.engram {
+                engram.retire();
+            }
             std::mem::forget(resources);
         }
         let shutdown = Shutdown {
@@ -2657,7 +2660,14 @@ impl GraphExecutor {
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
+                    engram.enqueue(
+                        fence.0,
+                        graph.packed_tokens(),
+                        uploads,
+                        &frame.started,
+                        &resources.model,
+                        compute,
+                    )?;
                 }
             }
             if graph.grammar_delivery {
@@ -2666,6 +2676,11 @@ impl GraphExecutor {
                 }
             }
             resources.model.launch(graph.handle)?;
+            if crate::engram::consumes(graph.kind) {
+                if let Some(engram) = &resources.engram {
+                    engram.reset_after_launch(&resources.model)?;
+                }
+            }
             resources.model.record(&frame.produced)?;
             if !defer_readback {
                 enqueue_frame_readback(
@@ -3261,6 +3276,11 @@ impl GraphExecutor {
             self.nvenc_undrained,
             &mut self.poison,
             resources,
+            |resources| {
+                if let Some(engram) = &resources.engram {
+                    engram.retire();
+                }
+            },
         );
         self.shutdown = Some(shutdown.clone());
         shutdown
@@ -3462,6 +3482,7 @@ fn finalize_shutdown<R>(
     nvenc_undrained: bool,
     poison: &mut Option<Error>,
     resources: R,
+    on_undrained: impl FnOnce(&R),
 ) -> Shutdown {
     let drained = compute.is_ok()
         && copy.is_ok()
@@ -3479,6 +3500,7 @@ fn finalize_shutdown<R>(
     if drained {
         drop(resources);
     } else {
+        on_undrained(&resources);
         std::mem::forget(resources);
     }
     Shutdown { drained, error }
@@ -5982,6 +6004,7 @@ mod confidence_tests {
         assert!(err.to_string().contains("undrained"));
 
         let dropped = Arc::new(AtomicBool::new(false));
+        let retired = Arc::new(AtomicBool::new(false));
         let shutdown = finalize_shutdown(
             Ok(()),
             Ok(()),
@@ -5991,9 +6014,14 @@ mod confidence_tests {
             nvenc_undrained,
             &mut poison,
             ResourceGuard(dropped.clone()),
+            |_| retired.store(true, Ordering::Release),
         );
         assert!(!shutdown.drained);
         assert!(shutdown.error.is_some());
+        assert!(
+            retired.load(Ordering::Acquire),
+            "undrained shutdown must invoke the non-blocking retirement hook before forgetting resources"
+        );
         assert!(
             !dropped.load(Ordering::Acquire),
             "resources including NvencLibrary must be retained on unconfirmed NVENC drain"
@@ -6018,6 +6046,7 @@ mod confidence_tests {
         assert!(output.result.is_err());
 
         let dropped = Arc::new(AtomicBool::new(false));
+        let retired = Arc::new(AtomicBool::new(false));
         let shutdown = finalize_shutdown(
             Ok(()),
             Ok(()),
@@ -6027,9 +6056,14 @@ mod confidence_tests {
             nvenc_undrained,
             &mut poison,
             ResourceGuard(dropped.clone()),
+            |_| retired.store(true, Ordering::Release),
         );
         assert!(shutdown.drained);
         assert!(shutdown.error.is_none());
+        assert!(
+            !retired.load(Ordering::Acquire),
+            "drained shutdown must drop resources normally instead of calling the undrained hook"
+        );
         assert!(
             dropped.load(Ordering::Acquire),
             "resources must drop normally when NVENC drain was confirmed"

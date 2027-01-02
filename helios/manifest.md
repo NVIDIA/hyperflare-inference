@@ -696,13 +696,45 @@ no scale plane (`scales` absent, `scale_buffer` empty, `scale_block == 0`,
 `token_map` and hash arrays, `compressed_vocabulary == rows`, and GPU request
 delivery (`request_buffer`) publishing one `int64` row ID per token in
 `[0, stored_rows)` (partition-local when sharded) or `-1` for inactive slots;
-out-of-range IDs fail gathering. Each rank queues its readiness wait, compact
-H2D copies, and event record before launching the consumer; transfer `N + 1`
-waits on the compute-stream start event following graph `N` to protect reusable
-scratch, and a host frame is reused only after every participating rank
-completes its consumer. Shutdown drains row-copy, model, and completion streams,
-retaining owners on unconfirmed drain; the core memory budget counts both host
-staging frames once per shared rank group.
+out-of-range IDs fail gathering. Except on Windows single-engine WDDM (where
+`QueuedCopy` retains external transfer-stream `EventWait` nodes), graph
+preparation lowers each Engram `Node::EventWait` inside consuming graphs to an
+in-graph `BatchMemOp(WAIT_VALUE_32, EQ, 1)` on a per-table mapped-host readiness
+word followed by in-graph `cuGraphAddMemcpyNode` host-to-device copies for
+`Memory::Device` weight and scale planes (joined by an empty node when both
+planes copy); `Memory::MappedHost` planes receive CPU writes directly without an
+in-graph copy. Engram readiness event names must be disjoint from
+`grammar_delivery.ready_event`, and encountering an Engram `EventWait` in a
+non-consuming or zero-token graph fails loading. On the in-graph path,
+submission writes each table's monotonic `free_word = sequence` on
+`model_stream` before `cuGraphLaunch` and resets `ready_word = 0` on
+`model_stream` right after `cuGraphLaunch` with zero external transfer-stream
+work; worker threads are the sole writers of `ready_word = 1`, waiting for
+`free_word >= sequence` before writing staging slices on success or before
+releasing `ready_word = 1` on failure or cancellation. On the legacy Windows
+single-engine WDDM path, each rank queues its readiness wait, compact uploads,
+and event record on a dedicated transfer stream, waiting on the compute-stream
+start event following graph `N` to protect reusable scratch. A host frame is
+reused only after every participating rank completes its consumer. Shutdown
+drains row-copy, model, and completion streams, retaining owners on unconfirmed
+drain; abandoned or undrained teardown marks that rank's host targets retired
+non-blockingly before retaining owners so Engram workers exit their delivery
+guards without stalling healthy sibling ranks. The host memory budget counts
+the two-frame staging ring (once per shared rank group or per rank when
+`per_rank` is true) plus each rank's in-graph readiness wait words and
+64-byte-aligned pinned host staging slices for `Memory::Device` planes (omitted
+on Windows single-engine WDDM).
+
+In multi-rank captured graphs that use `request_buffer` delivery, all Engram
+request mailboxes must be published without intervening cross-rank peer or RoCE
+transport work and without depending on an Engram readiness `EventWait`.
+Pre-publish collectives that precede every Engram request-mailbox write and
+readiness wait (such as batch-agreement validation or speculative draft rounds)
+are permitted; Heliopause rejects exports where a request-mailbox write depends
+transitively on an Engram readiness `EventWait` or on a peer, imported-peer,
+RoCE transport `region`/`counters` byte span, or indirect pointer-table node
+that itself lies downstream of an earlier Engram request-mailbox write or
+readiness `EventWait`.
 
 An `EngramTable` using GPU `request_buffer` delivery may optionally declare
 `prefetch_buffer` (field `16`, unique buffer name up to 64 bytes). Every rank
@@ -736,7 +768,12 @@ protoc --proto_path=helios/proto --python_out=ignition/preparation helios/proto/
 Supported CUDA graph nodes are kernels, empty nodes, memset operations, named
 external event waits, contiguous device-to-device copies, and batch memory
 operations (`cuGraphAddBatchMemOpNode` / `cuGraphBatchMemOpNodeGetParams`,
-node type 12); other node types and device-updatable kernels reject export.
+node type 12); other node types and device-updatable kernels reject export. At
+graph preparation time, Helios lowers Engram `EventWait` nodes (outside Windows
+single-engine WDDM) into `BatchMemOp(WAIT_VALUE_32, EQ, 1)` plus host-to-device
+`cuGraphAddMemcpyNode` copies and an optional empty join node, remapping
+incoming edges to the wait node and outgoing edges from the exit node and
+verifying every retained dependency via `cuGraphGetEdges_v2`.
 `BatchMemOp` nodes require `flags == 0`, at least one entry, and opcodes
 `1..=6` (`WAIT_VALUE_32`, `WRITE_VALUE_32`, `FLUSH_REMOTE_WRITES`,
 `WAIT_VALUE_64`, `WRITE_VALUE_64`, `BARRIER`): value ops (`1|2|4|5`) require

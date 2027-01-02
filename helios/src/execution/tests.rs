@@ -1860,6 +1860,7 @@ fn grammar_delivery_manifest_rejects_overlapping_engram_readiness_interval() {
             shared,
             rank: 0,
             events: vec![0x5555],
+            in_graph: None,
         });
         let controller = crate::grammar_delivery::Controller::new_for_test(
             crate::grammar_delivery::Descriptor {

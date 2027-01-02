@@ -175,6 +175,17 @@ impl ScanSource<'_> {
     }
 }
 
+/// An explicit sub-allocation byte range `[start, end)` within a recorded
+/// allocation that participates in cross-rank communication (directly as a
+/// transport `region`/`counters` buffer or indirectly via an opaque pointer
+/// table slice).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CrossRankSpan {
+    pub(crate) allocation: String,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+}
+
 pub(crate) struct Reachability {
     allocations: HashMap<String, Allocation>,
     intervals: Vec<(u64, u64, String)>,
@@ -185,6 +196,7 @@ pub(crate) struct Reachability {
     blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), Vec<(usize, u64)>>,
     unresolved: HashMap<u64, UnresolvedEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
+    alloc_reverse_refs: HashMap<String, HashMap<String, HashSet<(u64, u64)>>>,
 }
 
 impl Reachability {
@@ -194,6 +206,18 @@ impl Reachability {
         inactive: &[(u64, u64)],
         roots: &[String],
     ) -> ExportResult<Self> {
+        let mut alloc_reverse_refs: HashMap<String, HashMap<String, HashSet<(u64, u64)>>> =
+            HashMap::new();
+        for alloc in allocations {
+            for reloc in &alloc.relocations {
+                alloc_reverse_refs
+                    .entry(reloc.target.allocation.clone())
+                    .or_default()
+                    .entry(alloc.name.clone())
+                    .or_default()
+                    .insert((reloc.offset, reloc.target.offset));
+            }
+        }
         let mut this = Self {
             allocations: allocations
                 .iter()
@@ -211,6 +235,7 @@ impl Reachability {
             blobs: HashMap::new(),
             unresolved: HashMap::new(),
             tail: None,
+            alloc_reverse_refs,
         };
         this.intervals.sort_unstable();
         for name in roots {
@@ -329,12 +354,160 @@ impl Reachability {
         }
     }
 
+    /// Resolves a raw 64-bit address to `(allocation_name, offset)` when it lies
+    /// inside a live recorded allocation and outside every inactive range.
+    pub(crate) fn resolve_address(&self, value: u64) -> Option<(&str, u64)> {
+        if self.intervals.is_empty()
+            || value < self.intervals[0].0
+            || value >= self.intervals.last().unwrap().1
+        {
+            return None;
+        }
+        let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
+        if inactive > 0 && value < self.inactive[inactive - 1].1 {
+            return None;
+        }
+        let index = self
+            .intervals
+            .partition_point(|&(start, _, _)| start <= value);
+        if index > 0 && value < self.intervals[index - 1].1 {
+            let (start, _, ref name) = self.intervals[index - 1];
+            return Some((name.as_str(), value - start));
+        }
+        None
+    }
+
+    /// Maps `(alloc_name, src_offset)` to the enclosing contiguous non-numeric,
+    /// non-inactive, non-zero byte span inside `alloc_name`. Standalone pointer
+    /// tables resolve to `[0, nbytes)`, whereas pointer tables packed inside a
+    /// shared `CoreStorage` slab stay strictly disjoint from `numeric` tensors
+    /// (such as `engram_*_hashes` and `readiness_timestamps`), `inactive`
+    /// allocator gaps, and zero-initialized slices.
+    fn enclosing_opaque_span(&self, alloc_name: &str, src_offset: u64) -> Option<(u64, u64)> {
+        let alloc = self.allocations.get(alloc_name)?;
+        if src_offset >= alloc.nbytes {
+            return None;
+        }
+        let abs_offset = alloc.address.checked_add(src_offset)?;
+        let inactive = self
+            .inactive
+            .partition_point(|&(start, _)| start <= abs_offset);
+        if inactive > 0 && abs_offset < self.inactive[inactive - 1].1 {
+            return None;
+        }
+        let whole = [(0u64, alloc.nbytes)];
+        let base_spans = alloc.snapshot_spans.as_deref().unwrap_or(&whole);
+        for &(span_off, span_len) in base_spans {
+            let Some(span_end) = span_off.checked_add(span_len) else {
+                continue;
+            };
+            if src_offset < span_off || src_offset >= span_end {
+                continue;
+            }
+            let abs_start = alloc.address.checked_add(span_off)?;
+            let abs_end = alloc.address.checked_add(span_end)?;
+            for (num_start, num_end) in subtract_ranges(abs_start, abs_end, &self.numeric) {
+                if abs_offset < num_start || abs_offset >= num_end {
+                    continue;
+                }
+                for (start, end) in subtract_ranges(num_start, num_end, &self.inactive) {
+                    if abs_offset >= start && abs_offset < end {
+                        return Some((start - alloc.address, end - alloc.address));
+                    }
+                }
+            }
+        }
+        // Fallback for explicit relocations located outside snapshotted slices
+        // (for example, inside a zero-initialized hole removed from
+        // `snapshot_spans`): keep the span tight to the pointer slot instead of
+        // tainting the entire allocation.
+        let end = src_offset.saturating_add(8).min(alloc.nbytes);
+        (src_offset < end).then_some((src_offset, end))
+    }
+
+    /// Expands `cross_rank_spans` backward across allocation-to-allocation
+    /// references targeting either a whole allocation in `cross_rank_allocs` or
+    /// an explicit sub-allocation byte span in `cross_rank_spans`.
+    ///
+    /// Matched source pointers expand to their enclosing opaque slice rather
+    /// than promoting the entire source allocation into `cross_rank_allocs`, so
+    /// indirect pointer tables inside shared `CoreStorage` slabs remain isolated
+    /// from unrelated tensors in the same slab.
+    pub(crate) fn expand_cross_rank_targets(
+        &self,
+        cross_rank_allocs: &HashSet<String>,
+        cross_rank_spans: &mut Vec<CrossRankSpan>,
+    ) {
+        let mut seen_spans: HashSet<(String, u64, u64)> = HashSet::new();
+        let mut worklist: VecDeque<(String, u64, u64)> = VecDeque::new();
+        for span in cross_rank_spans.iter() {
+            if span.start < span.end
+                && seen_spans.insert((span.allocation.clone(), span.start, span.end))
+            {
+                worklist.push_back((span.allocation.clone(), span.start, span.end));
+            }
+        }
+        let enqueue_source = |src: &str,
+                              src_offset: u64,
+                              seen_spans: &mut HashSet<(String, u64, u64)>,
+                              worklist: &mut VecDeque<(String, u64, u64)>,
+                              spans: &mut Vec<CrossRankSpan>| {
+            if cross_rank_allocs.contains(src) {
+                return;
+            }
+            if let Some((start, end)) = self.enclosing_opaque_span(src, src_offset)
+                && start < end
+                && seen_spans.insert((src.to_owned(), start, end))
+            {
+                worklist.push_back((src.to_owned(), start, end));
+                spans.push(CrossRankSpan {
+                    allocation: src.to_owned(),
+                    start,
+                    end,
+                });
+            }
+        };
+        for target in cross_rank_allocs {
+            if let Some(sources) = self.alloc_reverse_refs.get(target) {
+                for (src, offsets) in sources {
+                    for &(src_offset, _) in offsets {
+                        enqueue_source(
+                            src,
+                            src_offset,
+                            &mut seen_spans,
+                            &mut worklist,
+                            cross_rank_spans,
+                        );
+                    }
+                }
+            }
+        }
+        while let Some((target, start, end)) = worklist.pop_front() {
+            if let Some(sources) = self.alloc_reverse_refs.get(&target) {
+                for (src, offsets) in sources {
+                    for &(src_offset, target_offset) in offsets {
+                        if target_offset >= start && target_offset < end {
+                            enqueue_source(
+                                src,
+                                src_offset,
+                                &mut seen_spans,
+                                &mut worklist,
+                                cross_rank_spans,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Retains the live recorded allocation containing `value`. Returns `true`
     /// only when `value` resolves to a live allocation; inactive ranges and
     /// gaps between allocations both return `false` without retaining storage.
     fn candidate(
         &mut self,
         value: u64,
+        source_alloc: Option<(&str, u64)>,
         source: impl FnOnce() -> ReachSource,
     ) -> ExportResult<bool> {
         let inactive = self.inactive.partition_point(|&(start, _)| start <= value);
@@ -345,8 +518,24 @@ impl Reachability {
             .intervals
             .partition_point(|&(start, _, _)| start <= value);
         if index > 0 && value < self.intervals[index - 1].1 {
-            if !self.reached.contains_key(&self.intervals[index - 1].2) {
-                let name = self.intervals[index - 1].2.clone();
+            let (start, _, ref target) = self.intervals[index - 1];
+            let target_offset = value - start;
+            if let Some((src, src_offset)) = source_alloc
+                && !self
+                    .alloc_reverse_refs
+                    .get(target)
+                    .and_then(|sources| sources.get(src))
+                    .is_some_and(|offsets| offsets.contains(&(src_offset, target_offset)))
+            {
+                self.alloc_reverse_refs
+                    .entry(target.clone())
+                    .or_default()
+                    .entry(src.to_owned())
+                    .or_default()
+                    .insert((src_offset, target_offset));
+            }
+            if !self.reached.contains_key(target) {
+                let name = target.clone();
                 self.reference_from(&name, source)?;
             }
             return Ok(true);
@@ -356,8 +545,10 @@ impl Reachability {
 
     #[cfg(test)]
     pub(crate) fn pointer(&mut self, value: u64) -> ExportResult<()> {
-        self.candidate(value, || ReachSource::Terminal("direct pointer".to_owned()))
-            .map(|_| ())
+        self.candidate(value, None, || {
+            ReachSource::Terminal("direct pointer".to_owned())
+        })
+        .map(|_| ())
     }
 
     fn record_unresolved(
@@ -516,11 +707,20 @@ impl Reachability {
         }
         let floor = self.intervals[0].0;
         let ceiling = self.intervals.last().unwrap().1;
+        let source_alloc = match source {
+            ScanSource::Allocation { name, slice_offset } => Some((name, slice_offset)),
+            ScanSource::KernelArgument(_) | ScanSource::Opaque { .. } => None,
+        };
         for (offset, bytes) in data.windows(8).enumerate() {
             let pointer = u64::from_le_bytes(bytes.try_into().unwrap());
+            let source_ref = source_alloc.map(|(name, slice_offset)| {
+                (name, slice_offset.saturating_add((base + offset) as u64))
+            });
             if pointer >= floor
                 && pointer < ceiling
-                && !self.candidate(pointer, || source.into_reach_source(base, offset, pointer))?
+                && !self.candidate(pointer, source_ref, || {
+                    source.into_reach_source(base, offset, pointer)
+                })?
                 && let Some(misses) = misses.as_deref_mut()
                 && (base + offset).is_multiple_of(8)
             {
@@ -2096,5 +2296,133 @@ mod tests {
             "expected truncated chain, got: {explanation}"
         );
         assert_eq!(explanation.matches(" <- ").count(), MAX_PROVENANCE_DEPTH);
+    }
+
+    #[test]
+    fn expand_cross_rank_targets_isolates_shared_slab_spans_and_follows_intra_slab_chains() {
+        let mut peer = allocation("peer-0", 0x2_0000);
+        peer.memory = "peer".into();
+        let roce_region = allocation("host-0", 0x4_0000);
+        let mut slab = allocation("device-0", 0x8_0000);
+        slab.nbytes = 0x4000;
+        // Snapshot spans isolate opaque pointer tables inside the shared slab while
+        // numeric ranges carve out local tensors inside the same segment.
+        slab.snapshot_spans = Some(vec![
+            (0x0000, 0x0400), // readiness_timestamps (numeric)
+            (0x0800, 0x0040), // rank_data -> peer-0
+            (0x0900, 0x0040), // outer_peer_dir -> device-0 + 0x0800 (2-hop + self-cycle)
+            (0x1000, 0x0800), // engram_1_hashes (numeric)
+            (0x1800, 0x0040), // roce_region_desc -> host-0 + 0x10
+            (0x1900, 0x0040), // roce_counter_desc -> device-0 + 0x3008 (intra-slab)
+            (0x2000, 0x0800), // engram_14_hashes (numeric)
+        ]);
+        let numeric = [
+            (slab.address, slab.address + 0x0400),
+            (slab.address + 0x1000, slab.address + 0x1800),
+            (slab.address + 0x2000, slab.address + 0x2800),
+        ];
+        let mut reach =
+            Reachability::new(&[peer.clone(), roce_region.clone(), slab.clone()], &numeric, &[], &[])
+                .unwrap();
+
+        // Populate opaque slices across chunk boundaries to exercise source-offset tracking.
+        let mut rank_data = vec![0u8; 0x40];
+        rank_data[8..16].copy_from_slice(&(peer.address + 0x20).to_le_bytes());
+        reach.contents(&slab, 0x0800, &rank_data[..11]).unwrap();
+        reach.contents(&slab, 0x080b, &rank_data[11..]).unwrap();
+
+        let mut outer_dir = vec![0u8; 0x40];
+        outer_dir[0..8].copy_from_slice(&(slab.address + 0x0800).to_le_bytes());
+        outer_dir[8..16].copy_from_slice(&(slab.address + 0x0900).to_le_bytes());
+        reach.contents(&slab, 0x0900, &outer_dir).unwrap();
+
+        let mut roce_region_desc = vec![0u8; 0x40];
+        roce_region_desc[8..16].copy_from_slice(&(roce_region.address + 0x10).to_le_bytes());
+        reach.contents(&slab, 0x1800, &roce_region_desc).unwrap();
+
+        let mut roce_counter_desc = vec![0u8; 0x40];
+        roce_counter_desc[8..16].copy_from_slice(&(slab.address + 0x3008).to_le_bytes());
+        reach.contents(&slab, 0x1900, &roce_counter_desc).unwrap();
+
+        let cross_rank_allocs = HashSet::from([peer.name.clone()]);
+        let mut spans = vec![
+            CrossRankSpan {
+                allocation: roce_region.name.clone(),
+                start: 0,
+                end: roce_region.nbytes,
+            },
+            CrossRankSpan {
+                allocation: slab.name.clone(),
+                start: 0x3000,
+                end: 0x3200,
+            },
+        ];
+        reach.expand_cross_rank_targets(&cross_rank_allocs, &mut spans);
+
+        assert!(
+            spans.contains(&CrossRankSpan {
+                allocation: "device-0".into(),
+                start: 0x0800,
+                end: 0x0840,
+            }),
+            "peer-pointer table inside shared slab must expand to its opaque slice: {spans:?}"
+        );
+        assert!(
+            spans.contains(&CrossRankSpan {
+                allocation: "device-0".into(),
+                start: 0x0900,
+                end: 0x0940,
+            }),
+            "2-hop intra-slab pointer table must expand transitively: {spans:?}"
+        );
+        assert!(
+            spans.contains(&CrossRankSpan {
+                allocation: "device-0".into(),
+                start: 0x1800,
+                end: 0x1840,
+            }),
+            "RoCE region descriptor inside shared slab must expand to its opaque slice: {spans:?}"
+        );
+        assert!(
+            spans.contains(&CrossRankSpan {
+                allocation: "device-0".into(),
+                start: 0x1900,
+                end: 0x1940,
+            }),
+            "intra-slab RoCE counters descriptor must expand to its opaque slice: {spans:?}"
+        );
+        // None of the expanded spans may overlap numeric Engram or readiness tensors.
+        for &(num_start, num_end) in &[(0x0000u64, 0x0400u64), (0x1000, 0x1800), (0x2000, 0x2800)] {
+            assert!(
+                spans
+                    .iter()
+                    .filter(|s| s.allocation == "device-0")
+                    .all(|s| s.end <= num_start || s.start >= num_end),
+                "expanded span overlaps numeric slice [{num_start:#x}, {num_end:#x}): {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_address_enforces_envelope_and_inactive_bounds() {
+        let empty = Reachability::new(&[], &[], &[], &[]).unwrap();
+        assert_eq!(empty.resolve_address(0x1000), None);
+
+        let allocs = vec![
+            allocation("low", 0x1000),
+            allocation("high", 0x4000),
+        ];
+        let reach = Reachability::new(&allocs, &[], &[(0x1040, 0x1080)], &[]).unwrap();
+        assert_eq!(reach.resolve_address(0x0fff), None);
+        assert_eq!(reach.resolve_address(0x1000), Some(("low", 0)));
+        assert_eq!(reach.resolve_address(0x103f), Some(("low", 0x3f)));
+        assert_eq!(reach.resolve_address(0x1040), None);
+        assert_eq!(reach.resolve_address(0x107f), None);
+        assert_eq!(reach.resolve_address(0x1080), Some(("low", 0x80)));
+        assert_eq!(reach.resolve_address(0x1100), None);
+        assert_eq!(reach.resolve_address(0x3fff), None);
+        assert_eq!(reach.resolve_address(0x4000), Some(("high", 0)));
+        assert_eq!(reach.resolve_address(0x40ff), Some(("high", 0xff)));
+        assert_eq!(reach.resolve_address(0x4100), None);
     }
 }

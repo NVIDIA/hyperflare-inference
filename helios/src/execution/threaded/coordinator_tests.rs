@@ -161,6 +161,7 @@ type ValidateHook = Box<dyn FnMut(usize, usize, Fence, bool) -> Result<Option<Fe
 type SubmitHook = Box<dyn FnMut(usize, Fence, usize, bool) -> Result<Option<Fence>> + Send>;
 type CompletionHook = Box<dyn FnMut(Fence, usize) -> Result<FrameCompletion> + Send>;
 type CloseHook = Box<dyn FnMut() -> Shutdown + Send>;
+type AbandonHook = Box<dyn FnMut() + Send>;
 type MigrateHook = Box<dyn FnMut(&[(crate::cache::PageId, crate::cache::PageId)]) -> Result<()> + Send>;
 
 pub(super) struct FakeRankEngine {
@@ -174,6 +175,7 @@ pub(super) struct FakeRankEngine {
     on_submit: Option<SubmitHook>,
     on_complete: Option<CompletionHook>,
     on_close: Option<CloseHook>,
+    on_abandon: Option<AbandonHook>,
     on_migrate: Option<MigrateHook>,
     async_migrate_gate: Option<Arc<AtomicBool>>,
     pending_async_migrate: Option<Vec<(crate::cache::PageId, crate::cache::PageId)>>,
@@ -200,6 +202,7 @@ impl FakeRankEngine {
             on_submit: None,
             on_complete: None,
             on_close: None,
+            on_abandon: None,
             on_migrate: None,
             async_migrate_gate: None,
             pending_async_migrate: None,
@@ -461,6 +464,9 @@ impl ThreadedRankEngine for FakeRankEngine {
 
     fn abandon(&mut self, error: Error) -> Shutdown {
         self.closed = true;
+        if let Some(hook) = self.on_abandon.as_mut() {
+            hook();
+        }
         *self.trace.abandoned.lock().unwrap() = Some(error.to_string());
         Shutdown {
             drained: false,
@@ -577,7 +583,7 @@ pub(super) fn disk_ranks_with_delays(
         init.kind = GraphKind::Init;
         init.name = "init".into();
         manifest.graphs.push(init);
-        manifest.engram = Some(Binding { shared, rank, events: vec![] });
+        manifest.engram = Some(Binding { shared, rank, events: vec![], in_graph: None });
         let (mut engine, _) = FakeRankEngine::new(manifest, release.clone());
         let barrier = barrier.clone();
         engine.on_submit = Some(Box::new(move |_, fence, _, _| {
@@ -2512,4 +2518,115 @@ fn poll_ranks_harvests_already_completed_frames_after_host_pause_past_timeout() 
 
     coord.timeout = TEST_TIMEOUT;
     assert!(coord.close().drained);
+}
+
+#[test]
+fn poisoned_rank_zero_close_abandons_and_retires_engram_before_draining_peers() {
+    use std::sync::atomic::AtomicU32;
+
+    let manifest = test_manifest();
+    let release = Arc::new(AtomicU64::new(0));
+    let commit_barrier = Arc::new(TimedBarrier::new(2));
+
+    let ready0 = Arc::new(AtomicU32::new(0));
+    let free0 = Arc::new(AtomicU32::new(1));
+    let ready1 = Arc::new(AtomicU32::new(0));
+    let free1 = Arc::new(AtomicU32::new(2));
+    let targets = crate::engram::HostTargets::new_test_in_graph(
+        false,
+        &[
+            (Arc::clone(&ready0), Arc::clone(&free0)),
+            (Arc::clone(&ready1), Arc::clone(&free1)),
+        ],
+    );
+
+    let (mut local, local_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b0 = Arc::clone(&commit_barrier);
+    local.on_submit = Some(Box::new(move |_, fence, _, _| {
+        if fence == Fence(1) {
+            b0.wait(TEST_TIMEOUT);
+            return Ok(Some(fence));
+        }
+        Err(invalid("local rank 0 launch failed"))
+    }));
+    let targets_abandon = Arc::clone(&targets);
+    local.on_abandon = Some(Box::new(move || {
+        targets_abandon.retire_rank_for_test(0);
+    }));
+
+    let (mut peer1, peer1_trace) = FakeRankEngine::new(manifest.clone(), Arc::clone(&release));
+    let b1 = Arc::clone(&commit_barrier);
+    peer1.on_submit = Some(Box::new(move |_, fence, _, _| {
+        if fence == Fence(1) {
+            b1.wait(TEST_TIMEOUT);
+        }
+        Ok(Some(fence))
+    }));
+    let targets_peer_close = Arc::clone(&targets);
+    peer1.on_close = Some(Box::new(move || {
+        // Matches `Transfers::drop` -> `HostTargets::unregister_and_drain(1)`, which waits
+        // until every active Engram delivery guard drops.
+        targets_peer_close.unregister_and_drain_for_test(1);
+        Shutdown {
+            drained: true,
+            error: None,
+        }
+    }));
+
+    let mut coord = spawn_coordinator(local, vec![peer1], Duration::from_millis(500));
+    assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+    release.store(1, Ordering::Release);
+    assert_eq!(poll_until(&mut coord, TEST_TIMEOUT).unwrap().fence, Fence(1));
+
+    // Frame 2 commits on peer 1, then fails locally on rank 0, poisoning the coordinator.
+    let err = coord
+        .submit(0, &[], false)
+        .expect_err("expected local rank 0 launch failure");
+    assert!(err.to_string().contains("local rank 0 launch failed"), "{err}");
+
+    // Simulate an Engram worker on sequence 2's error/cancel path: peer 1's free_word reached 2,
+    // while rank 0's free_word stays stuck at 1, holding `DeliveryGuard` until rank 0 retires.
+    let (worker_tx, worker_rx) = mpsc::channel();
+    let targets_worker = Arc::clone(&targets);
+    let worker = thread::spawn(move || {
+        targets_worker.signal_ready_for_test(0, 2, false);
+        let _ = worker_tx.send(());
+    });
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while ready1.load(Ordering::Acquire) != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "healthy peer 1 ready_word did not release before teardown"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(ready0.load(Ordering::Acquire), 0);
+
+    // Allow peer 1's submitted frame 2 to complete so peer 1 enters `on_close`
+    // (`unregister_and_drain(1)`), which can only finish after rank 0 abandons and retires.
+    release.store(2, Ordering::Release);
+
+    let shutdown = coord.close();
+    assert!(!shutdown.drained);
+    assert!(
+        shutdown
+            .error
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("local rank 0 launch failed")),
+        "{shutdown:?}"
+    );
+    assert!(
+        coord.peers[0].thread.is_none(),
+        "poisoned rank 0 must retire Engram targets before draining so healthy peer 1 joins cleanly"
+    );
+    assert!(peer1_trace.closed.load(Ordering::Acquire));
+    assert!(local_trace.abandoned.lock().unwrap().is_some());
+
+    if worker_rx.recv_timeout(Duration::from_millis(500)).is_err() {
+        targets.retire_all_for_test();
+        let _ = worker.join();
+        panic!("Engram worker did not exit after poisoned rank 0 teardown");
+    }
+    worker.join().unwrap();
+    assert_eq!(ready0.load(Ordering::Acquire), 1);
 }

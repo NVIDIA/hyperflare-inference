@@ -101,9 +101,61 @@ pub(super) fn embedding_groups(
     Ok(groups)
 }
 
+pub(super) fn in_graph_engram_staging_bytes(
+    core: &Core,
+    index: &crate::engram::Index,
+    max_tokens: usize,
+) -> Result<u64> {
+    if index.tables.is_empty() {
+        return Ok(0);
+    }
+    let Some(execution) = core.execution.as_ref() else {
+        return Ok(0);
+    };
+    const OVERFLOW_MSG: &str = "embedding staging exceeds the memory budget";
+    let is_device_buffer = |name: &str| -> bool {
+        execution
+            .buffers
+            .iter()
+            .find(|b| b.name == name)
+            .and_then(|b| b.reference.as_ref())
+            .and_then(|r| core.allocations.iter().find(|a| a.name == r.allocation))
+            .is_some_and(|a| matches!(a.memory, Memory::Device))
+    };
+    let mut layout = super::engram::InGraphStagingLayout::default();
+    for table in &index.tables {
+        layout.push_table();
+        let max_rows = (max_tokens as u64)
+            .checked_mul(table.heads as u64)
+            .ok_or_else(|| invalid(OVERFLOW_MSG))?;
+        if is_device_buffer(&table.weights) {
+            layout.reserve_device_plane(
+                max_rows,
+                table.planes.weights.row_bytes as u64,
+                OVERFLOW_MSG,
+            )?;
+        }
+        if let (Some(scales_name), Some(scales_plane)) =
+            (table.scales.as_deref(), table.planes.scales.as_ref())
+            && is_device_buffer(scales_name)
+        {
+            layout.reserve_device_plane(max_rows, scales_plane.row_bytes as u64, OVERFLOW_MSG)?;
+        }
+    }
+    layout.total_bytes(OVERFLOW_MSG)
+}
+
 pub(super) fn embedding_geometry(
     engram: &[EmbeddingGroup],
     cores: &[Core],
+) -> Result<(Vec<usize>, u64)> {
+    embedding_geometry_for_ranks(engram, cores, None)
+}
+
+pub(super) fn embedding_geometry_for_ranks(
+    engram: &[EmbeddingGroup],
+    cores: &[Core],
+    in_graph_per_rank: Option<&[bool]>,
 ) -> Result<(Vec<usize>, u64)> {
     let engram_tokens = engram.iter().map(|(_, ranks)| {
         ranks.iter().flat_map(|rank| cores[*rank].execution.iter().flat_map(|exec| &exec.graphs))
@@ -115,9 +167,17 @@ pub(super) fn embedding_geometry(
     }).collect::<Result<Vec<_>>>()?;
     let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
         |total, ((index, ranks), tokens)| {
-            total
+            let mut group_total = total
                 .checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
-                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
+                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+            for &local in ranks {
+                if in_graph_per_rank.is_none_or(|flags| flags[local]) {
+                    group_total = group_total
+                        .checked_add(in_graph_engram_staging_bytes(&cores[local], index, *tokens)?)
+                        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+                }
+            }
+            Ok::<u64, crate::Error>(group_total)
         })?;
     Ok((engram_tokens, staging_bytes))
 }
@@ -1732,10 +1792,18 @@ impl NativeModel {
                             codec_gpu_module.as_deref(),
                         )?;
                     }
-                    (engram_tokens, staging_bytes) = embedding_geometry(&engram, cores)?;
                 }
             }
             let has_engram = !engram.is_empty();
+            if has_engram {
+                let in_graph_per_rank: Vec<bool> = model
+                    .ranks
+                    .iter()
+                    .map(|rank| Ok(!rank.is_single_engine_wddm()?))
+                    .collect::<Result<_>>()?;
+                (engram_tokens, staging_bytes) =
+                    embedding_geometry_for_ranks(&engram, cores, Some(&in_graph_per_rank))?;
+            }
             let any_integrated = model.ranks.iter().any(|rank| rank.is_unified());
             let initial = match before_contexts {
                 Some(initial) => initial,
@@ -2355,6 +2423,28 @@ impl NativeModel {
             // `Memory::MappedHost` VA reservation, and `allocate_device()` headroom
             // checks complete; integrated-GPU loads join `frontend_preload` before
             // page-cache eviction, heap trimming, and cache sizing.
+            let engram_delivery_groups: Vec<(Vec<usize>, Vec<super::InGraphEngramTable>)> = engram
+                .iter()
+                .zip(engram_tokens.iter().copied())
+                .map(|((index, group_ranks), max_tokens)| {
+                    (
+                        group_ranks.clone(),
+                        index
+                            .tables
+                            .iter()
+                            .map(|t| super::InGraphEngramTable {
+                                event: t.event.clone(),
+                                heads: t.heads,
+                                weights_alloc: t.weights.clone(),
+                                weights_row_bytes: t.planes.weights.row_bytes,
+                                scales_alloc: t.scales.clone(),
+                                scales_row_bytes: t.planes.scale_row_bytes(),
+                                max_tokens,
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
             if has_engram {
                 engram_loader =
                     spawn_engram_loader(&mut engram, &mut engram_group_plans, &engram_tokens)?;
@@ -2625,6 +2715,12 @@ impl NativeModel {
                     };
                 let mut prepare_execution =
                     |model: &mut Self, cores: &mut [Core], stage_progress: &StartupProgress| -> Result<()> {
+                        for (group_ranks, tables) in &engram_delivery_groups {
+                            for &local in group_ranks {
+                                model.ranks[local]
+                                    .configure_engram_in_graph_delivery(&cores[local], tables)?;
+                            }
+                        }
                         if progressive {
                             prepare_embeddings(model, stage_progress)?;
                             selected.set(model.fit_batch_graphs(
@@ -3676,10 +3772,35 @@ impl NativeModel {
                                 .ok_or_else(|| invalid("Engram readiness event missing"))
                         })
                         .collect::<Result<_>>()?;
+                    let in_graph = if rank.engram_delivery.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            shared
+                                .index
+                                .tables
+                                .iter()
+                                .map(|t| {
+                                    rank.engram_delivery
+                                        .get(&t.event)
+                                        .map(|spec| crate::engram::InGraphDelivery {
+                                            ready_word_host: spec.ready_word_host,
+                                            ready_word_gpu: spec.ready_word_gpu,
+                                            weights_stage: spec.weights_stage,
+                                            scales_stage: spec.scales_stage,
+                                        })
+                                        .ok_or_else(|| {
+                                            invalid("Engram in-graph delivery spec missing")
+                                        })
+                                })
+                                .collect::<Result<Vec<_>>>()?,
+                        )
+                    };
                     manifest.engram = Some(crate::engram::Binding {
                         shared: shared.clone(),
                         rank: *delivery_rank,
                         events,
+                        in_graph,
                     });
                 }
                 Ok(manifest)
@@ -6769,5 +6890,147 @@ mod identity_tests {
         assert_eq!(tp, 2);
         let ordinal = cluster.as_ref().map_or(0usize, |c| c.rank);
         assert_eq!(ordinal, 1);
+    }
+
+    #[test]
+    fn in_graph_engram_staging_bytes_and_geometry_match_memory_kinds() {
+        use super::super::format::{Allocation, Core, Memory};
+        use super::super::protobuf::wire;
+
+        let make_core = |plane_memory: Memory| Core {
+            resources: std::collections::HashMap::new(),
+            events: vec!["engram_1_ready".into()],
+            architecture: [12, 0],
+            modules: Vec::new(),
+            functions: Vec::new(),
+            graphs: Vec::new(),
+            reservations: Vec::new(),
+            context: Default::default(),
+            strided_initializers: Vec::new(),
+            external_extents: Vec::new(),
+            allocations: vec![
+                Allocation {
+                    name: "engram_w".into(),
+                    nbytes: 128 * 4 * 256,
+                    alignment: 64,
+                    file: None,
+                    data_spans: Vec::new(),
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                    address: Some(0x2000_0000_0000),
+                    memory: plane_memory,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "engram_s".into(),
+                    nbytes: 128 * 4 * 8,
+                    alignment: 64,
+                    file: None,
+                    data_spans: Vec::new(),
+                    sources: Vec::new(),
+                    relocations: Vec::new(),
+                    address: Some(0x2000_0100_0000),
+                    memory: plane_memory,
+                    sizing: None,
+                },
+            ],
+            execution: Some(wire::Execution {
+                max_active: 1,
+                buffers: vec![
+                    wire::Buffer {
+                        name: "engram_1_weights".into(),
+                        dtype: "uint8".into(),
+                        shape: vec![512, 256],
+                        strides: vec![256, 1],
+                        nbytes: 128 * 4 * 256,
+                        reference: Some(wire::Reference {
+                            allocation: "engram_w".into(),
+                            offset: 0,
+                        }),
+                    },
+                    wire::Buffer {
+                        name: "engram_1_scales".into(),
+                        dtype: "uint8".into(),
+                        shape: vec![512, 8],
+                        strides: vec![8, 1],
+                        nbytes: 128 * 4 * 8,
+                        reference: Some(wire::Reference {
+                            allocation: "engram_s".into(),
+                            offset: 0,
+                        }),
+                    },
+                ],
+                graphs: vec![wire::ExecutionGraph {
+                    name: "prefill128".into(),
+                    kind: "prefill".into(),
+                    batch_capacity: 1,
+                    token_capacity: 128,
+                    packed_token_capacity: 128,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+        let index = crate::engram::Index {
+            tables: vec![crate::engram::Table {
+                layer: 1,
+                heads: 4,
+                partition: None,
+                per_rank: false,
+                weights: "engram_1_weights".into(),
+                scales: Some("engram_1_scales".into()),
+                hashes: "engram_1_hashes".into(),
+                request: None,
+                prefetch: None,
+                event: "engram_1_ready".into(),
+                planes: crate::engram::Planes {
+                    weights: crate::engram::Plane::from_segments(
+                        vec![crate::engram::PlaneSegment {
+                            file: 0,
+                            offset: 0,
+                            nbytes: 1024 * 256,
+                        }],
+                        256,
+                    )
+                    .unwrap(),
+                    scales: Some(
+                        crate::engram::Plane::from_segments(
+                            vec![crate::engram::PlaneSegment {
+                                file: 0,
+                                offset: 0,
+                                nbytes: 1024 * 8,
+                            }],
+                            8,
+                        )
+                        .unwrap(),
+                    ),
+                },
+            }],
+        };
+        let device_cores = vec![make_core(Memory::Device), make_core(Memory::Device)];
+        let base_ring = crate::engram::staging_bytes(&index, 128, 2).unwrap();
+        let expected_per_rank = 4 + (128 * 4 * 256) + (128 * 4 * 8);
+        assert_eq!(
+            in_graph_engram_staging_bytes(&device_cores[0], &index, 128).unwrap(),
+            expected_per_rank
+        );
+        let group = vec![(index.clone(), vec![0, 1])];
+        let (tokens, total_device) = embedding_geometry(&group, &device_cores).unwrap();
+        assert_eq!(tokens, vec![128]);
+        assert_eq!(total_device, base_ring + 2 * expected_per_rank);
+
+        // Single-engine WDDM flag (`false`) skips per-rank in-graph staging.
+        let (_, total_wddm) =
+            embedding_geometry_for_ranks(&group, &device_cores, Some(&[false, false])).unwrap();
+        assert_eq!(total_wddm, base_ring);
+
+        // MappedHost planes charge only the 4-byte readiness wait word per table per rank.
+        let mapped_cores = vec![make_core(Memory::MappedHost), make_core(Memory::MappedHost)];
+        assert_eq!(
+            in_graph_engram_staging_bytes(&mapped_cores[0], &index, 128).unwrap(),
+            4
+        );
+        let (_, total_mapped) = embedding_geometry(&group, &mapped_cores).unwrap();
+        assert_eq!(total_mapped, base_ring + 2 * 4);
     }
 }

@@ -183,6 +183,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             shared,
             rank: 0,
             events: vec![owner.events["engram_1_ready"] as usize],
+            in_graph: None,
         });
         let stream = Stream::open(manifest.context, 0).unwrap();
         let mut downloaded = stream.host_buffer(output.nbytes).unwrap();
@@ -348,5 +349,414 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
             downloaded.bytes_mut().fill(0xA5);
         }
         assert!(executor.close().drained);
+    }
+}
+
+#[test]
+fn in_graph_engram_delivery_lowers_event_wait_and_streams_without_queue_deadlock() {
+    use std::collections::HashMap;
+    use std::ptr::null_mut;
+
+    if std::env::var_os("FLARE_RUN_CUDA_TESTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return;
+    }
+
+    let driver = Driver::load().expect("load CUDA driver");
+    let mut device = 0;
+    let mut ctx: Handle = null_mut();
+    unsafe {
+        driver.check("cuInit", (driver.init)(0)).unwrap();
+        driver
+            .check("cuDeviceGet", (driver.device)(&mut device, 0))
+            .unwrap();
+        driver
+            .check("cuCtxCreate_v2", (driver.context_create)(&mut ctx, 0, device))
+            .unwrap();
+    }
+
+    let alloc_mapped = |nbytes: usize| -> (Handle, u64) {
+        let mut host = null_mut();
+        let mut dev = 0u64;
+        unsafe {
+            driver
+                .check("cuMemHostAlloc", (driver.host_allocate)(&mut host, nbytes, 3))
+                .unwrap();
+            std::ptr::write_bytes(host.cast::<u8>(), 0, nbytes);
+            driver
+                .check(
+                    "cuMemHostGetDevicePointer_v2",
+                    (driver.host_device)(&mut dev, host, 0),
+                )
+                .unwrap();
+        }
+        (host, dev)
+    };
+    let alloc_dev = |nbytes: usize| -> u64 {
+        let mut dev = 0u64;
+        unsafe {
+            driver
+                .check("cuMemAlloc_v2", (driver.allocate)(&mut dev, nbytes))
+                .unwrap();
+        }
+        dev
+    };
+
+    const TOKENS: usize = 8;
+    const HEADS: usize = 4;
+    const W_ROW_BYTES: usize = 64;
+    const S_ROW_BYTES: usize = 16;
+    const W_BYTES: usize = TOKENS * HEADS * W_ROW_BYTES;
+    const S_BYTES: usize = TOKENS * HEADS * S_ROW_BYTES;
+
+    let (ready_h, ready_d) = alloc_mapped(8);
+    let (free_h, free_d) = alloc_mapped(8);
+    let (mbox_h, mbox_d) = alloc_mapped(8);
+    let (stage_w0_h, _) = alloc_mapped(W_BYTES);
+    let (stage_s0_h, _) = alloc_mapped(S_BYTES);
+    let (stage_w1_h, _) = alloc_mapped(W_BYTES);
+    let (stage_s1_h, _) = alloc_mapped(S_BYTES);
+    let (check_w0_h, check_w0_d) = alloc_mapped(W_BYTES);
+    let (check_s0_h, check_s0_d) = alloc_mapped(S_BYTES);
+    let (check_w1_h, check_w1_d) = alloc_mapped(W_BYTES);
+    let (check_s1_h, check_s1_d) = alloc_mapped(S_BYTES);
+    let dev_w0 = alloc_dev(W_BYTES);
+    let dev_s0 = alloc_dev(S_BYTES);
+    let dev_w1 = alloc_dev(W_BYTES);
+    let dev_s1 = alloc_dev(S_BYTES);
+
+    let mut delivery = HashMap::new();
+    delivery.insert(
+        "engram_1_ready".to_string(),
+        InGraphEngramSpec {
+            ready_word_host: ready_h as usize,
+            ready_word_gpu: ready_d,
+            heads: HEADS,
+            weights_alloc: "w0".to_string(),
+            weights_offset: 0,
+            weights_row_bytes: W_ROW_BYTES,
+            weights_stage: Some((stage_w0_h as usize, W_BYTES)),
+            scales_alloc: Some(("s0".to_string(), 0)),
+            scales_row_bytes: S_ROW_BYTES,
+            scales_stage: Some((stage_s0_h as usize, S_BYTES)),
+        },
+    );
+    delivery.insert(
+        "engram_14_ready".to_string(),
+        InGraphEngramSpec {
+            ready_word_host: ready_h as usize + 4,
+            ready_word_gpu: ready_d + 4,
+            heads: HEADS,
+            weights_alloc: "w1".to_string(),
+            weights_offset: 0,
+            weights_row_bytes: W_ROW_BYTES,
+            weights_stage: Some((stage_w1_h as usize, W_BYTES)),
+            scales_alloc: Some(("s1".to_string(), 0)),
+            scales_row_bytes: S_ROW_BYTES,
+            scales_stage: Some((stage_s1_h as usize, S_BYTES)),
+        },
+    );
+
+    let mut allocs: HashMap<&str, ResolvedAllocation> = HashMap::new();
+    allocs.insert("w0", ResolvedAllocation { address: dev_w0, nbytes: W_BYTES, memory: Memory::Device });
+    allocs.insert("s0", ResolvedAllocation { address: dev_s0, nbytes: S_BYTES, memory: Memory::Device });
+    allocs.insert("w1", ResolvedAllocation { address: dev_w1, nbytes: W_BYTES, memory: Memory::Device });
+    allocs.insert("s1", ResolvedAllocation { address: dev_s1, nbytes: S_BYTES, memory: Memory::Device });
+    allocs.insert("cw0", ResolvedAllocation { address: check_w0_d, nbytes: W_BYTES, memory: Memory::MappedHost });
+    allocs.insert("cs0", ResolvedAllocation { address: check_s0_d, nbytes: S_BYTES, memory: Memory::MappedHost });
+    allocs.insert("cw1", ResolvedAllocation { address: check_w1_d, nbytes: W_BYTES, memory: Memory::MappedHost });
+    allocs.insert("cs1", ResolvedAllocation { address: check_s1_d, nbytes: S_BYTES, memory: Memory::MappedHost });
+    allocs.insert("mbox", ResolvedAllocation { address: mbox_d, nbytes: 8, memory: Memory::MappedHost });
+
+    // Graph nodes simulate deferred split-publish:
+    // 0: EventWait(engram_1_ready) -> lowered to WAIT32 + H2D(w0, s0) + join
+    // 1: Copy(w0 -> cw0)
+    // 2: Copy(s0 -> cs0)
+    // 3: BatchMemOp(Write32 mbox[1] = 1) (deferred publish of table 1 AFTER table 0!)
+    // 4: EventWait(engram_14_ready) -> lowered to WAIT32 + H2D(w1, s1) + join
+    // 5: Copy(w1 -> cw1)
+    // 6: Copy(s1 -> cs1)
+    let nodes_spec = vec![
+        Node::EventWait { event: "engram_1_ready".to_string() },
+        Node::Copy {
+            source: Reference { allocation: "w0".to_string(), offset: 0 },
+            destination: Reference { allocation: "cw0".to_string(), offset: 0 },
+            nbytes: W_BYTES,
+        },
+        Node::Copy {
+            source: Reference { allocation: "s0".to_string(), offset: 0 },
+            destination: Reference { allocation: "cs0".to_string(), offset: 0 },
+            nbytes: S_BYTES,
+        },
+        Node::BatchMemOp {
+            ops: vec![BatchMemOpKind::Write32 {
+                address: Reference { allocation: "mbox".to_string(), offset: 4 },
+                value: 1,
+                flags: 0,
+            }],
+            flags: 0,
+        },
+        Node::EventWait { event: "engram_14_ready".to_string() },
+        Node::Copy {
+            source: Reference { allocation: "w1".to_string(), offset: 0 },
+            destination: Reference { allocation: "cw1".to_string(), offset: 0 },
+            nbytes: W_BYTES,
+        },
+        Node::Copy {
+            source: Reference { allocation: "s1".to_string(), offset: 0 },
+            destination: Reference { allocation: "cs1".to_string(), offset: 0 },
+            nbytes: S_BYTES,
+        },
+    ];
+    let raw_edges = vec![
+        format::Edge { source: 0, destination: 1, data: [0; 8] },
+        format::Edge { source: 0, destination: 2, data: [0; 8] },
+        format::Edge { source: 1, destination: 3, data: [0; 8] },
+        format::Edge { source: 2, destination: 3, data: [0; 8] },
+        format::Edge { source: 3, destination: 4, data: [0; 8] },
+        format::Edge { source: 4, destination: 5, data: [0; 8] },
+        format::Edge { source: 4, destination: 6, data: [0; 8] },
+    ];
+
+    let mut graph_handle: Handle = null_mut();
+    let mut exec_handle: Handle = null_mut();
+    let empty_funcs = HashMap::new();
+    let empty_syms = HashMap::new();
+    let build_ctx = GraphNodeBuildContext {
+        driver: &driver,
+        rank: 0,
+        graph_index: 0,
+        graph_name: "engram_in_graph_test",
+        graph_context: ctx,
+        upload_stream: null_mut(),
+        avail_sms: 1,
+        partition_sms: None,
+        partition_cluster: None,
+        scope: "device",
+        effective_hint: "",
+        functions: &empty_funcs,
+        function_symbols: &empty_syms,
+        events: None,
+        engram_delivery: Some(&delivery),
+        engram_tokens: Some(TOKENS),
+        host_vmm: false,
+    };
+
+    unsafe {
+        driver
+            .check("cuGraphCreate", (driver.graph_create)(&mut graph_handle, 0))
+            .unwrap();
+        // Fail-closed lowering checks: non-consuming graphs (`engram_tokens: None`), zero-token
+        // graphs (`Some(0)`), and device-staged planes resolving to zero copy bytes must all error.
+        let mut scratch_graph: Handle = null_mut();
+        driver
+            .check("cuGraphCreate", (driver.graph_create)(&mut scratch_graph, 0))
+            .unwrap();
+        let mut scratch_dyn = HashMap::new();
+        let mut scratch_cluster = 0u32;
+        let mut scratch_cache = HashMap::new();
+        let mut scratch_edges = Vec::new();
+        let lookup_alloc = |name: &str| {
+            allocs
+                .get(name)
+                .copied()
+                .ok_or_else(|| invalid(format!("missing {name}")))
+        };
+        let mut non_consuming_ctx = build_ctx;
+        non_consuming_ctx.engram_tokens = None;
+        assert!(
+            add_graph_node_with_expansion(
+                &non_consuming_ctx,
+                scratch_graph,
+                0,
+                &Node::EventWait {
+                    event: "engram_1_ready".to_string(),
+                },
+                &mut scratch_dyn,
+                &mut scratch_cluster,
+                &mut scratch_cache,
+                &mut scratch_edges,
+                &lookup_alloc,
+            )
+            .is_err()
+        );
+        let mut zero_token_ctx = build_ctx;
+        zero_token_ctx.engram_tokens = Some(0);
+        assert!(
+            add_graph_node_with_expansion(
+                &zero_token_ctx,
+                scratch_graph,
+                0,
+                &Node::EventWait {
+                    event: "engram_1_ready".to_string(),
+                },
+                &mut scratch_dyn,
+                &mut scratch_cluster,
+                &mut scratch_cache,
+                &mut scratch_edges,
+                &lookup_alloc,
+            )
+            .is_err()
+        );
+        let mut zero_row_delivery = delivery.clone();
+        zero_row_delivery.get_mut("engram_1_ready").unwrap().weights_row_bytes = 0;
+        let mut zero_row_ctx = build_ctx;
+        zero_row_ctx.engram_delivery = Some(&zero_row_delivery);
+        assert!(
+            add_graph_node_with_expansion(
+                &zero_row_ctx,
+                scratch_graph,
+                0,
+                &Node::EventWait {
+                    event: "engram_1_ready".to_string(),
+                },
+                &mut scratch_dyn,
+                &mut scratch_cluster,
+                &mut scratch_cache,
+                &mut scratch_edges,
+                &lookup_alloc,
+            )
+            .is_err()
+        );
+        let _ = (driver.graph_destroy)(scratch_graph);
+
+        let mut entries = Vec::with_capacity(nodes_spec.len());
+        let mut exits = Vec::with_capacity(nodes_spec.len());
+        let mut extra_edges = Vec::new();
+        let mut dyn_shared = HashMap::new();
+        let mut max_cluster = 0u32;
+        let mut cluster_cache = HashMap::new();
+        for (idx, node) in nodes_spec.iter().enumerate() {
+            let (entry, exit) = add_graph_node_with_expansion(
+                &build_ctx,
+                graph_handle,
+                idx,
+                node,
+                &mut dyn_shared,
+                &mut max_cluster,
+                &mut cluster_cache,
+                &mut extra_edges,
+                &|name| Ok(allocs[name]),
+            )
+            .unwrap();
+            entries.push(entry);
+            exits.push(exit);
+        }
+        // Each lowered EventWait with weights+scales adds 4 internal edges (wait->w, wait->s, w->join, s->join).
+        assert_eq!(extra_edges.len(), 8);
+        let mut edge_iter = raw_edges.into_iter();
+        let mut declared = add_graph_edges_from_split(
+            &driver,
+            graph_handle,
+            nodes_spec.len(),
+            7,
+            &entries,
+            &exits,
+            || Ok(edge_iter.next().unwrap()),
+        )
+        .unwrap();
+        declared.extend_from_slice(&extra_edges);
+        let mut retained = 0usize;
+        driver
+            .check(
+                "cuGraphGetEdges_v2",
+                (driver.graph_get_edges)(graph_handle, null_mut(), null_mut(), null_mut(), &mut retained),
+            )
+            .unwrap();
+        assert_eq!(retained, declared.len());
+        driver
+            .check(
+                "cuGraphInstantiateWithFlags",
+                (driver.graph_instantiate)(&mut exec_handle, graph_handle, 0x9),
+            )
+            .unwrap();
+    }
+
+    let model_stream = Stream::open(ctx as usize, device).unwrap();
+    let ev_done = [model_stream.event().unwrap(), model_stream.event().unwrap()];
+    let ready0 = ready_h as usize;
+    let ready1 = ready_h as usize + 4;
+    let free0 = free_h as usize;
+    let free1 = free_h as usize + 4;
+    let mbox0 = mbox_h as usize;
+    let mbox1 = mbox_h as usize + 4;
+    let sw0 = stage_w0_h as usize;
+    let ss0 = stage_s0_h as usize;
+    let sw1 = stage_w1_h as usize;
+    let ss1 = stage_s1_h as usize;
+
+    // Two CPU worker threads with zero CUDA calls deliver tables 0 and 1 across 12 pipelined steps.
+    let w0_thread = std::thread::spawn(move || {
+        for step in 1u32..=12 {
+            let f = unsafe { &*(free0 as *const AtomicU32) };
+            let m = unsafe { &*(mbox0 as *const AtomicU32) };
+            while m.load(Ordering::Acquire) < step || f.load(Ordering::Acquire) < step {
+                std::hint::spin_loop();
+            }
+            unsafe {
+                std::ptr::write_bytes(sw0 as *mut u8, (step as u8).wrapping_add(0x10), W_BYTES);
+                std::ptr::write_bytes(ss0 as *mut u8, (step as u8).wrapping_add(0x20), S_BYTES);
+                (&*(ready0 as *const AtomicU32)).store(1, Ordering::Release);
+            }
+        }
+    });
+    let w1_thread = std::thread::spawn(move || {
+        for step in 1u32..=12 {
+            let f = unsafe { &*(free1 as *const AtomicU32) };
+            let m = unsafe { &*(mbox1 as *const AtomicU32) };
+            while m.load(Ordering::Acquire) == 0 || f.load(Ordering::Acquire) < step {
+                std::hint::spin_loop();
+            }
+            m.store(0, Ordering::Release);
+            unsafe {
+                std::ptr::write_bytes(sw1 as *mut u8, (step as u8).wrapping_add(0x30), W_BYTES);
+                std::ptr::write_bytes(ss1 as *mut u8, (step as u8).wrapping_add(0x40), S_BYTES);
+                (&*(ready1 as *const AtomicU32)).store(1, Ordering::Release);
+            }
+        }
+    });
+
+    for step in 1u32..=12 {
+        let frame = (step as usize) % 2;
+        if step > 2 {
+            ev_done[frame].synchronize().unwrap();
+        }
+        unsafe {
+            model_stream.write_value(free_d as usize, step).unwrap();
+            model_stream.write_value((free_d + 4) as usize, step).unwrap();
+            model_stream.write_value(mbox_d as usize, step).unwrap();
+            model_stream.launch(exec_handle as usize).unwrap();
+            model_stream.write_value(ready_d as usize, 0).unwrap();
+            model_stream.write_value((ready_d + 4) as usize, 0).unwrap();
+        }
+        model_stream.record(&ev_done[frame]).unwrap();
+    }
+    model_stream.synchronize().unwrap();
+    w0_thread.join().unwrap();
+    w1_thread.join().unwrap();
+
+    unsafe {
+        let cw0 = std::slice::from_raw_parts(check_w0_h.cast::<u8>(), W_BYTES);
+        let cs0 = std::slice::from_raw_parts(check_s0_h.cast::<u8>(), S_BYTES);
+        let cw1 = std::slice::from_raw_parts(check_w1_h.cast::<u8>(), W_BYTES);
+        let cs1 = std::slice::from_raw_parts(check_s1_h.cast::<u8>(), S_BYTES);
+        assert!(cw0.iter().all(|&b| b == 12u8.wrapping_add(0x10)));
+        assert!(cs0.iter().all(|&b| b == 12u8.wrapping_add(0x20)));
+        assert!(cw1.iter().all(|&b| b == 12u8.wrapping_add(0x30)));
+        assert!(cs1.iter().all(|&b| b == 12u8.wrapping_add(0x40)));
+
+        drop(ev_done);
+        drop(model_stream);
+        let _ = (driver.executable_destroy)(exec_handle);
+        let _ = (driver.graph_destroy)(graph_handle);
+        for d in [dev_w0, dev_s0, dev_w1, dev_s1] {
+            let _ = (driver.free)(d);
+        }
+        for h in [
+            ready_h, free_h, mbox_h, stage_w0_h, stage_s0_h, stage_w1_h, stage_s1_h,
+            check_w0_h, check_s0_h, check_w1_h, check_s1_h,
+        ] {
+            let _ = (driver.host_free)(h);
+        }
+        let _ = (driver.context_destroy)(ctx);
     }
 }

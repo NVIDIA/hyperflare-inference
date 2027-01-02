@@ -1164,7 +1164,7 @@ fn early_ready_peer_survives_a_disk_renewed_head_while_another_peer_drains_for_o
         let mut engine = MockEngine::new(manifest.clone(), rank.clone());
         let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
         let stats = shared.stats();
-        engine.manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        engine.manifest.engram = Some(Binding { shared, rank: 0, events: vec![], in_graph: None });
         let watchdog = Arc::new(WatchdogState::for_ranks([engine.manifest()]));
         watchdog.graph_clock.set(clock.clone()).unwrap();
         let handle = thread::spawn(move || {

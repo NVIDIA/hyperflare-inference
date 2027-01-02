@@ -1960,7 +1960,7 @@ mod coordinator_tests {
             }
             let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
             let stats = shared.stats();
-            manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+            manifest.engram = Some(Binding { shared, rank: 0, events: vec![], in_graph: None });
             let (mut rank, _) = FakeParallelEngine::new(manifest, release.clone());
             let barrier = barrier.clone();
             rank.on_submit = Some(Box::new(move |_, _| {
@@ -2086,7 +2086,7 @@ mod coordinator_tests {
         let mut manifest = crate::execution::tests::manifest();
         let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
         let stats = shared.stats();
-        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![], in_graph: None });
         let start = Instant::now();
         let clock = Arc::new(Mutex::new(start));
         let watchdog = Arc::new(WatchdogState::for_ranks([&manifest]));
@@ -2244,7 +2244,7 @@ mod coordinator_tests {
         let mut manifest = crate::execution::tests::manifest();
         let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
         let stats = shared.stats();
-        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![], in_graph: None });
         let (local, _) = FakeParallelEngine::new(manifest, Arc::default());
         let (root, peer) = crate::execution::rank_stream::test_pair().unwrap();
         let mut coord = test_coordinator(local, [root]);
@@ -2350,7 +2350,7 @@ mod coordinator_tests {
         let mut manifest = crate::execution::tests::manifest();
         let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
         let stats = shared.stats();
-        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![], in_graph: None });
         let wd = Arc::new(WatchdogState::for_ranks([&manifest]));
         let (mut peer, _) = FakeParallelEngine::new(manifest, Arc::default());
         peer.in_flight.push_back((Fence(1), 0, false));
@@ -7357,6 +7357,7 @@ mod handoff_perf_tests {
             shared,
             rank: 0,
             events: vec![],
+            in_graph: None,
         });
         let wd = WatchdogState::for_ranks([&manifest]);
         let start = Instant::now();

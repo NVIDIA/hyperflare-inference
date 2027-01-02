@@ -396,7 +396,7 @@ mod tests {
         let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
         let stats = shared.stats();
         let mut manifest = crate::execution::tests::manifest();
-        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![], in_graph: None });
         let watchdog = WatchdogState::for_ranks([&manifest]);
         let timeout = Duration::from_millis(100);
         let start = Instant::now();
@@ -424,7 +424,7 @@ mod tests {
         let shared = Shared::layout_fixture(Index { tables: vec![] }, 1);
         let stats = shared.stats();
         let mut manifest = crate::execution::tests::manifest();
-        manifest.engram = Some(Binding { shared, rank: 0, events: vec![] });
+        manifest.engram = Some(Binding { shared, rank: 0, events: vec![], in_graph: None });
         let watchdog = WatchdogState::for_ranks([&manifest]);
         let activity = || watchdog.activity.0.load(Ordering::Acquire);
         let start = Instant::now();

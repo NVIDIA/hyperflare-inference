@@ -181,6 +181,101 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
     }
 }
 
+/// Accumulates 64-byte-aligned pinned host staging slices plus per-table 32-bit
+/// readiness wait words for in-graph Engram H2D delivery.
+#[derive(Default)]
+pub(super) struct InGraphStagingLayout {
+    table_count: usize,
+    stage_bytes: u64,
+}
+
+impl InGraphStagingLayout {
+    pub(super) fn push_table(&mut self) {
+        self.table_count += 1;
+    }
+
+    /// Reserve a 64-byte-aligned pinned host slice for one device-resident Engram plane.
+    /// Returns `Ok(None)` when `max_rows * row_bytes == 0`.
+    pub(super) fn reserve_device_plane(
+        &mut self,
+        max_rows: u64,
+        row_bytes: u64,
+        overflow_msg: &'static str,
+    ) -> Result<Option<(u64, u64)>> {
+        let bytes = max_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| invalid(overflow_msg))?;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let offset = self
+            .stage_bytes
+            .checked_add(63)
+            .map(|v| v & !63)
+            .ok_or_else(|| invalid(overflow_msg))?;
+        self.stage_bytes = offset
+            .checked_add(bytes)
+            .ok_or_else(|| invalid(overflow_msg))?;
+        Ok(Some((offset, bytes)))
+    }
+
+    /// Reserve a 64-byte-aligned pinned host slice for one device-resident Engram plane,
+    /// returning `Ok(None)` for `Memory::MappedHost` or zero-byte planes and failing closed
+    /// on `Memory::Peer` or device-buffer capacity overflow.
+    pub(super) fn plan_plane_stage(
+        &mut self,
+        plane_kind: &str,
+        buffer_name: &str,
+        memory: Memory,
+        max_rows: usize,
+        row_bytes: usize,
+        buffer_bytes: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        match memory {
+            Memory::Device => {
+                let Some((off_u64, bytes_u64)) = self.reserve_device_plane(
+                    max_rows as u64,
+                    row_bytes as u64,
+                    "Engram staging buffer size overflow",
+                )?
+                else {
+                    return Ok(None);
+                };
+                let off = usize::try_from(off_u64)
+                    .map_err(|_| invalid("Engram staging buffer size overflow"))?;
+                let bytes = usize::try_from(bytes_u64)
+                    .map_err(|_| invalid("Engram staging buffer size overflow"))?;
+                if bytes > buffer_bytes {
+                    return Err(invalid(format!(
+                        "Engram staged {plane_kind} exceed device buffer capacity"
+                    )));
+                }
+                Ok(Some((off, bytes)))
+            }
+            Memory::MappedHost => Ok(None),
+            Memory::Peer => Err(invalid(format!(
+                "Engram {plane_kind} buffer {buffer_name:?} cannot reside in peer memory"
+            ))),
+        }
+    }
+
+    pub(super) fn stage_bytes(&self) -> u64 {
+        self.stage_bytes
+    }
+
+    pub(super) fn word_bytes(&self, overflow_msg: &'static str) -> Result<u64> {
+        (self.table_count as u64)
+            .checked_mul(std::mem::size_of::<u32>() as u64)
+            .ok_or_else(|| invalid(overflow_msg))
+    }
+
+    pub(super) fn total_bytes(&self, overflow_msg: &'static str) -> Result<u64> {
+        self.word_bytes(overflow_msg)?
+            .checked_add(self.stage_bytes)
+            .ok_or_else(|| invalid(overflow_msg))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PrefetchLayout {
     staged_heads: usize,
@@ -470,6 +565,16 @@ pub(super) fn decode_with_locations(
                 .execution
                 .as_ref()
                 .ok_or_else(|| invalid("Engram rank lacks execution bindings"))?;
+            if execution
+                .grammar_delivery
+                .as_ref()
+                .is_some_and(|gd| gd.ready_event == table.ready_event)
+            {
+                return Err(invalid(format!(
+                    "Engram readiness event {:?} collides with grammar_delivery.ready_event",
+                    table.ready_event
+                )));
+            }
             let tokens = execution
                 .graphs
                 .iter()
@@ -1648,7 +1753,7 @@ mod tests {
         );
         let tp1_index = wire::ModelIndex {
             ranks: vec![wire::BundleIndex::default(); 1],
-            engram: Some(tp1_cat),
+            engram: Some(tp1_cat.clone()),
             ..Default::default()
         };
         let tp1_spans = spans(&tp1_index, Some(0)).unwrap();
@@ -1690,6 +1795,18 @@ mod tests {
         partial_missing.tables[0].shards[3].weights = None;
         partial_missing.tables[0].shards[3].scales = None;
         assert!(validate_shards(&partial_missing.tables[0], 2, true).is_err());
+
+        // Reject any Engram table whose ready_event collides with grammar_delivery.ready_event.
+        let mut colliding_core = tp1_core;
+        colliding_core.execution.as_mut().unwrap().grammar_delivery =
+            Some(wire::GrammarDelivery {
+                ready_event: tp1_cat.tables[0].ready_event.clone(),
+                ..Default::default()
+            });
+        let err = decode(tp1_cat, &archive, &colliding_core, 0, 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("grammar_delivery.ready_event"), "{err}");
     }
 
     #[test]
@@ -2040,5 +2157,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(missing_err.to_string().contains("hash input binding"));
+    }
+
+    #[test]
+    fn in_graph_staging_layout_aligns_device_planes_and_rejects_peer_memory() {
+        let mut layout = InGraphStagingLayout::default();
+        layout.push_table();
+        let w = layout
+            .plan_plane_stage("weights", "engram_w", Memory::Device, 5, 16, 1024)
+            .unwrap();
+        assert_eq!(w, Some((0, 80)));
+        // Second device plane aligns up from 80 to 128.
+        let s = layout
+            .plan_plane_stage("scales", "engram_s", Memory::Device, 5, 4, 1024)
+            .unwrap();
+        assert_eq!(s, Some((128, 20)));
+        assert_eq!(layout.stage_bytes(), 148);
+        assert_eq!(layout.word_bytes("overflow").unwrap(), 4);
+        assert_eq!(layout.total_bytes("overflow").unwrap(), 152);
+
+        // MappedHost planes need no pinned copy staging slice.
+        assert_eq!(
+            layout
+                .plan_plane_stage("weights", "engram_w", Memory::MappedHost, 5, 16, 1024)
+                .unwrap(),
+            None
+        );
+
+        // Peer memory must be rejected explicitly rather than treated as MappedHost.
+        let err = layout
+            .plan_plane_stage("weights", "engram_w", Memory::Peer, 5, 16, 1024)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("peer memory"), "{err}");
+
+        // Capacity mismatch fails closed.
+        let err = layout
+            .plan_plane_stage("scales", "engram_s", Memory::Device, 5, 16, 64)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceed device buffer capacity"), "{err}");
     }
 }
