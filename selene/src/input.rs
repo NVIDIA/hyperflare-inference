@@ -214,9 +214,9 @@ type Waiters = Arc<
     Mutex<HashMap<(InputKey, bool, u64), Vec<mpsc::SyncSender<Option<Arc<PreparedInputRecord>>>>>>,
 >;
 enum Job {
-    Invalidate(InputKey),
+    Invalidate(InputKey, u64),
     Get(InputKey, bool, u64),
-    Put(InputKey, Arc<PreparedInputRecord>, Reservation),
+    Put(InputKey, Arc<PreparedInputRecord>, Reservation, u64),
 }
 struct InputLookup {
     receiver: mpsc::Receiver<Option<Arc<PreparedInputRecord>>>,
@@ -226,7 +226,7 @@ struct Owner {
     staging: Arc<Mutex<Staging>>,
     waiters: Waiters,
     generation: std::sync::atomic::AtomicU64,
-    invalidations: Arc<Mutex<Vec<InputKey>>>,
+    invalidations: Arc<Mutex<Vec<(InputKey, u64)>>>,
     sender: Mutex<Option<mpsc::SyncSender<Job>>>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: Arc<Mutex<InputStats>>,
@@ -288,7 +288,7 @@ impl InputStore {
         let shared = stats.clone();
         let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
         let pending = waiters.clone();
-        let invalidations: Arc<Mutex<Vec<InputKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let invalidations: Arc<Mutex<Vec<(InputKey, u64)>>> = Arc::new(Mutex::new(Vec::new()));
         let worker_invalidations = invalidations.clone();
         let (ready, startup) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new()
@@ -400,13 +400,20 @@ impl InputStore {
     }
     /// Drop a record rejected by the consumer's typed metadata or payload validation.
     pub fn invalidate(&self, key: InputKey) {
-        self.owner
+        let sender = self.owner.sender.lock().unwrap();
+        let generation = self
+            .owner
             .generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.owner.invalidations.lock().unwrap().push(key);
-        if let Some(sender) = self.owner.sender.lock().unwrap().as_ref() {
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.owner
+            .invalidations
+            .lock()
+            .unwrap()
+            .push((key, generation));
+        if let Some(sender) = sender.as_ref() {
             self.owner.stats.lock().unwrap().queued += 1;
-            if sender.try_send(Job::Invalidate(key)).is_err() {
+            if sender.try_send(Job::Invalidate(key, generation)).is_err() {
                 let mut stats = self.owner.stats.lock().unwrap();
                 stats.queued = stats.queued.saturating_sub(1);
             }
@@ -421,12 +428,18 @@ impl InputStore {
             self.owner.stats.lock().unwrap().skipped += 1;
             return;
         };
-        self.owner
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Some(sender) = self.owner.sender.lock().unwrap().as_ref() {
+        let sender = self.owner.sender.lock().unwrap();
+        if let Some(sender) = sender.as_ref() {
+            let generation = self
+                .owner
+                .generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
             self.owner.stats.lock().unwrap().queued += 1;
-            if sender.try_send(Job::Put(key, record, reservation)).is_err() {
+            if sender
+                .try_send(Job::Put(key, record, reservation, generation))
+                .is_err()
+            {
                 let mut stats = self.owner.stats.lock().unwrap();
                 stats.queued = stats.queued.saturating_sub(1);
                 stats.skipped += 1;
@@ -462,8 +475,16 @@ impl InputStore {
         let Some(sender) = sender.as_ref() else {
             return Ok(false);
         };
+        let generation = self
+            .owner
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
         self.owner.stats.lock().unwrap().queued += 1;
-        if sender.try_send(Job::Put(key, record, reservation)).is_err() {
+        if sender
+            .try_send(Job::Put(key, record, reservation, generation))
+            .is_err()
+        {
             let mut stats = self.owner.stats.lock().unwrap();
             stats.queued = stats.queued.saturating_sub(1);
             stats.skipped += 1;
@@ -482,11 +503,13 @@ impl InputStore {
 struct MemoryEntry {
     record: Arc<PreparedInputRecord>,
     touched: u64,
+    generation: u64,
 }
 struct DiskEntry {
     bytes: u64,
     touched: u64,
     has_payload: bool,
+    generation: u64,
 }
 struct Worker {
     staging: Arc<Mutex<Staging>>,
@@ -497,10 +520,19 @@ struct Worker {
     memory: HashMap<InputKey, MemoryEntry>,
     leased: Vec<(Weak<PreparedInputRecord>, u64)>,
     disk: HashMap<InputKey, DiskEntry>,
+    invalidated: HashMap<InputKey, u64>,
     clock: u64,
     orphan_bytes: u64,
     disk_writes_blocked: bool,
 }
+type PendingPut = (
+    InputKey,
+    Arc<PreparedInputRecord>,
+    std::time::Instant,
+    Reservation,
+    u64,
+);
+
 impl Worker {
     fn new(
         limit: u64,
@@ -519,6 +551,7 @@ impl Worker {
             memory: HashMap::new(),
             leased: Vec::new(),
             disk: HashMap::new(),
+            invalidated: HashMap::new(),
             clock: 0,
             orphan_bytes: 0,
             disk_writes_blocked: false,
@@ -613,6 +646,7 @@ impl Worker {
                             bytes,
                             touched: 0,
                             has_payload,
+                            generation: 0,
                         },
                     );
                 }
@@ -626,55 +660,160 @@ impl Worker {
         let mut s = self.stats.lock().unwrap();
         s.queued = s.queued.saturating_sub(1);
     }
+    fn drain_invalidations(
+        &mut self,
+        invalidations: &Mutex<Vec<(InputKey, u64)>>,
+        pending: &mut std::collections::VecDeque<PendingPut>,
+    ) {
+        for (key, generation) in std::mem::take(&mut *invalidations.lock().unwrap()) {
+            self.record_invalidation(key, generation, pending);
+        }
+    }
+    fn record_invalidation(
+        &mut self,
+        key: InputKey,
+        generation: u64,
+        pending: &mut std::collections::VecDeque<PendingPut>,
+    ) {
+        let entry = self.invalidated.entry(key).or_insert(0);
+        if generation > *entry {
+            *entry = generation;
+        }
+        self.apply_invalidate(key, generation, pending);
+    }
     fn apply_invalidate(
         &mut self,
         key: InputKey,
-        pending: &mut std::collections::VecDeque<(
-            InputKey,
-            Arc<PreparedInputRecord>,
-            std::time::Instant,
-            Reservation,
-        )>,
+        generation: u64,
+        pending: &mut std::collections::VecDeque<PendingPut>,
     ) {
         let before = pending.len();
-        pending.retain(|(pending_key, _, _, _)| *pending_key != key);
+        pending.retain(|(pending_key, _, _, _, pending_gen)| {
+            *pending_key != key || *pending_gen > generation
+        });
         for _ in pending.len()..before {
             self.completed();
         }
-        if let Some(entry) = self.memory.remove(&key) {
+        if let std::collections::hash_map::Entry::Occupied(entry) = self.memory.entry(key)
+            && entry.get().generation <= generation
+        {
+            let entry = entry.remove();
             self.leased
                 .push((Arc::downgrade(&entry.record), entry.record.bytes()));
         }
-        self.remove_disk(&key);
+        if self
+            .disk
+            .get(&key)
+            .is_some_and(|entry| entry.generation <= generation)
+        {
+            self.remove_disk(&key);
+        }
+    }
+    fn handle_job(
+        &mut self,
+        job: Job,
+        waiters: &Waiters,
+        invalidations: &Mutex<Vec<(InputKey, u64)>>,
+        pending: &mut std::collections::VecDeque<PendingPut>,
+    ) {
+        match job {
+            Job::Invalidate(key, generation) => {
+                self.drain_invalidations(invalidations, pending);
+                self.apply_invalidate(key, generation, pending);
+                if !self.invalidated.is_empty() {
+                    self.invalidated
+                        .retain(|_, &mut inv_gen| inv_gen > generation);
+                }
+                self.completed();
+            }
+            Job::Get(key, payload, epoch) => {
+                self.drain_invalidations(invalidations, pending);
+                if !self.invalidated.is_empty() {
+                    self.invalidated.retain(|_, &mut inv_gen| inv_gen > epoch);
+                }
+                self.clock += 1;
+                let value = self.get(key, payload);
+                let mut s = self.stats.lock().unwrap();
+                s.queued = s.queued.saturating_sub(1);
+                if value.is_some() {
+                    s.hits += 1;
+                    if payload {
+                        s.payload_hits += 1;
+                    } else {
+                        s.metadata_hits += 1;
+                    }
+                } else {
+                    s.misses += 1;
+                    if payload {
+                        s.payload_misses += 1;
+                    } else {
+                        s.metadata_misses += 1;
+                    }
+                }
+                drop(s);
+                if let Some(replies) = waiters.lock().unwrap().remove(&(key, payload, epoch)) {
+                    for reply in replies {
+                        let _ = reply.try_send(value.clone());
+                    }
+                }
+            }
+            Job::Put(key, record, reservation, generation) => {
+                self.drain_invalidations(invalidations, pending);
+                let invalidated = self
+                    .invalidated
+                    .get(&key)
+                    .is_some_and(|&inv_gen| generation <= inv_gen);
+                if !self.invalidated.is_empty() {
+                    self.invalidated
+                        .retain(|_, &mut inv_gen| inv_gen > generation);
+                }
+                if invalidated {
+                    drop(reservation);
+                    self.completed();
+                } else {
+                    self.clock += 1;
+                    self.retain(key, record.clone(), generation);
+                    if !self.write(key, record.clone(), generation) {
+                        if pending.len() < QUEUE {
+                            pending.push_back((
+                                key,
+                                record,
+                                std::time::Instant::now() + Duration::from_secs(1),
+                                reservation,
+                                generation,
+                            ));
+                        } else {
+                            self.stats.lock().unwrap().skipped += 1;
+                            self.completed();
+                        }
+                    } else {
+                        self.completed();
+                    }
+                }
+            }
+        }
     }
     fn run(
         mut self,
         receiver: mpsc::Receiver<Job>,
         waiters: Waiters,
-        invalidations: Arc<Mutex<Vec<InputKey>>>,
+        invalidations: Arc<Mutex<Vec<(InputKey, u64)>>>,
     ) {
         flare_eos::lower_priority(super::disk::NICE);
-        let mut pending: std::collections::VecDeque<(
-            InputKey,
-            Arc<PreparedInputRecord>,
-            std::time::Instant,
-            Reservation,
-        )> = std::collections::VecDeque::new();
+        let mut pending: std::collections::VecDeque<PendingPut> = std::collections::VecDeque::new();
         let mut disconnected = false;
         loop {
-            for key in std::mem::take(&mut *invalidations.lock().unwrap()) {
-                self.apply_invalidate(key, &mut pending);
-            }
+            self.drain_invalidations(&invalidations, &mut pending);
             self.reclaim();
             if pending.is_empty() {
                 self.budget.clear_checkpoint_pressure();
             }
             let waiting = pending.len();
             for _ in 0..waiting {
-                let (key, record, until, reservation) = pending.pop_front().unwrap();
-                if !self.write(key, record.clone()) {
+                let (key, record, until, reservation, generation) = pending.pop_front().unwrap();
+                if !self.write(key, record.clone(), generation) {
                     if std::time::Instant::now() < until {
-                        pending.push_back((key, record, until, reservation));
+                        pending.push_back((key, record, until, reservation, generation));
                     } else {
                         self.stats.lock().unwrap().skipped += 1;
                         self.completed();
@@ -687,61 +826,12 @@ impl Worker {
                 break;
             }
             match receiver.recv_timeout(Duration::from_millis(10)) {
-                Ok(Job::Invalidate(key)) => {
-                    self.apply_invalidate(key, &mut pending);
-                    self.completed();
+                Ok(job) => self.handle_job(job, &waiters, &invalidations, &mut pending),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.invalidated.clear();
                 }
-                Ok(Job::Get(key, payload, epoch)) => {
-                    for inv in std::mem::take(&mut *invalidations.lock().unwrap()) {
-                        self.apply_invalidate(inv, &mut pending);
-                    }
-                    self.clock += 1;
-                    let value = self.get(key, payload);
-                    let mut s = self.stats.lock().unwrap();
-                    s.queued = s.queued.saturating_sub(1);
-                    if value.is_some() {
-                        s.hits += 1;
-                        if payload {
-                            s.payload_hits += 1;
-                        } else {
-                            s.metadata_hits += 1;
-                        }
-                    } else {
-                        s.misses += 1;
-                        if payload {
-                            s.payload_misses += 1;
-                        } else {
-                            s.metadata_misses += 1;
-                        }
-                    }
-                    drop(s);
-                    if let Some(replies) = waiters.lock().unwrap().remove(&(key, payload, epoch)) {
-                        for reply in replies {
-                            let _ = reply.try_send(value.clone());
-                        }
-                    }
-                }
-                Ok(Job::Put(key, record, reservation)) => {
-                    self.clock += 1;
-                    self.retain(key, record.clone());
-                    if !self.write(key, record.clone()) {
-                        if pending.len() < QUEUE {
-                            pending.push_back((
-                                key,
-                                record,
-                                std::time::Instant::now() + Duration::from_secs(1),
-                                reservation,
-                            ));
-                        } else {
-                            self.stats.lock().unwrap().skipped += 1;
-                            self.completed();
-                        }
-                    } else {
-                        self.completed();
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => (),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.invalidated.clear();
                     disconnected = true;
                     if !pending.is_empty() {
                         std::thread::sleep(Duration::from_millis(10));
@@ -765,6 +855,8 @@ impl Worker {
             return None;
         }
         entry.touched = self.clock;
+        let entry_generation = entry.generation;
+        let entry_bytes = entry.bytes;
         let path = self.directory.as_ref()?.join(file_name(&key));
         let metadata_bytes = match inspect_metadata_bytes(&path) {
             Ok(bytes) => bytes,
@@ -775,8 +867,7 @@ impl Worker {
             }
         };
         let bytes = if payload {
-            entry
-                .bytes
+            entry_bytes
                 .saturating_add(metadata_bytes)
                 .saturating_add(ENTRY_BYTES)
         } else {
@@ -789,7 +880,7 @@ impl Worker {
             Ok(record) => {
                 self.stats.lock().unwrap().disk_hits += 1;
                 let record = Arc::new(record);
-                self.retain(key, record.clone());
+                self.retain(key, record.clone(), entry_generation);
                 let retained = self
                     .memory
                     .get(&key)
@@ -814,12 +905,13 @@ impl Worker {
         self.memory.values().map(|e| e.record.bytes()).sum::<u64>()
             + self.leased.iter().map(|(_, bytes)| bytes).sum::<u64>()
     }
-    fn retain(&mut self, key: InputKey, record: Arc<PreparedInputRecord>) {
+    fn retain(&mut self, key: InputKey, record: Arc<PreparedInputRecord>, generation: u64) {
         if self.limit == 0 || record.bytes() > self.limit {
             return;
         }
-        if let Some(entry) = self.memory.get(&key) {
+        if let Some(entry) = self.memory.get_mut(&key) {
             if entry.record.payload.is_some() || record.payload.is_none() {
+                entry.generation = entry.generation.max(generation);
                 return;
             }
         }
@@ -861,6 +953,7 @@ impl Worker {
             MemoryEntry {
                 record,
                 touched: self.clock,
+                generation,
             },
         );
     }
@@ -898,7 +991,7 @@ impl Worker {
             self.budget.clear_input_pressure_if(pressure);
         }
     }
-    fn write(&mut self, key: InputKey, record: Arc<PreparedInputRecord>) -> bool {
+    fn write(&mut self, key: InputKey, record: Arc<PreparedInputRecord>, generation: u64) -> bool {
         let Some(dir) = self.directory.clone() else {
             return true;
         };
@@ -906,11 +999,10 @@ impl Worker {
             self.stats.lock().unwrap().skipped += 1;
             return true;
         }
-        if self
-            .disk
-            .get(&key)
-            .is_some_and(|entry| entry.has_payload || record.payload.is_none())
+        if let Some(entry) = self.disk.get_mut(&key)
+            && (entry.has_payload || record.payload.is_none())
         {
+            entry.generation = entry.generation.max(generation);
             return true;
         }
         let bytes = HEADER as u64
@@ -939,6 +1031,7 @@ impl Worker {
                         bytes,
                         touched: self.clock,
                         has_payload: record.payload.is_some(),
+                        generation,
                     },
                 ) {
                     self.budget.release_input(previous.bytes);
@@ -1683,6 +1776,260 @@ mod tests {
         assert!(crate::testing::directory_lock(&dir.0).is_err());
         drop(store);
         assert!(crate::testing::directory_lock(&dir.0).is_ok());
+    }
+
+    #[test]
+    fn invalidate_under_full_queue_is_not_overwritten_by_earlier_queued_put() {
+        let dir = Directory::new();
+        let staging = Arc::new(Mutex::new(Staging {
+            limit: 1 << 20,
+            queued: 0,
+            leases: Vec::new(),
+        }));
+        let stats = Arc::new(Mutex::new(InputStats {
+            memory_limit: 1 << 20,
+            ..InputStats::default()
+        }));
+        let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
+        let invalidations: Arc<Mutex<Vec<(InputKey, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (sender, receiver) = mpsc::sync_channel(QUEUE);
+        let worker = Worker::new(
+            1 << 20,
+            Some(dir.0.clone()),
+            DiskBudget::new(1 << 20, 0),
+            stats.clone(),
+            staging.clone(),
+            None,
+        )
+        .unwrap();
+
+        let target = indexed_key(0xbb, 1);
+        let rec = record(true);
+        let res = Reservation::new(&staging, rec.bytes()).unwrap();
+        stats.lock().unwrap().queued += 1;
+        sender
+            .try_send(Job::Put(target, rec.clone(), res, 1))
+            .unwrap();
+        for i in 1..QUEUE {
+            let r = Reservation::new(&staging, rec.bytes()).unwrap();
+            stats.lock().unwrap().queued += 1;
+            sender
+                .try_send(Job::Put(
+                    indexed_key(0xcc, i as u64),
+                    rec.clone(),
+                    r,
+                    1 + i as u64,
+                ))
+                .unwrap();
+        }
+        // Mirrors InputStore::invalidate(target) when the bounded QUEUE=8 channel is full:
+        let inv_gen = QUEUE as u64 + 1;
+        invalidations.lock().unwrap().push((target, inv_gen));
+        assert!(sender.try_send(Job::Invalidate(target, inv_gen)).is_err());
+
+        drop(sender);
+        worker.run(receiver, waiters, invalidations);
+
+        assert!(
+            !dir.0.join(file_name(&target)).exists(),
+            "earlier queued Job::Put resurrected invalidated key on disk"
+        );
+        let final_stats = *stats.lock().unwrap();
+        assert_eq!(final_stats.queued, 0);
+        assert_eq!(final_stats.disk_records, QUEUE - 1);
+        assert_eq!(final_stats.memory_records, QUEUE - 1);
+    }
+
+    #[test]
+    fn newer_put_after_full_queue_invalidation_is_retained_while_stale_put_is_discarded() {
+        let dir = Directory::new();
+        let staging = Arc::new(Mutex::new(Staging {
+            limit: 1 << 20,
+            queued: 0,
+            leases: Vec::new(),
+        }));
+        let stats = Arc::new(Mutex::new(InputStats {
+            memory_limit: 1 << 20,
+            ..InputStats::default()
+        }));
+        let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
+        let invalidations: Arc<Mutex<Vec<(InputKey, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (sender, receiver) = mpsc::sync_channel(QUEUE);
+        let worker = Worker::new(
+            1 << 20,
+            Some(dir.0.clone()),
+            DiskBudget::new(1 << 20, 0),
+            stats.clone(),
+            staging.clone(),
+            None,
+        )
+        .unwrap();
+
+        let target = indexed_key(0xdd, 1);
+        let stale = Arc::new(PreparedInputRecord {
+            metadata: Arc::from(&b"stale-meta"[..]),
+            payload: Some(Arc::new(b"stale-payload".to_vec())),
+        });
+        let fresh = Arc::new(PreparedInputRecord {
+            metadata: Arc::from(&b"fresh-meta"[..]),
+            payload: Some(Arc::new(b"fresh-payload".to_vec())),
+        });
+
+        let r1 = Reservation::new(&staging, stale.bytes()).unwrap();
+        stats.lock().unwrap().queued += 1;
+        sender.try_send(Job::Put(target, stale, r1, 1)).unwrap();
+
+        // Invalidate at generation 2 (side-band entry simulates dropped Job::Invalidate).
+        invalidations.lock().unwrap().push((target, 2));
+
+        // Newer insert at generation 3 must survive the earlier generation-2 invalidation.
+        let r2 = Reservation::new(&staging, fresh.bytes()).unwrap();
+        stats.lock().unwrap().queued += 1;
+        sender.try_send(Job::Put(target, fresh, r2, 3)).unwrap();
+
+        // Read back via Job::Get to verify the fresh record is served from memory/disk.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        waiters
+            .lock()
+            .unwrap()
+            .insert((target, true, 3), vec![reply_tx]);
+        stats.lock().unwrap().queued += 1;
+        sender.try_send(Job::Get(target, true, 3)).unwrap();
+
+        drop(sender);
+        worker.run(receiver, waiters, invalidations);
+
+        let loaded = reply_rx.recv().unwrap().expect("fresh record missing");
+        assert_eq!(loaded.metadata.as_ref(), b"fresh-meta");
+        assert_eq!(
+            loaded.payload.as_deref().map(Vec::as_slice),
+            Some(b"fresh-payload".as_slice())
+        );
+        assert_eq!(stats.lock().unwrap().queued, 0);
+    }
+
+    #[test]
+    fn invalidated_tombstones_are_pruned_on_invalidate_and_get_traffic() {
+        let dir = Directory::new();
+        let staging = Arc::new(Mutex::new(Staging {
+            limit: 1 << 20,
+            queued: 0,
+            leases: Vec::new(),
+        }));
+        let stats = Arc::new(Mutex::new(InputStats {
+            memory_limit: 1 << 20,
+            ..InputStats::default()
+        }));
+        let waiters: Waiters = Arc::new(Mutex::new(HashMap::new()));
+        let invalidations: Arc<Mutex<Vec<(InputKey, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut pending: std::collections::VecDeque<PendingPut> = std::collections::VecDeque::new();
+        let mut worker = Worker::new(
+            1 << 20,
+            Some(dir.0.clone()),
+            DiskBudget::new(1 << 20, 0),
+            stats.clone(),
+            staging.clone(),
+            None,
+        )
+        .unwrap();
+
+        // Normal Job::Invalidate drains its own side-band entry and prunes it immediately,
+        // leaving no residual side-band entry to re-insert on the next loop iteration.
+        let key_inv = indexed_key(0xe1, 1);
+        invalidations.lock().unwrap().push((key_inv, 1));
+        stats.lock().unwrap().queued += 1;
+        worker.handle_job(
+            Job::Invalidate(key_inv, 1),
+            &waiters,
+            &invalidations,
+            &mut pending,
+        );
+        assert!(invalidations.lock().unwrap().is_empty());
+        assert!(worker.invalidated.is_empty());
+        worker.drain_invalidations(&invalidations, &mut pending);
+        assert!(worker.invalidated.is_empty());
+
+        // Under steady Job::Get traffic without idle Timeout or Job::Put, tombstones with
+        // inv_gen <= epoch are pruned while tombstones with inv_gen > epoch remain until
+        // a Put or Get advances past them.
+        let key_old = indexed_key(0xe2, 2);
+        let key_future = indexed_key(0xe3, 3);
+        let key_lookup = indexed_key(0xe4, 4);
+        invalidations.lock().unwrap().push((key_old, 2));
+        invalidations.lock().unwrap().push((key_future, 5));
+
+        stats.lock().unwrap().queued += 1;
+        worker.handle_job(
+            Job::Get(key_lookup, false, 3),
+            &waiters,
+            &invalidations,
+            &mut pending,
+        );
+        assert!(
+            !worker.invalidated.contains_key(&key_old),
+            "Job::Get at epoch 3 must prune tombstone at generation 2"
+        );
+        assert_eq!(
+            worker.invalidated.get(&key_future),
+            Some(&5),
+            "Job::Get at epoch 3 must retain tombstone at generation 5"
+        );
+
+        // A stale Job::Put at generation 4 arriving after Get(epoch=3) is still blocked.
+        let stale = record(true);
+        let res = Reservation::new(&staging, stale.bytes()).unwrap();
+        stats.lock().unwrap().queued += 1;
+        worker.handle_job(
+            Job::Put(key_future, stale, res, 4),
+            &waiters,
+            &invalidations,
+            &mut pending,
+        );
+        assert!(!dir.0.join(file_name(&key_future)).exists());
+        assert_eq!(worker.invalidated.get(&key_future), Some(&5));
+
+        // Once a Job::Get reaches epoch 5, the generation-5 tombstone is pruned.
+        stats.lock().unwrap().queued += 1;
+        worker.handle_job(
+            Job::Get(key_lookup, false, 5),
+            &waiters,
+            &invalidations,
+            &mut pending,
+        );
+        assert!(
+            worker.invalidated.is_empty(),
+            "Job::Get at epoch 5 must prune tombstone at generation 5"
+        );
+        assert_eq!(stats.lock().unwrap().queued, 0);
+    }
+
+    #[test]
+    fn insert_with_advances_generation_like_insert() {
+        let dir = Directory::new();
+        let sample = record(true);
+        let bytes = HEADER as u64
+            + sample.metadata.len() as u64
+            + sample.payload.as_ref().unwrap().len() as u64;
+        let budget = DiskBudget::new(bytes * 8, 0);
+        let store = InputStore::start(bytes * 8, Some(dir.0.clone()), budget).unwrap();
+
+        let before = store
+            .owner
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let key = indexed_key(0xaa, 1);
+        let inserted = store
+            .insert_with(key, bytes, || Ok((*sample).clone()))
+            .unwrap();
+        assert!(inserted);
+        let after = store
+            .owner
+            .generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        assert!(
+            after > before,
+            "insert_with did not advance generation ({before} -> {after})"
+        );
     }
 
     #[test]

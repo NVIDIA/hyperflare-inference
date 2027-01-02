@@ -395,6 +395,7 @@ mod tests {
             &sysfs.join("params"),
             &sysfs.join("cmdline"),
             roce,
+            Default::default(),
             |roce| {
                 roce_fabric::discover_in(&sysfs.join("class/infiniband"), roce, prefix, |_| {
                     Default::default()

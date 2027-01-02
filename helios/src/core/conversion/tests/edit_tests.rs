@@ -81,7 +81,8 @@ fn editable_fixture(scratch: &Scratch, key: &signature::Ed25519KeyPair) -> Fixtu
         )
         .unwrap();
     writer.finish().unwrap();
-    fs::rename(temp, source.directory.join("model.safetensors")).unwrap();
+    drop(meta);
+    crate::core::cache::replace_sealed(&temp, &source.directory.join("model.safetensors"));
     source
 }
 

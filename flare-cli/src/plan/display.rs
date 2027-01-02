@@ -133,11 +133,19 @@ impl fmt::Display for Plan {
             )?;
         }
         writeln!(f, "\nServing")?;
-        writeln!(
-            f,
-            "Server       {} · {} scheduler",
-            self.bind, self.scheduler_policy
-        )?;
+        if self.cuda_stream_priority == "normal" {
+            writeln!(
+                f,
+                "Server       {} · {} scheduler",
+                self.bind, self.scheduler_policy
+            )?;
+        } else {
+            writeln!(
+                f,
+                "Server       {} · {} scheduler · {} stream priority",
+                self.bind, self.scheduler_policy, self.cuda_stream_priority
+            )?;
+        }
         writeln!(
             f,
             "Context      {} tokens · prefill chunk {} {}",

@@ -17,6 +17,7 @@ from unittest import mock
 
 import pytest
 
+from ignition.declaration import Checkpoint
 from ignition.preparation import checkpoint_source as transport
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.runtime_core import FileSource
@@ -1440,7 +1441,14 @@ def test_local_checkpoint_two_directory_partial_cache_fallback(tmp_path):
     rank0_dir = tmp_path / "rank0"
     (shard_a, off_a, payload_a), (shard_b, off_b, payload_b) = _two_shard_checkpoint(rank0_dir, nested=False)
     repo, rev = "Org/Model-V4", "2233445566778899001122334455667788990011"
-    desc = SimpleNamespace(repository=repo, revision=rev, overlay=None)
+    desc = Checkpoint(
+        alias="test-model-v4",
+        repository=repo,
+        revision=rev,
+        architecture="TestModel",
+        stored_bytes=1,
+        device_bytes=1,
+    )
 
     # Empty exact-spelling snapshot dir + complete differently capitalized Hub cache dir.
     hub_cache = tmp_path / "hub-two-dir"
@@ -1504,7 +1512,14 @@ def test_local_checkpoint_shared_commit_predicate_mixed_case(tmp_path):
     repo = "Org/Model-Mixed"
     mixed_rev = "AbCdEf0123456789aBcDeF0123456789AbCdEf01"
     lower_rev = mixed_rev.lower()
-    desc = SimpleNamespace(repository=repo, revision=mixed_rev, overlay=None)
+    desc = Checkpoint(
+        alias="test-model-mixed",
+        repository=repo,
+        revision=mixed_rev,
+        architecture="TestModel",
+        stored_bytes=1,
+        device_bytes=1,
+    )
 
     assert is_commit_sha(mixed_rev)
     assert is_commit_sha(lower_rev)

@@ -523,6 +523,7 @@ fn execution_manifest_with_grammar_mode(
         peer_copy_graphs: Vec::new(),
         video_outputs: Vec::new(),
         audio_output_graphs: Vec::new(),
+        stream_priority: Default::default(),
         tuning_graphs,
         persistent_workers,
     })

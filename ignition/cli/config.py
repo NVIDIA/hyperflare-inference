@@ -24,7 +24,7 @@ DEFAULT_PATH = Path("~/.config/flare/config.toml")
 _SECTIONS = {
     "publishing": {"signing_key": str, "namespace": str, "official_source": str},
     "server": {"host": str, "port": int, "api_key": str, "api_key_file": str, "allowed_origins": list, "advertise": bool,
-               "scheduler_policy": str, "thinking_token_budget": int,
+               "scheduler_policy": str, "cuda_stream_priority": str, "thinking_token_budget": int,
                "scheduler_checkpoint_extra_work_fraction": (int, float),
                "sleep_on_idle": str, "sleep_on_idle_level": str, "wake_on_request": bool,
                "prefill_servers": list, "prefill_handoff_policy": str, "prefill_api_key_file": str},
@@ -42,6 +42,7 @@ _SECTIONS = {
               "embedding_table_share": str},
     "roce": {"devices": list, "traffic_class": int},
     "updates": {"auto": bool},
+    "doctor": {"disable_pcie_relaxed_ordering_failure": bool},
 }
 # A host opens at most this many RoCE devices (`roce_fabric::MAX_DEVICES` in Helios).
 _MAX_ROCE_DEVICES = 4
@@ -52,6 +53,7 @@ _BUILT_IN = {
     "server.allowed_origins": (),
     "server.advertise": True,
     "server.scheduler_policy": "balanced",
+    "server.cuda_stream_priority": "normal",
     "server.thinking_token_budget": None,
     "server.scheduler_checkpoint_extra_work_fraction": 0.05,
     "server.sleep_on_idle": "off",
@@ -90,6 +92,7 @@ _BUILT_IN = {
     "roce.devices": (),
     "roce.traffic_class": 0,
     "updates.auto": True,
+    "doctor.disable_pcie_relaxed_ordering_failure": False,
 }
 
 
@@ -438,6 +441,8 @@ class Configuration:
                 raise UsageError(f"{path}: {key} in [{section}] must be {name}")
             if key == "scheduler_policy" and value.strip() not in ("", "balanced", "throughput", "interactive"):
                 raise UsageError(f"{path}: scheduler_policy in [{section}] must be balanced, throughput, or interactive")
+            if key == "cuda_stream_priority" and value.strip() not in ("", "normal", "high", "low"):
+                raise UsageError(f"{path}: cuda_stream_priority in [{section}] must be normal, high, or low")
             if key == "embedding_table_storage" and value.strip().lower() not in ("", "auto", "disk", "ram"):
                 raise UsageError(f"{path}: embedding_table_storage in [{section}] must be auto, disk, or ram")
             if key == "served_model_name" and not value.strip():

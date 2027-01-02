@@ -1,5 +1,6 @@
 //! Typed host configuration independent of frontend argument parsing.
 use flare_helios::{
+    StreamPriority,
     engram::Storage,
     execution::{IdleSleepLevel, parse_sleep_on_idle, roce_fabric},
     offload::{
@@ -28,6 +29,7 @@ pub struct Configuration {
     pub prefix_cache: PrefixCache,
     pub paths: Paths,
     pub roce: Roce,
+    pub doctor: Doctor,
     pub preparation: Preparation,
     pub updates: Updates,
 }
@@ -45,6 +47,7 @@ pub struct Server {
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,
     pub scheduler_policy: Option<String>,
+    pub cuda_stream_priority: Option<String>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<String>,
@@ -107,6 +110,14 @@ pub struct Roce {
     pub devices: Vec<String>,
     /// DSCP in the upper six bits and ECN in the lower two; absent or 0 sends best-effort traffic.
     pub traffic_class: u8,
+}
+
+/// Host-specific diagnostics for `flare doctor` and `flare run` preflight.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Doctor {
+    /// Suppress the PCIe Relaxed Ordering failure without changing the driver setting or required checks.
+    pub disable_pcie_relaxed_ordering_failure: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -182,6 +193,7 @@ impl Configuration {
             );
         }
         configuration.scheduler_policy()?;
+        configuration.cuda_stream_priority()?;
         if configuration
             .server
             .scheduler_checkpoint_extra_work_fraction
@@ -455,6 +467,17 @@ impl Configuration {
             )
             .into()),
         }
+    }
+
+    pub fn cuda_stream_priority(&self) -> Result<Option<StreamPriority>, Failure> {
+        let Some(raw) = nonempty(self.server.cuda_stream_priority.as_deref()) else {
+            return Ok(None);
+        };
+        let normalized = raw.trim();
+        normalized
+            .parse::<StreamPriority>()
+            .map(Some)
+            .map_err(|error| format!("server.cuda_stream_priority: {error}").into())
     }
 
     pub fn memory_limit(&self) -> Result<Option<MemoryLimit>, Failure> {
@@ -790,6 +813,20 @@ embedding_table_storage = "disk"
         assert_eq!(
             padded_kv.kv_cache_limit().unwrap(),
             Some(KvCacheLimit::Concurrency)
+        );
+        let prio_cfg =
+            Configuration::parse("[server]\ncuda_stream_priority = \" high \"\n").unwrap();
+        assert_eq!(
+            prio_cfg.cuda_stream_priority().unwrap(),
+            Some(StreamPriority::High)
+        );
+        assert!(Configuration::parse("[server]\ncuda_stream_priority = \"HIGH\"\n").is_err());
+        assert_eq!(
+            Configuration::parse("[server]\ncuda_stream_priority = \"\"\n")
+                .unwrap()
+                .cuda_stream_priority()
+                .unwrap(),
+            None
         );
         // `[paths].audio_default_voice` expands leading `~` and treats blank strings as unset.
         let with_voice =

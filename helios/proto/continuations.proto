@@ -95,6 +95,7 @@ message MessagePart {
     ToolCallPart tool_call = 3;
     ToolResultPart tool_result = 4;
     string image_url = 5;
+    string audio_url = 6;
   }
 }
 

@@ -93,7 +93,12 @@ allocation requires adaptive selection.
   evaluates causal confidence, and admits the highest joint-probability
   frontier step within `P` (ties: shorter prefix, original slot) without
   altering cohort membership; frozen host prices rank cohorts, not the GPU
-  frontier.
+  frontier. On cores with GPU prefix allocation, admission mixes the model
+  inputs that identify a prompt into the device RNG key: tokens, each
+  conditioning event's position and identity, core parameters, language index
+  and reference audio. This separates the random draws of prompts that share a
+  request seed. With reference audio, the caller's cache salt also enters the
+  key. Without it, the salt doesn't change the draws.
 
 Both paths price the complete physical program including unused rows and never
 split proposal/verification dispatches or retain proposals across rounds.
@@ -666,7 +671,8 @@ allows and is readmitted with its history and remaining output budget (eviction
 can require recomputing history; shared handling extends text-position and
 image-index metadata before readmission). Output stream, stop/grammar state,
 and penalty counts continue; device RNG restarts from a seed derived from
-request seed and pre-preemption generated count. Requests exceeding the whole
+request seed and pre-preemption generated count, which cores with GPU prefix
+allocation mix with the prompt inputs again at readmission. Requests exceeding the whole
 pool end at that length. Image and conditioned requests retain reconstructible
 sources and re-plan image work from the restored endpoint
 ([multimodal identity](gpu-prefix-cache.md#multimodal-identity)).

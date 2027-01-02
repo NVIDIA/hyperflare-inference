@@ -1823,15 +1823,14 @@ fn preferred_unix_shell() -> &'static str {
 
 fn kill_pty_process_group(child: &mut dyn portable_pty::Child) {
     #[cfg(unix)]
-    if let Some(pid) = child.process_id() {
-        // PTY children start their own session (`pgid == pid`), so signalling `-pid` tears down
-        // wrapper shells and subprocesses together instead of leaving an orphan holding a mount.
-        let _ = std::process::Command::new("/bin/kill")
-            .args(["-KILL", &format!("-{pid}")])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+    if let Some(pid) = child.process_id()
+        && let Ok(pgid) = libc::pid_t::try_from(pid)
+        && pgid > 1
+    {
+        // PTY children start their own session (`pgid == pid`), so signalling `pgid` directly via
+        // `libc::killpg` tears down wrapper shells and subprocesses together without spawning
+        // `/bin/kill` (where `procps-ng` without `--` parses `-{pid}` into `kill(-1, SIGKILL)`).
+        let _ = unsafe { libc::killpg(pgid, libc::SIGKILL) };
     }
     let _ = child.kill();
 }
@@ -5819,6 +5818,104 @@ mod tests {
                 "{tool_name} should preserve the exact resolver I/O error ({expected_err}), got: {}",
                 out.content
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_pty_process_group_terminates_session_descendants_and_ignores_unsafe_pids() {
+        #[derive(Debug)]
+        struct StubChild {
+            pid: Option<u32>,
+            killed: bool,
+        }
+        impl portable_pty::ChildKiller for StubChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.killed = true;
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+                Box::new(StubChild {
+                    pid: self.pid,
+                    killed: self.killed,
+                })
+            }
+        }
+        impl portable_pty::Child for StubChild {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(None)
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
+            }
+            fn process_id(&self) -> Option<u32> {
+                self.pid
+            }
+        }
+
+        // Degenerate or overflowing PIDs (`0`, `1`, `u32::MAX` -> `-1`) must never signal the
+        // caller's own process group (`0`), init (`1`), or every process owned by the UID (`-1`).
+        for unsafe_pid in [None, Some(0), Some(1), Some(u32::MAX)] {
+            let mut stub = StubChild {
+                pid: unsafe_pid,
+                killed: false,
+            };
+            kill_pty_process_group(&mut stub);
+            assert!(stub.killed);
+        }
+
+        // Real PTY session leader + background descendant share `pgid == leader_pid` and both die.
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let pid_file = tmp.path().join("grandchild.pid");
+        let mut cmd = CommandBuilder::new(preferred_unix_shell());
+        cmd.args([
+            "-c",
+            &format!(
+                "sleep 60 </dev/null >/dev/null 2>&1 & echo $! > {}; wait",
+                pid_file.display()
+            ),
+        ]);
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let grandchild_pid: libc::pid_t = loop {
+            if let Ok(raw) = fs::read_to_string(&pid_file)
+                && let Ok(parsed) = raw.trim().parse::<libc::pid_t>()
+                && parsed > 1
+            {
+                break parsed;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for PTY grandchild PID file"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        kill_pty_process_group(child.as_mut());
+        let _ = child.wait();
+
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = unsafe { libc::kill(grandchild_pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            assert!(
+                Instant::now() < reap_deadline,
+                "PTY grandchild {grandchild_pid} survived kill_pty_process_group"
+            );
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }

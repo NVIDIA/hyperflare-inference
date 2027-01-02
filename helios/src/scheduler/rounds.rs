@@ -582,7 +582,7 @@ impl RequestScheduler {
     }
 
     /// Whether the model reports per-depth confidence on the GPU rather than leaving it to host estimates.
-    pub(super) fn gpu_confidence(&self) -> bool {
+    pub(crate) fn gpu_confidence(&self) -> bool {
         self.capabilities.speculative_allocations.iter().any(|shape| shape.4 == crate::execution::PrefixAllocation::Gpu)
     }
 

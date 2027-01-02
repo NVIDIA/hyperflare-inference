@@ -37,7 +37,7 @@ pub mod startup;
 #[cfg(feature = "frontend")]
 pub mod frontend;
 
-pub use cuda::current_context;
+pub use cuda::{StreamPriority, current_context};
 pub use flare_eos::{
     FileReadAt, allocate_aligned, direct_reopen, free_aligned, free_space, page_size,
     raise_open_file_limit, release_page_cache, release_page_cache_range, thp, total_host_memory,

@@ -13,16 +13,84 @@ own patches.
 import hashlib
 import os
 import sys
+from collections.abc import Mapping
 from importlib import util
 from pathlib import Path
 
 from ignition import runtime_patches
+from ignition.errors import UsageError
 
 _DLL_DIRECTORIES = []
 _DEFAULT_LINUX_CUDA = Path("/usr/local/cuda")
+ALLOC_CONF_VARS = ("PYTORCH_CUDA_ALLOC_CONF", "PYTORCH_ALLOC_CONF")
 # The host's `[roce]` selection, recorded by `apply` for the preparation transports in this process.
 _roce_devices: tuple[str, ...] = ()
 _roce_traffic_class: int = 0
+
+
+def _split_top_level_entries(raw: str) -> list[str]:
+    """Split comma-delimited allocator settings while ignoring commas inside ``[...]``."""
+    entries: list[str] = []
+    start = 0
+    depth = 0
+    for index, char in enumerate(raw):
+        if char == "[":
+            depth += 1
+        elif char == "]" and depth > 0:
+            depth -= 1
+        elif char == "," and depth == 0:
+            entries.append(raw[start:index])
+            start = index + 1
+    entries.append(raw[start:])
+    return entries
+
+
+def expandable_segments_env(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return the active allocator env var name when PyTorch enables ``expandable_segments``.
+
+    Follows PyTorch's ``AcceleratorAllocatorConfig`` env precedence and ``ConfigTokenizer``
+    semantics: ``PYTORCH_CUDA_ALLOC_CONF`` shadows ``PYTORCH_ALLOC_CONF`` whenever present
+    (even if empty), top-level ``key:value`` entries are comma-separated outside ``[...]``
+    with whitespace stripped, boolean tokens are case-sensitive ``True``/``False``, and the
+    last setting wins.
+    """
+    env = os.environ if environ is None else environ
+    active_var = None
+    raw = None
+    for candidate in ALLOC_CONF_VARS:
+        if candidate in env:
+            active_var = candidate
+            raw = env[candidate]
+            break
+    if active_var is None or not raw:
+        return None
+    enabled = False
+    for entry in _split_top_level_entries(raw):
+        key, sep, value = entry.partition(":")
+        if not sep or key.strip() != "expandable_segments":
+            continue
+        parsed = value.strip()
+        if parsed == "True":
+            enabled = True
+        elif parsed == "False":
+            enabled = False
+    return active_var if enabled else None
+
+
+def expandable_segments_error_message(var_name: str) -> str:
+    """Format the actionable rejection message for ``expandable_segments:True``."""
+    return (
+        f"{var_name} enables expandable_segments:True, which backs PyTorch CUDA allocations "
+        "with driver VMM pointers whose CU_POINTER_ATTRIBUTE_CONTEXT is null during native core "
+        f"capture; unset {var_name} or set expandable_segments:False before exporting"
+    )
+
+
+def reject_expandable_segments(environ: Mapping[str, str] | None = None) -> None:
+    """Fail fast before core export/rebuild if PyTorch expandable segments are enabled."""
+    var_name = expandable_segments_env(environ)
+    if var_name is not None:
+        raise UsageError(expandable_segments_error_message(var_name))
 
 
 def roce_devices() -> tuple[str, ...]:

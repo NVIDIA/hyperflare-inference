@@ -1049,6 +1049,7 @@ def export(args) -> int:
 
         if not bind_parent_death_signal(parent_pid):
             return 1
+    environment.reject_expandable_segments()
     configuration = Configuration.load(args.config)
     _check_host_shape(args)
     model = resolve_model(configuration, args.model)
@@ -1229,7 +1230,8 @@ def _export_hosts(args, *, destination=None, weight_source=None):
                                 checkpoint_fabric=_checkpoint_fabric(args),
                                 checkpoint_token_file=(str(args.checkpoint_token_file) if getattr(args, "checkpoint_token_file", None) is not None else configuration.get("preparation.checkpoint_token_file").value),
                                 b12x_environment=model.recipe.b12x_environment,
-                                listener_fd=getattr(args, "rendezvous_fd", None))
+                                listener_fd=getattr(args, "rendezvous_fd", None),
+                                exporting=True)
     rendezvous_owned = True
     try:
         with phase(progress, "Wait for tensor-parallel hosts") as stage:

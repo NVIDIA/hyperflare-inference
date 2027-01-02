@@ -1510,6 +1510,8 @@ struct Resources {
     grammar_delivery: Option<crate::grammar_delivery::Transfers>,
     input_copies: InputCopyBatches,
     queued_copy: Option<crate::queued_copy::QueuedCopy>,
+    #[cfg(target_os = "linux")]
+    integrated: bool,
     park_mode: ParkMode,
 }
 
@@ -1624,9 +1626,11 @@ impl GraphExecutor {
             .max()
             .unwrap_or(0)
             .saturating_mul(manifest.request_capacity());
-        let model = Stream::open(manifest.context, manifest.device)?;
-        let copy = Stream::open(manifest.context, manifest.device)?;
-        // Load and probe NVENC after `Stream::open` has bound and verified `manifest.context`.
+        let model =
+            Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
+        let copy =
+            Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
+        // Load and probe NVENC after `Stream::open_with_priority` has bound and verified `manifest.context`.
         let nvenc = if rank_zero && !video_dimensions.is_empty() {
             let lib = tinymp4::NvencLibrary::load().map_err(|error| {
                 Error::execution(
@@ -1635,7 +1639,7 @@ impl GraphExecutor {
                 )
             })?;
             for (width, height) in video_dimensions {
-                // SAFETY: `Stream::open` has bound and validated `manifest.context` for this rank.
+                // SAFETY: `Stream::open_with_priority` has bound and validated `manifest.context` for this rank.
                 unsafe {
                     lib.probe_h264_nv12(
                         manifest.context as *mut std::ffi::c_void,
@@ -1823,6 +1827,8 @@ impl GraphExecutor {
                 grammar_delivery,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
                 queued_copy,
+                #[cfg(target_os = "linux")]
+                integrated: is_integrated,
                 park_mode,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
@@ -2072,6 +2078,21 @@ impl GraphExecutor {
                 )
             })?;
             control.start()?;
+        }
+        #[cfg(target_os = "linux")]
+        if self
+            .resources
+            .as_ref()
+            .is_some_and(|resources| resources.integrated)
+        {
+            // Compaction that tries to migrate this process's pages slows work on a GPU that
+            // shares host memory. Startup tuning has already created the serving mappings.
+            if let Err(error) = flare_eos::lock_memory_against_compaction() {
+                eprintln!(
+                    "warning: vm.compact_unevictable_allowed is 0 but host memory could not be \
+                     locked against compaction: {error}; raise RLIMIT_MEMLOCK"
+                );
+            }
         }
         self.startup_ready = true;
         Ok(())
@@ -5412,7 +5433,7 @@ mod confidence_tests {
                     rank_zero_only: true,
                 }],
             }],
-            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(),
+            peer_copy_graphs: vec![], video_outputs: Vec::new(), audio_output_graphs: Vec::new(), stream_priority: Default::default(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
@@ -5741,6 +5762,7 @@ mod confidence_tests {
             peer_copy_graphs: vec![],
             video_outputs: Vec::new(),
             audio_output_graphs: Vec::new(),
+            stream_priority: Default::default(),
             tuning_graphs: vec![TuningGraphDescriptor {
                 name: "startup_tune".into(),
                 handle: tuning_executable as usize,
@@ -6316,6 +6338,7 @@ mod confidence_tests {
                 fps: FPS,
             }],
             audio_output_graphs: Vec::new(),
+            stream_priority: Default::default(),
             tuning_graphs: vec![],
             persistent_workers: vec![],
             engram: None,
