@@ -70,34 +70,34 @@ impl<O> Drop for HostFiller<O> {
 
 impl<O: Send + 'static> HostFiller<O> {
     pub(crate) fn start(wake: Arc<Notify>) -> std::io::Result<Self> {
+        Self::start_named(wake, "selene-host-fill")
+    }
+
+    pub(crate) fn start_named(wake: Arc<Notify>, name: &str) -> std::io::Result<Self> {
         let (jobs, rx) = mpsc::channel::<FillJob<O>>();
         let (tx, done) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name("selene-host-fill".into())
-            .spawn(move || {
-                while let Ok(job) = rx.recv() {
-                    let result =
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.work)) {
-                            Ok(result) => result,
-                            Err(payload) => {
-                                if let Err(secondary) =
-                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        drop(payload)
-                                    }))
-                                {
-                                    std::mem::forget(secondary);
-                                }
-                                Err(crate::Error::new("host fill worker panicked"))
-                            }
-                        };
-                    let _ = tx.send(FillDone {
-                        owner: job.owner,
-                        window: job.window,
-                        result,
-                    });
-                    wake.notify_one();
-                }
-            })?;
+        let thread = thread::Builder::new().name(name.into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.work))
+                {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        if let Err(secondary) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                        {
+                            std::mem::forget(secondary);
+                        }
+                        Err(crate::Error::new("host fill worker panicked"))
+                    }
+                };
+                let _ = tx.send(FillDone {
+                    owner: job.owner,
+                    window: job.window,
+                    result,
+                });
+                wake.notify_one();
+            }
+        })?;
         Ok(Self {
             jobs: Some(jobs),
             done,
