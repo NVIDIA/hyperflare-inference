@@ -93,6 +93,10 @@ class CompletionOutputs:
         for value in (prompt, decode):
             if value.token_capacity != self.token_capacity:
                 raise ValueError("mixed completion roles must share a token capacity")
+            if value.logprobs.shape != self.logprobs.shape:
+                raise ValueError("mixed completion roles must share logprobs geometry")
+        if not (self.logprobs.is_contiguous() and prompt.logprobs.is_contiguous() and decode.logprobs.is_contiguous()):
+            raise ValueError("mixed completion logprobs tensors must be contiguous")
         tokens = self.token_capacity
         slots = torch.arange(self.records.shape[1], device=self.records.device)
         role = slots == prompt_slot
@@ -104,11 +108,13 @@ class CompletionOutputs:
             mask = role.view(1, -1, *([1] * (output.ndim - 2)))
             output.index_copy_(0, index, torch.where(mask,
                 -1. if output is self.speculative_survival else a.index_select(0, index), b.index_select(0, index)))
-        from .logprobs import _merge
+        from .logprobs import _MERGE_COPY_BLOCK, _merge
+        fields = self.logprobs.shape[-1]
         torch.library.wrap_triton(_merge)[(self.records.shape[1], tokens)](
-            self.logprobs, prompt.logprobs, decode.logprobs, self.token_id_counts,
-            prompt_slot, frame, self.records.shape[1], LOGPROB_FIELDS,
-            tokens, MAX_TOP_LOGPROBS, 512,
+            self.logprobs, prompt.logprobs, decode.logprobs, self.requested,
+            self.token_id_counts, prompt_slot, frame, self.records.shape[1],
+            fields, tokens, MAX_TOP_LOGPROBS, MAX_LOGPROB_TOKEN_IDS,
+            _MERGE_COPY_BLOCK,
         )
 
 

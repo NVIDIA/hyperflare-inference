@@ -27,6 +27,12 @@ def test_mixed_roles_merge_only_the_active_frame(tokens):
     decode.logprobs.fill_(22)
     outputs.records.fill_(-7)
     outputs.logprobs.fill_(-8)
+    # Slot 0: decode requested natural top-20 (42 fields).
+    # Slot 1: decode NOT requested (must remain untouched at -8).
+    # Slot 2: prompt requested with 35 explicit IDs (72 fields within the 512-lane wave).
+    # Slot 3: decode requested with overflowing count (clamped safely to 258 fields, exercising the masked upper half of the 512-lane wave).
+    outputs.requested.copy_(torch.tensor([1, 0, 1, 1], dtype=torch.int32, device='cuda'))
+    outputs.token_id_counts.copy_(torch.tensor([0, 128, 35, 999], dtype=torch.int32, device='cuda'))
     if tokens > 1:
         prompt.speculative_survival.fill_(.9)
         decode.speculative_survival.fill_(.5)
@@ -34,14 +40,22 @@ def test_mixed_roles_merge_only_the_active_frame(tokens):
     assert torch.all(outputs.records[0] == -7)
     assert torch.all(outputs.logprobs[0] == -8)
     assert torch.all(outputs.records[1, 2] == 11)
-    assert torch.all(outputs.logprobs[1, 2, :, :42] == 12)
     assert torch.all(outputs.records[1, [0, 1, 3]] == 21)
-    assert torch.all(outputs.logprobs[1, [0, 1, 3], :, :42] == 22)
-    assert torch.all(outputs.logprobs[1, :, :, 42:] == -8)
+    assert torch.all(outputs.logprobs[1, 0, :, :42] == 22)
+    assert torch.all(outputs.logprobs[1, 0, :, 42:] == -8)
+    assert torch.all(outputs.logprobs[1, 1] == -8)
+    assert torch.all(outputs.logprobs[1, 2, :, :72] == 12)
+    assert torch.all(outputs.logprobs[1, 2, :, 72:] == -8)
+    assert torch.all(outputs.logprobs[1, 3, :, :LOGPROB_FIELDS] == 22)
     if tokens > 1:
         assert torch.all(outputs.speculative_survival[0] == -1)
         assert torch.all(outputs.speculative_survival[1, 2] == -1)
         assert torch.all(outputs.speculative_survival[1, [0, 1, 3]] == .5)
+    # Prompt slot unrequested must also skip logprob copy completely.
+    outputs.logprobs.fill_(-8)
+    outputs.requested.zero_()
+    outputs.merge(prompt, decode, torch.tensor(2, device='cuda'), torch.tensor([1], dtype=torch.int32, device='cuda'))
+    assert torch.all(outputs.logprobs == -8)
     assert outputs.zero_ranges()
 
 
@@ -112,3 +126,19 @@ def test_private_completion_outputs_are_disjoint_and_accounted():
     ranges = outputs.zero_ranges()
     assert any(start <= prompt.records.data_ptr() < start + size for start, size in ranges)
     assert any(start <= decode.logprobs.data_ptr() < start + size for start, size in ranges)
+
+
+def test_merge_rejects_mismatched_logprobs_geometry_or_noncontiguous_layout():
+    from dataclasses import replace
+
+    outputs = CompletionOutputs.allocate((2, 4, 24), device="cpu")
+    prompt = CompletionOutputs.allocate((2, 1, 24), device="cpu")
+    decode = outputs.private()
+    with pytest.raises(ValueError, match="logprobs geometry"):
+        outputs.merge(prompt, decode, torch.tensor(0), torch.tensor([0], dtype=torch.int32))
+    wide = torch.empty((2, 4, outputs.token_capacity, LOGPROB_FIELDS * 2), dtype=torch.int32)
+    bad_prompt = replace(outputs.private(), logprobs=wide[..., ::2])
+    assert bad_prompt.logprobs.shape == outputs.logprobs.shape
+    assert not bad_prompt.logprobs.is_contiguous()
+    with pytest.raises(ValueError, match="contiguous"):
+        outputs.merge(bad_prompt, decode, torch.tensor(0), torch.tensor([0], dtype=torch.int32))

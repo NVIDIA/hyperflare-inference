@@ -244,15 +244,22 @@ class PreparedLogprobs:
             launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
 
 
+_MERGE_COPY_BLOCK = 512
+
+
 @triton.jit
-def _merge(Output, Prompt, Decode, Counts, PromptSlot, Frame,
+def _merge(Output, Prompt, Decode, Requested, Counts, PromptSlot, Frame,
            SLOTS: tl.constexpr, FIELDS: tl.constexpr, TOKENS: tl.constexpr,
-           TOP: tl.constexpr, BLOCK: tl.constexpr):
+           TOP: tl.constexpr, MAX_IDS: tl.constexpr, BLOCK: tl.constexpr):
     slot, col = tl.program_id(0), tl.program_id(1)
+    if tl.load(Requested + slot) == 0:
+        return
+    count = tl.minimum(tl.maximum(tl.load(Counts + slot), 0), MAX_IDS)
+    limit = tl.minimum(2 * (1 + tl.maximum(TOP, count)), FIELDS)
     field = tl.arange(0, BLOCK)
-    width = tl.maximum(TOP, tl.load(Counts + slot))
-    mask = field < 2 * (1 + width)
-    offset = ((tl.load(Frame) * SLOTS + slot) * TOKENS + col) * FIELDS + field
+    mask = field < limit
+    offset = (((tl.load(Frame).to(tl.int64) * SLOTS + slot.to(tl.int64)) * TOKENS
+               + col.to(tl.int64)) * FIELDS + field.to(tl.int64))
     if slot == tl.load(PromptSlot):
         value = tl.load(Prompt + offset, mask, other=0)
     else:
