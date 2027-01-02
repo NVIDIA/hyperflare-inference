@@ -13,8 +13,6 @@ use super::{
 };
 use crate::{Error, Failure, FrontendError, Result};
 
-const MAX_RESIZE_WORKING_BYTES: usize = 64 * 1024 * 1024;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SlicedCanvasPlan {
     pub thumb_pixel_size: (usize, usize),
@@ -283,13 +281,13 @@ impl Processor {
                     side_divisor,
                     true,
                 );
-                if resize::working_memory_bytes(width, height, tw, th)
-                    .is_none_or(|b| b > MAX_RESIZE_WORKING_BYTES)
-                {
-                    return Err(Error::frontend(FrontendError::Input(Failure::new(
-                        "sliced-canvas thumbnail resize exceeds working memory budget",
-                    ))));
-                }
+                resize::check_working_memory(
+                    width,
+                    height,
+                    tw,
+                    th,
+                    "sliced-canvas thumbnail resize exceeds working memory budget",
+                )?;
                 (tw, th, 0usize, 0usize, 0usize, 0usize)
             }
             Some((cols, rows)) => {
@@ -319,15 +317,20 @@ impl Processor {
                         "sliced-canvas refine height overflow",
                     )))
                 })?;
-                if resize::working_memory_bytes(width, height, tw, th)
-                    .is_none_or(|b| b > MAX_RESIZE_WORKING_BYTES)
-                    || resize::working_memory_bytes(width, height, refine_w, refine_h)
-                        .is_none_or(|b| b > MAX_RESIZE_WORKING_BYTES)
-                {
-                    return Err(Error::frontend(FrontendError::Input(Failure::new(
-                        "sliced-canvas image resize exceeds working memory budget",
-                    ))));
-                }
+                resize::check_working_memory(
+                    width,
+                    height,
+                    tw,
+                    th,
+                    "sliced-canvas image resize exceeds working memory budget",
+                )?;
+                resize::check_working_memory(
+                    width,
+                    height,
+                    refine_w,
+                    refine_h,
+                    "sliced-canvas image resize exceeds working memory budget",
+                )?;
                 (tw, th, cols, rows, sw, sh)
             }
         };

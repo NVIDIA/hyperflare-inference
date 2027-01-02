@@ -18,6 +18,7 @@ fn grid_tokens(height: usize, width: usize) -> usize {
 
 pub(super) fn geometry(limits: ImageLimits, width: usize, height: usize) -> Result<ImageGeometry> {
     check_input_extent(limits, width, height)?;
+    let (input_width, input_height) = (width, height);
     let mut width = width.min(height * 8);
     let mut height = height;
     if width * height < 147456 {
@@ -51,32 +52,34 @@ pub(super) fn geometry(limits: ImageLimits, width: usize, height: usize) -> Resu
     let tokens = (h / PATCH).div_ceil(MERGE) * (w / PATCH).div_ceil(MERGE);
     let patches = tokens * MERGE * MERGE;
     check_image_patches(limits, patches)?;
-    Ok(ImageGeometry {
+    let g = ImageGeometry {
         height: h,
         width: w,
         grid_thw: [1, (h / PATCH) as i64, (w / PATCH) as i64],
         patches,
         tokens,
-    })
+    };
+    let (target_w, target_h) = if input_width >= input_height.saturating_mul(8)
+        || (input_width as u128) * (g.height as u128) == (input_height as u128) * (g.width as u128)
+    {
+        (g.width, g.height)
+    } else {
+        pad_extent(input_width, input_height, g)
+    };
+    resize::check_working_memory(
+        input_width,
+        input_height,
+        target_w,
+        target_h,
+        "DeepSeek image resize exceeds working memory budget",
+    )?;
+    Ok(g)
 }
 
-pub(super) fn resized_rgb(
-    limits: ImageLimits,
-    image: &RgbImage,
-) -> Result<(ImageGeometry, Vec<u8>)> {
-    let g = geometry(limits, image.width, image.height)?;
-    if image.width >= 8 * image.height || image.width * g.height == image.height * g.width {
-        return Ok((g, resize::pillow(image, g.width, g.height)));
-    }
-    pad(image, g)
-}
-
-/// Pillow ImageOps.pad after RGB conversion, including ties-to-even centering.
-pub(super) fn pad(image: &RgbImage, g: ImageGeometry) -> Result<(ImageGeometry, Vec<u8>)> {
-    // Match Pillow ImageOps.contain, then center its RGB result on a gray canvas.
-    let source_ratio = image.width as f64 / image.height as f64;
+pub(super) fn pad_extent(src_width: usize, src_height: usize, g: ImageGeometry) -> (usize, usize) {
+    let source_ratio = src_width as f64 / src_height as f64;
     let target_ratio = g.width as f64 / g.height as f64;
-    let (width, height) = if source_ratio > target_ratio {
+    if source_ratio > target_ratio {
         (
             g.width,
             ((g.width as f64 / source_ratio).round_ties_even() as usize).max(1),
@@ -86,7 +89,26 @@ pub(super) fn pad(image: &RgbImage, g: ImageGeometry) -> Result<(ImageGeometry, 
             ((g.height as f64 * source_ratio).round_ties_even() as usize).max(1),
             g.height,
         )
-    };
+    }
+}
+
+pub(super) fn resized_rgb(
+    limits: ImageLimits,
+    image: &RgbImage,
+) -> Result<(ImageGeometry, Vec<u8>)> {
+    let g = geometry(limits, image.width, image.height)?;
+    if image.width >= image.height.saturating_mul(8)
+        || (image.width as u128) * (g.height as u128) == (image.height as u128) * (g.width as u128)
+    {
+        return Ok((g, resize::pillow(image, g.width, g.height)));
+    }
+    pad(image, g)
+}
+
+/// Pillow ImageOps.pad after RGB conversion, including ties-to-even centering.
+pub(super) fn pad(image: &RgbImage, g: ImageGeometry) -> Result<(ImageGeometry, Vec<u8>)> {
+    // Match Pillow ImageOps.contain, then center its RGB result on a gray canvas.
+    let (width, height) = pad_extent(image.width, image.height, g);
     let resized = resize::pillow(image, width, height);
     let mut pixels = vec![127; g.width * g.height * 3];
     let x = ((g.width - width) as f64 / 2.).round_ties_even() as usize;
@@ -181,5 +203,20 @@ mod tests {
             pixels.iter().any(|&byte| byte != 127),
             "narrow image pixels must not be silently replaced with solid gray padding"
         );
+    }
+
+    #[test]
+    fn geometry_rejects_oversized_resize_working_memory_and_allows_large_photos() {
+        let limits = ImageLimits::default();
+        for (w, h) in [(67_108_864, 1), (1, 67_108_864)] {
+            let err = geometry(limits, w, h).unwrap_err();
+            assert!(
+                matches!(err, Error::Frontend(FrontendError::Input(_)))
+                    && err.to_string().contains("working memory"),
+                "{w}x{h}: {err}"
+            );
+        }
+        assert!(geometry(limits, 6000, 4000).is_ok());
+        assert!(geometry(limits, 1, 20_000).is_ok());
     }
 }

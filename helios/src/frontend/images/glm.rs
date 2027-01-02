@@ -221,13 +221,23 @@ fn aligned_geometry(
         .checked_mul(w / PATCH)
         .ok_or_else(|| Error::frontend(FrontendError::Input(Failure::new("patch count overflow"))))?;
     super::check_image_patches(limits, patches)?;
-    Ok(ImageGeometry {
+    let geometry = ImageGeometry {
         height: h,
         width: w,
         grid_thw: [1, (h / PATCH) as i64, (w / PATCH) as i64],
         patches,
         tokens: patches / (MERGE * MERGE),
-    })
+    };
+    let (content_w, content_h) =
+        video_content_size(width, height, geometry, aligned_frames, min_pixels);
+    bicubic::check_working_memory(
+        width,
+        height,
+        content_w,
+        content_h,
+        "GLM image resize exceeds working memory budget",
+    )?;
+    Ok(geometry)
 }
 
 pub(super) fn geometry(limits: ImageLimits, width: usize, height: usize) -> Result<ImageGeometry> {
@@ -714,5 +724,40 @@ mod tests {
             raw.pixel_values[last_patch_base + PATCH * PATCH + corner_in_patch],
             lut[0][0]
         );
+    }
+
+    #[test]
+    fn geometry_rejects_oversized_resize_working_memory_and_allows_large_photos() {
+        let limits = ImageLimits {
+            max_patches_per_image: 32_768,
+            max_total_patches: 32_768,
+            ..ImageLimits::default()
+        };
+        for (w, h) in [(67_108_864, 1), (1, 67_108_864)] {
+            let err = geometry(limits, w, h).unwrap_err();
+            assert!(
+                matches!(err, Error::Frontend(FrontendError::Input(_)))
+                    && err.to_string().contains("working memory"),
+                "{w}x{h}: {err}"
+            );
+        }
+        let cfg = VideoConfig {
+            temporal_patch_size: 2,
+            chunk_frames: 2,
+            fps: 2.0,
+            min_frames: 2,
+            max_frames: 64,
+            min_pixels: 16 * 2 * FACTOR * FACTOR,
+            max_pixels: 8000 * 2 * FACTOR * FACTOR,
+            framing: crate::frontend::images::video::VideoFramingKind::TimestampedBracketed,
+        };
+        let video_err = video_geometry(limits, 67_108_864, 1, &cfg, 1).unwrap_err();
+        assert!(
+            matches!(video_err, Error::Frontend(FrontendError::Input(_)))
+                && video_err.to_string().contains("working memory"),
+            "{video_err}"
+        );
+        assert!(geometry(limits, 6000, 4000).is_ok());
+        assert!(geometry(limits, 8192, 8192).is_ok());
     }
 }

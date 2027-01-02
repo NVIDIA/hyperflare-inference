@@ -240,6 +240,13 @@ pub(crate) fn resize_bicubic(input: &RgbImage, width: usize, height: usize) -> R
     if input.width == width && input.height == height {
         return Ok(input.clone());
     }
+    resize::check_working_memory(
+        input.width,
+        input.height,
+        width,
+        height,
+        "bicubic image resize exceeds working memory budget",
+    )?;
     let pixels = resize::resize(input, width, height);
     RgbImage::new(width, height, pixels)
 }
@@ -1880,5 +1887,17 @@ mod tests {
             &[5, 6, 7, 8, 9, 10]
         );
         assert!(processor.decode_png(&bytes[..bytes.len() - 12]).is_err());
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn resize_bicubic_rejects_oversized_filter_table_working_memory() {
+        let sliver = RgbImage::new(2_000_000, 1, vec![0u8; 2_000_000 * 3]).unwrap();
+        let err = resize_bicubic(&sliver, 28, 1).unwrap_err();
+        assert!(
+            matches!(err, Error::Frontend(FrontendError::Input(_)))
+                && err.to_string().contains("working memory"),
+            "{err}"
+        );
     }
 }

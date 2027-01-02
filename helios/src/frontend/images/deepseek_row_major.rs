@@ -24,6 +24,7 @@ pub(super) fn geometry(
     settings: &DeepseekRowMajorImageSettings, limits: ImageLimits, width: usize, height: usize,
 ) -> Result<ImageGeometry> {
     check_input_extent(limits, width, height)?;
+    let (input_width, input_height) = (width, height);
     let mut width = settings.max_width_height_ratio.map_or(width, |ratio| width.min(height.saturating_mul(ratio)));
     let mut height = height;
     if width * height < settings.min_pixels {
@@ -54,7 +55,24 @@ pub(super) fn geometry(
     if h == 0 || w == 0 || cost(h, w) > settings.max_tokens {
         return Err("processed image exceeds the recipe's image token limit".into());
     }
-    Ok(ImageGeometry { height: h, width: w, grid_thw: [1, (h / PATCH) as i64, (w / PATCH) as i64], patches, tokens })
+    let g = ImageGeometry { height: h, width: w, grid_thw: [1, (h / PATCH) as i64, (w / PATCH) as i64], patches, tokens };
+    let (target_w, target_h) = if settings
+        .max_width_height_ratio
+        .is_some_and(|ratio| input_width >= input_height.saturating_mul(ratio))
+        || (input_width as u128) * (g.height as u128) == (input_height as u128) * (g.width as u128)
+    {
+        (g.width, g.height)
+    } else {
+        super::deepseek4::pad_extent(input_width, input_height, g)
+    };
+    resize::check_working_memory(
+        input_width,
+        input_height,
+        target_w,
+        target_h,
+        "DeepSeek row-major image resize exceeds working memory budget",
+    )?;
+    Ok(g)
 }
 
 pub(super) fn resized_rgb(
@@ -62,9 +80,36 @@ pub(super) fn resized_rgb(
 ) -> Result<(ImageGeometry, Vec<u8>)> {
     let g = geometry(settings, limits, image.width, image.height)?;
     if settings.max_width_height_ratio.is_some_and(|ratio| image.width >= image.height.saturating_mul(ratio))
-        || image.width * g.height == image.height * g.width
+        || (image.width as u128) * (g.height as u128) == (image.height as u128) * (g.width as u128)
     {
         return Ok((g, resize::pillow(image, g.width, g.height)));
     }
     super::deepseek4::pad(image, g)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_rejects_oversized_resize_working_memory_and_allows_large_photos() {
+        let limits = ImageLimits::default();
+        for max_width_height_ratio in [Some(8), None] {
+            let settings = DeepseekRowMajorImageSettings {
+                min_pixels: 147_456,
+                max_tokens: 381,
+                max_width_height_ratio,
+            };
+            for (w, h) in [(67_108_864, 1), (1, 67_108_864)] {
+                let err = geometry(&settings, limits, w, h).unwrap_err();
+                assert!(
+                    matches!(err, Error::Frontend(FrontendError::Input(_)))
+                        && err.to_string().contains("working memory"),
+                    "ratio={max_width_height_ratio:?} {w}x{h}: {err}"
+                );
+            }
+            assert!(geometry(&settings, limits, 6000, 4000).is_ok());
+            assert!(geometry(&settings, limits, 1, 20_000).is_ok());
+        }
+    }
 }
