@@ -1038,10 +1038,20 @@ impl FrameTable {
         Ok(())
     }
 
-    fn active_constrained_frames(&self) -> [(bool, u32, usize); STAGING_FRAMES] {
+    /// Returns `(releasable, generation, dma_rows)` for each staging parity slot.
+    ///
+    /// A constrained frame (`generation > 0 && dma_rows > 0`) remains eligible for
+    /// cancel-release while `active` or after any rank aborted it (`aborted_mask != 0`),
+    /// even if all ranks have already aborted and cleared `active` before `flare-grammar`
+    /// dequeues `Command::CancelRelease`.
+    fn releasable_constrained_frames(&self) -> [(bool, u32, usize); STAGING_FRAMES] {
         std::array::from_fn(|i| {
             let f = &self.frames[i];
-            (f.active && f.dma_rows > 0, f.generation, f.dma_rows)
+            (
+                (f.active || f.aborted_mask != 0) && f.generation > 0 && f.dma_rows > 0,
+                f.generation,
+                f.dma_rows,
+            )
         })
     }
 
@@ -1892,14 +1902,14 @@ impl Controller {
         if self.is_peer {
             let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(staging) = self.staging.as_ref() {
-                release_active_unready_frames(&frames, staging, &self.descriptor);
+                release_unready_frames(&frames, staging, &self.descriptor);
             }
             return;
         }
         if self.send(Command::CancelRelease).is_err() {
             let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(staging) = self.staging.as_ref() {
-                release_active_unready_frames(&frames, staging, &self.descriptor);
+                release_unready_frames(&frames, staging, &self.descriptor);
             }
         }
     }
@@ -1980,15 +1990,15 @@ fn release_frame_if_unready(
     }
 }
 
-fn release_active_unready_frames(
+fn release_unready_frames(
     frames: &FrameTable,
     staging: &[Staging; STAGING_FRAMES],
     descriptor: &Descriptor,
 ) {
-    for (idx, (active, generation, dma_rows)) in
-        frames.active_constrained_frames().into_iter().enumerate()
+    for (idx, (releasable, generation, dma_rows)) in
+        frames.releasable_constrained_frames().into_iter().enumerate()
     {
-        if active {
+        if releasable {
             release_frame_if_unready(&staging[idx], descriptor, dma_rows, generation);
         }
     }
@@ -2082,7 +2092,7 @@ fn run_grammar_worker(
             Command::CancelRelease => {
                 if let Some(staging_frames) = staging.as_ref() {
                     let table = frames.lock().unwrap_or_else(|e| e.into_inner());
-                    release_active_unready_frames(&table, staging_frames, &descriptor);
+                    release_unready_frames(&table, staging_frames, &descriptor);
                 }
             }
             Command::Shutdown => break,
@@ -3495,6 +3505,48 @@ mod tests {
             .unwrap();
         peer.finish_frame(1, 0).unwrap();
     }
+
+    #[test]
+    fn abort_frame_rank_after_cancel_keeps_generation_visible_for_cancel_release() {
+        let mut table = FrameTable::new(2);
+        let (frame0, gen0, dma0) = table.begin_frame_for_rank(1, 0, || 2).unwrap();
+        let (frame1, gen1, dma1) = table.begin_frame_for_rank(1, 1, || 2).unwrap();
+        assert_eq!((frame0, gen0, dma0), (frame1, gen1, dma1));
+
+        // Rank 0 fails wait_result before sending ProcessFrame and aborts.
+        table.abort_frame_for_rank(1, 0);
+        // Rank 1 queued wait_value, then failed transfer_result: cancel() + abort_frame_rank(1, 1).
+        table.abort_frame_for_rank(1, 1);
+
+        let releasable = table.releasable_constrained_frames();
+        assert!(
+            releasable[frame1].0,
+            "aborted constrained frame must stay visible for CancelRelease to unblock Rank 1's wait_value"
+        );
+        assert_eq!(releasable[frame1].1, gen1);
+        assert_eq!(releasable[frame1].2, dma1);
+
+        // Normal completed constrained frame (aborted_mask == 0) does not need cancel-release.
+        let mut completed = FrameTable::new(2);
+        let (cf, _, _) = completed.begin_frame_for_rank(1, 0, || 2).unwrap();
+        let _ = completed.begin_frame_for_rank(1, 1, || 2).unwrap();
+        completed.finish_frame_for_rank(1, 0).unwrap();
+        completed.finish_frame_for_rank(1, 1).unwrap();
+        assert!(!completed.releasable_constrained_frames()[cf].0);
+
+        // Aborted unconstrained frame (dma_rows == 0) never queued wait_value.
+        let mut unconstrained = FrameTable::new(2);
+        let (uf, _, _) = unconstrained.begin_frame_for_rank(1, 0, || 0).unwrap();
+        let _ = unconstrained.begin_frame_for_rank(1, 1, || 0).unwrap();
+        unconstrained.abort_frame_for_rank(1, 0);
+        unconstrained.abort_frame_for_rank(1, 1);
+        assert!(!unconstrained.releasable_constrained_frames()[uf].0);
+
+        // Reusing an aborted parity slot for a later unconstrained frame clears aborted_mask.
+        let (reused, _, _) = table.begin_frame_for_rank(3, 0, || 0).unwrap();
+        assert_eq!(reused, frame1);
+        assert!(!table.releasable_constrained_frames()[reused].0);
+    }
 }
 
 #[cfg(test)]
@@ -3838,9 +3890,10 @@ mod lifecycle_tests {
         peer: Arc<Controller>,
         next_seq: u64,
         frame_ready: [bool; STAGING_FRAMES],
+        frame_needs_cancel_release: [bool; STAGING_FRAMES],
         cancel_released: [bool; STAGING_FRAMES],
         peer_delivered: [bool; STAGING_FRAMES],
-        edges: Vec<([i64; 28], [i64; 3], [i64; 28])>,
+        edges: Vec<([i64; 30], [i64; 3], [i64; 30])>,
     }
 
     impl MultiRankHarness {
@@ -3860,13 +3913,14 @@ mod lifecycle_tests {
                 peer: Controller::new_peer_for_test(desc, 4, 4).unwrap(),
                 next_seq: 0,
                 frame_ready: [false; STAGING_FRAMES],
+                frame_needs_cancel_release: [false; STAGING_FRAMES],
                 cancel_released: [false; STAGING_FRAMES],
                 peer_delivered: [false; STAGING_FRAMES],
                 edges: Vec::new(),
             }
         }
 
-        fn project(&self) -> [i64; 28] {
+        fn project(&self) -> [i64; 30] {
             let cf = self.coord.frames.lock().unwrap();
             let pf = self.peer.frames.lock().unwrap();
             let c0 = &cf.frames[0];
@@ -3902,6 +3956,8 @@ mod lifecycle_tests {
                 i64::from(p0.active && self.peer_delivered[0]),
                 i64::from(p1.active && self.peer_delivered[1]),
                 i64::from(self.coord.is_cancelled()),
+                i64::from(self.frame_needs_cancel_release[0]),
+                i64::from(self.frame_needs_cancel_release[1]),
             ]
         }
 
@@ -3927,6 +3983,7 @@ mod lifecycle_tests {
                     if !was_active {
                         h.next_seq = seq;
                         h.frame_ready[p] = !constrained;
+                        h.frame_needs_cancel_release[p] = constrained;
                     }
                 },
             );
@@ -3946,6 +4003,7 @@ mod lifecycle_tests {
             let p = seq as usize % STAGING_FRAMES;
             self.record([3, p as i64, 0], |h| {
                 h.frame_ready[p] = true;
+                h.frame_needs_cancel_release[p] = false;
             });
         }
 
@@ -4001,7 +4059,11 @@ mod lifecycle_tests {
         fn cancel_release(&mut self, p: usize) {
             self.record([9, p as i64, 0], |h| {
                 h.cancel_released[p] = true;
-                if h.coord.frames.lock().unwrap().frames[p].active {
+                let frames = h.coord.frames.lock().unwrap();
+                if frames.releasable_constrained_frames()[p].0 {
+                    h.frame_needs_cancel_release[p] = false;
+                }
+                if frames.frames[p].active {
                     h.frame_ready[p] = true;
                 }
             });
@@ -4077,6 +4139,20 @@ mod lifecycle_tests {
         h2.finish_rank(1, 1);
         h2.peer_finish(1);
         h2.emit();
+
+        // Trace 3 (#1685): Both ranks begin constrained seq 1, rank 0 aborts before ProcessFrame,
+        // rank 1 calls cancel() then aborts synchronously (clearing active) before CancelRelease
+        // runs. CancelRelease must still clear frame_needs_cancel_release via
+        // releasable_constrained_frames().
+        let mut h3 = MultiRankHarness::new();
+        h3.begin_rank(1, 0, true);
+        h3.begin_rank(1, 1, true);
+        h3.abort_rank(1, 0);
+        h3.cancel();
+        h3.abort_rank(1, 1);
+        h3.cancel_release(1);
+        h3.cancel_release(0);
+        h3.emit();
     }
 
     #[test]

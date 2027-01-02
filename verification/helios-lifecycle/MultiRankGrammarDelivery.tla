@@ -23,6 +23,7 @@ Initial == [
     frameFinished |-> [p \in Parities |-> 0],
     frameAborted |-> [p \in Parities |-> 0],
     frameReady |-> [p \in Parities |-> FALSE],
+    frameNeedsCancelRelease |-> [p \in Parities |-> FALSE],
     cancelReleased |-> [p \in Parities |-> FALSE],
     peerActive |-> [p \in Parities |-> FALSE],
     peerSeq |-> [p \in Parities |-> 0],
@@ -57,7 +58,8 @@ BeginRank(before, after, seq, r, constrained) ==
                       !.frameStarted[p] = bit,
                       !.frameFinished[p] = 0,
                       !.frameAborted[p] = 0,
-                      !.frameReady[p] = ~constrained]
+                      !.frameReady[p] = ~constrained,
+                      !.frameNeedsCancelRelease[p] = constrained]
 
 AbortRank(before, after, p, r) ==
     /\ p \in Parities
@@ -84,7 +86,9 @@ PublishReady(before, after, p) ==
     /\ before.frameConstrained[p]
     /\ ~before.frameReady[p]
     /\ HasBit(before.frameStarted[p], 0)
-    /\ after = [before EXCEPT !.frameReady[p] = TRUE]
+    /\ after = [before EXCEPT
+            !.frameReady[p] = TRUE,
+            !.frameNeedsCancelRelease[p] = FALSE]
 
 FinishRank(before, after, p, r) ==
     /\ p \in Parities
@@ -151,6 +155,7 @@ CancelRelease(before, after, p) ==
     /\ ~before.cancelReleased[p]
     /\ after = [before EXCEPT
             !.cancelReleased[p] = TRUE,
+            !.frameNeedsCancelRelease[p] = FALSE,
             !.frameReady[p] = IF before.frameActive[p] THEN TRUE ELSE before.frameReady[p]]
 
 PeerCancelRelease(before, after, p) ==
@@ -192,6 +197,7 @@ WellTyped(st) ==
         /\ st.frameFinished[p] \in 0..AllRanksMask
         /\ st.frameAborted[p] \in 0..AllRanksMask
         /\ st.frameReady[p] \in BOOLEAN
+        /\ st.frameNeedsCancelRelease[p] \in BOOLEAN
         /\ st.cancelReleased[p] \in BOOLEAN
         /\ st.peerActive[p] \in BOOLEAN
         /\ st.peerSeq[p] \in 0..MaxSeq
@@ -209,6 +215,7 @@ WellTyped(st) ==
         /\ st.peerActive[p] => (st.peerSeq[p] \in 1..st.nextSeq /\ st.peerSeq[p] % 2 = p)
         /\ ~st.peerActive[p] => (st.peerSeq[p] = 0 /\ ~st.peerConstrained[p] /\ ~st.peerDelivered[p])
         /\ st.cancelReleased[p] => st.cancelled
+        /\ st.frameNeedsCancelRelease[p] => (st.frameGen[p] > 0 /\ ~st.frameReady[p])
 
 DisjointFinishAbortAt(st) ==
     \A p \in Parities :
@@ -223,6 +230,10 @@ NoLateActivationAfterCancelReleaseAt(st) ==
     \A p \in Parities :
         ~(st.frameActive[p] /\ ~st.frameReady[p] /\ st.cancelReleased[p])
 
+NoUnreleasedWaitAfterCancelReleaseAt(st) ==
+    \A p \in Parities :
+        st.cancelReleased[p] => ~st.frameNeedsCancelRelease[p]
+
 UnconstrainedImmediateReadyAt(st) ==
     \A p \in Parities :
         /\ (st.frameActive[p] /\ ~st.frameConstrained[p]) => st.frameReady[p]
@@ -232,11 +243,13 @@ ObservedSafe(st) ==
     /\ WellTyped(st)
     /\ DisjointFinishAbortAt(st)
     /\ NoLateActivationAfterCancelReleaseAt(st)
+    /\ NoUnreleasedWaitAfterCancelReleaseAt(st)
     /\ UnconstrainedImmediateReadyAt(st)
 
 TypeOK == WellTyped(state)
 DisjointFinishAbort == DisjointFinishAbortAt(state)
 NoLateActivationAfterCancelRelease == NoLateActivationAfterCancelReleaseAt(state)
+NoUnreleasedWaitAfterCancelRelease == NoUnreleasedWaitAfterCancelReleaseAt(state)
 UnconstrainedImmediateReady == UnconstrainedImmediateReadyAt(state)
 
 Projection(st) == <<
@@ -267,7 +280,9 @@ Projection(st) == <<
     BoolInt(st.peerConstrained[1]),
     BoolInt(st.peerDelivered[0]),
     BoolInt(st.peerDelivered[1]),
-    BoolInt(st.cancelled)
+    BoolInt(st.cancelled),
+    BoolInt(st.frameNeedsCancelRelease[0]),
+    BoolInt(st.frameNeedsCancelRelease[1])
 >>
 
 Decode(v) == [
@@ -285,7 +300,8 @@ Decode(v) == [
     peerSeq |-> [p \in Parities |-> v[22 + p]],
     peerConstrained |-> [p \in Parities |-> IntBool(v[24 + p])],
     peerDelivered |-> [p \in Parities |-> IntBool(v[26 + p])],
-    cancelled |-> IntBool(v[28])
+    cancelled |-> IntBool(v[28]),
+    frameNeedsCancelRelease |-> [p \in Parities |-> IntBool(v[29 + p])]
 ]
 
 ObservedState(v) == Decode(v)
