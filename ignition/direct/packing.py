@@ -76,6 +76,7 @@ def pack(layout, step):
             elif source == p.PROMPT_POSITION: values = np.repeat(np.arange(lane.start, lane.start + lane.tokens), width).tolist()
             elif source == p.IMAGE_FEATURE_INDEX: values = [-1] * lane.tokens
             elif source in (p.IMAGE_LEFT_CONTEXT, p.IMAGE_RIGHT_CONTEXT): values = [0] * lane.tokens
+            elif source in (p.PREFILL_SPAN_LEFT, p.PREFILL_SPAN_RIGHT): values = [0] * lane.tokens
             elif source in (p.LANGUAGE_INDEX, p.AUDIO_FEATURE_SLOT): values = [binding["padding"]]
             elif source == p.PAGE_TABLE:
                 shift = layout.page_views[name]

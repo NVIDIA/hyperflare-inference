@@ -147,6 +147,16 @@ Packed prefill is text-only: shared validation forbids `IMAGE_FEATURE_SLOT`,
 `QUERY_LENGTH` and `SAMPLE_ENABLED` (enabling sampling independently per
 completing lane), packs active tokens contiguously within `P`, and rejects
 image-conditioned lanes or sums exceeding `P` ([packed-prefill-design.md](../docs/packed-prefill-design.md)).
+Prefill and mixed graphs (single-request or packed) may also bind generic
+`PACKED_TOKEN` inputs `PREFILL_SPAN_LEFT` (`ValueSource` 55) and
+`PREFILL_SPAN_RIGHT` (`ValueSource` 56), which pack per-token distances to the
+start and end of each enclosing atomic `PromptData::spans` range (`0` outside
+spans and on decode lanes in `MIXED` graphs) and fail closed if any scheduled
+prefill chunk splits an atomic span. Note that downstream consumers using
+`PromptData::spans` share the existing span vector with
+`PromptData::is_image_position` (which suppresses `SCORED_PREFILL` prompt
+logprobs inside spans) and with `image_tokens.span` validation on multimodal
+cores.
 
 ### Typed output bindings and capability derivation
 

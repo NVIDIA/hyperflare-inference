@@ -3313,10 +3313,14 @@ mod payload_tests {
         assert_eq!(wire::OutputKind::EmbeddingF32 as i32, 10);
         assert_eq!(wire::OutputKind::ScoreF32 as i32, 11);
         assert_eq!(wire::ValueSource::SharedPrefixLength as i32, 53);
+        assert_eq!(wire::ValueSource::PrefillSpanLeft as i32, 55);
+        assert_eq!(wire::ValueSource::PrefillSpanRight as i32, 56);
         assert_eq!(crate::model::contract::GraphOperation::Encode as i32, 19);
         assert_eq!(crate::model::contract::OutputKind::EmbeddingF32 as i32, 10);
         assert_eq!(crate::model::contract::OutputKind::ScoreF32 as i32, 11);
         assert_eq!(crate::model::contract::ValueSource::SharedPrefixLength as i32, 53);
+        assert_eq!(crate::model::contract::ValueSource::PrefillSpanLeft as i32, 55);
+        assert_eq!(crate::model::contract::ValueSource::PrefillSpanRight as i32, 56);
 
         let encode_fe = wire::EncodeFrontendContract {
             single_prefix_tokens: vec![0],

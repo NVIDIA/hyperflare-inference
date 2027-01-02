@@ -63,7 +63,7 @@ contract_enum!(ValueSource {
     PromptLookaheadToken = 41, PromptLookaheadLength = 42, CoreParameter = 43,
     DiffusionStepIndex = 44, DiffusionStepCount = 45, ImageWidth = 46, ImageHeight = 47, VideoFrames = 48,
     LanguageIndex = 49, AudioTensor = 50, AudioFeatureSlot = 51, AudioLength = 52,
-    SharedPrefixLength = 53, AdapterScale = 54,
+    SharedPrefixLength = 53, AdapterScale = 54, PrefillSpanLeft = 55, PrefillSpanRight = 56,
 });
 contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
 contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
@@ -1816,6 +1816,27 @@ impl PreparedContract {
                     {
                         return Err(
                             "shared_prefix_length requires a scalar int32 or int64 [1] binding with zero offset and padding"
+                                .into(),
+                        );
+                    }
+                }
+                if matches!(
+                    input.source,
+                    ValueSource::PrefillSpanLeft | ValueSource::PrefillSpanRight
+                ) {
+                    if !(descriptor.kind.is_prefill() || descriptor.kind == GraphKind::Mixed) {
+                        return Err(
+                            "prefill span bindings belong only to prefill or mixed graphs".into(),
+                        );
+                    }
+                    if input.indexing != InputIndexing::PackedToken
+                        || !matches!(buffer.dtype, Dtype::Int32 | Dtype::Int64)
+                        || input.value_offset != 0
+                        || input.padding != 0
+                        || !input.tensor.is_empty()
+                    {
+                        return Err(
+                            "prefill span bindings require packed_token int32 or int64 inputs with zero offset and padding and without a tensor name"
                                 .into(),
                         );
                     }

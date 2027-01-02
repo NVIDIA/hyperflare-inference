@@ -462,6 +462,10 @@ enum ValueSource {
   SHARED_PREFIX_LENGTH = 53;
   // Per-adapter FP32 scalar multiplier consumed by PATCH_* adapter graphs.
   ADAPTER_SCALE = 54;
+  // Per-token distance to the start of the enclosing atomic prefill span (0 outside spans).
+  PREFILL_SPAN_LEFT = 55;
+  // Per-token distance to the end of the enclosing atomic prefill span (0 outside spans).
+  PREFILL_SPAN_RIGHT = 56;
 }
 enum InputIndexing {
   INDEXING_UNSPECIFIED = 0;
