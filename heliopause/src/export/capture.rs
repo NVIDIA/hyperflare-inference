@@ -2236,21 +2236,24 @@ fn check_retained_allocation_bounds(
     if !allocation.preserve_address {
         return Ok(());
     }
+    let reached_from = || {
+        provenance
+            .and_then(|(reach, functions)| reach.explain_reach(&allocation.name, functions))
+            .map(|chain| format!("; first reached from {chain}"))
+            .unwrap_or_default()
+    };
     if allocation.memory == "device" && allocation.address < device_address_floor {
         let mut details = vec![format!("nbytes {}", allocation.nbytes)];
         if let Some(spans) = format_snapshot_spans(allocation) {
             details.push(format!("snapshot_spans [{spans}]"));
         }
-        let reached_from = provenance
-            .and_then(|(reach, functions)| reach.explain_reach(&allocation.name, functions))
-            .map(|chain| format!("; first reached from {chain}"))
-            .unwrap_or_default();
         return Err(invalid(format!(
-            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x} ({}{reached_from})",
+            "retained device allocation {:?} at {:#x} is below the restorable address floor {:#x} ({}{})",
             allocation.name,
             allocation.address,
             device_address_floor,
             details.join(", "),
+            reached_from(),
         )));
     }
     let portable_bits = crate::allocator::window_fits_portable_va(
@@ -2273,11 +2276,12 @@ fn check_retained_allocation_bounds(
         if res_end > limit {
             return Err(invalid(format!(
                 "retained device allocation {:?} at {:#x}+{:#x} (reservation {res_start:#x}+{:#x}) \
-                 exceeds the {bits}-bit virtual address limit (ends at {limit:#x})",
+                 exceeds the {bits}-bit virtual address limit (ends at {limit:#x}){}",
                 allocation.name,
                 allocation.address,
                 allocation.nbytes,
-                res_end - res_start
+                res_end - res_start,
+                reached_from()
             )));
         }
     } else {
@@ -2288,8 +2292,8 @@ fn check_retained_allocation_bounds(
         if end > limit {
             return Err(invalid(format!(
                 "retained {} allocation {:?} at {:#x}+{:#x} exceeds the {bits}-bit \
-                 virtual address limit (ends at {limit:#x})",
-                allocation.memory, allocation.name, allocation.address, allocation.nbytes
+                 virtual address limit (ends at {limit:#x}){}",
+                allocation.memory, allocation.name, allocation.address, allocation.nbytes, reached_from()
             )));
         }
     }
@@ -4793,16 +4797,17 @@ pub(crate) fn capture_rank(
         request.context,
         store.as_ref(),
         |commits| {
-            while let Some(allocation) = reach.take()? {
+            while let Some(allocation) = reach.take_checked(|allocation, reach| {
                 check_retained_allocation_bounds(
-                    &allocation,
+                    allocation,
                     request.device_address_floor,
                     request.world_size,
                     request.device_window,
                     request.granularity,
                     adapter_va_bits,
-                    Some((&reach, &output.index.ranks[0].functions)),
-                )?;
+                    Some((reach, &output.index.ranks[0].functions)),
+                )
+            })? {
                 let file = format!("storage-{}.bin", output.allocations.len());
                 let (source, spans) = write_allocation(
                     &mut downloader,
@@ -9386,6 +9391,57 @@ extern "C" __global__ void plain_noop(int* out) {
         );
         assert!(device_reservation_range(0x800_0000_0000, 2 << 20, (1 << 30) + 1).is_err());
         assert!(device_reservation_range(u64::MAX - 16, 32, 2 << 20).is_err());
+    }
+
+    #[test]
+    fn check_reached_storage_before_copying_earlier_allocations() -> ExportResult<()> {
+        let table = allocation("table", 0x800_0000_0000, 4096);
+        let weights = allocation("weights", 0x801_0000_0000, 1 << 30);
+        let high = allocation("external-1", 0xfdd4_7040_0000, 64 << 20);
+        let mut reach = Reachability::new(
+            &[table.clone(), weights.clone(), high.clone()],
+            &[],
+            &[],
+            &[table.name.clone(), weights.name.clone()],
+        )?;
+        let mut checks = Vec::new();
+        let check = |alloc: &Allocation, reach: &Reachability| {
+            check_retained_allocation_bounds(
+                alloc, 0, 1, None, 2 << 20, None, Some((reach, &[])),
+            )
+        };
+        // The unreachable high range cannot invalidate export.
+        let first = reach.take_checked(|alloc, reach| {
+            checks.push(alloc.name.clone());
+            check(alloc, reach)
+        })?.unwrap();
+        assert_eq!(first.name, table.name);
+        assert_eq!(checks, ["table", "weights"]);
+        reach.contents(&table, 0, &high.address.to_le_bytes())?;
+        let result = reach.take_checked(|alloc, reach| {
+            checks.push(alloc.name.clone());
+            check(alloc, reach)
+        });
+        let error = result.err().expect("reject before returning weights").to_string();
+        assert_eq!(checks, ["table", "weights", "external-1"]);
+        assert!(error.contains("44-bit virtual address limit"), "{error}");
+        assert!(error.contains(r#"first reached from allocation "table" offset 0x0"#), "{error}");
+
+        // A declared relocation is available before reading the source payload.
+        let mut root = table;
+        root.relocations.push(Relocation {
+            offset: 8,
+            target: super::super::Reference {
+                allocation: high.name.clone(),
+                offset: 0,
+            },
+            kind: "pointer".into(),
+        });
+        let roots = [root.name.clone()];
+        let mut reach = Reachability::new(&[root, high], &[], &[], &roots)?;
+        let error = reach.take_checked(check).err().expect("reject before copying table");
+        assert!(error.to_string().contains(r#"allocation "table" relocation at offset 0x8"#), "{error}");
+        Ok(())
     }
 
     #[test]
