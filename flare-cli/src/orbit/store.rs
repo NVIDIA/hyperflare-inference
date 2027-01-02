@@ -54,13 +54,57 @@ fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
-/// Create a missing directory with owner-only permissions (`0700`), leaving any
-/// pre-existing directory's mode and ownership untouched.
-fn create_private_dir_if_missing(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+/// Validate that an existing or concurrently created parent directory for a private file is
+/// trusted: owned by the effective user and not non-sticky world-writable, or a root-owned sticky
+/// directory such as `/tmp`.
+fn validate_private_parent_meta(
+    path: &Path,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+) -> std::io::Result<()> {
+    let caller_owned_safe = uid == euid && ((mode & 0o002) == 0 || (mode & 0o1000) != 0);
+    let root_sticky = uid == 0 && (mode & 0o1000) != 0;
+    if caller_owned_safe || root_sticky {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write private file in untrusted directory {} (uid {uid}, mode {:04o})",
+                path.display(),
+                mode & 0o7777
+            ),
+        ))
+    }
+}
 
+/// Validate a leaf directory after `DirBuilder::create` reports `AlreadyExists` without following
+/// symlinks at the leaf.
+fn validate_raced_private_dir(path: &Path, euid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} exists and is not a directory", path.display()),
+        ));
+    }
+    validate_private_parent_meta(path, meta.uid(), meta.mode(), euid)
+}
+
+/// Ensure the parent directory for a private file exists and is trusted: pre-existing directories
+/// keep their mode and ownership if they pass [`validate_private_parent_meta`], while missing
+/// directories are created with owner-only permissions (`0700`).
+fn create_private_dir_if_missing(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let euid = unsafe { libc::geteuid() };
     match fs::metadata(path) {
-        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(meta) if meta.is_dir() => {
+            return validate_private_parent_meta(path, meta.uid(), meta.mode(), euid);
+        }
         Ok(_) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -79,7 +123,9 @@ fn create_private_dir_if_missing(path: &Path) -> std::io::Result<()> {
     }
     match fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_raced_private_dir(path, euid)
+        }
         Err(error) => Err(error),
     }
 }
@@ -1078,15 +1124,15 @@ rank_zero = ["--port", "8080", "--scheduler-terminal-value", "256", "--scheduler
         );
     }
 
+    struct RemoveFileOnDrop(PathBuf);
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn atomic_write_private_handles_bare_relative_filenames_without_mutating_cwd() {
-        struct RemoveFileOnDrop(PathBuf);
-        impl Drop for RemoveFileOnDrop {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-
         let nonce = hex(&super::super::random(6).unwrap());
         let key_path = PathBuf::from(format!(
             ".orbit-bare-key-{}-{nonce}.tmp",
@@ -1138,13 +1184,6 @@ rank_zero = ["--port", "8080", "--scheduler-terminal-value", "256", "--scheduler
 
     #[test]
     fn atomic_write_private_succeeds_in_shared_temp_dir() {
-        struct RemoveFileOnDrop(PathBuf);
-        impl Drop for RemoveFileOnDrop {
-            fn drop(&mut self) {
-                let _ = fs::remove_file(&self.0);
-            }
-        }
-
         let nonce = hex(&super::super::random(6).unwrap());
         let key_path = std::env::temp_dir().join(format!(
             ".orbit-shared-tmp-key-{}-{nonce}.tmp",
@@ -1159,5 +1198,79 @@ rank_zero = ["--port", "8080", "--scheduler-terminal-value", "256", "--scheduler
             fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn validate_private_parent_meta_enforces_owner_and_sticky_rules() {
+        let path = Path::new("/example/dir");
+        // Trusted cases: caller-owned non-world-writable, caller-owned sticky, root sticky, and
+        // root caller writing to root-owned non-world-writable directory.
+        assert!(validate_private_parent_meta(path, 1000, 0o040700, 1000).is_ok());
+        assert!(validate_private_parent_meta(path, 1000, 0o040755, 1000).is_ok());
+        assert!(validate_private_parent_meta(path, 1000, 0o040775, 1000).is_ok());
+        assert!(validate_private_parent_meta(path, 1000, 0o041777, 1000).is_ok());
+        assert!(validate_private_parent_meta(path, 0, 0o041777, 1000).is_ok());
+        assert!(validate_private_parent_meta(path, 0, 0o040755, 0).is_ok());
+
+        // Untrusted cases: non-sticky world-writable (caller or root), foreign non-root owner
+        // (even sticky or 0700), and root non-sticky directory for non-root caller.
+        for (uid, mode, euid) in [
+            (1000, 0o040777, 1000),
+            (0, 0o040777, 1000),
+            (0, 0o040755, 1000),
+            (1001, 0o040700, 1000),
+            (1001, 0o040755, 1000),
+            (1001, 0o041777, 1000),
+        ] {
+            let err = validate_private_parent_meta(path, uid, mode, euid)
+                .expect_err("untrusted directory metadata must be rejected");
+            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn atomic_write_private_rejects_non_sticky_world_writable_and_raced_symlink_parents() {
+        let temp = tempfile::tempdir().unwrap();
+        let world_writable = temp.path().join("world-writable");
+        fs::create_dir(&world_writable).unwrap();
+        fs::set_permissions(&world_writable, fs::Permissions::from_mode(0o777)).unwrap();
+        let key_path = world_writable.join("controller.key");
+        let err = match Key::load_or_create(&key_path) {
+            Ok(_) => panic!("non-sticky 0777 parent directory must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("untrusted directory"),
+            "unexpected error: {err}"
+        );
+        assert!(!key_path.exists());
+
+        // A dangling symlink hits the NotFound -> DirBuilder::create(AlreadyExists) ->
+        // symlink_metadata path and must fail closed without creating any target.
+        let dangling = temp.path().join("dangling-link");
+        std::os::unix::fs::symlink(temp.path().join("nonexistent"), &dangling).unwrap();
+        let err = atomic_write_private(&dangling.join("controller.key"), b"secret", true)
+            .expect_err("dangling symlink parent must fail closed");
+        assert!(
+            err.to_string().contains("not a directory"),
+            "unexpected error: {err}"
+        );
+
+        // Even a symlink pointing to a valid, trusted directory must be rejected on the raced
+        // leaf creation path because validate_raced_private_dir uses symlink_metadata.
+        let trusted_target = temp.path().join("trusted-dir");
+        fs::create_dir(&trusted_target).unwrap();
+        fs::set_permissions(&trusted_target, fs::Permissions::from_mode(0o700)).unwrap();
+        let raced_symlink = temp.path().join("raced-link");
+        std::os::unix::fs::symlink(&trusted_target, &raced_symlink).unwrap();
+        let euid = unsafe { libc::geteuid() };
+        let err = validate_raced_private_dir(&raced_symlink, euid)
+            .expect_err("raced symlink at leaf must not be followed");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let err = validate_raced_private_dir(&world_writable, euid)
+            .expect_err("raced non-sticky 0777 leaf directory must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        validate_raced_private_dir(&trusted_target, euid).unwrap();
     }
 }
