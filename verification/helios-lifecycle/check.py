@@ -2397,6 +2397,33 @@ def main():
                 ],
             )
             check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::healthy_peer_drains_in_flight_frames_on_coordinator_eof",
+                [
+                    ("healthy peer skips frame drain on coordinator EOF",
+                     "        if self.executor.outstanding() == 0 {\n"
+                     "            return root_error;\n"
+                     "        }",
+                     "        if true || self.executor.outstanding() == 0 {\n"
+                     "            return root_error;\n"
+                     "        }",
+                     "healthy peer skipped drain_peer_outstanding_frames on coordinator EOF"),
+                ],
+            )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/execution/parallel.rs",
+                "execution::parallel::tests::coordinator_tests::poll_ranks_validates_completed_frame_agreement_before_committing_next_frame",
+                [
+                    ("parallel poll_ranks skips completed frame agreement check",
+                     "                agreement(&root, &completion)\n"
+                     "                    .map_err(|error| invalid(format!(\"rank {}: {error}\", index + 1)))?;",
+                     "                let _ = (agreement, &completion, index);",
+                     "divergent Frame 1 must fail agreement in poll_ranks"),
+                ],
+            )
+            check_mutations(
                 cargo,
                 ROOT / "helios/src/scheduler.rs",
                 "scheduler::tests::balloon_shrink_withholds_hole_snapshots_from_selection_and_restores_them_on_grow",

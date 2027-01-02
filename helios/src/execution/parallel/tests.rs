@@ -1504,6 +1504,7 @@ mod coordinator_tests {
         on_submit: Option<SubmitHook>,
         on_complete: Option<CompleteHook>,
         on_idle_poll: Option<Box<dyn FnMut() + Send>>,
+        on_pending_poll: Option<Box<dyn FnMut() + Send>>,
         on_close: Option<CloseHook>,
         on_migrate: Option<MigrateHook>,
         async_migration_release: Option<Arc<AtomicBool>>,
@@ -1530,6 +1531,7 @@ mod coordinator_tests {
                     on_submit: None,
                     on_complete: None,
                     on_idle_poll: None,
+                    on_pending_poll: None,
                     on_close: None,
                     on_migrate: None,
                     async_migration_release: None,
@@ -1702,6 +1704,9 @@ mod coordinator_tests {
                 return Ok(None);
             };
             if self.release_fence.load(Ordering::Acquire) < fence.0 {
+                if let Some(hook) = &mut self.on_pending_poll {
+                    hook();
+                }
                 return Ok(None);
             }
             self.in_flight.pop_front();
@@ -2050,6 +2055,11 @@ mod coordinator_tests {
             assert!(coord.poll().is_err());
         }
         let shutdown = coord.close();
+        if !complete {
+            // Advance the synthetic graph clock past the peer's bounded EOF drain deadline so
+            // the peer thread exits cleanly without stalling on a frozen virtual test clock.
+            *clock.lock().unwrap() += peer_timeout;
+        }
         let peer_shutdown = handle.join().unwrap();
         for shutdown in [shutdown, peer_shutdown] {
             assert_eq!(shutdown.drained, complete, "{shutdown:?}");
@@ -2327,16 +2337,24 @@ mod coordinator_tests {
         let (root, socket) = crate::execution::rank_stream::test_pair().unwrap();
         drop(root);
         let mut channel = Channel::new(socket).unwrap();
-        let mut drain = |peer: &mut FakeParallelEngine| drain_peer_outstanding_frames(
-            peer,
-            &mut channel,
-            &mut crate::offload::PeerGraphLeases::default(),
-            &mut VecDeque::new(),
-            &mut Vec::new(),
-            &mut PeerGrammarScratch::default(),
-            &Arc::new(WatchdogState::new()),
-            Duration::ZERO,
-        );
+        let mut drain = |peer: &mut FakeParallelEngine| {
+            let mut leases = crate::offload::PeerGraphLeases::default();
+            let mut started = VecDeque::new();
+            let mut completion_buf = Vec::new();
+            let mut grammar_scratch = PeerGrammarScratch::default();
+            let wd = Arc::new(WatchdogState::new());
+            PeerDrainState {
+                executor: peer,
+                channel: &mut channel,
+                leases: &mut leases,
+                started: &mut started,
+                completion_buf: &mut completion_buf,
+                grammar_scratch: &mut grammar_scratch,
+                watchdog_state: &wd,
+                timeout: Duration::ZERO,
+            }
+            .drain_outstanding(false)
+        };
         assert!(drain(&mut peer).unwrap_err().to_string().contains("deadline expired during drain"));
         peer.release_fence.store(1, Ordering::Release);
         drain(&mut peer).unwrap();
@@ -2369,16 +2387,21 @@ mod coordinator_tests {
         let (root, socket) = crate::execution::rank_stream::test_pair().unwrap();
         drop(root);
         let mut channel = Channel::new(socket).unwrap();
-        let result = drain_peer_outstanding_frames(
-            &mut peer,
-            &mut channel,
-            &mut crate::offload::PeerGraphLeases::default(),
-            &mut VecDeque::from([frame]),
-            &mut Vec::new(),
-            &mut PeerGrammarScratch::default(),
-            &wd,
+        let mut leases = crate::offload::PeerGraphLeases::default();
+        let mut started = VecDeque::from([frame]);
+        let mut completion_buf = Vec::new();
+        let mut grammar_scratch = PeerGrammarScratch::default();
+        let result = PeerDrainState {
+            executor: &mut peer,
+            channel: &mut channel,
+            leases: &mut leases,
+            started: &mut started,
+            completion_buf: &mut completion_buf,
+            grammar_scratch: &mut grammar_scratch,
+            watchdog_state: &wd,
             timeout,
-        );
+        }
+        .drain_outstanding(false);
         assert!(result.unwrap_err().to_string().contains("deadline expired during drain"));
         assert_eq!(wd.activity.0.load(Ordering::Acquire), before);
         assert_eq!(peer.outstanding(), 1);
@@ -5999,6 +6022,381 @@ mod coordinator_tests {
             assert!(!handle.join().unwrap().drained);
         }
     }
+
+    #[test]
+    fn poll_ranks_validates_completed_frame_agreement_before_committing_next_frame() {
+        let manifest = crate::execution::tests::manifest();
+
+        // Case 1: Divergent Frame 1 must fail agreement BEFORE committing or launching
+        // READY Frame 2 on rank 0 or peer 1.
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let commit_barrier = Arc::new(Barrier::new(2));
+            let (mut local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b0 = Arc::clone(&commit_barrier);
+            local.on_submit = Some(Box::new(move |fence, _graph| {
+                if fence == Fence(1) {
+                    b0.wait();
+                }
+                Ok(())
+            }));
+            let (mut peer1, peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b1 = Arc::clone(&commit_barrier);
+            peer1.on_submit = Some(Box::new(move |fence, _graph| {
+                if fence == Fence(1) {
+                    b1.wait();
+                }
+                Ok(())
+            }));
+            let peer_manifest = manifest.clone();
+            peer1.on_complete = Some(Box::new(move |fence, graph| {
+                let mut completion = ok_completion(&peer_manifest, fence, graph);
+                // Mutate Frame 1 completion on rank 1 so rank agreement rejects Frame 1.
+                if fence == Fence(1) {
+                    completion.records[0].consumed_tokens += 1;
+                }
+                Ok(completion)
+            }));
+
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+
+            // Commit Frame 1 across rank 0 and peer 1 (coupled via `commit_barrier`).
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[0].committed {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            // Pipeline Frame 2 while Frame 1 is still in flight; drain READY(2) without
+            // committing Frame 2, then release Frame 1 and drain COMPLETE(1) so a single
+            // `coord.poll()` observes both Frame 1 completion and Frame 2 READY.
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[1].ready[0] {
+                coord.poll_peer_channels().unwrap();
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            release.store(1, Ordering::Release);
+            let wait = Instant::now() + Duration::from_secs(5);
+            while coord.pending[0].completions[1].is_none() {
+                coord.poll_peer_channels().unwrap();
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let err = coord
+                .poll()
+                .expect_err("divergent Frame 1 must fail agreement in poll_ranks");
+            assert!(
+                err.to_string().contains("rank 1:"),
+                "unexpected agreement error: {err}"
+            );
+            assert_eq!(
+                *local_trace.submitted.lock().unwrap(),
+                vec![Fence(1)],
+                "rank 0 must not launch Frame 2 when Frame 1 fails agreement"
+            );
+
+            let _ = coord.close();
+            let peer_shutdown = peer_handle.join().unwrap();
+            assert!(!peer_shutdown.drained);
+            assert_eq!(
+                *peer1_trace.submitted.lock().unwrap(),
+                vec![Fence(1)],
+                "peer 1 must not receive COMMIT(2) when Frame 1 fails agreement"
+            );
+        }
+
+        // Case 2: Agreeing Frame 1 still pipelines and commits READY Frame 2 on the same poll.
+        {
+            let release = Arc::new(AtomicU64::new(0));
+            let commit_barrier = Arc::new(Barrier::new(2));
+            let (mut local, local_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b0 = Arc::clone(&commit_barrier);
+            local.on_submit = Some(Box::new(move |_fence, _graph| {
+                b0.wait();
+                Ok(())
+            }));
+            let (mut peer1, peer1_trace) =
+                FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+            let b1 = Arc::clone(&commit_barrier);
+            peer1.on_submit = Some(Box::new(move |_fence, _graph| {
+                b1.wait();
+                Ok(())
+            }));
+            let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+            let peer_handle = spawn_peer(
+                peer1,
+                peer_stream,
+                Arc::new(WatchdogState::new()),
+                Duration::from_secs(5),
+            );
+            let mut coord = test_coordinator(local, [root_stream]);
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(1)));
+            let wait = Instant::now() + Duration::from_secs(5);
+            while !coord.pending[0].committed {
+                assert!(coord.poll().unwrap().is_none());
+                assert!(Instant::now() < wait);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(coord.submit(0, &[], false).unwrap(), Some(Fence(2)));
+            release.store(1, Ordering::Release);
+            let done1 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+            assert_eq!(done1.fence, Fence(1));
+            release.store(2, Ordering::Release);
+            let done2 = poll_until(&mut coord, Duration::from_secs(5)).unwrap();
+            assert_eq!(done2.fence, Fence(2));
+            assert_eq!(
+                *local_trace.submitted.lock().unwrap(),
+                vec![Fence(1), Fence(2)]
+            );
+            assert_eq!(
+                *peer1_trace.submitted.lock().unwrap(),
+                vec![Fence(1), Fence(2)]
+            );
+            assert!(coord.close().drained);
+            assert!(peer_handle.join().unwrap().drained);
+        }
+    }
+
+    #[test]
+    fn healthy_peer_drains_in_flight_frames_on_coordinator_eof() {
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut peer, _trace) =
+            FakeParallelEngine::new(crate::execution::tests::manifest(), Arc::clone(&release));
+        peer.in_flight.push_back((Fence(1), 0, false));
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        drop(root_stream);
+
+        let mut channel = Channel::new(peer_stream).unwrap();
+        let mut leases = crate::offload::PeerGraphLeases::default();
+        let wd = Arc::new(WatchdogState::new());
+
+        let result = serve_rank_loop(
+            &mut peer,
+            &mut channel,
+            &mut leases,
+            &wd,
+            Duration::from_secs(1),
+            None,
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            peer.outstanding(),
+            0,
+            "healthy peer skipped drain_peer_outstanding_frames on coordinator EOF"
+        );
+    }
+
+    #[test]
+    fn healthy_peer_bounds_frame_drain_on_coordinator_eof_and_preserves_root_error() {
+        let release = Arc::new(AtomicU64::new(0));
+        let (mut peer, _trace) =
+            FakeParallelEngine::new(crate::execution::tests::manifest(), Arc::clone(&release));
+        peer.in_flight.push_back((Fence(1), 0, false));
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        drop(root_stream);
+
+        let mut channel = Channel::new(peer_stream).unwrap();
+        let mut leases = crate::offload::PeerGraphLeases::default();
+        let wd = Arc::new(WatchdogState::new());
+
+        let err = serve_rank_loop(
+            &mut peer,
+            &mut channel,
+            &mut leases,
+            &wd,
+            Duration::from_millis(30),
+            None,
+            None,
+        )
+        .expect_err("wedged frame on coordinator EOF must return error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("frame drain also failed")
+                && msg.contains("rank graph completion deadline expired during drain"),
+            "bounded drain failure must be attached to root transport error: {msg}"
+        );
+        assert_eq!(peer.outstanding(), 1);
+    }
+
+    #[test]
+    fn healthy_peer_drains_remaining_frame_when_complete_send_fails() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(2));
+        let (mut peer, _trace) =
+            FakeParallelEngine::new(manifest.clone(), Arc::clone(&release));
+        peer.in_flight.push_back((Fence(1), 0, false));
+        peer.in_flight.push_back((Fence(2), 0, false));
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        // Keep `root_stream` open through `peer_command()` on iteration 1, then drop it inside
+        // Frame 1's `executor.poll()` so `channel.send(COMPLETE)` fails with Frame 2 still in
+        // flight (`executor.outstanding() == 1`).
+        let root_hold = Mutex::new(Some(root_stream));
+        let peer_manifest = manifest.clone();
+        peer.on_complete = Some(Box::new(move |fence, graph| {
+            if fence == Fence(1) {
+                drop(root_hold.lock().unwrap().take());
+            }
+            Ok(ok_completion(&peer_manifest, fence, graph))
+        }));
+
+        let mut channel = Channel::new(peer_stream).unwrap();
+        let mut leases = crate::offload::PeerGraphLeases::default();
+        let wd = Arc::new(WatchdogState::new());
+
+        let result = serve_rank_loop(
+            &mut peer,
+            &mut channel,
+            &mut leases,
+            &wd,
+            Duration::from_secs(1),
+            None,
+            None,
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            peer.outstanding(),
+            0,
+            "remaining in-flight frame must drain after channel.send(COMPLETE) fails"
+        );
+    }
+
+    #[test]
+    fn peer_drain_arms_closed_channel_deadline_on_mid_drain_eof() {
+        let t0 = Instant::now();
+        let clock = Arc::new(Mutex::new(t0));
+        let wd = Arc::new(WatchdogState::new());
+        wd.graph_clock.set(Arc::clone(&clock)).unwrap();
+
+        let (mut peer, _trace) =
+            FakeParallelEngine::new(crate::execution::tests::manifest(), Arc::new(AtomicU64::new(0)));
+        peer.in_flight.push_back((Fence(1), 0, false));
+        let mut started = VecDeque::from([PeerFrame::new(Fence(1), 0, peer.manifest(), &wd)]);
+
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let mut channel = Channel::new(peer_stream).unwrap();
+        #[cfg(unix)]
+        channel.nonblocking(true).unwrap();
+
+        let timeout = Duration::from_secs(120);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_in_hook = Arc::clone(&polls);
+        let clock_in_hook = Arc::clone(&clock);
+        let mut root_hold = Some(root_stream);
+        peer.on_pending_poll = Some(Box::new(move || {
+            let n = polls_in_hook.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut now = clock_in_hook.lock().unwrap();
+            match n {
+                // Iteration 1: channel still open; advance to t0 + 10s and drop coordinator.
+                1 => {
+                    *now = t0 + Duration::from_secs(10);
+                    drop(root_hold.take());
+                }
+                // Iteration 2: EOF was just observed at t0 + 10s, arming the 5s deadline at
+                // t0 + 15s; advance to t0 + 14s (must NOT expire yet).
+                2 => {
+                    *now = t0 + Duration::from_secs(14);
+                }
+                // Iteration 3: advance to t0 + 15s (exact 5s closed-channel bound, well short of
+                // the 120s step timeout -> must expire now).
+                3 => {
+                    *now = t0 + Duration::from_secs(15);
+                }
+                // Safety fallback so a broken implementation fails the assertion instead of hanging.
+                _ => {
+                    *now = t0 + timeout;
+                }
+            }
+        }));
+
+        let mut leases = crate::offload::PeerGraphLeases::default();
+        let mut completion_buf = Vec::new();
+        let mut grammar_scratch = PeerGrammarScratch::default();
+        let err = PeerDrainState {
+            executor: &mut peer,
+            channel: &mut channel,
+            leases: &mut leases,
+            started: &mut started,
+            completion_buf: &mut completion_buf,
+            grammar_scratch: &mut grammar_scratch,
+            watchdog_state: &wd,
+            timeout,
+        }
+        .drain_outstanding(false)
+        .expect_err("mid-drain EOF must expire at PEER_TRANSPORT_ERROR_DRAIN_TIMEOUT");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("rank graph completion deadline expired during drain")
+                && msg.contains("elapsed_ms=15000"),
+            "expected expiration at t0 + 15s (10s + 5s bound), got: {msg}"
+        );
+        assert_eq!(
+            polls.load(Ordering::Acquire),
+            3,
+            "drain must expire immediately upon reaching the 5s closed-channel bound"
+        );
+        assert_eq!(peer.outstanding(), 1);
+    }
+
+    #[test]
+    fn healthy_peer_drains_in_flight_frame_on_prepare_more_eof() {
+        let manifest = crate::execution::tests::manifest();
+        let release = Arc::new(AtomicU64::new(1));
+        let (mut peer, _trace) =
+            FakeParallelEngine::new(manifest, Arc::clone(&release));
+        peer.in_flight.push_back((Fence(1), 0, false));
+
+        let (root_stream, peer_stream) = crate::execution::rank_stream::test_pair().unwrap();
+        let mut root_channel = Channel::new(root_stream).unwrap();
+        let mut prepare_more = Vec::new();
+        for value in [2, 0, 0, 1, 3, 0, 8] {
+            number(&mut prepare_more, value);
+        }
+        prepare_more.resize(prepare_more.len() + 8, 0);
+        root_channel.send(PREPARE_MORE, &prepare_more).unwrap();
+        // Close the coordinator side before sending the trailing PREPARE packet so
+        // `receive_prepare_with_grammar` fails on transport EOF while Frame 1 is in flight.
+        drop(root_channel);
+
+        let mut channel = Channel::new(peer_stream).unwrap();
+        let mut leases = crate::offload::PeerGraphLeases::default();
+        let wd = Arc::new(WatchdogState::new());
+
+        let err = serve_rank_loop(
+            &mut peer,
+            &mut channel,
+            &mut leases,
+            &wd,
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .expect_err("truncated PREPARE_MORE must fail serve_rank_loop");
+        assert!(
+            err.to_string().contains("disconnected"),
+            "unexpected error on truncated PREPARE_MORE: {err}"
+        );
+        assert_eq!(
+            peer.outstanding(),
+            0,
+            "in-flight frame must drain before exiting after PREPARE_MORE EOF"
+        );
+    }
 }
 
 
@@ -7306,16 +7704,17 @@ mod handoff_perf_tests {
         let mut started = VecDeque::from([PeerFrame::new(Fence(1), 0, engine.manifest(), &wd)]);
         let mut comp_buf = Vec::new();
         let mut grammar_scratch = PeerGrammarScratch::default();
-        drain_peer_outstanding_frames(
-            &mut engine,
-            &mut peer_ch,
-            &mut leases,
-            &mut started,
-            &mut comp_buf,
-            &mut grammar_scratch,
-            &wd,
-            Duration::from_secs(2),
-        )
+        PeerDrainState {
+            executor: &mut engine,
+            channel: &mut peer_ch,
+            leases: &mut leases,
+            started: &mut started,
+            completion_buf: &mut comp_buf,
+            grammar_scratch: &mut grammar_scratch,
+            watchdog_state: &wd,
+            timeout: Duration::from_secs(2),
+        }
+        .drain_outstanding(false)
         .unwrap();
         sender.join().unwrap();
         assert_eq!(*delivered.lock().unwrap(), vec![Fence(1)]);
@@ -7334,16 +7733,17 @@ mod handoff_perf_tests {
             delivered: Arc::new(Mutex::new(Vec::new())),
         };
         let mut started2 = VecDeque::from([PeerFrame::new(Fence(2), 0, engine2.manifest(), &wd)]);
-        let _ = drain_peer_outstanding_frames(
-            &mut engine2,
-            &mut peer_ch,
-            &mut leases,
-            &mut started2,
-            &mut comp_buf,
-            &mut grammar_scratch,
-            &wd,
-            Duration::from_millis(50),
-        );
+        let _ = PeerDrainState {
+            executor: &mut engine2,
+            channel: &mut peer_ch,
+            leases: &mut leases,
+            started: &mut started2,
+            completion_buf: &mut comp_buf,
+            grammar_scratch: &mut grammar_scratch,
+            watchdog_state: &wd,
+            timeout: Duration::from_millis(50),
+        }
+        .drain_outstanding(false);
         // Peer controller was cancelled when channel EOF was observed.
         assert!(peer_controller.is_cancelled());
     }

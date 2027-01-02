@@ -1549,9 +1549,39 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
         self.poll_peer_channels()?;
         let completed = protocol::pop_completed_front(&mut self.pending);
         let now = self.watchdog_state.graph_now();
+        // Validate completed Frame N agreement and output digests BEFORE committing
+        // or launching pipelined Frame N+1 so a rank divergence poisons rank zero
+        // without committing another collective onto peer GPUs.
+        let completed_root = if let Some(mut frame) = completed {
+            let mut root = frame.completions[0].take().unwrap();
+            let descriptor = &self.local.manifest().graphs[root.graph_index];
+            let root_digests = protocol::root_output_digests(&root, self.local.manifest())?;
+            let peer_results = frame.peer_results;
+            for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
+                let completion = completion.unwrap();
+                let agreement = if uses_speculative_agreement(descriptor) {
+                    agree_speculative
+                } else {
+                    agree
+                };
+                agreement(&root, &completion)
+                    .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+                protocol::agree_output_digests(&root_digests, &peer_results[index].output_digests)
+                    .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
+                root.timing.merge_rank(index + 1, completion.timing)?;
+            }
+            root.timing.queued = frame.queued;
+            root.timing.wall_ns = now
+                .saturating_duration_since(frame.progress.deadline.dispatched)
+                .as_nanos()
+                .min(u64::MAX as u128) as u64;
+            Some((root, frame.progress.deadline.expired(now, self.timeout)))
+        } else {
+            None
+        };
         if let Some(frame) = self.pending.front_mut() {
-            if let Some(done) = &completed {
-                if frame.committed || !done.progress.deadline.expired(now, self.timeout) {
+            if let Some((_, completed_expired)) = &completed_root {
+                if frame.committed || !completed_expired {
                     frame.progress.promote(now, &self.watchdog_state);
                 }
             } else if frame.committed && frame.completions[0].is_none() {
@@ -1608,7 +1638,7 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             self.watchdog_state.record_progress();
         }
         self.flush_grammar_masks()?;
-        let Some(mut frame) = completed else {
+        let Some((root, _)) = completed_root else {
             let pending_count = self.pending.len();
             if let Some(frame) = self.pending.front_mut() {
                 if frame.progress.deadline.expired(now, self.timeout) {
@@ -1631,23 +1661,6 @@ impl<E: ParallelRankEngine> ParallelCoordinator<E> {
             }
             return Ok(None);
         };
-        let mut root = frame.completions[0].take().unwrap();
-        let descriptor = &self.local.manifest().graphs[root.graph_index];
-        let root_digests = protocol::root_output_digests(&root, self.local.manifest())?;
-        let peer_results = frame.peer_results;
-        for (index, completion) in frame.completions.into_iter().skip(1).enumerate() {
-            let completion = completion.unwrap();
-            let agreement = if uses_speculative_agreement(descriptor) {
-                agree_speculative
-            } else { agree };
-            agreement(&root, &completion).map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-            protocol::agree_output_digests(&root_digests, &peer_results[index].output_digests)
-                .map_err(|error| invalid(format!("rank {}: {error}", index + 1)))?;
-            root.timing.merge_rank(index + 1, completion.timing)?;
-        }
-        root.timing.queued = frame.queued;
-        root.timing.wall_ns = self.watchdog_state.graph_now()
-            .saturating_duration_since(frame.progress.deadline.dispatched).as_nanos().min(u64::MAX as u128) as u64;
         if allow_rollover && self.local.needs_collective_rollover() {
             self.reset_pending = true;
         }
@@ -2684,97 +2697,160 @@ fn peer_command<E: ParallelRankEngine>(
     Ok(None)
 }
 
-/// Drain graph frames already submitted on a peer before abandoning after an undrained migration.
-fn drain_peer_outstanding_frames<E: ParallelRankEngine>(
-    executor: &mut E,
-    channel: &mut Channel,
-    leases: &mut crate::offload::PeerGraphLeases,
-    started: &mut VecDeque<PeerFrame>,
-    completion_buf: &mut Vec<u8>,
-    grammar_scratch: &mut PeerGrammarScratch,
-    watchdog_state: &Arc<WatchdogState>,
+/// Upper bound for best-effort peer GPU frame drain after the coordinator control
+/// channel has already closed (EOF or broken pipe). Matches `WAKE_TUNING_DRAIN_TIMEOUT`:
+/// long enough for healthy already-launched frames to finish while preventing a stranded
+/// collective (where another rank failed launch) from blocking exit for the full 120 s
+/// step timeout.
+const PEER_TRANSPORT_ERROR_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Borrowed peer loop state needed to drain already-submitted GPU frames before abandoning.
+struct PeerDrainState<'a, E> {
+    executor: &'a mut E,
+    channel: &'a mut Channel,
+    leases: &'a mut crate::offload::PeerGraphLeases,
+    started: &'a mut VecDeque<PeerFrame>,
+    completion_buf: &'a mut Vec<u8>,
+    grammar_scratch: &'a mut PeerGrammarScratch,
+    watchdog_state: &'a Arc<WatchdogState>,
     timeout: Duration,
-) -> Result<()> {
-    let fallback_deadline = watchdog_state.graph_now() + timeout;
-    let mut channel_closed = false;
-    while executor.outstanding() != 0 {
-        let mut made_progress = false;
-        if !channel_closed {
-            match peer_command(channel, true, executor, started, watchdog_state, timeout) {
-                Ok(Some((GRAMMAR_MASKS, bytes))) => {
-                    let delivered = wire::decode_grammar_masks_into(
-                        &bytes,
-                        executor.manifest(),
-                        &mut grammar_scratch.row_mask_index,
-                        &mut grammar_scratch.compact_masks,
-                    )
-                    .and_then(|(fence, dma_rows, used_compact_rows)| {
-                        executor.deliver_grammar_masks(
-                            fence,
-                            dma_rows,
-                            used_compact_rows,
-                            &grammar_scratch.row_mask_index,
-                            &grammar_scratch.compact_masks,
-                        )
-                    });
-                    if delivered.is_err() {
-                        channel_closed = true;
-                        if let Some(gd) = &executor.manifest().grammar_delivery {
-                            gd.controller.cancel();
-                        }
-                    }
-                    watchdog_state.record_progress();
-                    made_progress = true;
-                }
-                Ok(Some(_)) => {
-                    watchdog_state.record_progress();
-                    made_progress = true;
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    channel_closed = true;
-                    if let Some(gd) = &executor.manifest().grammar_delivery {
-                        gd.controller.cancel();
-                    }
-                }
-            }
-        }
-        if let Some(completed) = executor.poll()? {
-            leases.release_through(completed.fence);
-            finish_peer_frame(started, watchdog_state);
-            if !channel_closed {
-                wire::completion_into(&completed, completion_buf);
-                wire::append_output_digests(completion_buf, &completed.outputs);
-                let _ = channel.send(COMPLETE, completion_buf);
-            }
-            watchdog_state.record_progress();
-            continue;
-        }
-        let now = watchdog_state.graph_now();
-        let expired_message = if let Some(frame) = started.front_mut() {
-            frame.progress.deadline.observe_disk_and_expired(now, timeout, watchdog_state).then(|| {
-                frame.progress.deadline.format_peer_deadline_error(
-                    "rank graph completion deadline expired during drain",
-                    frame.fence,
-                    frame.graph,
-                    now,
-                )
-            })
-        } else {
-            (now >= fallback_deadline)
-                .then(|| "rank graph completion deadline expired during drain".to_string())
-        };
-        if let Some(message) = expired_message {
-            if let Some(gd) = &executor.manifest().grammar_delivery {
-                gd.controller.cancel();
-            }
-            return Err(invalid(message));
-        }
-        if !made_progress && !executor.park() {
-            std::thread::sleep(Duration::from_micros(50));
+}
+
+impl<E: ParallelRankEngine> PeerDrainState<'_, E> {
+    fn arm_closed_channel_drain(
+        &self,
+        channel_closed: &mut bool,
+        closed_channel_deadline: &mut Option<Instant>,
+    ) {
+        *channel_closed = true;
+        closed_channel_deadline.get_or_insert_with(|| {
+            self.watchdog_state.graph_now()
+                + self.timeout.min(PEER_TRANSPORT_ERROR_DRAIN_TIMEOUT)
+        });
+        if let Some(gd) = &self.executor.manifest().grammar_delivery {
+            gd.controller.cancel();
         }
     }
-    Ok(())
+
+    /// Drain graph frames already submitted on a peer before abandoning.
+    fn drain_outstanding(&mut self, mut channel_closed: bool) -> Result<()> {
+        let drain_started = self.watchdog_state.graph_now();
+        let fallback_deadline = drain_started + self.timeout;
+        let mut closed_channel_deadline = channel_closed
+            .then(|| drain_started + self.timeout.min(PEER_TRANSPORT_ERROR_DRAIN_TIMEOUT));
+        if channel_closed
+            && self.executor.outstanding() != 0
+            && let Some(gd) = &self.executor.manifest().grammar_delivery
+        {
+            gd.controller.cancel();
+        }
+        while self.executor.outstanding() != 0 {
+            let mut made_progress = false;
+            if !channel_closed {
+                match peer_command(
+                    self.channel,
+                    true,
+                    self.executor,
+                    self.started,
+                    self.watchdog_state,
+                    self.timeout,
+                ) {
+                    Ok(Some((GRAMMAR_MASKS, bytes))) => {
+                        let delivered = wire::decode_grammar_masks_into(
+                            &bytes,
+                            self.executor.manifest(),
+                            &mut self.grammar_scratch.row_mask_index,
+                            &mut self.grammar_scratch.compact_masks,
+                        )
+                        .and_then(|(fence, dma_rows, used_compact_rows)| {
+                            self.executor.deliver_grammar_masks(
+                                fence,
+                                dma_rows,
+                                used_compact_rows,
+                                &self.grammar_scratch.row_mask_index,
+                                &self.grammar_scratch.compact_masks,
+                            )
+                        });
+                        if delivered.is_err() {
+                            self.arm_closed_channel_drain(
+                                &mut channel_closed,
+                                &mut closed_channel_deadline,
+                            );
+                        }
+                        self.watchdog_state.record_progress();
+                        made_progress = true;
+                    }
+                    Ok(Some(_)) => {
+                        self.watchdog_state.record_progress();
+                        made_progress = true;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.arm_closed_channel_drain(
+                            &mut channel_closed,
+                            &mut closed_channel_deadline,
+                        );
+                    }
+                }
+            }
+            if let Some(completed) = self.executor.poll()? {
+                self.leases.release_through(completed.fence);
+                finish_peer_frame(self.started, self.watchdog_state);
+                if !channel_closed {
+                    wire::completion_into(&completed, self.completion_buf);
+                    wire::append_output_digests(self.completion_buf, &completed.outputs);
+                    if self.channel.send(COMPLETE, self.completion_buf).is_err() {
+                        self.arm_closed_channel_drain(
+                            &mut channel_closed,
+                            &mut closed_channel_deadline,
+                        );
+                    }
+                }
+                self.watchdog_state.record_progress();
+                continue;
+            }
+            let now = self.watchdog_state.graph_now();
+            let closed_expired = closed_channel_deadline.is_some_and(|deadline| now >= deadline);
+            let expired_message = if let Some(frame) = self.started.front_mut() {
+                (closed_expired
+                    || frame
+                        .progress
+                        .deadline
+                        .observe_disk_and_expired(now, self.timeout, self.watchdog_state))
+                .then(|| {
+                    frame.progress.deadline.format_peer_deadline_error(
+                        "rank graph completion deadline expired during drain",
+                        frame.fence,
+                        frame.graph,
+                        now,
+                    )
+                })
+            } else {
+                (closed_expired || now >= fallback_deadline)
+                    .then(|| "rank graph completion deadline expired during drain".to_string())
+            };
+            if let Some(message) = expired_message {
+                if let Some(gd) = &self.executor.manifest().grammar_delivery {
+                    gd.controller.cancel();
+                }
+                return Err(invalid(message));
+            }
+            if !made_progress && !self.executor.park() {
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+        Ok(())
+    }
+
+    /// Drain any already-submitted GPU frames on a peer when the coordinator control channel
+    /// fails (EOF or broken pipe) before returning the error into `executor.abandon(...)`.
+    fn finish_transport_error(&mut self, root_error: Error) -> Error {
+        if self.executor.outstanding() == 0 {
+            return root_error;
+        }
+        let drain = self.drain_outstanding(true);
+        finish_undrained_migration_exit(root_error, drain)
+    }
 }
 
 fn serve_rank_loop<E: ParallelRankEngine>(
@@ -2799,6 +2875,20 @@ fn serve_rank_loop<E: ParallelRankEngine>(
     let mut started = VecDeque::new();
     let mut completion_buf = Vec::new();
     let mut grammar_scratch = PeerGrammarScratch::default();
+    macro_rules! peer_drain {
+        () => {
+            PeerDrainState {
+                executor,
+                channel,
+                leases,
+                started: &mut started,
+                completion_buf: &mut completion_buf,
+                grammar_scratch: &mut grammar_scratch,
+                watchdog_state,
+                timeout,
+            }
+        };
+    }
     enum WakeTuningState {
         Closed,
         Ready,
@@ -2824,20 +2914,8 @@ fn serve_rank_loop<E: ParallelRankEngine>(
         ) {
             Ok(message) => message,
             Err(error) => {
-                if let Some(undrained_error) = latched_undrained_error.take() {
-                    let drain = drain_peer_outstanding_frames(
-                        executor,
-                        channel,
-                        leases,
-                        &mut started,
-                        &mut completion_buf,
-                        &mut grammar_scratch,
-                        watchdog_state,
-                        timeout,
-                    );
-                    return Err(finish_undrained_migration_exit(undrained_error, drain));
-                }
-                return Err(error);
+                let root_error = latched_undrained_error.take().unwrap_or(error);
+                return Err(peer_drain!().finish_transport_error(root_error));
             }
         };
         let mut progress = message.is_some();
@@ -2866,16 +2944,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                 // this ordered control stream; drop the uncommitted frame, drain already-submitted
                 // frames, and exit without accepting further work.
                 let error = latched_undrained_error.take().unwrap();
-                let drain = drain_peer_outstanding_frames(
-                    executor,
-                    channel,
-                    leases,
-                    &mut started,
-                    &mut completion_buf,
-                    &mut grammar_scratch,
-                    watchdog_state,
-                    timeout,
-                );
+                let drain = peer_drain!().drain_outstanding(false);
                 return Err(finish_undrained_migration_exit(error, drain));
             }
             if tag != TUNE {
@@ -2928,7 +2997,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         blocks_following,
                         grammar_dma_rows,
                         owned,
-                    ) = receive_prepare_with_grammar(channel, executor.manifest(), tag, bytes)?;
+                    ) = match receive_prepare_with_grammar(channel, executor.manifest(), tag, bytes)
+                    {
+                        Ok(frame) => frame,
+                        Err(error) => return Err(peer_drain!().finish_transport_error(error)),
+                    };
                     let uploads = borrowed_uploads(&owned);
                     if executor.validate_submission_step(
                         graph,
@@ -2952,7 +3025,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         prepared_at = None;
                     } else {
                         let payload = identity(fence, graph);
-                        channel.send(READY, &payload)?;
+                        if let Err(error) = channel.send(READY, &payload) {
+                            return Err(peer_drain!().finish_transport_error(error));
+                        }
                         prepared_at = Some(watchdog_state.graph_now());
                     }
                     watchdog_state.record_progress();
@@ -3019,16 +3094,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         // Frame `fence` was already committed by rank zero before it observed our
                         // undrained migration failure; drain all submitted frames (including this
                         // newly launched collective) before exiting.
-                        let drain = drain_peer_outstanding_frames(
-                            executor,
-                            channel,
-                            leases,
-                            &mut started,
-                            &mut completion_buf,
-                            &mut grammar_scratch,
-                            watchdog_state,
-                            timeout,
-                        );
+                        let drain = peer_drain!().drain_outstanding(false);
                         return Err(finish_undrained_migration_exit(error, drain));
                     }
                 }
@@ -3375,7 +3441,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     match executor.start_kv_migration(&pairs, priority, required_fence) {
                         Ok(KvMigrationStart::Completed) => {
                             let reply = encode_kv_migration_outcome(&KvMigrationOutcome::ok());
-                            channel.send(MIGRATED_KV, &reply)?;
+                            if let Err(error) = channel.send(MIGRATED_KV, &reply) {
+                                return Err(peer_drain!().finish_transport_error(error));
+                            }
                         }
                         Ok(KvMigrationStart::Pending) => {
                             migration_started = Some(Instant::now());
@@ -3384,7 +3452,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                             let reply = encode_kv_migration_outcome(
                                 &KvMigrationOutcome::err(error, true),
                             );
-                            channel.send(MIGRATED_KV, &reply)?;
+                            if let Err(error) = channel.send(MIGRATED_KV, &reply) {
+                                return Err(peer_drain!().finish_transport_error(error));
+                            }
                         }
                     }
                     watchdog_state.record_progress();
@@ -3426,7 +3496,10 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             }
             wire::completion_into(&completed, &mut completion_buf);
             wire::append_output_digests(&mut completion_buf, &completed.outputs);
-            channel.send(COMPLETE, &completion_buf)?;
+            if let Err(error) = channel.send(COMPLETE, &completion_buf) {
+                let root_error = latched_undrained_error.take().unwrap_or(error);
+                return Err(peer_drain!().finish_transport_error(root_error));
+            }
             watchdog_state.record_progress();
         } else if let Some(frame) = started.front_mut() {
             let now = watchdog_state.graph_now();
@@ -3442,7 +3515,10 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             if latched_undrained_error.is_none()
                 && let Some((_, sequence)) = frame.progress.report(now, timeout)
             {
-                channel.send(DISK_PROGRESS, &progress_packet(frame.fence, frame.graph, sequence))?;
+                let packet = progress_packet(frame.fence, frame.graph, sequence);
+                if let Err(error) = channel.send(DISK_PROGRESS, &packet) {
+                    return Err(peer_drain!().finish_transport_error(error));
+                }
             }
         }
         if latched_undrained_error.is_none()
@@ -3466,20 +3542,11 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                 } else {
                     // No `READY` is outstanding, so rank zero cannot commit `prepared`; drain
                     // frames already submitted and exit without accepting further steps.
-                    let drain = drain_peer_outstanding_frames(
-                        executor,
-                        channel,
-                        leases,
-                        &mut started,
-                        &mut completion_buf,
-                        &mut grammar_scratch,
-                        watchdog_state,
-                        timeout,
-                    );
+                    let drain = peer_drain!().drain_outstanding(send_result.is_err());
                     return Err(finish_undrained_migration_exit(error, drain));
                 }
-            } else {
-                send_result?;
+            } else if let Err(error) = send_result {
+                return Err(peer_drain!().finish_transport_error(error));
             }
         }
         if latched_undrained_error.is_none()
@@ -3489,7 +3556,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             progress = true;
             if let Some((fence, graph, _, _, _, _)) = prepared.as_ref() {
                 let payload = identity(*fence, *graph);
-                channel.send(READY, &payload)?;
+                if let Err(error) = channel.send(READY, &payload) {
+                    return Err(peer_drain!().finish_transport_error(error));
+                }
                 prepared_at = Some(watchdog_state.graph_now());
                 watchdog_state.record_progress();
             }
@@ -3499,16 +3568,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             && prepared_at.is_some_and(|time| watchdog_state.graph_now().saturating_duration_since(time) > timeout)
         {
             if let Some(error) = latched_undrained_error.take() {
-                let drain = drain_peer_outstanding_frames(
-                    executor,
-                    channel,
-                    leases,
-                    &mut started,
-                    &mut completion_buf,
-                    &mut grammar_scratch,
-                    watchdog_state,
-                    timeout,
-                );
+                let drain = peer_drain!().drain_outstanding(false);
                 return Err(finish_undrained_migration_exit(error, drain));
             }
             return Err(invalid("rank commit deadline expired after preparation"));
@@ -3519,7 +3579,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             migration_started = None;
             let error = invalid("rank KV migration completion deadline expired");
             let reply = encode_kv_migration_outcome(&KvMigrationOutcome::err(error.clone(), false));
-            let _ = channel.send(MIGRATED_KV, &reply);
+            let send_result = channel.send(MIGRATED_KV, &reply);
             watchdog_state.record_progress();
             if prepared.is_some() && !ready_pending {
                 latched_undrained_error = Some(error);
@@ -3527,16 +3587,7 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                     prepared_at = Some(watchdog_state.graph_now());
                 }
             } else {
-                let drain = drain_peer_outstanding_frames(
-                    executor,
-                    channel,
-                    leases,
-                    &mut started,
-                    &mut completion_buf,
-                    &mut grammar_scratch,
-                    watchdog_state,
-                    timeout,
-                );
+                let drain = peer_drain!().drain_outstanding(send_result.is_err());
                 return Err(finish_undrained_migration_exit(error, drain));
             }
         }
@@ -3578,7 +3629,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
                         } else {
                             PEER_COMMIT_POLL_SLICE
                         };
-                        let _ = channel.poll_readable_once(remaining.min(cap))?;
+                        if let Err(error) = channel.poll_readable_once(remaining.min(cap)) {
+                            return Err(latched_undrained_error.take().unwrap_or(error));
+                        }
                     }
                 }
                 #[cfg(not(unix))]
@@ -3614,8 +3667,9 @@ fn serve_rank_loop<E: ParallelRankEngine>(
             let parked = if let Some(slice) = executor.park_sleep_hint() {
                 if waited < HANDOFF_SPIN_BUDGET {
                     std::hint::spin_loop();
-                } else {
-                    let _ = channel.poll_readable_once(slice)?;
+                } else if let Err(error) = channel.poll_readable_once(slice) {
+                    let root_error = latched_undrained_error.take().unwrap_or(error);
+                    return Err(peer_drain!().finish_transport_error(root_error));
                 }
                 true
             } else {

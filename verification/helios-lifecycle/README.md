@@ -302,7 +302,8 @@ fail-closed poisoning on a fatal peer `APPLY_ADAPTER` drain error (Trace 11),
 emitting a 39-integer projection checked against `ParallelProtocol.AllowedEdge`.
 Model and Rust source mutations in `check.py --mutations` verify each guard
 (including `ParallelProtocol.tla` resize/adapter rollback invariants,
-`parallel.rs` resize/adapter rollback and poison checks, `core/schema.rs`
+`parallel.rs` resize/adapter rollback, poison, completed-frame
+agreement-before-commit, and peer-EOF drain checks, `core/schema.rs`
 relocation-overlap rejection, `runtime_core/adapter.rs` pause-failure poisoning,
 and `server/runtime.rs` multi-host divergence/rollback/health guards) fails when
 bypassed.
