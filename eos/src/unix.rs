@@ -1574,41 +1574,108 @@ fn online_cpus() -> usize {
     if n > 0 { n as usize } else { 1 }
 }
 
-/// Decode every CPU ID present in a Linux `cpu_set_t`, scanning up to
-/// `CPU_SETSIZE` so sparse masks or offlined lower CPUs above online count
-/// are preserved.
 #[cfg(target_os = "linux")]
-pub fn decode_cpu_set(set: &libc::cpu_set_t) -> Vec<usize> {
-    let max_cpus = (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
+const MAX_AFFINITY_MASK_BYTES: usize = 65_536;
+
+/// Decode every CPU ID set in a Linux `sched_getaffinity` bitmask stored as
+/// native-endian `usize` (`unsigned long`) words, supporting `nr_cpu_ids > 1024`.
+#[cfg(target_os = "linux")]
+fn decode_cpu_mask_words(words: &[usize]) -> Vec<usize> {
+    let bits_per_word = usize::BITS as usize;
     let mut cpus = Vec::new();
-    for cpu in 0..max_cpus {
-        if unsafe { libc::CPU_ISSET(cpu, set) } {
-            cpus.push(cpu);
+    for (word_idx, &word) in words.iter().enumerate() {
+        let mut remaining = word;
+        let base = word_idx * bits_per_word;
+        while remaining != 0 {
+            let bit = remaining.trailing_zeros() as usize;
+            cpus.push(base + bit);
+            remaining &= remaining - 1;
         }
     }
     cpus
 }
 
+/// Encode CPU IDs into a native-endian `usize` bitmask suitable for
+/// `sched_setaffinity`, growing dynamically beyond `size_of::<libc::cpu_set_t>()`
+/// whenever any CPU ID is `>= 1024`.
+#[cfg(target_os = "linux")]
+fn encode_cpu_mask_words(cpus: &[usize]) -> Option<Vec<usize>> {
+    let bits_per_word = usize::BITS as usize;
+    let max_supported_cpus = MAX_AFFINITY_MASK_BYTES * 8;
+    let mut max_cpu: Option<usize> = None;
+    for &cpu in cpus {
+        if cpu < max_supported_cpus {
+            max_cpu = Some(max_cpu.map_or(cpu, |cur| cur.max(cpu)));
+        }
+    }
+    let max_cpu = max_cpu?;
+    let min_words = (std::mem::size_of::<libc::cpu_set_t>() / std::mem::size_of::<usize>()).max(1);
+    let needed_words = (max_cpu / bits_per_word) + 1;
+    let mut words = vec![0usize; needed_words.max(min_words)];
+    for &cpu in cpus {
+        if cpu < max_supported_cpus {
+            words[cpu / bits_per_word] |= 1usize << (cpu % bits_per_word);
+        }
+    }
+    Some(words)
+}
+
+/// Query the calling thread's current affinity mask via `sched_getaffinity`,
+/// dynamically doubling the word buffer on `EINVAL` up to [`MAX_AFFINITY_MASK_BYTES`]
+/// so kernels with `nr_cpu_ids > 1024` never truncate or fail.
+#[cfg(target_os = "linux")]
+fn current_thread_cpus() -> Option<Vec<usize>> {
+    let word_bytes = std::mem::size_of::<usize>();
+    let mut word_count = (std::mem::size_of::<libc::cpu_set_t>() / word_bytes).max(1);
+    let max_words = (MAX_AFFINITY_MASK_BYTES / word_bytes).max(word_count);
+    loop {
+        let mut words = vec![0usize; word_count];
+        let buf_bytes = word_count * word_bytes;
+        let rc = unsafe {
+            libc::sched_getaffinity(0, buf_bytes, words.as_mut_ptr() as *mut libc::cpu_set_t)
+        };
+        if rc == 0 {
+            return Some(decode_cpu_mask_words(&words));
+        }
+        let err = io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::EINVAL) && word_count < max_words {
+            word_count = (word_count * 2).min(max_words);
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Decode every CPU ID present in a Linux `cpu_set_t`, scanning up to
+/// `CPU_SETSIZE` so sparse masks or offlined lower CPUs above online count
+/// are preserved.
+#[cfg(target_os = "linux")]
+pub fn decode_cpu_set(set: &libc::cpu_set_t) -> Vec<usize> {
+    let word_count = std::mem::size_of::<libc::cpu_set_t>() / std::mem::size_of::<usize>();
+    let mut words = vec![0usize; word_count];
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (set as *const libc::cpu_set_t) as *const u8,
+            words.as_mut_ptr() as *mut u8,
+            word_count * std::mem::size_of::<usize>(),
+        );
+    }
+    decode_cpu_mask_words(&words)
+}
+
 /// Process-initial allowed CPU list from `sched_getaffinity`, captured before
 /// any thread narrows its affinity via [`prefer_high_capacity_cpus`], so
-/// `taskset`/cgroup CPU sets (including sparse masks or offlined lower CPUs)
-/// are preserved and [`unpin_current_thread`] always restores the full initial
-/// mask rather than a narrowed high-capacity subset.
+/// `taskset`/cgroup CPU sets (including sparse masks, offlined lower CPUs, or
+/// hosts with `nr_cpu_ids > 1024`) are preserved and [`unpin_current_thread`]
+/// always restores the full initial mask rather than a narrowed high-capacity
+/// subset.
 #[cfg(target_os = "linux")]
 pub fn allowed_cpus() -> &'static [usize] {
     static ALLOWED: std::sync::OnceLock<Vec<usize>> = std::sync::OnceLock::new();
     ALLOWED.get_or_init(|| {
-        let mut cpus = Vec::new();
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0 {
-                cpus = decode_cpu_set(&set);
-            }
-        }
+        let mut cpus = current_thread_cpus().unwrap_or_default();
         if cpus.is_empty() {
-            let max_cpus =
-                (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
-            cpus.extend(0..online_cpus().min(max_cpus));
+            cpus.extend(0..online_cpus());
         }
         cpus
     })
@@ -1717,44 +1784,29 @@ pub fn prefer_high_capacity_cpus() {
         // Capture the process-initial full affinity mask before narrowing this
         // thread so `unpin_current_thread()` never restores a narrowed subset.
         let _ = allowed_cpus();
-        let mut allowed: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        if unsafe {
-            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut allowed)
-        } != 0
-        {
+        let Some(cpus) = current_thread_cpus() else {
             return;
-        }
-        let cpus = decode_cpu_set(&allowed);
+        };
         let Some(allowed_with_capacity) = read_cpu_capacities(&cpus) else {
             return;
         };
         let Some(selected) = select_high_capacity_cpus(&allowed_with_capacity) else {
             return;
         };
-        let mut next: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-        for cpu in selected {
-            unsafe { libc::CPU_SET(cpu, &mut next) };
-        }
-        let _ =
-            unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &next) };
+        set_thread_affinity(&selected, "high-capacity");
     }
 }
 
 #[cfg(target_os = "linux")]
 fn set_thread_affinity(cpus: &[usize], context: &str) {
-    let max_cpus = (std::mem::size_of::<libc::cpu_set_t>() * 8).min(libc::CPU_SETSIZE as usize);
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    let mut count = 0usize;
-    for &cpu in cpus {
-        if cpu < max_cpus {
-            unsafe { libc::CPU_SET(cpu, &mut set) };
-            count += 1;
-        }
-    }
-    if count == 0 {
+    let Some(words) = encode_cpu_mask_words(cpus) else {
         return;
-    }
-    if unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) } != 0 {
+    };
+    let buf_bytes = words.len() * std::mem::size_of::<usize>();
+    if unsafe {
+        libc::sched_setaffinity(0, buf_bytes, words.as_ptr() as *const libc::cpu_set_t)
+    } != 0
+    {
         eprintln!(
             "warning: sched_setaffinity({context}) failed: {}",
             std::io::Error::last_os_error()
@@ -2085,20 +2137,42 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn decode_and_encode_cpu_mask_words_support_cpus_over_1024() {
+        assert_eq!(encode_cpu_mask_words(&[]), None);
+
+        let sparse_high = [0usize, 63, 64, 1023, 1024, 1025, 2047, 4096, 8191];
+        let words = encode_cpu_mask_words(&sparse_high).expect("non-empty mask");
+        assert!(
+            words.len() * std::mem::size_of::<usize>() > std::mem::size_of::<libc::cpu_set_t>(),
+            "expected dynamic mask larger than fixed cpu_set_t"
+        );
+        assert_eq!(decode_cpu_mask_words(&words), sparse_high);
+
+        // Unsorted / duplicate inputs produce the exact deduplicated ascending CPU set.
+        let unsorted = [2048usize, 1024, 1024, 3, 2048, 0];
+        let words2 = encode_cpu_mask_words(&unsorted).expect("non-empty mask");
+        assert_eq!(decode_cpu_mask_words(&words2), vec![0, 3, 1024, 2048]);
+
+        // Below 1024 CPUs, dynamic encoding uses at least size_of::<libc::cpu_set_t>() bytes
+        // and agrees identically with `decode_cpu_set`.
+        let low = [0usize, 7, 511, 1023];
+        let low_words = encode_cpu_mask_words(&low).expect("non-empty mask");
+        assert_eq!(
+            low_words.len() * std::mem::size_of::<usize>(),
+            std::mem::size_of::<libc::cpu_set_t>()
+        );
+        assert_eq!(decode_cpu_mask_words(&low_words), low);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn unpin_current_thread_restores_full_process_mask_in_scoped_child() {
         let allowed = allowed_cpus();
         let (candidates, _) = cached_pin_candidates();
         if candidates.len() < 8 {
             return;
         }
-        let current_cpus = || {
-            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set)
-            };
-            assert_eq!(rc, 0);
-            decode_cpu_set(&set)
-        };
+        let current_cpus = || current_thread_cpus().expect("sched_getaffinity succeeds");
         std::thread::scope(|outer| {
             outer.spawn(|| {
                 prefer_high_capacity_cpus();
