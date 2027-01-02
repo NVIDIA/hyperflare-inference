@@ -162,6 +162,14 @@ def active_core_storage():
 
 def allocated_tensor_bytes(device=None):
     """Count active Torch allocations and packed model tensor destinations."""
+    if device is None:
+        target = torch.device("cuda")
+    elif type(device) is int:
+        target = torch.device("cuda", device)
+    else:
+        target = torch.device(device)
+    if target.type != "cuda":
+        return 0
     allocated = torch.cuda.memory_allocated(device)
     storage = active_core_storage()
     if storage is None:
@@ -173,11 +181,9 @@ def allocated_tensor_bytes(device=None):
     active = [arena for arena in arenas if not arena.closed]
     if not active:
         return allocated
-    target = torch.device("cuda") if device is None else torch.device(device)
-    if target.type == "cuda":
-        ordinal = torch.cuda.current_device() if target.index is None else target.index
-        if ordinal == storage.device:
-            allocated += sum(arena.used for arena in active)
+    ordinal = torch.cuda.current_device() if target.index is None else target.index
+    if ordinal == storage.device:
+        allocated += sum(arena.used for arena in active)
     return allocated
 
 
