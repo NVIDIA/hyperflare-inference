@@ -1116,7 +1116,7 @@ fn create_unique_temp_dir(prefix: &str) -> Result<PathBuf, WorkspaceError> {
     )))
 }
 
-fn is_always_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
+pub(crate) fn is_always_ignored_dir_name(name: &std::ffi::OsStr) -> bool {
     name == ".git"
         || name == "target"
         || name == ".venv"
