@@ -770,3 +770,217 @@ fn decisions_confidence_and_usage_do_not_adopt_jev_semantics_or_infer_cache_writ
         "output_tokens_details":{"reasoning_tokens":0},"total_tokens":23})
     );
 }
+
+#[test]
+fn resolve_question_prompt_reuses_shared_prefix_and_preserves_label_fallback() {
+    use crate::frontend::{Asset, Frontend, FrontendAssets};
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!(
+        "flare-decision-prefix-reuse-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+        .into_iter()
+        .map(|c| c.to_string())
+        .collect();
+    alphabet.sort_unstable();
+    alphabet.extend(["ĠA".into(), "ĠB".into(), "ĠC".into()]);
+    let vocab: tokenizers::models::bpe::Vocab = alphabet
+        .into_iter()
+        .enumerate()
+        .map(|(id, text)| (text, id as u32))
+        .collect();
+    let model = tokenizers::models::bpe::BPE::builder()
+        .vocab_and_merges(
+            vocab,
+            vec![
+                ("Ġ".into(), "A".into()),
+                ("Ġ".into(), "B".into()),
+                ("Ġ".into(), "C".into()),
+            ],
+        )
+        .build()
+        .unwrap();
+    let mut tokenizer = tokenizers::Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(
+        tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+    ));
+    tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+    tokenizer
+        .add_special_tokens(
+            [
+                "<｜begin▁of▁sentence｜>",
+                "<｜end▁of▁sentence｜>",
+                "<｜System｜>",
+                "<｜User｜>",
+                "<｜Assistant｜>",
+                "<think>",
+                "</think>",
+            ]
+            .map(|text| tokenizers::AddedToken::from(text, true)),
+        )
+        .unwrap();
+    let bytes = tokenizer.to_string(false).unwrap().into_bytes();
+    let path = root.join("tokenizer.json");
+    std::fs::write(&path, &bytes).unwrap();
+    let template = b"{% for message in messages %}{% mark %}{{ message.role }}:{{ message.content }}{% endfor %}{% if add_generation_prompt %}<assistant>{% endif %}";
+    let template_path = root.join("template.jinja");
+    std::fs::write(&template_path, template).unwrap();
+
+    let id_a = tokenizer.token_to_id("A").unwrap();
+    let id_b = tokenizer.token_to_id("B").unwrap();
+    let id_c = tokenizer.token_to_id("C").unwrap();
+    let vocabulary = tokenizer.get_vocab_size(true);
+    let options = json!({"enable_thinking":false,"add_generation_prompt":true})
+        .as_object()
+        .unwrap()
+        .clone();
+    let cands = candidates();
+    let input = json!({"trace": "service worker processed batch request cleanly ".repeat(32)});
+    let questions = [
+        Question {
+            instructions: json!("Criterion 0: healthy execution?"),
+            options: vec![
+                json!({"value":false,"description":null}),
+                json!({"value":true,"description":null}),
+            ],
+        },
+        Question {
+            instructions: json!("Criterion 1: zero OOMs or timeouts?"),
+            options: vec![
+                json!({"value":false,"description":null}),
+                json!({"value":true,"description":null}),
+            ],
+        },
+    ];
+
+    for encoder in [
+        crate::frontend::PromptEncoder::Jinja,
+        crate::frontend::PromptEncoder::DeepseekV4,
+        crate::frontend::PromptEncoder::DeepseekV41,
+    ] {
+        let settings = serde_json::from_value(json!({
+            "tokenizer": {},
+            "eos_token_ids": [],
+            "prompt_encoder": i32::from(encoder)
+        }))
+        .unwrap();
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(&bytes)),
+                },
+                tokens: Default::default(),
+                chat_template: (encoder == crate::frontend::PromptEncoder::Jinja).then(|| Asset {
+                    path: template_path.clone(),
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(template)),
+                }),
+            },
+            json!({"enable_thinking":true}).as_object().unwrap().clone(),
+            &settings,
+        )
+        .unwrap();
+        let added_vocabulary = frontend.tokenizer().get_added_vocabulary();
+
+        // Fast path: default labels ["A", "B"] succeed on pass 0; shared prefix is reused on q1.
+        let mut shared_prefix = None;
+        let mut used = HashSet::new();
+        for (q_idx, question) in questions.iter().enumerate() {
+            let (decoded, rendered, ids) = resolve_question_prompt(
+                &frontend,
+                vocabulary,
+                &[],
+                &input,
+                question,
+                &Map::new(),
+                &mut used,
+                1 << 20,
+                &options,
+                &cands,
+                added_vocabulary,
+                &mut shared_prefix,
+            )
+            .unwrap();
+            assert_eq!(ids, vec![id_a, id_b], "{encoder:?} q{q_idx}");
+            assert!(rendered.text.contains("A: {\"value\":false"));
+            assert!(rendered.text.contains("B: {\"value\":true"));
+            assert!(shared_prefix.is_some(), "{encoder:?} q{q_idx}");
+
+            // Exact token-for-token parity against uncached render_chat.
+            let crate::server::inference::Input::Conversation(conv) = &decoded.request.input
+            else {
+                unreachable!();
+            };
+            let mut normalized = inference::template_messages(
+                conv,
+                decoded.request.tool_choice.clone(),
+                &decoded.request.checkpoint_hints,
+                !frontend.prompt_encoder().renders_tool_errors(),
+            )
+            .unwrap();
+            frontend
+                .normalize_inline_system_messages(&mut normalized)
+                .unwrap();
+            let reference = frontend
+                .render_chat(&normalized, &decoded.request.options.template)
+                .unwrap();
+            assert_eq!(rendered.text, reference.text, "{encoder:?} q{q_idx}");
+            assert_eq!(
+                rendered.token_ids, reference.token_ids,
+                "{encoder:?} q{q_idx}"
+            );
+
+            // Re-rendering with shared_prefix directly (build_prefix = false) reuses verified
+            // cross-question prefix tokens without allocating a new RenderedPrefix.
+            let (reused_prompt, built_prefix, reused_tokens) = frontend
+                .render_chat_with_prefix_capture(
+                    &normalized,
+                    &decoded.request.options.template,
+                    shared_prefix.as_ref(),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(reused_prompt.token_ids, reference.token_ids);
+            assert!(
+                built_prefix.is_none(),
+                "{encoder:?} q{q_idx}: build_prefix=false must not allocate RenderedPrefix"
+            );
+            assert!(
+                reused_tokens > 0,
+                "{encoder:?} q{q_idx}: expected cross-question shared_prefix token reuse"
+            );
+        }
+
+        // Fallback path: blocking "A" via eos_token_ids forces pass 1 with labels ["B", "C"].
+        let mut fallback_prefix = shared_prefix.clone();
+        let (_, rendered_fb, ids_fb) = resolve_question_prompt(
+            &frontend,
+            vocabulary,
+            &[id_a],
+            &input,
+            &questions[0],
+            &Map::new(),
+            &mut HashSet::new(),
+            1 << 20,
+            &options,
+            &cands,
+            added_vocabulary,
+            &mut fallback_prefix,
+        )
+        .unwrap();
+        assert_eq!(ids_fb, vec![id_b, id_c], "{encoder:?} fallback");
+        assert!(
+            !rendered_fb.text.contains("\nA: "),
+            "{encoder:?}: fallback pass 1 must replace blocked label A"
+        );
+        assert!(rendered_fb.text.contains("\nB: {\"value\":false"));
+        assert!(rendered_fb.text.contains("\nC: {\"value\":true"));
+    }
+
+    std::fs::remove_dir_all(root).unwrap();
+}
