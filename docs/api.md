@@ -1633,7 +1633,10 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
   `~/.cache/flare/videos`) as `<id>.json` and `<id>.mp4`. Direct Rust embedders
   calling `Server::start` with `ServerConfig.video_dir == None` receive a
   per-process temporary directory (`std::env::temp_dir()/flare-videos-<pid>-<run>`)
-  instead of `~/.cache/flare/videos`. On startup, any
+  instead of `~/.cache/flare/videos`. Each video server holds an exclusive
+  file lock on `.flare-video.lock` for the lifetime of its store. Use distinct
+  directories for concurrent servers and leave the lock file in place. A
+  conflicting open fails before recovery or cleanup. On startup, any
   persisted `queued` or `in_progress` job from a prior process is marked
   `failed` (`server_restarted`). Completed clips are bounded by a 4 GiB total
   size cap and a 24-hour TTL via LRU sweep.

@@ -141,6 +141,7 @@ pub(super) struct VideoStoreSnapshot {
 /// Completed MP4s and metadata live exclusively on disk (`<dir>/<id>.mp4` and `<dir>/<id>.json`).
 /// In-memory state holds only actively queued or running jobs for live progress and cancellation.
 pub(super) struct VideoStore {
+    _owner: crate::os::file_lock::Lock,
     dir: PathBuf,
     max_bytes: u64,
     ttl: Duration,
@@ -158,13 +159,25 @@ impl VideoStore {
     }
 
     fn open_with_limits(dir: PathBuf, max_bytes: u64, ttl: Duration) -> Result<Self> {
-        fs::create_dir_all(&dir).map_err(|e| {
-            Error::execution(
-                ExecutionError::State,
-                format!("failed to create video store directory {}: {e}", dir.display()),
-            )
-        })?;
+        // Keep the lock file in place so overlapping opens always lock the same inode.
+        let owner = crate::os::file_lock::Lock::try_exclusive(dir.join(".flare-video.lock"))
+            .map_err(|e| {
+                Error::execution(
+                    ExecutionError::State,
+                    format!("failed to lock video store {}: {e}", dir.display()),
+                )
+            })?
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    format!(
+                        "video store {} is already in use. Choose a separate --video-dir for each server",
+                        dir.display()
+                    ),
+                )
+            })?;
         let store = Self {
+            _owner: owner,
             dir,
             max_bytes,
             ttl,
@@ -2176,10 +2189,20 @@ mod tests {
             error: None,
         };
         store.write_record(&stale).unwrap();
+        let pending = dir.join("vid_stale.mp4.tmp.1");
+        fs::write(&pending, b"partial").unwrap();
+        let conflict = VideoStore::open(dir.join(".")).err().expect("store is busy");
+        assert!(conflict.to_string().contains("--video-dir"));
+        assert_eq!(
+            store.read_record_from_disk("vid_stale").unwrap().status,
+            VideoJobStatus::InProgress
+        );
+        assert_eq!(fs::read(&pending).unwrap(), b"partial");
         drop(store);
 
         let reopened =
             VideoStore::open_with_limits(dir.clone(), 1200, Duration::from_secs(3600)).unwrap();
+        assert!(!pending.exists());
         let recovered = reopened.get("vid_stale").unwrap();
         assert_eq!(recovered.status, VideoJobStatus::Failed);
         assert_eq!(recovered.error.unwrap().code, "server_restarted");
