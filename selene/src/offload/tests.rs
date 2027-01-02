@@ -507,6 +507,142 @@ fn ordinary_input_share_preserves_mapping() {
 }
 
 #[test]
+fn explicit_input_memory_enables_pool_only_input_cache_without_disabling_direct_gpu() {
+    let layout = Layout {
+        page_tokens: 64,
+        ranks: vec![crate::geometry::RankLayout {
+            page_offset: 0,
+            plane_offsets: vec![0],
+            plane_bytes: vec![4096],
+            row_bytes: 4096,
+            row_offset: 0,
+        }],
+        page_record_bytes: 4096,
+        row_record_bytes: 4096,
+    };
+    let explicit = 256u64 << 20;
+    let pool_only = PrefixCacheOffload {
+        memory_bytes: Some(0),
+        input_memory_bytes: Some(explicit + 123),
+        pool: Some(pool("127.0.0.1:9001")),
+        ..Default::default()
+    };
+    assert!(pool_only.enabled());
+    assert!(pool_only.pool_only());
+    assert!(!pool_only.pool_only_uses_capture_buffer());
+    assert!(pool_only.validate_input_memory().is_ok());
+    assert_eq!(pool_only.resolved_input_memory_bytes(true), explicit);
+    assert_eq!(pool_only.resolved_input_memory_bytes(false), 0);
+    assert_eq!(pool_only.checkpoint_memory_bytes(true), 0);
+    assert_eq!(pool_only.extra_input_host_bytes(true), explicit);
+
+    // Ordinary CPU input RAM adds to host budget only, NOT CUDA-pinned mapped VRAM overhead.
+    let (device, host) = pool_only
+        .headroom_with_inputs(
+            4,
+            &layout,
+            PrepareInputs {
+                input_staging: 4096,
+                ..inputs(1)
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(device, STORE_DEVICE_MARGIN_BYTES);
+    assert_eq!(host, explicit);
+
+    // Text-only cores (input_staging == 0) reserve 0 input RAM.
+    let (device_text, host_text) = pool_only
+        .headroom_with_inputs(4, &layout, inputs(1), None)
+        .unwrap();
+    assert_eq!(device_text, STORE_DEVICE_MARGIN_BYTES);
+    assert_eq!(host_text, 0);
+
+    // prepare_with_inputs in pool-only mode preserves PoolOnlyMode::DirectGpu (no pinned slab)
+    // while retaining decoded input records in InputStore up to the explicit budget.
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)];
+    let prepared = match prepare_with_inputs(
+        &pool_only,
+        [7; 32],
+        geometry,
+        vec![(0, 0)],
+        64 << 10,
+        None,
+    )
+    .unwrap()
+    {
+        Preparation::Store(prepared) => prepared,
+        Preparation::None(reason) => panic!("expected prepared store, got None({reason})"),
+    };
+    assert_eq!(prepared.pool_only_mode, PoolOnlyMode::DirectGpu);
+    assert!(prepared.memory_pool.is_none());
+    assert_eq!(prepared.warm_bytes, 0);
+    let input_store = prepared.inputs.as_ref().expect("InputStore must be active");
+    assert_eq!(input_store.stats().memory_limit, explicit);
+    let key = [9u8; 32];
+    let record = std::sync::Arc::new(crate::input::PreparedInputRecord {
+        metadata: vec![1u8; 64].into(),
+        payload: Some(vec![42u8; 8192].into()),
+    });
+    input_store.insert(key, record.clone());
+    let loaded = input_store
+        .get_blocking(key, true)
+        .expect("pool-only InputStore with explicit input_memory_bytes must retain records");
+    assert_eq!(loaded.metadata, record.metadata);
+    assert_eq!(loaded.payload, record.payload);
+    assert!(input_store.stats().memory_records >= 1);
+
+    // Without any offload tier, non-zero input_memory_bytes is rejected cleanly.
+    let orphan = PrefixCacheOffload {
+        input_memory_bytes: Some(explicit),
+        ..Default::default()
+    };
+    assert!(!orphan.enabled());
+    assert!(orphan.validate_input_memory().is_err());
+    let zero_orphan = PrefixCacheOffload {
+        input_memory_bytes: Some(0),
+        ..Default::default()
+    };
+    assert!(zero_orphan.validate_input_memory().is_ok());
+
+    // Sub-page positive input_memory_bytes (1..=4095) is rejected rather than silently truncated to 0.
+    let sub_page = PrefixCacheOffload {
+        input_memory_bytes: Some(2048),
+        pool: pool_only.pool.clone(),
+        ..Default::default()
+    };
+    assert!(sub_page.validate_input_memory().is_err());
+    let one_page = PrefixCacheOffload {
+        input_memory_bytes: Some(4096),
+        pool: pool_only.pool.clone(),
+        ..Default::default()
+    };
+    assert!(one_page.validate_input_memory().is_ok());
+
+    // Pool-only with 0 input_memory_bytes and no disk directory skips spawning an idle InputStore.
+    let pool_zero_input = PrefixCacheOffload {
+        memory_bytes: Some(0),
+        input_memory_bytes: Some(0),
+        pool: pool_only.pool.clone(),
+        ..Default::default()
+    };
+    let prepared_zero = match prepare_with_inputs(
+        &pool_zero_input,
+        [8; 32],
+        vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)],
+        vec![(0, 0)],
+        64 << 10,
+        None,
+    )
+    .unwrap()
+    {
+        Preparation::Store(prepared) => prepared,
+        Preparation::None(reason) => panic!("expected prepared store, got None({reason})"),
+    };
+    assert!(prepared_zero.inputs.is_none());
+}
+
+#[test]
 fn intake_warning_reports_shrinkage_and_the_required_memory() {
     let directory = test_directory();
     let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 4096)];

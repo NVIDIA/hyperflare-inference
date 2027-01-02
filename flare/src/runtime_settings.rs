@@ -174,6 +174,11 @@ impl RuntimeSettings {
             Some(PathBuf::from(self.prefix_cache_disk.trim()))
         };
         base.prefix_cache.disk_limit = budget(&self.prefix_cache_disk_limit, "Prefix disk limit")?;
+        if !base.prefix_cache.enabled() {
+            // Desktop RuntimeSettings has no separate input-memory control; turning off all
+            // offload tiers clears any config-inherited input_memory_bytes instead of blocking load.
+            base.prefix_cache.input_memory_bytes = None;
+        }
         base.prefix_cache.max_age =
             parse_max_age(if self.prefix_cache_max_age.trim().is_empty() {
                 "off"

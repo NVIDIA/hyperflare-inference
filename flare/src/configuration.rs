@@ -88,6 +88,7 @@ pub struct Memory {
 #[serde(default, deny_unknown_fields)]
 pub struct PrefixCache {
     pub memory: Option<String>,
+    pub input_memory: Option<String>,
     pub disk_limit: Option<String>,
     pub drain_on_shutdown: Option<String>,
     pub max_age: Option<String>,
@@ -242,6 +243,10 @@ impl Configuration {
         size(
             nonempty(configuration.prefix_cache.memory.as_deref()),
             "prefix_cache.memory",
+        )?;
+        size(
+            nonempty(configuration.prefix_cache.input_memory.as_deref()),
+            "prefix_cache.input_memory",
         )?;
         if let Some(bytes) = size(
             nonempty(configuration.prefix_cache.background_batch_bytes.as_deref()),
@@ -749,6 +754,10 @@ embedding_table_storage = "disk"
             (
                 "ca_without_tls.toml",
                 "[prefix_cache]\npool = \"unix:/tmp/selene.sock\"\npool_ca = \"/tmp/ca.pem\"\n",
+            ),
+            (
+                "invalid_input_memory.toml",
+                "[prefix_cache]\ninput_memory = \"many\"\n",
             ),
             (
                 "cert_without_key.toml",

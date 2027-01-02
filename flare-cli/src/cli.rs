@@ -1896,6 +1896,12 @@ pub struct CoreOptions {
     #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
     pub prefix_cache_memory: Option<u64>,
 
+    /// Explicit ordinary CPU RAM budget for prepared multimodal/input records, e.g. 256M.
+    /// Independent of --prefix-cache-memory so pool-only servers retain decoded inputs without
+    /// disabling direct-GPU pool transfers [default: prefix_cache.input_memory, else 1/8 of memory].
+    #[arg(long, value_name = "SIZE", value_parser = parse_size, help_heading = "Prefix cache options")]
+    pub prefix_cache_input_memory: Option<u64>,
+
     /// Gated background D2H Copy Engine batch quantum, 1M..=16M [default: prefix_cache.background_batch_bytes, else 4M].
     #[arg(long, hide = true, value_name = "SIZE", value_parser = parse_background_batch_bytes, help_heading = "Prefix cache options")]
     pub prefix_cache_background_batch_bytes: Option<usize>,
@@ -2241,6 +2247,9 @@ impl ServingOptions {
         if let Some(bytes) = self.prefix_cache_memory {
             options.extend(["--prefix-cache-memory".into(), bytes.to_string()]);
         }
+        if let Some(bytes) = self.prefix_cache_input_memory {
+            options.extend(["--prefix-cache-input-memory".into(), bytes.to_string()]);
+        }
         if let Some(bytes) = self.prefix_cache_background_batch_bytes {
             options.extend([
                 "--prefix-cache-background-batch-bytes".into(),
@@ -2333,6 +2342,7 @@ impl ServingOptions {
             prefix_cache: PrefixCacheOffload {
                 compression: self.lossless_kv_compression.unwrap_or_default(),
                 memory_bytes: self.prefix_cache_memory,
+                input_memory_bytes: self.prefix_cache_input_memory,
                 disk: self.prefix_cache_disk.clone(),
                 disk_limit: self.prefix_cache_disk_limit,
                 drain_on_shutdown: self.prefix_cache_drain_on_shutdown.unwrap_or_default(),
@@ -3067,6 +3077,7 @@ mod tests {
             PrefixCacheOffload {
                 compression: Default::default(),
                 memory_bytes: Some(3 << 29),
+                input_memory_bytes: None,
                 disk: Some(PathBuf::from("prefixes")),
                 disk_limit: Some(0),
                 drain_on_shutdown: std::time::Duration::ZERO,
@@ -3843,6 +3854,49 @@ mod tests {
                 name
             );
         }
+    }
+
+    #[test]
+    fn prefix_cache_input_memory_parses_and_reaches_each_rank() {
+        let orphan = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-input-memory",
+            "256M",
+        ])
+        .load_options()
+        .prefix_cache;
+        assert_eq!(orphan.input_memory_bytes, Some(256 << 20));
+        assert!(orphan.validate_input_memory().is_err());
+
+        let args = run(&[
+            "flare",
+            "run",
+            "model.safetensors",
+            "--prefix-cache-memory",
+            "0",
+            "--prefix-cache-input-memory",
+            "256M",
+            "--prefix-cache-pool",
+            "unix:/run/selene.sock",
+        ]);
+        let offload = args.load_options().prefix_cache;
+        assert_eq!(offload.memory_bytes, Some(0));
+        assert_eq!(offload.input_memory_bytes, Some(256 << 20));
+        assert!(offload.pool_only());
+        assert!(offload.validate_input_memory().is_ok());
+        assert_eq!(
+            args.rank_options(),
+            [
+                "--prefix-cache-memory",
+                "0",
+                "--prefix-cache-input-memory",
+                &(256u64 << 20).to_string(),
+                "--prefix-cache-pool",
+                "unix:/run/selene.sock",
+            ]
+        );
     }
 
     #[test]

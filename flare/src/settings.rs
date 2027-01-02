@@ -270,6 +270,10 @@ impl Settings {
                 nonempty(configuration.prefix_cache.memory.as_deref()),
                 "prefix_cache.memory",
             )?,
+            input_memory_bytes: size(
+                nonempty(configuration.prefix_cache.input_memory.as_deref()),
+                "prefix_cache.input_memory",
+            )?,
             disk: nonempty(configuration.paths.prefix_cache.as_deref())
                 .map(|v| expand(home, Path::new(v))),
             disk_limit: size(

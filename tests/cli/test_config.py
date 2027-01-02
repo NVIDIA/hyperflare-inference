@@ -472,6 +472,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("memory", "pool_ram"): '"-16G"',
         ("memory", "kv_cache_extend"): '"auto"',
         ("prefix_cache", "memory"): '"2G"',
+        ("prefix_cache", "input_memory"): '"256M"',
         ("prefix_cache", "background_batch_bytes"): '"8M"',
         ("prefix_cache", "disk_limit"): '"10G"',
         ("prefix_cache", "drain_on_shutdown"): '"30s"',
@@ -527,6 +528,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
     assert loaded.get("doctor.disable_pcie_relaxed_ordering_failure") == Setting(True, "[doctor]")
     assert loaded.get("defaults.embedding_table_storage") == Setting("auto", "[defaults]")
     assert loaded.get("prefix_cache.pool") == Setting("tls:127.0.0.1:9443", "[prefix_cache]")
+    assert loaded.get("prefix_cache.input_memory") == Setting("256M", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_ca") == Setting("/tmp/ca.pem", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_cert") == Setting("/tmp/client.pem", "[prefix_cache]")
     assert loaded.get("prefix_cache.pool_key") == Setting("/tmp/client.key", "[prefix_cache]")

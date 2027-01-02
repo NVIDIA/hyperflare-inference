@@ -78,6 +78,14 @@ pub struct PrefixCacheOffload {
     /// Host retention budget shared by registered checkpoints and ordinary CPU inputs.
     /// Zero selects no memory retention.
     pub memory_bytes: Option<u64>,
+    /// Optional explicit ordinary CPU memory budget for prepared multimodal/input records.
+    ///
+    /// When `None`, `InputStore` receives the derived share `input_memory_bytes(memory_bytes, enabled)`
+    /// carved out of `memory_bytes`. When `Some(bytes)`, `InputStore` uses `bytes` (page-aligned)
+    /// independently of `memory_bytes` without allocating CUDA-registered checkpoint memory,
+    /// allowing uncompressed pool-only servers (`--prefix-cache-memory 0 --prefix-cache-pool ...`)
+    /// to retain decoded images in CPU RAM while preserving zero-copy `PoolOnlyMode::DirectGpu`.
+    pub input_memory_bytes: Option<u64>,
     /// Directory under which the model's record directory is created.
     pub disk: Option<PathBuf>,
     /// Bytes of record files kept on disk; zero selects no disk store.
@@ -98,6 +106,53 @@ impl PrefixCacheOffload {
             );
         }
         Ok(())
+    }
+
+    pub fn validate_input_memory(&self) -> Result<()> {
+        let explicit = self.input_memory_bytes.unwrap_or(0);
+        if explicit != 0 && !self.enabled() {
+            return Err(
+                "--prefix-cache-input-memory requires an offload tier (--prefix-cache-memory, --prefix-cache-disk, or --prefix-cache-pool)"
+                    .into(),
+            );
+        }
+        if explicit > 0 && explicit < 4096 {
+            return Err(
+                "--prefix-cache-input-memory must be 0 or at least 4K (4096 bytes)".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Ordinary CPU memory reserved for `InputStore` prepared inputs.
+    pub fn resolved_input_memory_bytes(&self, input_staging_enabled: bool) -> u64 {
+        if !input_staging_enabled {
+            return 0;
+        }
+        match self.input_memory_bytes {
+            Some(explicit) => explicit / 4096 * 4096,
+            None => input_memory_bytes(self.memory_bytes.unwrap_or(0), true),
+        }
+    }
+
+    /// Registered host memory available for KV checkpoint retention.
+    pub fn checkpoint_memory_bytes(&self, input_staging_enabled: bool) -> u64 {
+        let memory = self.memory_bytes.unwrap_or(0);
+        if self.input_memory_bytes.is_some() {
+            memory
+        } else {
+            memory - input_memory_bytes(memory, input_staging_enabled)
+        }
+    }
+
+    /// Additional unpinned ordinary CPU host memory beyond `memory_bytes` used when
+    /// `input_memory_bytes` is explicitly configured.
+    pub fn extra_input_host_bytes(&self, input_staging_enabled: bool) -> u64 {
+        if self.input_memory_bytes.is_some() {
+            self.resolved_input_memory_bytes(input_staging_enabled)
+        } else {
+            0
+        }
     }
 
     /// Validate multi-host (`--rank`) offload topology settings.
@@ -179,6 +234,7 @@ impl PrefixCacheOffload {
             return Ok((0, 0, None));
         }
         let memory = self.memory_bytes.unwrap_or(0);
+        let extra_input = self.extra_input_host_bytes(inputs.input_staging != 0);
         let disk = self.disk_enabled();
         let compact = self.compact_disk_intake(layout, inputs);
         let capture = local_pages.filter(|_| self.pool_only_uses_capture_buffer());
@@ -191,7 +247,7 @@ impl PrefixCacheOffload {
                 .ok_or("pool capture slot count overflow")?;
             let budget = match budget_override {
                 Some(budget) => budget,
-                None => host_pool_budget(0)?,
+                None => host_pool_budget(extra_input)?,
             } / layout.page_record_bytes;
             if chain > budget {
                 return Err(crate::Error::caused_by(
@@ -207,7 +263,8 @@ impl PrefixCacheOffload {
         } else if disk && inputs.integrated.is_some() {
             intake_slots(layout, 1) as u64
         } else if disk {
-            let budget = budget_override.map_or_else(|| host_pool_budget(memory), Ok)?
+            let budget = budget_override
+                .map_or_else(|| host_pool_budget(memory.saturating_add(extra_input)), Ok)?
                 / layout.page_record_bytes;
             (intake_slots(layout, inputs.max_active) as u64)
                 .min(budget)
@@ -220,8 +277,9 @@ impl PrefixCacheOffload {
             .ok_or("prefix cache intake memory overflows the device budget")?;
         let host = memory
             .checked_add(intake)
+            .and_then(|n| n.checked_add(extra_input))
             .ok_or("prefix cache host memory overflows the device budget")?;
-        let pinned = memory - input_memory_bytes(memory, inputs.input_staging != 0);
+        let pinned = self.checkpoint_memory_bytes(inputs.input_staging != 0);
         let mapped = if compact.is_some() {
             0
         } else if disk || self.pool.is_some() {
@@ -768,6 +826,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         ..
     } = inputs;
     options.validate_compression()?;
+    options.validate_input_memory()?;
     if !options.enabled() {
         return Ok(Preparation::None("disabled".to_owned()));
     }
@@ -831,8 +890,9 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         .first()
         .ok_or("the host prefix store requires at least one rank")?
         .0;
-    let input_memory = input_memory_bytes(memory_bytes, input_staging != 0);
-    let checkpoint_memory = memory_bytes - input_memory;
+    let input_memory = options.resolved_input_memory_bytes(input_staging != 0);
+    let checkpoint_memory = options.checkpoint_memory_bytes(input_staging != 0);
+    let extra_input = options.extra_input_host_bytes(input_staging != 0);
     let single_process = shard.is_none();
     let local_pages = geometry
         .iter()
@@ -860,7 +920,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         if directory.is_some() {
             required_intake = compact.unwrap_or_else(|| intake_slots(&layout, sized_concurrency));
         }
-        let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
+        let transfer_slots = (host - memory_bytes - extra_input) / layout.page_record_bytes;
         let intake = if capture { 0 } else { transfer_slots as usize };
         let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots)
             * layout.page_record_bytes;
@@ -932,7 +992,7 @@ pub fn prepare_with_inputs_budget_with_scan_progress(
         None => Vec::new(),
     };
     let disk_budget = input::DiskBudget::new(disk_limit, scanned.iter().map(|r| r.bytes).sum());
-    let inputs = (input_staging != 0)
+    let inputs = (input_staging != 0 && (input_memory != 0 || directory.is_some()))
         .then(|| {
             input::InputStore::start_bounded_with_progress(
                 input_memory,
