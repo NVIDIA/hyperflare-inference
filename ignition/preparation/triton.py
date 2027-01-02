@@ -35,6 +35,41 @@ def _cuda_device_scope(device):
     return torch.cuda.device(device)
 
 
+def _is_fake_or_meta_tensor(value):
+    if not isinstance(value, torch.Tensor):
+        return False
+    if value.is_meta:
+        return True
+    try:
+        from torch._subclasses.fake_tensor import is_fake
+        from torch._subclasses.functional_tensor import FunctionalTensor
+    except ImportError:
+        return False
+    tensor = value
+    while True:
+        if isinstance(tensor, FunctionalTensor):
+            tensor = tensor.elem
+            continue
+        if torch._is_functional_tensor(tensor):
+            tensor = torch._from_functional_tensor(tensor)
+            continue
+        break
+    return bool(tensor.is_meta or is_fake(tensor))
+
+
+def eager_triton_device_scope(*args):
+    """Validate shared operand device and bind concrete CUDA launches outside tracing."""
+    target = _cuda_device_for_args(args)
+    if (
+        target is None
+        or torch.compiler.is_compiling()
+        or get_proxy_mode() is not None
+        or any(_is_fake_or_meta_tensor(arg) for arg in args)
+    ):
+        return nullcontext()
+    return torch.cuda.device(target)
+
+
 def _launch_options(options):
     """Match the one-Config launch produced by Torch's wrapped Triton call."""
     from triton.runtime.autotuner import Config

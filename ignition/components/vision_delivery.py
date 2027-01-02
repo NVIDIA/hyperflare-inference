@@ -8,6 +8,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ignition.preparation.triton import eager_triton_device_scope
+
 from .sampling import _completion_fields, _write_completion
 
 
@@ -86,11 +88,31 @@ class PreparedFeaturePublication:
     def __call__(self, output, count, errors):
         s, i = self.state, self.inputs
         r = s.requests
-        torch.library.wrap_triton(_publish)[(triton.cdiv(output.numel(), 1024),)](
-            output, s.arena, s.feature_slot, i.vision_feature_offset, count, errors,
-            s.arena.shape[1], s.arena.shape[2], 1024)
-        torch.library.wrap_triton(_finish)[(r.capacity,)](
-            i.vision_slot, i.vision_generation, count, i.vision_feature_offset, errors,
-            s.generation, s.count, r.generation, r.consumed_tokens, r.generated_tokens,
-            r.status, r.error_code, self.records, self.frame, self.sequence,
-            r.consumed_tokens.stride(0), self.record_fields, r.capacity)
+        with eager_triton_device_scope(
+            output,
+            s.arena,
+            s.feature_slot,
+            i.vision_feature_offset,
+            count,
+            errors,
+            i.vision_slot,
+            i.vision_generation,
+            s.generation,
+            s.count,
+            r.generation,
+            r.consumed_tokens,
+            r.generated_tokens,
+            r.status,
+            r.error_code,
+            self.records,
+            self.frame,
+            self.sequence,
+        ):
+            torch.library.wrap_triton(_publish)[(triton.cdiv(output.numel(), 1024),)](
+                output, s.arena, s.feature_slot, i.vision_feature_offset, count, errors,
+                s.arena.shape[1], s.arena.shape[2], 1024)
+            torch.library.wrap_triton(_finish)[(r.capacity,)](
+                i.vision_slot, i.vision_generation, count, i.vision_feature_offset, errors,
+                s.generation, s.count, r.generation, r.consumed_tokens, r.generated_tokens,
+                r.status, r.error_code, self.records, self.frame, self.sequence,
+                r.consumed_tokens.stride(0), self.record_fields, r.capacity)
