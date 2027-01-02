@@ -1762,6 +1762,76 @@ fn three_ranks_mixing_shared_memory_and_channels_spill_their_files_slices() {
     host_put(&manager, 3, &[Reach::Local, Reach::Network, Reach::Local]);
 }
 
+#[cfg(feature = "rdma")]
+#[test]
+fn a_two_rank_instance_puts_and_restores_through_rank_agents_over_rdma() {
+    let manager = super::network_manager_with(false, true);
+    let world = 2;
+    let pages = 4;
+    let reach = [Reach::Network, Reach::Network];
+    let faults = Faults {
+        host: Some((pages, None)),
+        ..Default::default()
+    };
+    let mut writer = instance_with(&manager, world, &reach, 2, &faults);
+    writer.ready();
+    let history = history_of(4000);
+    let key = history.key_at(pages as u64 * PT).unwrap();
+    writer
+        .rank0
+        .put(PutRequest {
+            ancestor_keys: Vec::new(),
+            key,
+            parent: None,
+            bucket: history.bucket_at(key.consumed_tokens).unwrap(),
+            chain_pages: pages as u64,
+            tail_pages: pages as u64,
+            capture_role: Default::default(),
+            child_paths: 0,
+            descendant_row: false,
+            next_child: None,
+            row: true,
+            packed: None,
+            source: PutSource::Host(Box::new(ZeroBytes(RankFiles {
+                world,
+                rank: 0,
+                pages,
+                bad: false,
+            }))),
+            handoff_lease_ms: 0,
+            ephemeral: false,
+        })
+        .unwrap();
+    let outcome = writer.event("the two-rank RDMA put", |e| match e {
+        PoolEvent::Put { outcome, .. } => Some(format!("{outcome:?}")),
+        _ => None,
+    });
+    assert!(outcome.starts_with("Stored"), "{outcome}");
+
+    let (page, row) = whole(world);
+    let mut reader = instance_seeded(&manager, world, &reach, 4);
+    reader.ready();
+    wait_offered(&reader.rank0, &history);
+    let scratch = [400, 401, 402, 403];
+    let fetch = fetch_for(&reader.rank0, world, &history, pages, &scratch);
+    reader.rank0.fetch(fetch).unwrap();
+    expect_fetched(
+        &mut reader.rank0,
+        "the two-rank RDMA restore",
+        (pages * page + row) as u64,
+    );
+    assert_slices(&reader, world, pages, &scratch);
+
+    let expected_bytes = 2 * (pages * page + row) as u64;
+    let (windows, bytes) = super::wait_moved(&manager, "rdma", 4, expected_bytes);
+    assert!(windows >= 4, "rdma: {windows} windows");
+    assert_eq!(bytes, expected_bytes, "rdma");
+    assert_eq!(super::moved(&manager, "stream"), (0, 0), "nothing went by stream");
+
+    reader.close();
+    writer.close();
+}
+
 #[test]
 fn slow_agent_registration_keeps_its_runtime_responsive_and_attaches() {
     let manager = super::short_keepalive_manager();

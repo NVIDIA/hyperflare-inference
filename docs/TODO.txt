@@ -479,14 +479,17 @@
 
 [ ] Extend disaggregated prefill/decode transport inside `selene/` and
     `selene-manager/` without expanding Helios's `PrefillService` contract:
-    (1) cross-host RDMA on the `Put` leg (and multi-rank RDMA) so remote
-    Prefill and Decode hosts share a centralized `flare selene` over RoCEv2, and
+    (1) qualify cross-host RDMA on the `Put` leg and multi-rank RDMA
+    (implemented in `selene/` and `selene-manager/`, verified with CPU/mock
+    tests and single-host ConnectX-7 RoCEv2 loopback tests) on live multi-host
+    RoCEv2 hardware so remote Prefill and Decode hosts share a centralized
+    `flare selene` over RoCEv2, and
     (2) live multi-host GPU hardware qualification of multi-host `--rank`
     uncompressed `PutSource::Gpu` (implemented and CPU/loopback-tested across
     `selene/src/pool/{engine/writer.rs,agent.rs}` and `selene/src/offload.rs`
     for both shared-memory and data-channel pool links). Close when cross-host
-    RDMA `Put` is implemented and multi-host `--rank` direct GPU puts are
-    qualified on multi-host GPU hardware.
+    RDMA `Put` and multi-host `--rank` direct GPU puts are qualified on live
+    multi-host hardware.
 
 [ ] Add multi-Decode (`M > 1`) front-end load balancing and Orbit
     disaggregated-group supervision (`designed, not implemented`) if

@@ -307,9 +307,11 @@ undrained GPU pin never emits `ExportEnded`, stopping the worker rather than reu
 `ClaimGranted.channel` replaces shared windows: one connection per transfer (TLS if enabled),
 32-byte single-use token, and little-endian frames in
 [`selene/src/shared/frame.rs`](../selene/src/shared/frame.rs). On the stream carrier, payloads
-follow frames in index order; on experimental RDMA, the manager executes one-sided WRITEs into
-instance-credited staging slots (`CREDIT`) before sending `WINDOW` or `PACKED_WINDOW` (puts and
-rank legs use TCP). Receivers verify checksums and exact coverage before `COPY_OK` (after `END`).
+follow frames in index order; on experimental RDMA, the manager executes one-sided RDMA WRITEs
+into instance-credited staging slots (`CREDIT`) before sending `WINDOW` or `PACKED_WINDOW` for
+claims, and executes one-sided RDMA READs from instance staging slots named by `FILLED_RDMA`
+before sending `RELEASED` for puts and relayed exports (both single-rank and multi-rank legs).
+Receivers verify checksums and exact coverage before `COPY_OK` (after `END`).
 For `PutBegin.packed`, the manager allocates compressed v4 extents directly, verifies unit
 checksums on ingest, and flushes verbatim. Manager handler exit (socket shutdown; RDMA QP
 error+destroy) fences manager windows; draining handlers count in `selene_pool_quarantined_bytes`.
@@ -318,8 +320,10 @@ error+destroy) fences manager windows; draining handlers count in `selene_pool_q
 across independent source and requester legs (shared windows or data channel):
 
 - *Source leg:* manager binds `ExportRequest.channel`; source connects after `PINNED`, receives
-  `GRANT`s (pre-reserved staging for GPU; credits otherwise), and sends `FILLED` + payload with
-  persisted (host) or freshly hashed (GPU) checksums. Plan mismatches fail the claim.
+  `GRANT`s (pre-reserved staging for GPU; credits otherwise), and sends `FILLED` + payload on the
+  stream carrier (or `FILLED_RDMA` on experimental RDMA, acknowledging each staging slot with
+  `RELEASED` after the manager's one-sided RDMA READ completes) with persisted (host) or freshly
+  hashed (GPU) checksums. Plan mismatches fail the claim.
 - *Requester leg & verdict:* filled windows forward as `WindowReady` or channel `WINDOW` (`END`
   sent by manager). Early source disconnect fails `SOURCE_LOST`; early requester disconnect fails
   `COPY_ERROR` and sends `ExportCancel`. Each channel leg's handler exit fences its manager
@@ -548,7 +552,8 @@ When tensor-parallel ranks run as separate processes, rank 0 opens the sole `Ses
 slices (`flare_selene::shared::SliceLayout` in `selene/src/shared/slice.rs`). Rested records are
 ordinary composite records shared with single-process instances of the same shape.
 `RankAttached.mode` is `RANK_SHARED` (agent on manager host and rank 0 in shared memory) or
-`RANK_CHANNEL` (per-transfer stream data channel in `rank_channels`, Section 7.5 framing).
+`RANK_CHANNEL` (per-transfer data channel in `rank_channels`, over TCP streams or experimental
+RDMA with Section 7.5 framing).
 Losing the persistent `RankLink` between rank 0 and a peer disables the pool for the whole
 instance (quarantining open transfers on that rank while draining submitted copies).
 
@@ -572,8 +577,14 @@ instance (quarantining open transfers on that rank while draining submitted copi
   reverse for multi-process requesters. Windows free only after assembly finishes and all
   readers report; early exact `CopyResult{COPY_OK}` latches until all legs finish, and put
   commits store manager-computed checksums.
-- **13.5 RDMA.** Experimental RDMA carries unsliced claim windows only as signalled WRITEs; rank
-  legs and puts always use TCP.
+- **13.5 RDMA.** Experimental RDMA carries both claim windows (one-sided RDMA WRITEs into credited
+  instance staging slots) and put/export windows (one-sided RDMA READs from instance staging slots
+  named by `FILLED_RDMA`, acknowledged with `RELEASED` once read) for single-rank and multi-rank
+  legs. The v3 RDMA handshake exchanges each QP's `max_dest_rd_atomic` responder limit (`0` on the
+  manager) so initiator `max_rd_atomic` clamps to `min(local_max_qp_init_rd_atom, peer.max_dest_rd_atomic)`.
+  Multi-rank legs gather or scatter each rank's disjoint page/row slices or packed unit runs
+  directly between the manager's registered regions and the rank's staging slot using bounded
+  pipelined WR batches (signalled on the final WR of each batch).
 
 ## 14. Opaque checkpoint envelopes (revision 4)
 
@@ -591,12 +602,12 @@ Instance holdings may be raw or packed and `PutBegin.packed` supplies world-wide
 units (`PutAccept.packed` confirms). Lookup and claim require the receiver to advertise every
 packed profile in the chain; `Record.packed` and `WindowSpec.packed` order units by absolute
 page index and stored rank, then endpoint row ranks, with replica destinations. Literals carry
-XXH3; packets carry profile digest plus stored and original CRC-32/IEEE. Unsliced
-single-process inbound packed claims use shared memory, TCP `PACKED_WINDOW` (tag 8), or
-credited RDMA slots (Section 13.5: RDMA carries unsliced claims only), while sliced
-multi-process rank legs (inbound claims, outbound puts, and peer host-tier exports) use shared
-memory or per-rank TCP streams with each rank writing only its own disjoint units
-(`stored_rank == rank`), while GPU-tier exports remain raw; windows hold whole pages or an
+XXH3; packets carry profile digest plus stored and original CRC-32/IEEE. Both unsliced
+single-process transfers and sliced multi-process rank legs (inbound claims, outbound puts, and
+peer host-tier exports) use shared memory, TCP `PACKED_WINDOW` (tag 8) / `FILLED` streams, or
+experimental RDMA (Section 13.5: credited RDMA WRITEs for claims and `FILLED_RDMA` / `RELEASED`
+RDMA READs for puts and relayed exports), with each rank reading or writing only its own disjoint
+units (`stored_rank == rank`), while GPU-tier exports remain raw; windows hold whole pages or an
 indivisible row until fenced. Readers validate manifests against the pinned
 selection, verify stored CRC before decode, and verify original CRC before publish.
 

@@ -749,6 +749,41 @@ fn an_export_whose_task_fails_is_ended_failed_once_the_task_is_gone() {
 }
 
 #[test]
+fn an_export_whose_channel_closes_with_unacknowledged_sends_ends_failed() {
+    let mut n = net_rig();
+    let id = channel_export_pinned(&mut n);
+    // Grant every window so coverage is complete, fill both slots into the channel,
+    // and close the channel without `Event::Sent` ever acknowledging the final window.
+    let first = n.staging.take_now().unwrap();
+    let second = n.staging.take_now().unwrap();
+    n.report(vec![
+        Event::Granted {
+            id: Id::Export(id),
+            shape: shape(0, 0, 0, 2, false),
+            slot: first,
+        },
+        Event::Granted {
+            id: Id::Export(id),
+            shape: shape(1, 1, 0, 1, true),
+            slot: second,
+        },
+    ]);
+    n.rig.drain_copies();
+    let out = n.report(vec![Event::Sent {
+        id: Id::Export(id),
+        index: 0,
+        slot: first,
+    }]);
+    assert!(pick!(out, ExportEnd).is_empty());
+    let out = n.report(vec![Event::Closed { id: Id::Export(id) }]);
+    let end = pick!(out, ExportEnd);
+    assert_eq!(end.len(), 1);
+    assert_eq!(end[0].status, wire::ExportEndStatus::ExportFailed as i32);
+    assert_eq!(end[0].fence, wire::FenceOutcome::Drained as i32);
+    assert_eq!(n.staging.free_slots(), 4);
+}
+
+#[test]
 fn an_export_naming_a_channel_is_refused_by_a_session_that_cannot_dial() {
     let mut rig = Rig::new();
     rig.open_session(None);

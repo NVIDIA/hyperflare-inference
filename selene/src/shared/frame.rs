@@ -25,12 +25,15 @@
 //!                       protobuf, then length bytes on the stream
 //!   END     0x02  no window follows; the transfer is complete
 //!   ABORT   0x03  text_len u16, text: the manager ended the transfer
-//! manager -> instance, a put (the instance answers each GRANT with FILLED):
+//! manager -> instance, a put (the instance answers each GRANT with FILLED or FILLED_RDMA):
 //!   GRANT   0x04  index u32, record u32, first_page u32, page_count u32,
 //!                 row u8, length u64
+//!   RELEASED 0x0A index u32: an RDMA put window has been read from the slot
 //! instance -> manager, a put:
 //!   FILLED  0x05  index u32, row u8, row_xxh3 u64, page_count u32,
 //!                 page_xxh3 u64 * page_count
+//!   FILLED_RDMA 0x09  index u32, slot u64, row u8, row_xxh3 u64,
+//!                     page_count u32, page_xxh3 u64 * page_count
 //! instance -> manager, an RDMA claim:
 //!   CREDIT  0x06  offset u64, length u64: a slot the manager may write a window into
 //! ```
@@ -38,10 +41,13 @@
 //! A window's payload is `length` bytes: its pages, then its row if it has one.
 //! On the stream carrier a WINDOW's payload follows it on the connection (`slot`
 //! is `NO_SLOT`) and so does a FILLED's. On the RDMA carrier the payload does not
-//! travel on the connection: the manager writes a claim's window into a slot the
-//! instance credited and then sends WINDOW naming that slot's offset. Puts use
-//! the stream carrier. Windows arrive in index order and only the transfer's own windows are
-//! ever named, so a reader needs no state beyond the grant's plan to check them.
+//! travel on the connection: for a claim the manager writes a window into a slot
+//! the instance credited and then sends WINDOW naming that slot's offset; for a
+//! put the instance fills a staging slot and sends FILLED_RDMA naming that slot's
+//! offset, and the manager reads the slot with one-sided RDMA READ before sending
+//! RELEASED so the instance can reuse the slot. Windows arrive in index order and
+//! only the transfer's own windows are ever named, so a reader needs no state
+//! beyond the grant's plan to check them.
 
 use super::{packed, wire::PackedWindow};
 use prost::Message;
@@ -74,6 +80,8 @@ const FILLED: u8 = 0x05;
 const CREDIT: u8 = 0x06;
 const ACCEPT: u8 = 0x07;
 const PACKED_WINDOW: u8 = 0x08;
+const FILLED_RDMA: u8 = 0x09;
+const RELEASED: u8 = 0x0A;
 
 /// The `slot` of a window whose payload follows it on the connection.
 pub const NO_SLOT: u64 = u64::MAX;
@@ -138,15 +146,24 @@ pub enum ToInstance {
     Grant(Shape),
     /// The manager's end of the queue pair, in answer to an RDMA hello.
     Accept(Vec<u8>),
+    /// An RDMA put window has been read; the instance may release its staging slot.
+    Released(u32),
 }
 
 /// A frame the instance sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToManager {
     Hello(Carrier),
-    /// A granted window, filled; its payload follows.
+    /// A granted window, filled; its payload follows on the stream.
     Filled {
         index: u32,
+        row_xxh3: Option<u64>,
+        page_xxh3: Vec<u64>,
+    },
+    /// A granted window filled in an RDMA staging slot at `slot` bytes.
+    FilledRdma {
+        index: u32,
+        slot: u64,
         row_xxh3: Option<u64>,
         page_xxh3: Vec<u64>,
     },
@@ -211,6 +228,14 @@ fn put_sums(out: &mut Vec<u8>, sums: &[u64]) {
     }
 }
 
+fn put_row_and_sums(out: &mut Vec<u8>, row_xxh3: Option<u64>, page_xxh3: &[u64]) {
+    // A row's checksum is carried with a presence byte.
+    out.push(u8::from(row_xxh3.is_some()));
+    out.extend_from_slice(&row_xxh3.unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&(page_xxh3.len() as u32).to_le_bytes());
+    put_sums(out, page_xxh3);
+}
+
 async fn read_sums<R: AsyncRead + Unpin>(
     reader: &mut R,
     count: u32,
@@ -227,6 +252,21 @@ async fn read_sums<R: AsyncRead + Unpin>(
         .chunks_exact(8)
         .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
         .collect())
+}
+
+async fn read_row_and_sums<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_pages: u32,
+) -> io::Result<(Option<u64>, Vec<u64>)> {
+    let has_row = match reader.read_u8().await? {
+        0 => false,
+        1 => true,
+        _ => return Err(invalid("a filled window's row flag is neither 0 nor 1")),
+    };
+    let row = reader.read_u64_le().await?;
+    let count = reader.read_u32_le().await?;
+    let page_xxh3 = read_sums(reader, count, max_pages).await?;
+    Ok((has_row.then_some(row), page_xxh3))
 }
 
 impl ToInstance {
@@ -262,6 +302,10 @@ impl ToInstance {
             ToInstance::Accept(handshake) => {
                 out.push(ACCEPT);
                 put_handshake(&mut out, handshake);
+            }
+            ToInstance::Released(index) => {
+                out.push(RELEASED);
+                out.extend_from_slice(&index.to_le_bytes());
             }
         }
         out
@@ -350,6 +394,7 @@ impl ToInstance {
                 Ok(ToInstance::Grant(parse_shape(&shape)?))
             }
             ACCEPT => Ok(ToInstance::Accept(read_handshake(reader).await?)),
+            RELEASED => Ok(ToInstance::Released(reader.read_u32_le().await?)),
             other => Err(invalid(format!("unknown manager frame {other:#x}"))),
         }
     }
@@ -380,11 +425,18 @@ impl ToManager {
             } => {
                 out.push(FILLED);
                 out.extend_from_slice(&index.to_le_bytes());
-                // A row's checksum is carried with a presence byte.
-                out.push(u8::from(row_xxh3.is_some()));
-                out.extend_from_slice(&row_xxh3.unwrap_or(0).to_le_bytes());
-                out.extend_from_slice(&(page_xxh3.len() as u32).to_le_bytes());
-                put_sums(&mut out, page_xxh3);
+                put_row_and_sums(&mut out, *row_xxh3, page_xxh3);
+            }
+            ToManager::FilledRdma {
+                index,
+                slot,
+                row_xxh3,
+                page_xxh3,
+            } => {
+                out.push(FILLED_RDMA);
+                out.extend_from_slice(&index.to_le_bytes());
+                out.extend_from_slice(&slot.to_le_bytes());
+                put_row_and_sums(&mut out, *row_xxh3, page_xxh3);
             }
             ToManager::Credit { offset, length } => {
                 out.push(CREDIT);
@@ -433,17 +485,24 @@ impl ToManager {
             }),
             FILLED => {
                 let index = reader.read_u32_le().await?;
-                let has_row = match reader.read_u8().await? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(invalid("a filled window's row flag is neither 0 nor 1")),
-                };
-                let row = reader.read_u64_le().await?;
-                let count = reader.read_u32_le().await?;
-                let page_xxh3 = read_sums(reader, count, max_pages).await?;
+                let (row_xxh3, page_xxh3) = read_row_and_sums(reader, max_pages).await?;
                 Ok(ToManager::Filled {
                     index,
-                    row_xxh3: has_row.then_some(row),
+                    row_xxh3,
+                    page_xxh3,
+                })
+            }
+            FILLED_RDMA => {
+                let index = reader.read_u32_le().await?;
+                let slot = reader.read_u64_le().await?;
+                if slot == NO_SLOT {
+                    return Err(invalid("an RDMA filled window has no slot"));
+                }
+                let (row_xxh3, page_xxh3) = read_row_and_sums(reader, max_pages).await?;
+                Ok(ToManager::FilledRdma {
+                    index,
+                    slot,
+                    row_xxh3,
                     page_xxh3,
                 })
             }
@@ -500,6 +559,7 @@ mod tests {
             ToInstance::End,
             ToInstance::Abort("the claim ended".into()),
             ToInstance::Grant(shape()),
+            ToInstance::Released(42),
         ] {
             assert_eq!(round_trip_to_instance(frame.clone()).await, frame);
         }
@@ -517,6 +577,18 @@ mod tests {
             },
             ToManager::Filled {
                 index: 0,
+                row_xxh3: None,
+                page_xxh3: vec![],
+            },
+            ToManager::FilledRdma {
+                index: 9,
+                slot: 4096,
+                row_xxh3: Some(77),
+                page_xxh3: vec![1, 2, 3],
+            },
+            ToManager::FilledRdma {
+                index: 1,
+                slot: 0,
                 row_xxh3: None,
                 page_xxh3: vec![],
             },
@@ -602,5 +674,19 @@ mod tests {
         assert!(ToInstance::read(&mut reader, 64).await.is_err());
         let mut reader = &[0x01u8][..];
         assert!(ToManager::read(&mut reader, 64).await.is_err());
+        // FILLED_RDMA with NO_SLOT is refused.
+        let bad_rdma = ToManager::FilledRdma {
+            index: 0,
+            slot: NO_SLOT,
+            row_xxh3: None,
+            page_xxh3: vec![],
+        }
+        .encode();
+        let mut reader = &bad_rdma[..];
+        assert!(ToManager::read(&mut reader, 64).await.is_err());
+        // Truncated RELEASED frame is refused.
+        let cut_release = ToInstance::Released(3).encode();
+        let mut reader = &cut_release[..cut_release.len() - 1];
+        assert!(ToInstance::read(&mut reader, 64).await.is_err());
     }
 }

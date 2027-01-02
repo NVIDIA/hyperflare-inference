@@ -31,9 +31,23 @@ pub fn random_psn() -> io::Result<u32> {
     Ok(u32::from_le_bytes(bytes) & 0x00ff_ffff)
 }
 
-/// Version, qpn, psn, gid, lid, staging rkey and base address.
-pub const HANDSHAKE_BYTES: usize = 4 + 4 + 4 + 16 + 2 + 4 + 8;
-pub const HANDSHAKE_VERSION: u32 = 2;
+/// Version, qpn, psn, gid, lid, staging rkey, base address, and responder RDMA READ depth.
+pub const HANDSHAKE_BYTES: usize = 4 + 4 + 4 + 16 + 2 + 4 + 8 + 1;
+pub const HANDSHAKE_VERSION: u32 = 3;
+/// Target outstanding RDMA READ/atomic operations per QP, clamped to device limits.
+pub const TARGET_RD_ATOMIC: u8 = 16;
+
+#[cfg(any(feature = "rdma", test))]
+fn clamp_rd_atomic(hw_limit: i32) -> u8 {
+    hw_limit.clamp(0, i32::from(TARGET_RD_ATOMIC)) as u8
+}
+
+/// Negotiate a QP's initiator `max_rd_atomic` so it never exceeds either the local HCA's
+/// initiator limit or the peer QP's advertised `max_dest_rd_atomic` responder limit.
+#[cfg(any(feature = "rdma", test))]
+pub fn negotiated_rd_atomic(local_init_limit: u8, peer_dest_limit: u8) -> u8 {
+    local_init_limit.min(peer_dest_limit)
+}
 
 /// One end of a queue pair and the registered memory the other end may address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +58,9 @@ pub struct Handshake {
     pub lid: u16,
     pub rkey_staging: u32,
     pub staging_base: u64,
+    /// Maximum incoming RDMA READ/atomic operations this QP accepts as responder (`0` when this
+    /// end does not grant remote-read access, such as the manager).
+    pub max_dest_rd_atomic: u8,
 }
 
 impl Handshake {
@@ -61,6 +78,7 @@ impl Handshake {
         put(&self.lid.to_le_bytes());
         put(&self.rkey_staging.to_le_bytes());
         put(&self.staging_base.to_le_bytes());
+        put(&[self.max_dest_rd_atomic]);
         out
     }
 
@@ -80,6 +98,7 @@ impl Handshake {
             lid: u16::from_le_bytes(bytes[28..30].try_into().unwrap()),
             rkey_staging: u32::from_le_bytes(bytes[30..34].try_into().unwrap()),
             staging_base: u64::from_le_bytes(bytes[34..42].try_into().unwrap()),
+            max_dest_rd_atomic: bytes[42],
         })
     }
 }
@@ -181,6 +200,9 @@ mod verbs {
         lid: u16,
         gid: [u8; 16],
         gid_index: u8,
+        max_qp_wr: u32,
+        max_qp_rd_atom: u8,
+        max_qp_init_rd_atom: u8,
     }
 
     // SAFETY: libibverbs handles allow concurrent use and stay live until the last owner drops.
@@ -271,6 +293,9 @@ mod verbs {
                                 lid: entry.lid,
                                 gid: entry.gid,
                                 gid_index: entry.gid_index,
+                                max_qp_wr: u32::try_from(attr.max_qp_wr).unwrap_or(1).max(1),
+                                max_qp_rd_atom: clamp_rd_atomic(attr.max_qp_rd_atom),
+                                max_qp_init_rd_atom: clamp_rd_atomic(attr.max_qp_init_rd_atom),
                             }));
                         }
                         GidSelection::OutOfRange(gid_index) => {
@@ -290,6 +315,10 @@ mod verbs {
             unsafe { ffi::ibv_free_device_list(list) };
             result
         }
+
+        pub fn max_qp_wr(&self) -> u32 {
+            self.max_qp_wr
+        }
     }
 
     impl Drop for Device {
@@ -307,6 +336,7 @@ mod verbs {
         pub cq: *mut ffi::ibv_cq,
         pub qp: *mut ffi::ibv_qp,
         psn: u32,
+        max_dest_rd_atomic: u8,
         device: Arc<Device>,
     }
 
@@ -410,10 +440,17 @@ mod verbs {
                 destroy_reset_handles(device, qp, cq);
                 return Err(io::Error::from_raw_os_error(status));
             }
+            let max_dest_rd_atomic =
+                if (access & ffi::ibv_access_flags::IBV_ACCESS_REMOTE_READ.0) != 0 {
+                    device.max_qp_rd_atom
+                } else {
+                    0
+                };
             Ok(Self {
                 cq,
                 qp,
                 psn,
+                max_dest_rd_atomic,
                 device: device.clone(),
             })
         }
@@ -427,17 +464,24 @@ mod verbs {
                 lid: self.device.lid,
                 rkey_staging,
                 staging_base,
+                max_dest_rd_atomic: self.max_dest_rd_atomic,
             }
         }
 
-        /// Bring the pair up against the manager's description.
+        /// Negotiated initiator `max_rd_atomic` against `peer`'s responder limit.
+        pub fn negotiated_max_rd_atomic(&self, peer: &Handshake) -> u8 {
+            negotiated_rd_atomic(self.device.max_qp_init_rd_atom, peer.max_dest_rd_atomic)
+        }
+
+        /// Bring the pair up against the peer's description.
         pub fn connect(&self, peer: &Handshake) -> io::Result<()> {
+            let max_rd_atomic = self.negotiated_max_rd_atomic(peer);
             let mut attr = ffi::ibv_qp_attr {
                 qp_state: ffi::ibv_qp_state::IBV_QPS_RTR,
                 path_mtu: ffi::IBV_MTU_1024,
                 dest_qp_num: peer.qpn,
                 rq_psn: peer.psn,
-                max_dest_rd_atomic: 1,
+                max_dest_rd_atomic: self.max_dest_rd_atomic,
                 min_rnr_timer: 12,
                 ah_attr: ffi::ibv_ah_attr {
                     dlid: peer.lid,
@@ -471,7 +515,7 @@ mod verbs {
                 retry_cnt: 7,
                 rnr_retry: 7,
                 sq_psn: self.psn,
-                max_rd_atomic: 1,
+                max_rd_atomic,
                 ..Default::default()
             };
             let mask = ffi::ibv_qp_attr_mask::IBV_QP_STATE.0
@@ -657,13 +701,17 @@ mod tests {
             lid: 0x0102,
             rkey_staging: 0x3333_4444,
             staging_base: 0x7f00_1000_0000,
+            max_dest_rd_atomic: 16,
         };
         let bytes = value.encode();
+        assert_eq!(bytes.len(), HANDSHAKE_BYTES);
         assert_eq!(Handshake::decode(&bytes).unwrap(), value);
         assert!(Handshake::decode(&bytes[..HANDSHAKE_BYTES - 1]).is_err());
-        let mut other = bytes;
-        other[..4].copy_from_slice(&1u32.to_le_bytes());
-        assert!(Handshake::decode(&other).is_err());
+        for old_version in [1u32, 2u32] {
+            let mut other = bytes;
+            other[..4].copy_from_slice(&old_version.to_le_bytes());
+            assert!(Handshake::decode(&other).is_err());
+        }
     }
 
     #[test]
@@ -690,5 +738,25 @@ mod tests {
         assert!(second <= 0x00ff_ffff);
         assert!(third <= 0x00ff_ffff);
         assert!(first != second || second != third);
+    }
+
+    #[test]
+    fn clamp_and_negotiate_rd_atomic_respects_local_and_peer_limits() {
+        assert_eq!(clamp_rd_atomic(0), 0);
+        assert_eq!(clamp_rd_atomic(-4), 0);
+        assert_eq!(clamp_rd_atomic(4), 4);
+        assert_eq!(
+            clamp_rd_atomic(i32::from(TARGET_RD_ATOMIC)),
+            TARGET_RD_ATOMIC
+        );
+        assert_eq!(clamp_rd_atomic(128), TARGET_RD_ATOMIC);
+
+        // Heterogeneous NICs: initiator clamps to min(local_init, peer_dest).
+        assert_eq!(negotiated_rd_atomic(16, 4), 4);
+        assert_eq!(negotiated_rd_atomic(4, 16), 4);
+        assert_eq!(negotiated_rd_atomic(16, 16), 16);
+        // Peer that does not grant remote-read access (for example, the manager) yields 0.
+        assert_eq!(negotiated_rd_atomic(16, 0), 0);
+        assert_eq!(negotiated_rd_atomic(0, 16), 0);
     }
 }
