@@ -393,7 +393,7 @@ pub fn serve_with_observer(
     let store = Store::open_with_observer(config.clone(), &mut observer)?;
     observer.begin_phase("Start cache server", None);
     let regions = Arc::new(store.regions());
-    let directory = match config.socket.parent() {
+    let directory = match socket_directory(&config.socket) {
         Some(directory) => directory,
         None => {
             observer.fail_phase("invalid socket directory");
@@ -996,11 +996,28 @@ fn pool_transports(config: &crate::config::Config) -> Vec<crate::proto::v2::Data
     transports
 }
 
+/// Resolves the directory containing `socket`, normalizing bare relative
+/// filenames (whose `Path::parent` is `""`) to `"."`.
+fn socket_directory(socket: &Path) -> Option<&Path> {
+    socket.parent().map(|directory| {
+        if directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            directory
+        }
+    })
+}
+
 /// Creates the socket's directory when it is missing. A directory that already
 /// exists keeps its mode and ownership: the manager only sets the mode of a
 /// directory it created, so pointing `--socket` into a host directory such as
-/// `/tmp` or `/run` cannot change that directory's mode.
+/// `/tmp`, `/run`, or `"."` cannot change that directory's mode.
 fn prepare_socket_directory(directory: &Path) -> Result<()> {
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
     if !directory.exists() {
         fs::create_dir_all(directory)?;
         fs::set_permissions(directory, fs::Permissions::from_mode(0o770))?;
@@ -1699,5 +1716,103 @@ mod tests {
             Duration::from_millis(1),
         );
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn socket_directory_normalizes_bare_relative_socket_paths() {
+        assert_eq!(
+            socket_directory(Path::new("selene.sock")),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            socket_directory(Path::new("./selene.sock")),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            socket_directory(Path::new("run/selene.sock")),
+            Some(Path::new("run"))
+        );
+        assert_eq!(
+            socket_directory(Path::new("/tmp/selene.sock")),
+            Some(Path::new("/tmp"))
+        );
+        assert_eq!(socket_directory(Path::new("/")), None);
+        assert_eq!(socket_directory(Path::new("")), None);
+    }
+
+    #[test]
+    fn prepare_socket_directory_handles_bare_relative_and_preserves_existing_mode() {
+        let cwd_mode_before = fs::metadata(".").unwrap().permissions().mode() & 0o777;
+        prepare_socket_directory(Path::new("")).unwrap();
+        prepare_socket_directory(socket_directory(Path::new("selene.sock")).unwrap()).unwrap();
+        assert_eq!(
+            fs::metadata(".").unwrap().permissions().mode() & 0o777,
+            cwd_mode_before
+        );
+
+        let base = std::env::temp_dir().join(format!("selene-sockdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let existing = base.join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_socket_directory(&existing).unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        let missing = base.join("nested/new");
+        prepare_socket_directory(&missing).unwrap();
+        assert!(missing.is_dir());
+        assert_eq!(
+            fs::metadata(&missing).unwrap().permissions().mode() & 0o777,
+            0o770
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manager_starts_and_cleans_up_bare_relative_socket_path() {
+        struct RemoveFileOnDrop(PathBuf);
+        impl Drop for RemoveFileOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let bare_socket = PathBuf::from(format!(".selene-bare-{}.sock", std::process::id()));
+        assert_eq!(bare_socket.parent(), Some(Path::new("")));
+        let _guard = RemoveFileOnDrop(bare_socket.clone());
+        let cwd_mode_before = fs::metadata(".").unwrap().permissions().mode() & 0o777;
+
+        let base = std::env::temp_dir().join(format!("selene-bare-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let mut config = crate::store::Config::new(
+            base.join("records"),
+            bare_socket.clone(),
+            64 * 1024,
+            64 << 20,
+        );
+        config.name = format!("selene-bare-{}", std::process::id());
+        config.staging = 8 << 20;
+
+        let mut manager = crate::testing::Manager::open_config(config);
+        manager
+            .try_start()
+            .expect("manager must bind bare relative socket path in current directory");
+        assert!(bare_socket.exists());
+        assert!(
+            std::os::unix::net::UnixStream::connect(&bare_socket).is_ok(),
+            "client must connect to bound bare relative socket"
+        );
+        assert_eq!(
+            fs::metadata(".").unwrap().permissions().mode() & 0o777,
+            cwd_mode_before
+        );
+        manager.stop();
+        assert!(
+            !bare_socket.exists(),
+            "manager shutdown must remove bare relative socket file"
+        );
     }
 }
