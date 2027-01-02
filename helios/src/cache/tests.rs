@@ -2718,3 +2718,81 @@ fn try_remap_tail_pages_returns_false_without_mutation_when_pages_moved() {
     assert!(cache.owned_pages.contains(&PageId(11)));
     let _ = cache.stats();
 }
+
+#[test]
+fn pinned_device_pages_in_chains_excluding_counts_only_exclusively_held_nodes() {
+    let mut cache = PrefixCheckpointCache::new([7; 32], 16, 16, 64).unwrap();
+    let device_pages = 8u32;
+
+    let branch_a = history(4, 100);
+    let mut branch_b = history(2, 100);
+    branch_b
+        .append(&(0..128).map(|token| token + 500).collect::<Vec<_>>(), &[])
+        .unwrap();
+
+    let root = created(&mut cache, &branch_a, &proposal(None, 128, &[0, 1], 0, 0));
+    let child_a = created(
+        &mut cache,
+        &branch_a,
+        &proposal(Some(root), 256, &[2, 3], 1, 0),
+    );
+    let child_b = created(
+        &mut cache,
+        &branch_b,
+        &proposal(Some(root), 256, &[4, 8], 2, 0),
+    );
+
+    // Single exclusive pin on child_a accounts for both child_a and root.
+    cache.pin(child_a).unwrap();
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(device_pages, [(child_a, 1)], None),
+        4
+    );
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(device_pages, [(child_a, 1)], Some(root)),
+        2
+    );
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(device_pages, [(child_a, 0)], None),
+        0
+    );
+    // An unknown exclude_leaf fails closed rather than counting potentially excluded pins.
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(
+            device_pages,
+            [(child_a, 1)],
+            Some(CheckpointId::new(9999))
+        ),
+        0
+    );
+
+    // A second pin on child_a (for example an active request co-pinning an outbound checkpoint)
+    // leaves both child_a and root pinned if only one holder releases.
+    cache.pin(child_a).unwrap();
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(device_pages, [(child_a, 1)], None),
+        0
+    );
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(device_pages, [(child_a, 2)], None),
+        4
+    );
+    cache.unpin(child_a).unwrap();
+
+    // When a sibling pins root independently, releasing child_a frees only child_a's device pages,
+    // while releasing both siblings sums their ancestor weights and frees root as well (excluding
+    // host-VMM page 8 on child_b).
+    cache.pin(child_b).unwrap();
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(device_pages, [(child_a, 1)], None),
+        2
+    );
+    assert_eq!(
+        cache.pinned_device_pages_in_chains_excluding(
+            device_pages,
+            [(child_a, 1), (child_b, 1)],
+            None
+        ),
+        5
+    );
+}

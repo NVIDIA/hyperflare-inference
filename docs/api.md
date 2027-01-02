@@ -809,9 +809,18 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
   `code` is `invalid_request` or `unsupported_feature` (HTTP 400), `conflict`
   (HTTP 409), `capacity_exhausted` or `server_unavailable` (HTTP 503), or
   `server_error` (HTTP 500).
-- `POST /v1/cache/reset`: evicts all unpinned GPU prefix-cache checkpoints,
-  notifies any attached host store, and returns
+- `POST /v1/cache/reset`: when no requests are active, parked, queued, or
+  preparing images and no prefill handoff puts are pending or active, and either
+  a host store is attached or a KV migration is in flight, discards pending
+  outbound publications and deferred copy-outs, refuses new pool exports with
+  `ExportRefusal::Busy`, and drains active outbound GPU pins, exports, and
+  in-flight KV migrations for up to 5 s while polling any retiring GPU frames;
+  it then evicts all unpinned GPU prefix-cache checkpoints, notifies any
+  attached host store, and returns
   `{"reset": true, "evicted_checkpoints", "evicted_pages", "evicted_snapshots", "remaining_checkpoints"}`.
+  When requests are active, parked, queued, or preparing images, or when prefill
+  handoff puts are pending or active, it skips the outbound-publication discard
+  and blocking drain so live traffic is not stalled.
 
 ## mDNS advertisement
 
