@@ -537,9 +537,11 @@ fn build_packed_write(
         raw_header.row_checksum = 0;
     }
     let checksum_bytes = raw_header.checksum_bytes() as usize;
-    let mut metadata = vec![0u8; record::HEADER_BYTES + checksum_bytes];
-    metadata[..record::HEADER_BYTES].copy_from_slice(&raw_header.encode()?);
-    for (slot, sum) in metadata[record::HEADER_BYTES..]
+    let metadata_bytes = raw_header.metadata_bytes() as usize;
+    let encoded_metadata = raw_header.encode_metadata()?;
+    let mut metadata = vec![0u8; metadata_bytes + checksum_bytes];
+    metadata[..encoded_metadata.len()].copy_from_slice(&encoded_metadata);
+    for (slot, sum) in metadata[metadata_bytes..]
         .chunks_exact_mut(8)
         .zip(&checksums)
     {
@@ -2447,6 +2449,7 @@ pub struct DiskStore {
     next_job: u64,
     geometry: Vec<CacheGeometry>,
     rank_sizes: Vec<record::RankSizes>,
+    metadata_bytes: u64,
     layout: Layout,
     outbound: HashMap<JobId, Outbound>,
     inbound: HashMap<JobId, Inbound>,
@@ -2556,6 +2559,8 @@ impl DiskStore {
         mut transport: Box<dyn DiskTransport>,
     ) -> Result<Self> {
         let layout = Layout::new(&geometry)?;
+        let rank_sizes = record::rank_sizes(&geometry);
+        let metadata_bytes = record::metadata_bytes_for_ranks(&rank_sizes);
         let kept = readable_records(&mut scanned, || transport.codec_receive_profiles()).len();
         if kept != scanned.len() {
             if transport.peer_count() != 0 {
@@ -2612,7 +2617,8 @@ impl DiskStore {
             transport,
             stats: StoreStats::default(),
             next_job: 1,
-            rank_sizes: record::rank_sizes(&geometry),
+            rank_sizes,
+            metadata_bytes,
             geometry,
             layout,
             outbound: HashMap::new(),
@@ -3385,7 +3391,7 @@ impl DiskStore {
             .saturating_mul(8)
             .div_ceil(crate::geometry::BLOCK_BYTES)
             .saturating_mul(crate::geometry::BLOCK_BYTES);
-        (record::HEADER_BYTES as u64)
+        self.metadata_bytes
             .saturating_add(checksum_bytes)
             .saturating_add(self.layout.record_bytes_with_replication(
                 tail_pages as u64,
@@ -12182,5 +12188,126 @@ mod tests {
         store.thin_rows_for(u64::MAX);
         assert_eq!(store.thinning_sort_count.get(), 3);
         assert!(!store.index[&mid_key].row);
+    }
+
+    #[test]
+    fn wide_geometry_capture_uses_v5_metadata_size() {
+        let Some(directory) = test_directory("wide", "geometry-v5") else {
+            return;
+        };
+        let many: Vec<(&str, u64)> = vec![("mla", 4096); 333];
+        let geometry = vec![rank(64, &many, 4096); 4];
+        let layout = Layout::new(&geometry).unwrap();
+        assert_eq!(layout.ranks.len(), 4);
+        let intake = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(layout.page_record_bytes, intake, intake).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let mut store = DiskStore::new(
+            record::DirectoryLock::acquire(&directory).unwrap(),
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry.clone(),
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                copier,
+                DiskThread::start("wide-capture").unwrap(),
+            )),
+        )
+        .unwrap();
+        let key = PrefixKey {
+            digest: [9; 16],
+            consumed_tokens: 64,
+        };
+        let header = record::Header::new(
+            &geometry,
+            IDENTITY,
+            FINGERPRINT,
+            key,
+            None,
+            [0; 16],
+            1,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
+        let metadata_bytes = header.metadata_bytes();
+        assert_eq!(
+            u32::from_le_bytes(header.encode_metadata().unwrap()[8..12].try_into().unwrap()),
+            record::WIDE_VERSION
+        );
+        assert!(metadata_bytes > record::HEADER_BYTES as u64);
+        assert_eq!(
+            metadata_bytes,
+            record::metadata_bytes_for_ranks(&record::rank_sizes(&geometry))
+        );
+        assert_eq!(
+            store.capture_bytes(1, true, record::Replication::default()),
+            metadata_bytes
+                + header.checksum_bytes()
+                + layout.record_bytes_with_replication(
+                    1,
+                    true,
+                    record::Replication::default()
+                )
+        );
+        let history = history(PAGE_TOKENS);
+        let mut ids = Ids::new();
+        let checkpoint = checkpoint(
+            &mut ids,
+            &history,
+            PAGE_TOKENS,
+            None,
+            pages(0..1),
+            1,
+            StateSlotId(0),
+        );
+        gpu.pages
+            .lock()
+            .unwrap()
+            .insert(0, vec![0x3c; layout.page_record_bytes as usize]);
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(0, vec![0xa5; layout.row_record_bytes as usize]);
+        assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
+        assert!(matches!(
+            &poll_until(
+                &mut store,
+                Instant::now() + Duration::from_secs(10),
+                |event| matches!(event, StoreEvent::Stored { .. })
+            )[..],
+            [StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        let path = store.record(&checkpoint.key).unwrap().path.clone();
+        let bytes = fs::read(&path).unwrap();
+        let stored = Header::decode(&bytes).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            record::WIDE_VERSION
+        );
+        assert_eq!(stored.metadata_bytes(), metadata_bytes);
+        assert_eq!(bytes.len() as u64, stored.length_with_row());
+        store.close().unwrap();
+        drop(store);
+        let guard = record::DirectoryLock::acquire(&directory).unwrap();
+        let scanned = record::scan(
+            &guard,
+            &IDENTITY,
+            &FINGERPRINT,
+            64,
+            &record::rank_sizes(&geometry),
+        )
+        .unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].header.key, checkpoint.key);
+        assert_eq!(
+            u32::from_le_bytes(
+                scanned[0].header.encode().unwrap()[8..12].try_into().unwrap()
+            ),
+            record::WIDE_VERSION
+        );
+        drop(guard);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -612,10 +612,29 @@ impl HostPin for FilePin {
             let dst = &mut dst[pages_bytes..pages_bytes + self.row_bytes as usize];
             read_range(&span.path, file, ahead, dst, at, at + self.row_bytes)
                 .map_err(|e| io("cannot read the row of", e))?;
-            // The persisted row checksum is in the file's own header.
+            // The persisted row checksum is in the file's own header. Wide
+            // records keep their rank directory (and padding) after the fixed
+            // block, so read the complete metadata prefix.
             let mut block = vec![0u8; crate::record::HEADER_BYTES];
             file.read_exact_at(&mut block, 0)
                 .map_err(|e| io("cannot read the header of", e))?;
+            if let Some(size) = Header::v4_directory_len(&block) {
+                let size = size.map_err(|()| {
+                    io(
+                        "cannot read the header of",
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid wide record directory length",
+                        ),
+                    )
+                })?;
+                block.resize(crate::record::HEADER_BYTES + size, 0);
+                file.read_exact_at(
+                    &mut block[crate::record::HEADER_BYTES..],
+                    crate::record::HEADER_BYTES as u64,
+                )
+                .map_err(|e| io("cannot read the header of", e))?;
+            }
             Some(Header::decode(&block)?.row_checksum)
         } else {
             None

@@ -18,7 +18,7 @@ use flare_selene::{
     CaptureRole, JobId,
     shared::{
         disk::{DiskThread, Job as DiskJob, Span},
-        record::Header,
+        record::{HEADER_BYTES, Header},
     },
 };
 use std::{
@@ -4279,7 +4279,8 @@ impl Store {
             } else {
                 header.tail_pages as usize
             };
-            let Some(table) = metadata.get(4096..4096 + sum_count * 8) else {
+            let checksum_at = header.checksum_segment() as usize;
+            let Some(table) = metadata.get(checksum_at..checksum_at + sum_count * 8) else {
                 self.fail_get(
                     connection,
                     transfer,
@@ -8088,10 +8089,12 @@ fn apply_packed_offer(
 fn validate_commit(put: &mut Put, descriptor: &Descriptor) -> Result<()> {
     let planned = &put.header;
     let page_segment = planned.page_segment as usize;
+    let metadata_bytes = planned.metadata_bytes() as usize;
+    let packed = planned.packed.is_some();
     let header = Header::decode(if planned.packed.is_some() {
         &put.commit_bytes[..page_segment]
     } else {
-        &put.commit_bytes[..4096]
+        &put.commit_bytes[..metadata_bytes]
     })
     .map_err(|e| invalid(e.to_string()))?;
     let row_ok = if planned.packed.is_some() {
@@ -8115,7 +8118,7 @@ fn validate_commit(put: &mut Put, descriptor: &Descriptor) -> Result<()> {
         return Err(invalid("commit header disagrees with accept"));
     }
     if planned.packed.is_none() {
-        let checksum_segment = &put.commit_bytes[4096..page_segment];
+        let checksum_segment = &put.commit_bytes[metadata_bytes..page_segment];
         for (index, hash) in put.windows.pages.iter().enumerate() {
             let Some(hash) = hash else {
                 return Err(invalid("missing page hash"));
@@ -8129,8 +8132,19 @@ fn validate_commit(put: &mut Put, descriptor: &Descriptor) -> Result<()> {
         put.header = header;
     } else {
         put.header = header.with_capture_role(put.stored_role);
-        put.commit_bytes[..4096]
-            .copy_from_slice(&put.header.encode().map_err(|e| invalid(e.to_string()))?);
+        if packed {
+            put.commit_bytes[..HEADER_BYTES]
+                .copy_from_slice(&put.header.encode().map_err(|e| invalid(e.to_string()))?);
+        } else {
+            let encoded = put
+                .header
+                .encode_metadata()
+                .map_err(|e| invalid(e.to_string()))?;
+            if encoded.len() != metadata_bytes {
+                return Err(invalid("commit metadata length disagrees with accept"));
+            }
+            put.commit_bytes[..metadata_bytes].copy_from_slice(&encoded);
+        }
     }
     Ok(())
 }
@@ -8169,6 +8183,106 @@ mod tests {
             }],
             pool_name: String::new(),
         }
+    }
+
+    fn wide_descriptor() -> Descriptor {
+        Descriptor {
+            identity: [7; 32],
+            fingerprint: [3; 16],
+            page_tokens: 64,
+            ranks: vec![
+                flare_selene::shared::record::RankSizes {
+                    planes: vec![4096; 333],
+                    row_bytes: 4096,
+                };
+                4
+            ],
+            pool_name: String::new(),
+        }
+    }
+
+    fn wide_put(header_role: CaptureRole, stored_role: CaptureRole) -> (Put, Descriptor) {
+        let descriptor = wide_descriptor();
+        let mut header = crate::record::new_header(&descriptor, page_key(1), None, [0; 16], 1)
+            .unwrap()
+            .with_capture_role(header_role);
+        let page_hash = 0x1111_2222_3333_4444u64;
+        let row_hash = 0x5555_6666_7777_8888u64;
+        header.row_checksum = row_hash;
+        let metadata = header.encode_metadata().unwrap();
+        let metadata_bytes = header.metadata_bytes() as usize;
+        assert_eq!(metadata.len(), metadata_bytes);
+        assert_eq!(
+            u32::from_le_bytes(metadata[8..12].try_into().unwrap()),
+            flare_selene::shared::record::WIDE_VERSION
+        );
+        let mut commit_bytes = vec![0u8; header.page_segment as usize];
+        commit_bytes[..metadata.len()].copy_from_slice(&metadata);
+        commit_bytes[metadata_bytes..metadata_bytes + 8]
+            .copy_from_slice(&page_hash.to_le_bytes());
+        let (events, _rx) = tokio::sync::mpsc::channel(1);
+        let put = Put {
+            row: true,
+            stored_role,
+            namespace: descriptor.namespace_id(),
+            header,
+            first_page: 0,
+            grants: Vec::new(),
+            requested: 0,
+            windows: FilledWindows {
+                granted: HashMap::new(),
+                next: 0,
+                pages: vec![Some(page_hash)],
+                row: Some(row_hash),
+                pages_filled: 1,
+                row_filled: true,
+            },
+            memory: None,
+            temporary: None,
+            streaming: false,
+            commit_bytes,
+            metadata: None,
+            committed: false,
+            finalizing: false,
+            cancelled: false,
+            terminal: false,
+            finished: false,
+            pending: 0,
+            blocked: VecDeque::new(),
+            pins: VecDeque::new(),
+            reservation: 0,
+            staging_hold: None,
+            hold_unit: 0,
+            hold_slots: [None, None],
+            handoff_lease_ms: 0,
+            handoff_lease_bytes: 0,
+            ephemeral: false,
+            events,
+            outbox: VecDeque::new(),
+        };
+        (put, descriptor)
+    }
+
+    #[test]
+    fn validate_commit_supports_v5_role_rewrite_and_rejects_corruption() {
+        let (mut put, descriptor) = wide_put(CaptureRole::Legacy, CaptureRole::Endpoint);
+        let metadata_bytes = put.header.metadata_bytes() as usize;
+        let checksum_at = put.header.checksum_segment() as usize;
+        let directory = put.commit_bytes[HEADER_BYTES..metadata_bytes].to_vec();
+        validate_commit(&mut put, &descriptor).unwrap();
+        assert_eq!(put.header.capture_role(), CaptureRole::Endpoint);
+        assert_eq!(
+            u32::from_le_bytes(put.commit_bytes[8..12].try_into().unwrap()),
+            flare_selene::shared::record::WIDE_VERSION
+        );
+        assert_eq!(&put.commit_bytes[HEADER_BYTES..metadata_bytes], &directory);
+        assert!(Header::decode(&put.commit_bytes[..metadata_bytes]).is_ok());
+        let (mut corrupt, descriptor) = wide_put(CaptureRole::Endpoint, CaptureRole::Endpoint);
+        corrupt.commit_bytes[HEADER_BYTES] ^= 1;
+        assert!(validate_commit(&mut corrupt, &descriptor).is_err());
+        let (mut bad_sum, descriptor) = wide_put(CaptureRole::Endpoint, CaptureRole::Endpoint);
+        bad_sum.commit_bytes[checksum_at] ^= 1;
+        assert!(validate_commit(&mut bad_sum, &descriptor).is_err());
     }
 
     fn store(label: &str) -> (Store, PathBuf) {
@@ -8650,6 +8764,67 @@ mod tests {
         }
         assert!(refused);
         assert!(get_in(&mut store).terminal);
+        drop(store);
+        let _ = fs::remove_dir_all(base);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn send_get_meta_reads_v5_checksum_segment() {
+        let (store, base, directory) = store_with_root("get-v5-meta", 64 * 1024);
+        let config = store.config.clone();
+        drop(store);
+        let value = wide_descriptor();
+        let records = config.root.as_ref().unwrap().join(value.name());
+        fs::create_dir_all(&records).unwrap();
+        let key = page_key(1);
+        let mut header = crate::record::new_header(&value, key, None, [0; 16], 1).unwrap();
+        let page_hash = 0x1111_2222_3333_4444u64;
+        header.row_checksum = 0x5555_6666_7777_8888u64;
+        let metadata_prefix = header.encode_metadata().unwrap();
+        let metadata_bytes = header.metadata_bytes() as usize;
+        let checksum_at = header.checksum_segment() as usize;
+        assert_eq!(metadata_bytes, checksum_at);
+        let mut bytes = vec![0u8; header.length(true) as usize];
+        bytes[..metadata_prefix.len()].copy_from_slice(&metadata_prefix);
+        let mut metadata = metadata_prefix.clone();
+        metadata.resize(checksum_at + 8, 0);
+        metadata[checksum_at..checksum_at + 8].copy_from_slice(&page_hash.to_le_bytes());
+        bytes[..metadata_prefix.len()].copy_from_slice(&metadata_prefix);
+        fs::write(records.join(record::file_name(&key)), bytes).unwrap();
+        let mut store = Store::open(config).unwrap();
+        let id = store.namespace_id().unwrap();
+        store
+            .hello(1, std::process::id(), None, value.clone())
+            .unwrap();
+        let (events, mut receiver) = tokio::sync::mpsc::channel(8);
+        store.submit_get(
+            1,
+            1,
+            GetRequest {
+                namespace: id,
+                keys: vec![key],
+                skip_pages: 0,
+                expected_pages: 1,
+                row: true,
+                consume_ephemeral: false,
+            },
+            events,
+        );
+        store.dispatch();
+        let record = &mut get_in(&mut store).records[0];
+        record.meta = Some(metadata);
+        assert!(store.send_get_meta(1, 1));
+        store.flush_outboxes();
+        let mut found = None;
+        while let Ok(answer) = receiver.try_recv() {
+            if let GetAnswer::Meta { pages, row, .. } = answer.unwrap() {
+                found = Some((pages, row));
+            }
+        }
+        let (pages, row) = found.expect("expected Meta answer");
+        assert_eq!(pages, vec![page_hash]);
+        assert_eq!(row, header.row_checksum);
         drop(store);
         let _ = fs::remove_dir_all(base);
         let _ = fs::remove_dir_all(directory);

@@ -71,6 +71,11 @@ impl Writer {
     }
 
     pub fn header(&mut self, header: &Header) -> Result<&mut Self> {
+        if header.checksum_segment() > HEADER_BYTES as u64 {
+            return Err(invalid(
+                "wide raw records are not supported by the rank wire protocol",
+            ));
+        }
         Ok(self.bytes(&header.encode()?))
     }
 
@@ -132,7 +137,17 @@ impl<'a> Reader<'a> {
     }
 
     pub fn header(&mut self) -> Result<Header> {
-        Header::decode(self.take(HEADER_BYTES)?)
+        let bytes = self.take(HEADER_BYTES)?;
+        if bytes.len() >= 12
+            && &bytes[..8] == &record::MAGIC
+            && u32::from_le_bytes(bytes[8..12].try_into().unwrap())
+                == record::WIDE_VERSION
+        {
+            return Err(invalid(
+                "wide raw records are not supported by the rank wire protocol",
+            ));
+        }
+        Header::decode(bytes)
     }
 
     /// A count of items that each occupy at least `item` bytes of what remains.
@@ -1454,13 +1469,17 @@ impl Peer {
                             )));
                         }
                     };
-                    let is_v4 = metadata.len() >= 12
-                        && &metadata[..8] == b"FLARECKP"
-                        && u32::from_le_bytes(metadata[8..12].try_into().unwrap())
-                            == crate::shared::packed::REVISION;
+                    let has_directory = metadata.len() >= 12
+                        && &metadata[..8] == &record::MAGIC
+                        && matches!(
+                            u32::from_le_bytes(metadata[8..12].try_into().unwrap()),
+                            crate::shared::packed::REVISION | record::WIDE_VERSION
+                        );
                     match Header::decode(&metadata) {
                         Ok(local) => length = local.row_segment,
-                        Err(error) if is_v4 => return Ok(Some((Kind::Truncated, id, error))),
+                        Err(error) if has_directory => {
+                            return Ok(Some((Kind::Truncated, id, error)));
+                        }
                         Err(_) => {}
                     }
                 }

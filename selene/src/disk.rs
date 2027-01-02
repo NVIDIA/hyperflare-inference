@@ -23,8 +23,9 @@
 //! unwritten page or row, and a failed `Commit` closes and unlinks the
 //! temporary file, as does thread exit for every record still being written.
 //! The thread allocates its ring and its aligned scratch block once at start;
-//! the scratch holds the header block and a checksum segment of up to
-//! [`MAX_TAIL_PAGES`] pages, which bounds the records the thread accepts.
+//! the scratch holds the metadata prefix (header block plus any v5 rank
+//! directory) and a checksum segment of up to [`MAX_TAIL_PAGES`] pages; wider
+//! metadata grows the lane scratch lazily.
 
 use std::{
     cell::Cell,
@@ -48,7 +49,7 @@ use crate::{Error, Result, shared::SliceSums};
 use super::{
     JobId,
     geometry::{BLOCK_BYTES, Layout, invalid},
-    record::{HEADER_BYTES, Header, checksum, io_failure},
+    record::{HEADER_BYTES, MAX_METADATA_BYTES, Header, checksum, io_failure},
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1192,18 +1193,32 @@ impl Worker {
         }
     }
 
-    fn scratch_prefix_span(&self, checksum_bytes: usize) -> Span {
+    fn ensure_scratch(&mut self, required: usize) -> Result<()> {
+        if required <= self.scratch.length {
+            return Ok(());
+        }
+        if required > MAX_METADATA_BYTES + CHECKSUM_SCRATCH_BYTES {
+            return Err(invalid(format!(
+                "record metadata prefix needs {required} bytes, more than the disk scratch bound"
+            )));
+        }
+        let length = required.div_ceil(BLOCK_BYTES as usize) * BLOCK_BYTES as usize;
+        self.scratch = AlignedBuffer::new(length)?;
+        Ok(())
+    }
+
+    fn scratch_prefix_span(&self, metadata_bytes: usize, checksum_bytes: usize) -> Span {
         Span {
             address: self.scratch.address(),
             offset: 0,
-            length: HEADER_BYTES + checksum_bytes,
+            length: metadata_bytes + checksum_bytes,
         }
     }
 
-    fn scratch_checksum_span(&self, checksum_bytes: usize) -> Span {
+    fn scratch_checksum_span(&self, metadata_bytes: usize, checksum_bytes: usize) -> Span {
         Span {
-            address: self.scratch.address() + HEADER_BYTES,
-            offset: HEADER_BYTES as u64,
+            address: self.scratch.address() + metadata_bytes,
+            offset: metadata_bytes as u64,
             length: checksum_bytes,
         }
     }
@@ -1677,15 +1692,17 @@ impl Worker {
             .into());
         }
         let checksum_bytes = writing.header.checksum_bytes() as usize;
-        let encoded = writing.header.encode()?;
+        let metadata = writing.header.encode_metadata()?;
+        let metadata_bytes = metadata.len();
+        self.ensure_scratch(metadata_bytes + checksum_bytes)?;
         let scratch = self.scratch.as_mut_slice();
-        scratch[..HEADER_BYTES].copy_from_slice(&encoded);
-        let segment = &mut scratch[HEADER_BYTES..HEADER_BYTES + checksum_bytes];
+        scratch[..metadata_bytes].copy_from_slice(&metadata);
+        let segment = &mut scratch[metadata_bytes..metadata_bytes + checksum_bytes];
         for (slot, sum) in segment.chunks_exact_mut(8).zip(&writing.checksums) {
             slot.copy_from_slice(&sum.to_le_bytes());
         }
         segment[writing.checksums.len() * 8..].fill(0);
-        let prefix = self.scratch_prefix_span(checksum_bytes);
+        let prefix = self.scratch_prefix_span(metadata_bytes, checksum_bytes);
         writing.bytes += self.ring.transfer(&writing.file, &[prefix], true)?;
         writing
             .file
@@ -1693,7 +1710,9 @@ impl Worker {
             .map_err(|e| io_failure("size record", e))?;
         self.publish(&writing.file, &writing.temporary, path, sync)?;
         #[cfg(unix)]
-        crate::shared::catalog::append_published(path, &writing.file, &encoded);
+        if let Some(meta) = Header::metadata_slice(&metadata) {
+            crate::shared::catalog::append_published(path, &writing.file, meta);
+        }
         Ok(writing.bytes)
     }
 
@@ -2011,11 +2030,11 @@ impl Worker {
                 return Ok(header_slice.to_vec());
             };
             let dir_len = dir_len.map_err(|()| {
-                invalid(format!("record file {}: invalid v4 directory length", path.display()))
+                invalid(format!("record file {}: invalid directory length", path.display()))
             })?;
             let total = HEADER_BYTES
                 .checked_add(dir_len)
-                .ok_or_else(|| invalid("v4 metadata length overflow"))?;
+                .ok_or_else(|| invalid("metadata length overflow"))?;
             let mut meta = vec![0u8; total];
             if total <= moved {
                 meta.copy_from_slice(&self.scratch.as_slice()[..total]);
@@ -2038,7 +2057,7 @@ impl Worker {
         })?;
         if let Some(dir_len) = Header::v4_directory_len(&meta) {
             let dir_len = dir_len.map_err(|()| {
-                invalid(format!("record file {}: invalid v4 directory length", path.display()))
+                invalid(format!("record file {}: invalid directory length", path.display()))
             })?;
             meta.resize(HEADER_BYTES + dir_len, 0);
             if dir_len > 0 {
@@ -2178,9 +2197,9 @@ impl Worker {
             .queue
             .attach(&file)
             .map_err(|e| io_failure("attach record reader", e))?;
-        // Prefer reading the 4 KiB header and expected page-checksum segment in one
+        // Prefer reading the metadata prefix and expected page-checksum segment in one
         // direct-I/O transfer when the checksums fit in `scratch`; fall back to a
-        // header-only read when `expected` exceeds `MAX_TAIL_PAGES` or the combined
+        // metadata-only read when `expected` exceeds `MAX_TAIL_PAGES` or the combined
         // read fails (for example on a truncated file), preserving header diagnostics
         // and retry I/O errors.
         let expected_checksum_bytes = (expected.tail_pages <= MAX_TAIL_PAGES)
@@ -2188,16 +2207,18 @@ impl Worker {
             .flatten()
             .filter(|&bytes| bytes <= CHECKSUM_SCRATCH_BYTES)
             .unwrap_or(0);
-        let combined = self.scratch_prefix_span(expected_checksum_bytes);
+        let metadata_bytes = expected.metadata_bytes() as usize;
+        self.ensure_scratch(metadata_bytes + expected_checksum_bytes)?;
+        let combined = self.scratch_prefix_span(metadata_bytes, expected_checksum_bytes);
         let mut bytes = match self.ring.transfer(&file, &[combined], false) {
             Ok(bytes) => bytes,
             Err(_) if expected_checksum_bytes > 0 => {
-                let header_only = self.scratch_prefix_span(0);
+                let header_only = self.scratch_prefix_span(metadata_bytes, 0);
                 self.ring.transfer(&file, &[header_only], false)?
             }
             Err(error) => return Err(error),
         };
-        let header = Header::decode(&self.scratch.as_slice()[..HEADER_BYTES])
+        let header = Header::decode(&self.scratch.as_slice()[..metadata_bytes])
             .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
         check_tail_pages(&header)?;
         // The writer fills this checksum after reserving the indexed header.
@@ -2209,11 +2230,11 @@ impl Worker {
             )));
         }
         let checksum_bytes = header.checksum_bytes() as usize;
-        if checksum_bytes > 0 && bytes == HEADER_BYTES as u64 {
-            let span = self.scratch_checksum_span(checksum_bytes);
+        if checksum_bytes > 0 && bytes == metadata_bytes as u64 {
+            let span = self.scratch_checksum_span(metadata_bytes, checksum_bytes);
             bytes += self.ring.transfer(&file, &[span], false)?;
         }
-        let segment = &self.scratch.as_slice()[HEADER_BYTES..HEADER_BYTES + checksum_bytes];
+        let segment = &self.scratch.as_slice()[metadata_bytes..metadata_bytes + checksum_bytes];
         let checksums = segment
             .chunks_exact(8)
             .take(header.tail_pages as usize)
@@ -2365,18 +2386,20 @@ impl Worker {
             .attach(&file)
             .map_err(|e| io_failure("attach record reader", e))?;
 
-        // Read and validate header + checksums into worker scratch before
-        // touching any caller page or row buffers.
-        let combined = self.scratch_prefix_span(expected_checksum_bytes);
+        // Read and validate the metadata prefix and checksums into worker scratch
+        // before touching any caller page or row buffers.
+        let metadata_bytes = expected.metadata_bytes() as usize;
+        self.ensure_scratch(metadata_bytes + expected_checksum_bytes)?;
+        let combined = self.scratch_prefix_span(metadata_bytes, expected_checksum_bytes);
         let mut header_bytes = match self.ring.transfer(&file, &[combined], false) {
             Ok(bytes) => bytes,
             Err(_) if expected_checksum_bytes > 0 => {
-                let header_only = self.scratch_prefix_span(0);
+                let header_only = self.scratch_prefix_span(metadata_bytes, 0);
                 self.ring.transfer(&file, &[header_only], false)?
             }
             Err(error) => return Err(error),
         };
-        let header = Header::decode(&self.scratch.as_slice()[..HEADER_BYTES])
+        let header = Header::decode(&self.scratch.as_slice()[..metadata_bytes])
             .map_err(|error| invalid(format!("record file {}: {error}", path.display())))?;
         check_tail_pages(&header)?;
         // The writer fills this checksum after reserving the indexed header.
@@ -2388,8 +2411,8 @@ impl Worker {
             )));
         }
         let checksum_bytes = header.checksum_bytes() as usize;
-        if checksum_bytes > 0 && header_bytes == HEADER_BYTES as u64 {
-            let span = self.scratch_checksum_span(checksum_bytes);
+        if checksum_bytes > 0 && header_bytes == metadata_bytes as u64 {
+            let span = self.scratch_checksum_span(metadata_bytes, checksum_bytes);
             header_bytes += self.ring.transfer(&file, &[span], false)?;
         }
         let _ = header_bytes;
@@ -2429,7 +2452,7 @@ impl Worker {
                 );
             }
             let segment =
-                &self.scratch.as_slice()[HEADER_BYTES..HEADER_BYTES + checksum_bytes];
+                &self.scratch.as_slice()[metadata_bytes..metadata_bytes + checksum_bytes];
             for ((page, &address), &sum) in range.zip(pages).zip(&self.page_sums) {
                 let stored =
                     u64::from_le_bytes(segment[page * 8..(page + 1) * 8].try_into().unwrap());
@@ -5129,7 +5152,7 @@ mod tests {
             "open-test",
             1,
             Ring::new().unwrap(),
-            AlignedBuffer::new(HEADER_BYTES + CHECKSUM_SCRATCH_BYTES).unwrap(),
+            AlignedBuffer::new(MAX_METADATA_BYTES + CHECKSUM_SCRATCH_BYTES).unwrap(),
             Faults::default(),
         );
         writer
@@ -5197,6 +5220,91 @@ mod tests {
         assert_eq!(writer.ring.submitted_chunks, expected_chunks);
 
         drop(writer);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn wide_v5_record_create_open_roundtrips_through_worker() {
+        let Some(directory) = test_directory("wide-open") else {
+            return;
+        };
+        let ranks = vec![
+            crate::record::RankSizes {
+                planes: vec![4096; 333],
+                row_bytes: 4096,
+            };
+            4
+        ];
+        let mut wide = Header::from_sizes(
+            64,
+            ranks,
+            [0xab; 32],
+            [0xcd; 16],
+            PrefixKey {
+                consumed_tokens: 128,
+                digest: [21; 16],
+            },
+            Some(PrefixKey {
+                consumed_tokens: 64,
+                digest: [22; 16],
+            }),
+            [0; 16],
+            1,
+            1_700_000_000,
+        )
+        .unwrap();
+        wide.row_checksum = 0x7777_8888_9999_aaaa;
+        assert_eq!(
+            u32::from_le_bytes(wide.encode_metadata().unwrap()[8..12].try_into().unwrap()),
+            crate::record::WIDE_VERSION
+        );
+        let page_bytes = wide.page_record_bytes() as usize;
+        let layout = wide.layout().unwrap();
+        let page = buffer(page_bytes, 3);
+        let row = buffer(layout.page_record_bytes as usize, 5);
+        let row_addrs: Vec<_> = (0..layout.row_slots())
+            .map(|index| row.address() + index * layout.page_record_bytes as usize)
+            .collect();
+        let path = directory.join(file_name(&wide.key));
+        let mut writer = Worker::new(
+            "wide-open",
+            1,
+            Ring::new().unwrap(),
+            AlignedBuffer::new(MAX_METADATA_BYTES + CHECKSUM_SCRATCH_BYTES).unwrap(),
+            Faults::default(),
+        );
+        writer
+            .create(
+                JobId(31),
+                directory.join(temporary_name(&wide.key)),
+                wide.clone(),
+                true,
+                None,
+                Some(Default::default()),
+            )
+            .unwrap();
+        writer
+            .write_pages(JobId(31), 0, &[page.address()])
+            .unwrap();
+        writer.write_row(JobId(31), &row_addrs).unwrap();
+        let (_, committed) = writer.commit(JobId(31), &path, false).unwrap();
+        let metadata_bytes = wide.metadata_bytes();
+        assert_eq!(metadata_bytes, wide.checksum_segment());
+        assert!(metadata_bytes > HEADER_BYTES as u64);
+        assert_eq!(fs::read(&path).unwrap().len(), wide.length_with_row() as usize);
+        // Re-open with one contiguous metadata+checksum transfer and verify the
+        // wide header plus its checksum segment are accepted.
+        let (bytes, opened) = writer.open(JobId(32), path.clone(), wide.clone()).unwrap();
+        assert_eq!(bytes, metadata_bytes + wide.checksum_bytes());
+        assert_eq!(opened, committed);
+        let read_page = buffer(page_bytes, 0);
+        writer
+            .read_window(&path, wide.clone(), 0, &[read_page.address()], None, false)
+            .unwrap();
+        assert_eq!(read_page.as_slice(), page.as_slice());
+        writer.close(JobId(32)).unwrap();
+        drop(writer);
+        fs::remove_file(path).unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
 

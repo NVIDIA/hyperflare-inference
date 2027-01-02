@@ -1506,7 +1506,8 @@ impl Core {
 /// Replace the checksums of a record's metadata (its header block and checksum table) with
 /// `pages` and, when the record has a row, `row`.
 fn set_checksums(metadata: &mut [u8], header: &Header, pages: &[u64], row: Option<u64>) -> bool {
-    let table = HEADER_BYTES..HEADER_BYTES + pages.len() * 8;
+    let checksum_at = header.checksum_segment() as usize;
+    let table = checksum_at..checksum_at + pages.len() * 8;
     if pages.len() != header.tail_pages as usize || metadata.len() < table.end {
         return false;
     }
@@ -1516,10 +1517,14 @@ fn set_checksums(metadata: &mut [u8], header: &Header, pages: &[u64], row: Optio
     if let Some(row) = row {
         let mut header = header.clone();
         header.row_checksum = row;
-        let Ok(encoded) = header.encode() else {
+        let metadata_bytes = header.metadata_bytes() as usize;
+        let Ok(encoded) = header.encode_metadata() else {
             return false;
         };
-        metadata[..HEADER_BYTES].copy_from_slice(&encoded);
+        if encoded.len() != metadata_bytes || metadata.len() < metadata_bytes {
+            return false;
+        }
+        metadata[..metadata_bytes].copy_from_slice(&encoded);
     }
     true
 }
@@ -1788,6 +1793,66 @@ mod tests {
             &patched,
             &[1, 2, 3],
             None
+        ));
+    }
+
+    #[test]
+    fn set_checksums_supports_wide_v5_metadata() {
+        let ranks: Vec<_> = (0..4)
+            .map(|_| flare_selene::shared::record::RankSizes {
+                planes: vec![4096; 333],
+                row_bytes: 4096,
+            })
+            .collect();
+        let mut header = Header::from_sizes(
+            64,
+            ranks,
+            [1; 32],
+            [2; 16],
+            flare_selene::PrefixKey {
+                consumed_tokens: 128,
+                digest: [3; 16],
+            },
+            Some(flare_selene::PrefixKey {
+                consumed_tokens: 64,
+                digest: [4; 16],
+            }),
+            [5; 16],
+            1,
+            1_700_000_000,
+        )
+        .unwrap();
+        header.row_checksum = 0x1111;
+        let mut metadata = header.encode_metadata().unwrap();
+        assert_eq!(
+            u32::from_le_bytes(metadata[8..12].try_into().unwrap()),
+            flare_selene::shared::record::WIDE_VERSION
+        );
+        let checksum_at = header.checksum_segment() as usize;
+        assert!(checksum_at > HEADER_BYTES);
+        metadata.resize(checksum_at + header.checksum_bytes() as usize, 0);
+        assert!(set_checksums(&mut metadata, &header, &[7], Some(0x2222)));
+        let patched = Header::decode(&metadata).unwrap();
+        assert_eq!(patched.row_checksum, 0x2222);
+        assert_eq!(
+            u64::from_le_bytes(
+                metadata[checksum_at..checksum_at + 8]
+                    .try_into()
+                    .unwrap()
+            ),
+            7
+        );
+        assert!(!set_checksums(
+            &mut metadata[..checksum_at],
+            &patched,
+            &[1],
+            None
+        ));
+        assert!(!set_checksums(
+            &mut metadata[..checksum_at],
+            &patched,
+            &[1],
+            Some(1)
         ));
     }
 

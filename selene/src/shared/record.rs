@@ -10,7 +10,8 @@
 //! count as 16 lowercase hexadecimal digits and the digest as 32. Its segments
 //! are, in order and each starting at a [`BLOCK_BYTES`] boundary:
 //!
-//! 1. a header of [`HEADER_BYTES`], laid out as described below;
+//! 1. a header of [`HEADER_BYTES`] (and, for version 5 wide raw records, a
+//!    block-aligned directory after it), laid out as described below;
 //! 2. a checksum segment of one 64-bit xxh3 per tail page, padded to a block;
 //! 3. the page segment, page-major: page `i`, then rank `r`, then that rank's
 //!    planes in geometry order, every plane padded to a block;
@@ -47,8 +48,13 @@
 //! Unit sizes are the unpadded sizes the GPU geometry declares; padding is derived.
 //! Version 2 uses flag bit 31 for replicated pages and bit 30 for a replicated row.
 //! Version 3 permits both replicated and ordinary records. The bytes after
-//! the last rank entry are zero. A geometry whose entries do not fit in the block is
-//! rejected. The segment offsets are derived: the page segment starts after
+//! the last rank entry are zero. A geometry whose entries do not fit in the block
+//! uses version 5: the first block carries `directory_offset = HEADER_BYTES`,
+//! `directory_len`, directory CRC-32 and `stored_len`, followed by a
+//! `packed::Directory` containing only `RankPlanes` (no packed offer), zero-padded
+//! to a block; the checksum segment starts at `metadata_bytes()`. Versions 1-3
+//! geometries whose entries fit remain raw, and v4 packed records are unchanged.
+//! The segment offsets are derived: the page segment starts after
 //! the checksum segment and the row segment after `tail_pages` page records.
 //!
 //! The row exists when the file length covers the row segment; compaction
@@ -85,16 +91,92 @@ use std::sync::{
 pub const MAGIC: [u8; 8] = *b"FLARECKP";
 /// Header version byte for raw records (packed codec records use `packed::REVISION = 4`).
 pub const VERSION: u32 = 3;
+/// Header version for raw records whose rank geometry does not fit the 4096-byte block.
+pub const WIDE_VERSION: u32 = 5;
 const LEGACY_VERSION: u32 = 1;
 const LEGACY_REPLICATED_VERSION: u32 = 2;
 const REPLICATED: u32 = 1 << 31;
 const REPLICATED_ROW: u32 = 1 << 30;
 pub const HEADER_BYTES: usize = BLOCK_BYTES as usize;
+pub const MAX_METADATA_BYTES: usize = HEADER_BYTES + packed::MAX_DIRECTORY;
 pub const EXTENSION: &str = "ckpt";
 const SUFFIX: &str = ".ckpt";
 
 /// Bytes of the fixed header fields that precede the rank entries.
 const FIXED_FIELD_BYTES: usize = 177;
+
+fn aligned_metadata_bytes(directory_len: usize) -> usize {
+    (HEADER_BYTES + directory_len).div_ceil(BLOCK_BYTES as usize) * BLOCK_BYTES as usize
+}
+
+fn varint_len(mut value: u64) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn wide_directory_len(ranks: &[RankSizes]) -> usize {
+    let mut total = 0;
+    for rank in ranks {
+        let mut rank_len = 0;
+        if !rank.planes.is_empty() {
+            let packed: usize = rank.planes.iter().map(|size| varint_len(*size)).sum();
+            rank_len += 1 + varint_len(packed as u64) + packed;
+        }
+        if rank.row_bytes != 0 {
+            rank_len += 1 + varint_len(rank.row_bytes);
+        }
+        total += 1 + varint_len(rank_len as u64) + rank_len;
+    }
+    total
+}
+
+fn wide_directory_for_ranks(ranks: &[RankSizes]) -> Vec<u8> {
+    packed::Directory {
+        ranks: ranks
+            .iter()
+            .map(|rank| RankPlanes {
+                plane_bytes: rank.planes.clone(),
+                row_bytes: rank.row_bytes,
+            })
+            .collect(),
+        offer: None,
+    }
+    .encode_to_vec()
+}
+
+fn raw_version_for(ranks: &[RankSizes]) -> u32 {
+    let fixed_and = |plane_bytes: usize| {
+        ranks.iter().map(|rank| 4 + plane_bytes * rank.planes.len() + 8).sum::<usize>()
+            + FIXED_FIELD_BYTES
+    };
+    let planes_fit_u32 = ranks
+        .iter()
+        .all(|rank| rank.planes.iter().all(|size| *size <= u64::from(u32::MAX)));
+    if planes_fit_u32 && fixed_and(4) <= HEADER_BYTES {
+        VERSION
+    } else if fixed_and(8) <= HEADER_BYTES && !planes_fit_u32 {
+        LEGACY_VERSION
+    } else {
+        WIDE_VERSION
+    }
+}
+
+fn wide_metadata_bytes(ranks: &[RankSizes]) -> u64 {
+    aligned_metadata_bytes(wide_directory_len(ranks)) as u64
+}
+
+/// Exact metadata prefix length for a raw record of `ranks` (v3 block or v5 block+directory).
+pub fn metadata_bytes_for_ranks(ranks: &[RankSizes]) -> u64 {
+    if raw_version_for(ranks) == WIDE_VERSION {
+        wide_metadata_bytes(ranks)
+    } else {
+        HEADER_BYTES as u64
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RankSizes {
@@ -264,7 +346,7 @@ impl Header {
     ) -> Result<Self> {
         let mut header = Self {
             packed: None,
-            version: Self::version_for_sizes(&ranks),
+            version: raw_version_for(&ranks),
             identity,
             fingerprint,
             flags: 0,
@@ -291,12 +373,49 @@ impl Header {
             packed::REVISION
         } else if self.version == VERSION {
             VERSION
+        } else if self.version == WIDE_VERSION {
+            WIDE_VERSION
         } else if self.replicated() {
             LEGACY_REPLICATED_VERSION
         } else {
             LEGACY_VERSION
         };
         self.encode_version(version)
+    }
+
+    /// Length of the complete metadata prefix (header block plus v4/v5 directory
+    /// and, for v5, block alignment padding).
+    pub fn metadata_bytes(&self) -> u64 {
+        if let Some(layout) = &self.packed {
+            return (HEADER_BYTES + self.directory_bytes(layout).len()) as u64;
+        }
+        if self.version == WIDE_VERSION {
+            return wide_metadata_bytes(&self.ranks);
+        }
+        HEADER_BYTES as u64
+    }
+
+    /// Encode the complete metadata prefix: fixed header block, optional
+    /// directory, and zero padding to the checksum segment boundary.
+    pub fn encode_metadata(&self) -> Result<Vec<u8>> {
+        if self.packed.is_some() {
+            return self.packed_metadata();
+        }
+        if self.version == WIDE_VERSION {
+            self.validate_version(WIDE_VERSION)?;
+            let directory = wide_directory_for_ranks(&self.ranks);
+            if directory.len() > packed::MAX_DIRECTORY {
+                return Err(invalid("oversized v5 directory"));
+            }
+            let length = aligned_metadata_bytes(directory.len());
+            let mut bytes = vec![0u8; length];
+            bytes[..HEADER_BYTES].copy_from_slice(
+                &self.encode_version_with_directory(WIDE_VERSION, Some(&directory))?,
+            );
+            bytes[HEADER_BYTES..HEADER_BYTES + directory.len()].copy_from_slice(&directory);
+            return Ok(bytes);
+        }
+        Ok(self.encode()?.to_vec())
     }
 
     fn directory_bytes(&self, layout: &packed::Layout) -> Vec<u8> {
@@ -357,7 +476,7 @@ impl Header {
     pub(crate) fn into_raw(mut self) -> Result<Self> {
         if self.packed.is_some() {
             self.packed = None;
-            self.version = Self::version_for_sizes(&self.ranks);
+            self.version = raw_version_for(&self.ranks);
             self.row_checksum = 0;
         }
         self.set_replication(Default::default())?;
@@ -374,13 +493,14 @@ impl Header {
         Ok(bytes)
     }
 
-    /// Return `Some(Ok(len))` for a v4 header with a valid directory length,
-    /// `Some(Err(()))` for a v4 header whose directory length is zero or
-    /// exceeds `packed::MAX_DIRECTORY`, and `None` for non-v4 headers.
+    /// Return `Some(Ok(len))` for a v4/v5 header with a valid directory length,
+    /// `Some(Err(()))` for such a header whose directory length is zero or
+    /// exceeds `packed::MAX_DIRECTORY`, and `None` for headers without a directory.
     pub(crate) fn v4_directory_len(header: &[u8]) -> Option<std::result::Result<usize, ()>> {
         if header.len() >= 185
             && header[..8] == MAGIC
-            && header[8..12] == packed::REVISION.to_le_bytes()
+            && (header[8..12] == packed::REVISION.to_le_bytes()
+                || header[8..12] == WIDE_VERSION.to_le_bytes())
         {
             let size = u32::from_le_bytes(header[181..185].try_into().unwrap()) as usize;
             if size == 0 || size > packed::MAX_DIRECTORY {
@@ -393,8 +513,9 @@ impl Header {
         }
     }
 
-    /// Extract the exact metadata prefix (`HEADER_BYTES` for v3, or
-    /// `HEADER_BYTES + dir_len` for v4) from an in-memory record buffer.
+    /// Extract the trimmed metadata prefix (`HEADER_BYTES` for v3, or
+    /// `HEADER_BYTES + dir_len` for v4/v5; without v5 block padding) from an
+    /// in-memory record buffer.
     #[cfg(unix)]
     pub(crate) fn metadata_slice(bytes: &[u8]) -> Option<&[u8]> {
         if bytes.len() < HEADER_BYTES {
@@ -413,7 +534,7 @@ impl Header {
         file.read_exact(&mut bytes)?;
         if let Some(size) = Self::v4_directory_len(&bytes) {
             let size = size.map_err(|()| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid v4 directory length")
+                io::Error::new(io::ErrorKind::InvalidData, "invalid directory length")
             })?;
             bytes.resize(HEADER_BYTES + size, 0);
             file.read_exact(&mut bytes[HEADER_BYTES..])?;
@@ -421,23 +542,12 @@ impl Header {
         Ok(bytes)
     }
 
-    fn version_for_sizes(ranks: &[RankSizes]) -> u32 {
-        if ranks
-            .iter()
-            .any(|rank| rank.planes.iter().any(|size| *size > u64::from(u32::MAX)))
-        {
-            LEGACY_VERSION
-        } else {
-            VERSION
-        }
-    }
-
     /// Equal header fields yield equal bytes regardless of the source file version.
     pub(crate) fn canonical_encoding(&self) -> Result<[u8; HEADER_BYTES]> {
         if self.packed.is_some() {
             return self.encode();
         }
-        let version = Self::version_for_sizes(&self.ranks);
+        let version = raw_version_for(&self.ranks);
         self.encode_version(if version == LEGACY_VERSION && self.replicated() {
             LEGACY_REPLICATED_VERSION
         } else {
@@ -447,6 +557,16 @@ impl Header {
 
     fn encode_version(&self, version: u32) -> Result<[u8; HEADER_BYTES]> {
         self.validate_version(version)?;
+        let wide_directory = (version == WIDE_VERSION && self.packed.is_none())
+            .then(|| wide_directory_for_ranks(&self.ranks));
+        self.encode_version_with_directory(version, wide_directory.as_deref())
+    }
+
+    fn encode_version_with_directory(
+        &self,
+        version: u32,
+        wide_directory: Option<&[u8]>,
+    ) -> Result<[u8; HEADER_BYTES]> {
         let mut bytes = [0u8; HEADER_BYTES];
         let mut cursor = Cursor::new(&mut bytes);
         cursor.put(&MAGIC);
@@ -475,6 +595,14 @@ impl Header {
             cursor.put(&(HEADER_BYTES as u64).to_le_bytes());
             cursor.put(&(directory.len() as u32).to_le_bytes());
             cursor.put(&packed::crc32(&directory).to_le_bytes());
+            cursor.put(&self.length_with_row().to_le_bytes());
+            return Ok(bytes);
+        }
+        if version == WIDE_VERSION {
+            let directory = wide_directory.unwrap_or_default();
+            cursor.put(&(HEADER_BYTES as u64).to_le_bytes());
+            cursor.put(&(directory.len() as u32).to_le_bytes());
+            cursor.put(&packed::crc32(directory).to_le_bytes());
             cursor.put(&self.length_with_row().to_le_bytes());
             return Ok(bytes);
         }
@@ -516,11 +644,12 @@ impl Header {
             LEGACY_REPLICATED_VERSION,
             VERSION,
             packed::REVISION,
+            WIDE_VERSION,
         ]
         .contains(&version)
         {
             return Err(invalid(format!(
-                "record header version {version} is unsupported; expected versions 1 through 4"
+                "record header version {version} is unsupported; expected versions 1 through 5"
             )));
         }
         let flags = cursor.u32("flags")?;
@@ -551,9 +680,9 @@ impl Header {
         let row_segment = cursor.u64("row segment offset")?;
         let row_checksum = cursor.u64("row checksum")?;
         let created = cursor.u64("creation time")?;
-        if version == packed::REVISION {
+        if version == packed::REVISION || version == WIDE_VERSION {
             if cursor.u64("directory offset")? != HEADER_BYTES as u64 {
-                return Err(invalid("v4 directory offset"));
+                return Err(invalid("v4/v5 directory offset"));
             }
             let length = cursor.u32("directory length")? as usize;
             let crc = cursor.u32("directory CRC")?;
@@ -561,9 +690,9 @@ impl Header {
             let directory = bytes
                 .get(HEADER_BYTES..HEADER_BYTES + length.min(packed::MAX_DIRECTORY))
                 .filter(|d| d.len() == length && packed::crc32(d) == crc)
-                .ok_or_else(|| invalid("bad v4 directory"))?;
+                .ok_or_else(|| invalid("bad record directory"))?;
             let value = packed::Directory::decode(directory)
-                .map_err(|_| invalid("bad v4 directory encoding"))?;
+                .map_err(|_| invalid("bad record directory encoding"))?;
             let ranks = value
                 .ranks
                 .into_iter()
@@ -595,8 +724,21 @@ impl Header {
             if header.ranks.is_empty() {
                 return Err(invalid("record header rank count is zero"));
             }
-            if header.replicated() {
+            if version == packed::REVISION && header.replicated() {
                 return Err(invalid("v4 record header cannot set replication flags"));
+            }
+            if version == WIDE_VERSION && value.offer.is_some() {
+                return Err(invalid("v5 record header cannot carry a packed offer"));
+            }
+            if version == WIDE_VERSION {
+                header.validate()?;
+                if wide_directory_for_ranks(&header.ranks) != directory {
+                    return Err(invalid("non-canonical record directory"));
+                }
+                if header.length_with_row() != full {
+                    return Err(invalid("v5 physical offsets disagree with directory"));
+                }
+                return Ok(header);
             }
             header.derive()?;
             let header =
@@ -676,7 +818,7 @@ impl Header {
         self.flags = (self.flags & !(REPLICATED | REPLICATED_ROW))
             | (u32::from(replication.pages) * REPLICATED)
             | (u32::from(replication.row) * REPLICATED_ROW);
-        if self.version != VERSION {
+        if self.version != VERSION && self.version != WIDE_VERSION {
             self.version = if self.replicated() {
                 LEGACY_REPLICATED_VERSION
             } else {
@@ -732,8 +874,13 @@ impl Header {
         {
             return Err(invalid("record header plane size does not fit the version 3 u32 encoding"));
         }
-        let entry_bytes: usize = self.ranks.iter().map(|rank| rank.encoded_bytes(version)).sum();
-        if version != packed::REVISION && FIXED_FIELD_BYTES + entry_bytes > HEADER_BYTES {
+        if version == WIDE_VERSION {
+            if wide_directory_len(&self.ranks) > packed::MAX_DIRECTORY {
+                return Err(invalid("oversized v5 directory"));
+            }
+        } else if version != packed::REVISION {
+            let entry_bytes: usize = self.ranks.iter().map(|rank| rank.encoded_bytes(version)).sum();
+            if FIXED_FIELD_BYTES + entry_bytes > HEADER_BYTES {
             return Err(invalid(format!(
                 "record header for {} ranks and {} planes needs {} bytes, more than the \
                  {HEADER_BYTES}-byte header block",
@@ -744,6 +891,7 @@ impl Header {
                     .sum::<usize>(),
                 FIXED_FIELD_BYTES + entry_bytes
             )));
+            }
         }
         for (index, rank) in self.ranks.iter().enumerate() {
             if rank.planes.is_empty() {
@@ -858,7 +1006,11 @@ impl Header {
 
     /// Offset of the per-page checksum segment.
     pub fn checksum_segment(&self) -> u64 {
-        HEADER_BYTES as u64
+        if self.version == WIDE_VERSION && self.packed.is_none() {
+            self.metadata_bytes()
+        } else {
+            HEADER_BYTES as u64
+        }
     }
 
     /// Bytes of the checksum segment, padded to a block.
@@ -2342,6 +2494,140 @@ mod tests {
     }
 
     #[test]
+    fn wide_directory_len_matches_prost_encoding() {
+        let cases: Vec<Vec<RankSizes>> = vec![
+            vec![],
+            vec![
+                RankSizes {
+                    planes: vec![],
+                    row_bytes: 0,
+                },
+                RankSizes {
+                    planes: vec![],
+                    row_bytes: 4096,
+                },
+            ],
+            vec![
+                RankSizes {
+                    planes: vec![127, 128],
+                    row_bytes: 0,
+                },
+                RankSizes {
+                    planes: vec![1, 4096, u64::MAX],
+                    row_bytes: 4096,
+                },
+            ],
+            vec![
+                RankSizes {
+                    planes: vec![4096; 333],
+                    row_bytes: 4096,
+                };
+                4
+            ],
+            vec![
+                RankSizes {
+                    planes: vec![4096; 375],
+                    row_bytes: 4096,
+                };
+                4
+            ],
+        ];
+        for ranks in cases {
+            assert_eq!(
+                wide_directory_len(&ranks),
+                wide_directory_for_ranks(&ranks).len(),
+                "v5 directory length mismatch for {ranks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_v5_header_roundtrip_and_offsets() {
+        for planes_per_rank in [333usize, 375] {
+            let ranks = vec![
+                RankSizes {
+                    planes: vec![4096; planes_per_rank],
+                    row_bytes: 4096,
+                };
+                4
+            ];
+            let mut header = Header::from_sizes(
+                64,
+                ranks,
+                IDENTITY,
+                FINGERPRINT,
+                key(640, 1),
+                Some(key(100, 2)),
+                [0; 16],
+                9,
+                1_700_000_000,
+            )
+            .unwrap();
+            header.row_checksum = 0x1234_5678_9abc_def0;
+            let metadata = header.encode_metadata().unwrap();
+            assert_eq!(
+                u32::from_le_bytes(metadata[8..12].try_into().unwrap()),
+                WIDE_VERSION
+            );
+            assert_eq!(metadata.len() as u64, header.metadata_bytes());
+            assert_eq!(metadata.len() as u64, header.checksum_segment());
+            assert_eq!(
+                metadata_bytes_for_ranks(&header.ranks),
+                metadata.len() as u64
+            );
+            assert_eq!(
+                metadata.len() % BLOCK_BYTES as usize,
+                0,
+                "v5 metadata must be block aligned"
+            );
+            let decoded = Header::decode(&metadata).unwrap();
+            assert_eq!(decoded, header);
+            assert!(decoded.packed.is_none());
+            assert_eq!(
+                decoded.page_segment,
+                decoded.checksum_segment() + decoded.checksum_bytes()
+            );
+            assert_eq!(
+                decoded.row_segment,
+                decoded.page_segment + decoded.tail_pages as u64 * decoded.stored_page_bytes()
+            );
+            assert_eq!(decoded.row_checksum, header.row_checksum);
+            #[cfg(unix)]
+            {
+                let compact = Header::metadata_slice(&metadata).unwrap();
+                assert!(Header::decode(compact).is_ok());
+                let mut cursor = std::io::Cursor::new(metadata.clone());
+                let read = Header::read_metadata(&mut cursor).unwrap();
+                assert_eq!(&read, compact);
+                assert_eq!(Header::decode(&read).unwrap(), header);
+            }
+            let mut cursor = std::io::Cursor::new(metadata.clone());
+            let read = Header::read_metadata(&mut cursor).unwrap();
+            assert_eq!(Header::decode(&read).unwrap(), header);
+            let mut bad = metadata.clone();
+            bad[HEADER_BYTES] ^= 0x40;
+            assert!(Header::decode(&bad).is_err());
+            let mut bad_offset = metadata.clone();
+            bad_offset[142..150].copy_from_slice(&1234u64.to_le_bytes());
+            assert!(Header::decode(&bad_offset).is_err());
+            let mut bad_len = metadata.clone();
+            bad_len[181..185].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(Header::decode(&bad_len).is_err());
+            let mut replicated = header.clone();
+            replicated
+                .set_replication(Replication {
+                    pages: true,
+                    row: true,
+                })
+                .unwrap();
+            assert_eq!(
+                Header::decode(&replicated.encode_metadata().unwrap()).unwrap(),
+                replicated
+            );
+        }
+    }
+
+    #[test]
     fn decode_rejects_corrupt_headers() {
         let geometry = geometries().remove(0);
         let header = header(&geometry, 640, Some(100));
@@ -2352,7 +2638,7 @@ mod tests {
             Header::decode(&bytes).unwrap_err().to_string()
         };
         assert!(corrupt(0, b'X').contains("magic"));
-        assert!(corrupt(8, 5).contains("version"));
+        assert!(corrupt(8, 6).contains("version"));
         assert!(corrupt(88, 2).contains("parent presence"));
         assert!(corrupt(142, 0).contains("page segment"));
         assert!(corrupt(150, 0).contains("row segment"));
