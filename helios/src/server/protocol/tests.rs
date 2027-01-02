@@ -560,6 +560,7 @@ fn auto_tool_choice_returns_unknown_calls_across_parsers_and_protocols() {
                         .iter()
                         .map(|(id, text)| (*id, (*text).into()))
                         .collect(),
+                    allow_undeclared_tools: false,
                     content: tagged::OutputConfig {
                         structured: false,
                         start: tagged::OutputStart::Content,
@@ -706,6 +707,7 @@ fn glm_arguments_that_mismatch_declared_types_complete_every_protocol() {
         let mut parser = OutputPipeline::new(OutputConfig {
             syntax,
             control_tokens: vec![],
+            allow_undeclared_tools: false,
             content: tagged::OutputConfig {
                 structured: false,
                 start: tagged::OutputStart::Content,
@@ -1347,6 +1349,7 @@ fn chat_usage_excludes_tool_calls_before_a_thinking_frame() {
         control_tokens: [0, 2, 4, 5]
             .map(|id| (id, pieces[id as usize].into()))
             .to_vec(),
+        allow_undeclared_tools: false,
         content: tagged::OutputConfig {
             start: tagged::OutputStart::RecipientFrame,
             structured: false,
@@ -2910,6 +2913,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
             OutputPipeline::new(OutputConfig {
                 syntax,
                 control_tokens: controls.clone(),
+                allow_undeclared_tools: false,
                 content: tagged::OutputConfig {
                     structured: false,
                     start: case.start,
@@ -3141,6 +3145,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
             OutputPipeline::new(OutputConfig {
                 syntax,
                 control_tokens: vec![],
+                allow_undeclared_tools: false,
                 content: tagged::OutputConfig {
                     structured: false,
                     start: tagged::OutputStart::Content,
@@ -4739,6 +4744,7 @@ fn dsml_arguments_reach_the_chat_wire_while_the_call_is_open() {
     let mut parser = OutputPipeline::new(OutputConfig {
         syntax,
         control_tokens: vec![],
+        allow_undeclared_tools: false,
         content: tagged::OutputConfig {
             structured: false,
             start: OutputStart::Content,
@@ -6043,6 +6049,7 @@ fn output_parsers_resolve_unique_bare_namespaced_tools_with_typed_args_into_enco
         let mut parser = OutputPipeline::new(OutputConfig {
             syntax,
             control_tokens: controls,
+            allow_undeclared_tools: false,
             content: tagged::OutputConfig {
                 structured: false,
                 start,
@@ -6158,4 +6165,222 @@ fn output_parsers_resolve_unique_bare_namespaced_tools_with_typed_args_into_enco
     let tml_args: Value =
         serde_json::from_str(tml_resp["output"][0]["arguments"].as_str().unwrap()).unwrap();
     assert_eq!(tml_args, json!({"count": 7}));
+}
+
+#[test]
+fn atem_undeclared_streams_across_protocols_and_rejects_non_auto() {
+    use crate::{
+        model::contract::{ToolParser, ToolParserKind},
+        output::{
+            Input as OutputInput, OutputConfig, OutputPipeline,
+            tagged::{self, OutputStart},
+        },
+    };
+
+    let make_atem_pipeline = |parser_tools: Vec<Value>, allow_undeclared_tools: bool| {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = None;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::Atem,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+            args_marker: String::new(),
+            call_id_marker: String::new(),
+        });
+        OutputPipeline::new(OutputConfig {
+            syntax,
+            control_tokens: vec![
+                (1, "<|start|>".into()),
+                (2, "<|message|>".into()),
+                (3, "<|eom|>".into()),
+            ],
+            content: tagged::OutputConfig {
+                structured: false,
+                start: OutputStart::RecipientFrame,
+                tools: parser_tools,
+            },
+            structured_allows_tools: false,
+            allow_undeclared_tools,
+        })
+    };
+
+    let declared_parser_tools = vec![json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}}
+        }
+    })];
+
+    let atem_stream = |recipient: &str| -> Vec<OutputInput<'static>> {
+        let call_header = if recipient == "tool" {
+            "<|start|>assistant to=tool"
+        } else {
+            "<|start|>assistant to=web_search"
+        };
+        vec![
+            OutputInput::Token(1),
+            OutputInput::Text("<|start|>assistant to=user"),
+            OutputInput::Token(2),
+            OutputInput::Text("<|message|>Let me search."),
+            OutputInput::Token(3),
+            OutputInput::Text("<|eom|>"),
+            OutputInput::Token(1),
+            OutputInput::Text(call_header),
+            OutputInput::Token(2),
+            OutputInput::Text(
+                r#"<|message|><atem:function_calls><atem:invoke name="web_search"><atem:parameter name="query">rust</atem:parameter><atem:parameter name="limit">5</atem:parameter></atem:invoke></atem:function_calls>"#,
+            ),
+            OutputInput::Token(3),
+            OutputInput::Text("<|eom|>"),
+        ]
+    };
+
+    // 1. Under `tool_choice: "auto"`, narration followed by an undeclared ATEM tool call
+    // (`to=web_search` and `to=tool`) streams as a parseable tool call across Chat, Messages,
+    // and Responses both with declared tools present and with `tools: []`.
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        for (parser_tools, encoder_tools) in [
+            (declared_parser_tools.clone(), tools()),
+            (vec![], vec![]),
+        ] {
+            for recipient in ["web_search", "tool"] {
+                let mut parser = make_atem_pipeline(parser_tools.clone(), true);
+                let mut enc = Encoder::new(
+                    protocol,
+                    "resp_atem_auto".into(),
+                    "model".into(),
+                    1,
+                    1,
+                    vec![PromptUsage {
+                        tokens: 12,
+                        image_tokens: 0,
+                    }],
+                    encoder_tools.clone(),
+                    ToolChoice::Auto,
+                    true,
+                    true,
+                    json!({}),
+                );
+                let mut frames = enc.start();
+                for inp in atem_stream(recipient) {
+                    let evs = parser.push(inp).unwrap();
+                    frames.extend(enc.apply(0, evs).unwrap());
+                }
+                let tail = parser.finish(Termination::Eos).unwrap();
+                frames.extend(enc.apply(0, tail).unwrap());
+                frames.extend(enc.finish(0, Termination::Eos, 12, 0, None).unwrap());
+                let streamed = frames
+                    .iter()
+                    .map(|f| f.data.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    streamed.contains("Let me search."),
+                    "{protocol:?} ({recipient}) missing narration in stream"
+                );
+                assert!(
+                    streamed.contains("web_search"),
+                    "{protocol:?} ({recipient}) missing tool name in stream"
+                );
+
+                let resp = enc.complete_response();
+                match protocol {
+                    Protocol::Chat => {
+                        assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+                        assert_eq!(resp["choices"][0]["message"]["content"], "Let me search.");
+                        let call = &resp["choices"][0]["message"]["tool_calls"][0];
+                        assert_eq!(call["function"]["name"], "web_search");
+                        let args: Value =
+                            serde_json::from_str(call["function"]["arguments"].as_str().unwrap())
+                                .unwrap();
+                        assert_eq!(args, json!({"query": "rust", "limit": "5"}));
+                    }
+                    Protocol::Messages => {
+                        assert_eq!(resp["stop_reason"], "tool_use");
+                        assert_eq!(resp["content"][0]["type"], "text");
+                        assert_eq!(resp["content"][0]["text"], "Let me search.");
+                        assert_eq!(resp["content"][1]["type"], "tool_use");
+                        assert_eq!(resp["content"][1]["name"], "web_search");
+                        assert_eq!(
+                            resp["content"][1]["input"],
+                            json!({"query": "rust", "limit": "5"})
+                        );
+                    }
+                    Protocol::Responses => {
+                        assert_eq!(resp["status"], "completed");
+                        assert_eq!(resp["output"][0]["type"], "message");
+                        assert_eq!(resp["output"][0]["content"][0]["text"], "Let me search.");
+                        assert_eq!(resp["output"][1]["type"], "function_call");
+                        assert_eq!(resp["output"][1]["name"], "web_search");
+                        assert!(resp["output"][1].get("namespace").is_none());
+                        let args: Value =
+                            serde_json::from_str(resp["output"][1]["arguments"].as_str().unwrap())
+                                .unwrap();
+                        assert_eq!(args, json!({"query": "rust", "limit": "5"}));
+                    }
+                    Protocol::Completions => unreachable!(),
+                }
+            }
+        }
+    }
+
+    // 2. Non-`auto` choices reject undeclared ATEM tool calls at the parser when
+    // `allow_undeclared_tools` is false, and `Encoder::apply` enforces `ToolChoice::None`,
+    // `Required`, `Named`, and `Allowed` (including declared tools under `ToolChoice::None`).
+    for recipient in ["web_search", "tool"] {
+        let mut parser = make_atem_pipeline(declared_parser_tools.clone(), false);
+        let res = atem_stream(recipient)
+            .into_iter()
+            .try_for_each(|inp| parser.push(inp).map(|_| ()));
+        assert!(
+            res.is_err(),
+            "expected parser rejection for {recipient} with allow_undeclared_tools=false"
+        );
+    }
+
+    for protocol in [Protocol::Chat, Protocol::Messages, Protocol::Responses] {
+        let mut none_enc = encoder_with_choice(protocol, ToolChoice::None);
+        let _ = none_enc.start();
+        let err = none_enc
+            .apply(
+                0,
+                vec![Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_none".into()),
+                }],
+            )
+            .expect_err("ToolChoice::None must reject declared tools in Encoder::apply");
+        assert_eq!(
+            err.to_string(),
+            "model emitted tool \"lookup\", but tool_choice is none"
+        );
+    }
+
+    for choice in [
+        ToolChoice::Required,
+        ToolChoice::Named("lookup".into()),
+        ToolChoice::Allowed {
+            tools: vec!["lookup".into()],
+            required: false,
+        },
+    ] {
+        let mut enc = encoder_with_choice(Protocol::Chat, choice.clone());
+        let _ = enc.start();
+        assert!(
+            enc.apply(
+                0,
+                vec![Event::ToolBegin {
+                    index: 0,
+                    name: "web_search".into(),
+                    id: Some("call_disallowed".into()),
+                }],
+            )
+            .is_err(),
+            "Encoder::apply must reject undeclared tool under {choice:?}"
+        );
+    }
 }

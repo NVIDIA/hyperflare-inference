@@ -640,21 +640,31 @@ hardware NVDEC probing on the live rank-0 CUDA context fails or no CUDA context
 is available.
 
 Recipient-header reasoning uses `<|start|>assistant to=RECIPIENT<|message|>`
-frames (`self` = reasoning; `commentary`/`user` = visible content; tool
-recipients hold one ATEM `<atem:function_calls>` invocation per frame with
-parallel calls in consecutive frames; `tool` accepts any registered name, named
-tools require matching canonical registered names; both `to=` headers and
-`<atem:invoke name="...">` normalize independently by accepting exact matches
-first, then resolving an unambiguous bare name to a sole declared namespaced
-tool `namespace__name` when no exact bare tool exists (ambiguous bare names do
-not resolve to any namespaced tool), or collapsing an unregistered doubled
-`name.name` spelling to `name` under the same rule before parameter-schema
-lookup and recipient binding; `<|eom|>` closes an internal message while
-generation stops only on core EOS IDs). Header
-controls delimit only as tokenizer tokens; open `<|start|>assistant` accepts
-the recipient suffix, continuation begins inside the prepared body, and
-structured-output grammars preserve frames while constraining user answers and
-allowing registered tool recipients. Forced `tool_choice` overlays a stricter
+frames (`self` = reasoning; `commentary`/`user` = visible content; empty `to=`
+headers are rejected). Tool frames hold one ATEM `<atem:function_calls>`
+invocation per frame, with parallel calls in consecutive frames; `<|eom|>`
+closes an internal message while generation stops only on core EOS IDs. Both
+`to=` headers and `<atem:invoke name="...">` resolve independently before
+parameter-schema lookup and recipient binding: exact declared matches win first;
+next, an unambiguous bare name resolves to a sole declared namespaced tool
+`namespace__name` when no exact bare tool exists; an unregistered doubled
+`name.name` spelling collapses to `name` under the same lookup when `name`
+matches a declared tool, while an unregistered `name.name` whose base name is
+also unregistered is kept verbatim. Ambiguous bare names matching multiple
+declared namespaced tools are rejected at either step (never collapsing to a
+shorter name or passing through as undeclared). Named `to=<name>` headers
+require `<atem:invoke name="...">` to match the same resolved name, whereas
+`to=tool` accepts the invocation name without a named header. Under
+`tool_choice: "auto"`, parseable tool frames naming an undeclared tool pass
+through as tool calls—both when declared tools are present and when `tools` is
+empty or omitted, and for both named `to=<name>` recipients and `to=tool`—with
+undeclared parameters serialized as JSON strings. Under non-`"auto"`
+`tool_choice` modes (`none`, `required`, named, and allowed), undeclared or
+disallowed recipients and invocations are rejected. Header controls delimit
+only as tokenizer tokens; open `<|start|>assistant` accepts the recipient
+suffix, continuation begins inside the prepared body, and structured-output
+grammars preserve frames while constraining user answers and allowing only
+registered tool recipients. Forced `tool_choice` overlays a stricter
 decode-time grammar (forbidding `to=user`, enforcing closed `<atem:parameter>`
 tags, and forbidding trailing frame-resume headers before EOS); see
 [the native inference APIs](../docs/api.md).

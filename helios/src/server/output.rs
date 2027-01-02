@@ -633,6 +633,7 @@ pub(crate) mod tests {
             open: pieces[0].into(), close: pieces[2].into(), wrapping_newlines: 0, terminal_markers: vec![] });
         let config = crate::output::OutputConfig { syntax,
             control_tokens: [0,2,3,5,8].map(|id| (id, pieces[id as usize].into())).to_vec(),
+            allow_undeclared_tools: false,
             content: OutputConfig { start: OutputStart::RecipientHeader, structured: false,
                 tools: vec![json!({"function":{"name":"lookup"}})] },
                 structured_allows_tools: false,
@@ -1891,6 +1892,7 @@ mod logprob_retention_tests {
         let config = OutputConfig {
             syntax,
             control_tokens: vec![(1, "</think>".into())],
+            allow_undeclared_tools: false,
             content: Tags {
                 structured: false,
                 start: OutputStart::Reasoning,
@@ -1956,7 +1958,7 @@ mod logprob_retention_tests {
             args_marker: String::new(),
             call_id_marker: String::new(),
         });
-        let config = OutputConfig { syntax, control_tokens: vec![], content: Tags {
+        let config = OutputConfig { syntax, control_tokens: vec![], allow_undeclared_tools: false, content: Tags {
             structured: false, start: OutputStart::Content,
             tools: vec![json!({"type":"function","function":{"name":"lookup"}})],
         },
