@@ -7308,10 +7308,10 @@ impl<'a> Worker<'a> {
             return Ok(true);
         };
         if self.has_undrained_image_preparation() {
-            let err = Error::execution(
+            let err = classify_image_preparation_error(Error::execution(
                 ExecutionError::Drain,
                 "cannot switch dynamic adapter cohort after image preparation left a CUDA stream undrained",
-            );
+            ));
             self.fail_waiting_cohort(&target, &err);
             return Ok(true);
         }

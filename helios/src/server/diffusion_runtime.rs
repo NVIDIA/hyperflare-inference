@@ -2253,10 +2253,10 @@ impl DiffusionWorker {
             return Ok(true);
         };
         if self.has_undrained_image_preparation() {
-            let err = Error::execution(
+            let err = super::runtime::classify_image_preparation_error(Error::execution(
                 ExecutionError::Drain,
                 "cannot switch dynamic adapter cohort after image preparation left a CUDA stream undrained",
-            );
+            ));
             self.fail_waiting_cohort(&target, &err);
             return Ok(true);
         }
@@ -7664,8 +7664,18 @@ pub(crate) mod tests {
             cancelled_before + 1
         );
         match cohort_rx.try_recv().unwrap() {
-            DiffusionEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
-            other => panic!("expected DiffusionEvent::Error(ExecutionError::Drain), got {other:?}"),
+            DiffusionEvent::Error(err) => {
+                assert!(
+                    matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                    "expected AdmissionError::Unavailable, got {err:?}"
+                );
+                assert_eq!(
+                    crate::server::status(&err),
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                );
+                assert_eq!(crate::server::error_code(&err), "server_unavailable");
+            }
+            other => panic!("expected DiffusionEvent::Error(AdmissionError::Unavailable), got {other:?}"),
         }
 
         // 3. Reverse direction (active_cohort == Cohort A -> queued Base request) also refuses
@@ -7684,8 +7694,18 @@ pub(crate) mod tests {
         assert_eq!(exec.peer_adapter_calls, 0);
         assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
         match base_after_rx.try_recv().unwrap() {
-            DiffusionEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
-            other => panic!("expected DiffusionEvent::Error(ExecutionError::Drain), got {other:?}"),
+            DiffusionEvent::Error(err) => {
+                assert!(
+                    matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                    "expected AdmissionError::Unavailable, got {err:?}"
+                );
+                assert_eq!(
+                    crate::server::status(&err),
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                );
+                assert_eq!(crate::server::error_code(&err), "server_unavailable");
+            }
+            other => panic!("expected DiffusionEvent::Error(AdmissionError::Unavailable), got {other:?}"),
         }
     }
 }

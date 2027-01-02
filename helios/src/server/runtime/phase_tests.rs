@@ -29489,43 +29489,47 @@ fn queued_vision_request_readmits_after_a_successful_handoff_store() {
     });
 }
 
+struct SwitchingAdapter {
+    active: Mutex<crate::execution::AdapterCohort>,
+    switches: Mutex<Vec<crate::execution::AdapterCohort>>,
+}
+
+impl crate::execution::AdapterController for SwitchingAdapter {
+    fn list_adapters(&self) -> Result<Vec<crate::execution::AdapterDescriptor>> {
+        Ok(Vec::new())
+    }
+    fn resolve_cohort(
+        &self,
+        _requested: &[crate::execution::AdapterSpec],
+    ) -> Result<crate::execution::AdapterCohort> {
+        Ok(crate::execution::AdapterCohort::base())
+    }
+    fn active_cohort(&self) -> crate::execution::AdapterCohort {
+        self.active.lock().unwrap().clone()
+    }
+    fn apply_cohort(
+        &self,
+        target: &crate::execution::AdapterCohort,
+    ) -> Result<crate::execution::AdapterSwitchOutcome> {
+        *self.active.lock().unwrap() = target.clone();
+        self.switches.lock().unwrap().push(target.clone());
+        Ok(crate::execution::AdapterSwitchOutcome {
+            switched: true,
+            restored_base: false,
+            reloaded_bytes: 0,
+            phases_executed: 1,
+            elapsed_ms: 0.1,
+        })
+    }
+    fn note_base_weights_restored(&self) {
+        *self.active.lock().unwrap() = crate::execution::AdapterCohort::base();
+    }
+}
+
 #[test]
 fn handle_sleep_drains_queued_non_active_cohort_request_and_counts_cancelled_waiting() {
-    use crate::execution::{
-        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
-        ResolvedAdapter, SleepLevel,
-    };
+    use crate::execution::{AdapterCohort, ResolvedAdapter, SleepLevel};
     use std::time::Duration;
-
-    struct SwitchingAdapter {
-        active: Mutex<AdapterCohort>,
-        switches: Mutex<Vec<AdapterCohort>>,
-    }
-    impl AdapterController for SwitchingAdapter {
-        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
-            Ok(Vec::new())
-        }
-        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
-            Ok(AdapterCohort::base())
-        }
-        fn active_cohort(&self) -> AdapterCohort {
-            self.active.lock().unwrap().clone()
-        }
-        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
-            *self.active.lock().unwrap() = target.clone();
-            self.switches.lock().unwrap().push(target.clone());
-            Ok(AdapterSwitchOutcome {
-                switched: true,
-                restored_base: false,
-                reloaded_bytes: 0,
-                phases_executed: 1,
-                elapsed_ms: 0.1,
-            })
-        }
-        fn note_base_weights_restored(&self) {
-            *self.active.lock().unwrap() = AdapterCohort::base();
-        }
-    }
 
     let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
         id: "style-a".into(),
@@ -29755,41 +29759,8 @@ fn handle_sleep_drains_queued_non_active_cohort_request_and_counts_cancelled_wai
 
 #[test]
 fn adapter_cohort_switch_fails_closed_after_undrained_image_preparation() {
-    use crate::execution::{
-        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
-        ResolvedAdapter, SleepLevel,
-    };
+    use crate::execution::{AdapterCohort, AdapterSwitchOutcome, ResolvedAdapter, SleepLevel};
     use std::time::Duration;
-
-    struct RecordingAdapter {
-        active: Mutex<AdapterCohort>,
-        switches: Mutex<Vec<AdapterCohort>>,
-    }
-    impl AdapterController for RecordingAdapter {
-        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
-            Ok(Vec::new())
-        }
-        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
-            Ok(AdapterCohort::base())
-        }
-        fn active_cohort(&self) -> AdapterCohort {
-            self.active.lock().unwrap().clone()
-        }
-        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
-            *self.active.lock().unwrap() = target.clone();
-            self.switches.lock().unwrap().push(target.clone());
-            Ok(AdapterSwitchOutcome {
-                switched: true,
-                restored_base: false,
-                reloaded_bytes: 0,
-                phases_executed: 1,
-                elapsed_ms: 0.1,
-            })
-        }
-        fn note_base_weights_restored(&self) {
-            *self.active.lock().unwrap() = AdapterCohort::base();
-        }
-    }
 
     struct CountingAdapterExecutor {
         manifest: ExecutionManifest,
@@ -29858,7 +29829,7 @@ fn adapter_cohort_switch_fails_closed_after_undrained_image_preparation() {
     };
     let sleep_ctrl = Arc::new(MockBalloonController::new(8, 2 << 20, 2, 2));
     *worker.sleep_controller.lock().unwrap() = Some(sleep_ctrl);
-    let adapter_ctrl = Arc::new(RecordingAdapter {
+    let adapter_ctrl = Arc::new(SwitchingAdapter {
         active: Mutex::new(AdapterCohort::base()),
         switches: Mutex::new(Vec::new()),
     });
@@ -29943,8 +29914,18 @@ fn adapter_cohort_switch_fails_closed_after_undrained_image_preparation() {
         cancelled_before + 1
     );
     match cohort_gen.events.try_recv().unwrap() {
-        GenerationEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
-        other => panic!("expected GenerationEvent::Error(ExecutionError::Drain), got {other:?}"),
+        GenerationEvent::Error(err) => {
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                "expected AdmissionError::Unavailable, got {err:?}"
+            );
+            assert_eq!(
+                crate::server::status(&err),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(crate::server::error_code(&err), "server_unavailable");
+        }
+        other => panic!("expected GenerationEvent::Error(AdmissionError::Unavailable), got {other:?}"),
     }
 
     // 3. Reverse direction (active_cohort == Cohort A -> queued Base request) and handle_sleep:
@@ -29970,8 +29951,18 @@ fn adapter_cohort_switch_fails_closed_after_undrained_image_preparation() {
     assert_eq!(exec.peer_adapter_calls, 0);
     assert!(adapter_ctrl.switches.lock().unwrap().is_empty());
     match base_after_gen.events.try_recv().unwrap() {
-        GenerationEvent::Error(Error::Execution(ExecutionError::Drain(_))) => {}
-        other => panic!("expected GenerationEvent::Error(ExecutionError::Drain), got {other:?}"),
+        GenerationEvent::Error(err) => {
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Unavailable(_))),
+                "expected AdmissionError::Unavailable, got {err:?}"
+            );
+            assert_eq!(
+                crate::server::status(&err),
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(crate::server::error_code(&err), "server_unavailable");
+        }
+        other => panic!("expected GenerationEvent::Error(AdmissionError::Unavailable), got {other:?}"),
     }
 }
 
