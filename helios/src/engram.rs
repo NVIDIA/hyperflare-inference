@@ -1711,30 +1711,31 @@ impl HostTargets {
         let Some((per_lane, _guard)) = self.begin_delivery_lanes(lanes) else {
             return;
         };
-        signal_ready_for_lane_targets(&per_lane, sequence, succeeded);
+        signal_ready_for_targets(per_lane.iter().flatten(), sequence, succeeded);
     }
 }
 
 /// Release in-graph readiness words for an already-held `HostTarget` snapshot while the
 /// caller's `DeliveryGuard` keeps target storage alive.
-fn signal_ready_for_targets(targets: &[HostTarget], sequence: u64, succeeded: bool) {
+fn signal_ready_for_targets<'a>(
+    targets: impl IntoIterator<Item = &'a HostTarget>,
+    sequence: u64,
+    succeeded: bool,
+) {
     if succeeded {
         for target in targets {
             if let Some(ready_word_host) = target.ready_word {
                 // SAFETY: `ready_word_host` is owned by `NativeResources` for the
                 // entire lifetime of the caller's `DeliveryGuard`, and
-                // `gather_and_deliver_with_targets` already observed `free_word >= sequence`
-                // and completed all plane writes.
+                // `gather_and_deliver` already observed `free_word >= sequence` and
+                // completed all plane writes.
                 unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
             }
         }
-        return;
-    }
-    if targets.iter().all(|target| target.ready_word.is_none()) {
         return;
     }
     let pending: Vec<(usize, usize, &AtomicBool)> = targets
-        .iter()
+        .into_iter()
         .filter_map(|target| {
             target.ready_word.map(|ready_word_host| {
                 (
@@ -1745,50 +1746,12 @@ fn signal_ready_for_targets(targets: &[HostTarget], sequence: u64, succeeded: bo
             })
         })
         .collect();
-    // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
-    // kept alive by `targets` for the entire lifetime of the caller's `DeliveryGuard`.
-    unsafe {
-        signal_ready_words(&pending, sequence, false);
-    }
-}
-
-/// Release in-graph readiness words across coalesced lanes for an already-held target
-/// snapshot while the caller's `DeliveryGuard` keeps target storage alive.
-fn signal_ready_for_lane_targets(per_lane: &[Vec<HostTarget>], sequence: u64, succeeded: bool) {
-    if succeeded {
-        for target in per_lane.iter().flat_map(|targets| targets.iter()) {
-            if let Some(ready_word_host) = target.ready_word {
-                // SAFETY: `ready_word_host` is owned by `NativeResources` for the
-                // entire lifetime of the caller's `DeliveryGuard`, and
-                // `gather_and_deliver_batch_with_targets` already observed
-                // `free_word >= sequence` and completed all plane writes.
-                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
-            }
-        }
+    if pending.is_empty() {
         return;
     }
-    if per_lane
-        .iter()
-        .flat_map(|targets| targets.iter())
-        .all(|target| target.ready_word.is_none())
-    {
-        return;
-    }
-    let pending: Vec<(usize, usize, &AtomicBool)> = per_lane
-        .iter()
-        .flat_map(|targets| targets.iter())
-        .filter_map(|target| {
-            target.ready_word.map(|ready_word_host| {
-                (
-                    ready_word_host,
-                    target.free_word.address(),
-                    target.retired.as_ref(),
-                )
-            })
-        })
-        .collect();
     // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
-    // kept alive by `per_lane` for the entire lifetime of the caller's `DeliveryGuard`.
+    // kept alive by the target snapshot for the entire lifetime of the caller's
+    // `DeliveryGuard`.
     unsafe {
         signal_ready_words(&pending, sequence, false);
     }
@@ -2714,7 +2677,11 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 // Signal all collected ranks together (zero rank skew).
                 match delivery {
                     Some(Some((per_lane, _guard))) => {
-                        signal_ready_for_lane_targets(&per_lane, target_seq, batch_succeeded);
+                        signal_ready_for_targets(
+                            per_lane.iter().flatten(),
+                            target_seq,
+                            batch_succeeded,
+                        );
                     }
                     Some(None) => {}
                     None => targets.signal_ready_lanes(&batch_lanes, target_seq, batch_succeeded),
