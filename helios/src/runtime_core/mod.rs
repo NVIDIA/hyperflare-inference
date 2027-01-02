@@ -105,6 +105,11 @@ pub const MAX_KERNEL_STACK_BYTES: u64 = stack_limit::MAX_STACK_LIMIT as u64;
 pub fn validate_eos_token_ids(ids: &[u32], allow_empty: bool) -> crate::Result<()> {
     protobuf::validate_eos_token_ids(ids, allow_empty)
 }
+/// Prefix-cache identity that a load of this contract would use.
+#[cfg(test)]
+pub(crate) fn contract_offload_identity(value: wire::ServingContract) -> crate::Result<[u8; 32]> {
+    model::offload_identity(&protobuf::serving_contract(value, 1)?)
+}
 pub const WIRE_DESCRIPTOR: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/runtime_core_descriptor.bin"));
 mod publishers;
