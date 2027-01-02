@@ -91,6 +91,14 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   store, and optional TCP/TLS/mTLS/RDMA listeners without requiring `HOME` or
   `config.toml` (explicit `--config` is rejected). See
   [Selene manager](../selene-manager/README.md).
+- Turn-based multi-model swap server: `swap <CATALOGUE.toml> [--host HOST]
+  [--port PORT] [--api-key-file PATH] [--flare-bin PATH] [--validate] [--json]`
+  (plus `flare swap --simulate-builtin <SCENARIO> [--json]`). Hosts a multi-model
+  TOML catalogue across VMM-sleeping `flare run` child workers or attached HTTP
+  endpoints using capacity pools, alias groups (`ordered`, `loaded`,
+  `least-busy`, `overflow`), and the deterministic `turns` scheduler without
+  altering single-core `flare run <CORE>` or `config.toml`. See
+  [turn-based multi-model swapping](model-swap.md).
 - Standalone host updates: `update [--check] [--version VERSION] [--force]`
   updates an installation created by `install.sh` or `install.ps1` (identified by
   `install.json`) against official GitHub Releases verified with `SHA256SUMS`;

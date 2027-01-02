@@ -76,6 +76,12 @@ and overlayfs.
 Run the Linux Selene prefix-cache pool server for cross-instance KV cache
 sharing over local shared memory and optional TCP/TLS/RDMA channels. Alias:
 .BR cache-server .
+.TP
+.B swap
+Serve a multi-model TOML catalogue across VMM-sleeping \fBflare run\fR child
+workers or attached HTTP endpoints using capacity pools, alias groups, and the
+turn-based GPU scheduler. Use \fB\-\-validate\fR to check a catalogue offline or
+\fB\-\-simulate\-builtin\fR to evaluate virtual-clock swap schedules.
 .SH OPTIONS
 .TP
 .B \-\-help

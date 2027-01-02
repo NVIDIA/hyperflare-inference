@@ -36,6 +36,7 @@ mod plan;
 mod release;
 mod selene;
 mod self_update;
+mod swap;
 mod trust;
 #[cfg(windows)]
 use flare::windows;
@@ -157,6 +158,7 @@ fn command_update_policy(command: &cli::Command) -> CommandUpdatePolicy {
         cli::Command::Update(_)
         | cli::Command::Agent(_)
         | cli::Command::Selene(_)
+        | cli::Command::Swap(_)
         | cli::Command::HardwareRevision { .. }
         | cli::Command::HardwarePlan { .. }
         | cli::Command::DeviceCapabilities { .. } => CommandUpdatePolicy {
@@ -198,6 +200,14 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             unreachable!();
         };
         selene::run(selene_args)?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    if matches!(&parsed.command, cli::Command::Swap(_)) {
+        let global_cfg = parsed.config.clone();
+        let cli::Command::Swap(swap_args) = parsed.command else {
+            unreachable!();
+        };
+        swap::run(swap_args, global_cfg.as_deref(), &STOP)?;
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if let cli::Command::Code { args } = &mut parsed.command
@@ -342,6 +352,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         }
         cli::Command::Selene(_) => {
             return Err("selene must be dispatched before config load".into());
+        }
+        cli::Command::Swap(_) => {
+            return Err("swap must be dispatched before config load".into());
         }
         cli::Command::Code { args } => {
             #[cfg(target_os = "linux")]
