@@ -447,6 +447,7 @@ impl Composer {
         if self.cursor < end {
             self.text.drain(self.cursor..end);
             self.history_idx = None;
+            self.bump_revision();
         }
     }
 
@@ -10289,5 +10290,71 @@ mod tests {
         c.move_up_or_history_at(3);
         assert_eq!(c.visual_cursor(3), (0, 2));
         assert_eq!(c.cursor, 2);
+    }
+
+    #[test]
+    fn composer_delete_to_line_end_invalidates_cached_layout_and_renders_cleanly() {
+        // Single-line ASCII: render once to populate layout_cache, move left, then Ctrl-K
+        // (`delete_to_line_end`). Without bumping text_revision, the next render slices past
+        // the shortened string and panics.
+        let mut state = sample_state();
+        state.composer.set_text("hello world".into());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| state.render(frame)).unwrap();
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (btw_tx, _btw_rx) = mpsc::unbounded_channel();
+        let mut btw = BtwControl::new(btw_tx);
+        let mut active_cancel: Option<watch::Sender<bool>> = None;
+        let mut should_quit = false;
+
+        for _ in 0..6 {
+            state.composer.move_left();
+        }
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &cmd_tx,
+            &mut btw,
+            &mut active_cancel,
+            &mut should_quit,
+        );
+        assert_eq!(state.composer.text(), "hello");
+        assert_eq!(state.composer.visual_cursor(20), (0, 5));
+        assert_eq!(state.composer.display_rows(20), 1);
+        terminal.draw(|frame| state.render(frame)).unwrap();
+        let screen = buffer_text(&terminal);
+        assert!(screen.contains("hello"), "expected updated prompt: {screen}");
+        assert!(
+            !screen.contains("world"),
+            "deleted suffix must not remain rendered: {screen}"
+        );
+
+        // Wrapped multi-line UTF-8: populate layout_cache at width 4, delete_to_line_end on the
+        // first line, and exercise visual_cursor + set_cursor_visual_row_col (move_down).
+        let mut c = Composer::default();
+        c.set_text("你好世界abc\n第二行".into());
+        assert_eq!(c.display_rows(4), 5);
+        assert_eq!(c.visual_cursor(4), (4, 2));
+
+        // Position after "你好" (byte offset 6) on line 0 and delete "世界abc".
+        c.cursor = "你好".len();
+        c.delete_to_line_end();
+        assert_eq!(c.text(), "你好\n第二行");
+        assert_eq!(c.visual_cursor(4), (0, 4));
+        assert_eq!(c.display_rows(4), 3);
+
+        // Moving down from (0, 4) into soft-wrapped row 1 ("第二") lands at the last
+        // character belonging to row 1 ("你好\n第", visual col 2) without slicing stale ranges.
+        c.move_down_or_history_at(4);
+        assert_eq!(c.visual_cursor(4), (1, 2));
+        assert_eq!(c.cursor, "你好\n第".len());
+
+        // No-op when cursor is already at the end of a line leaves text and revision intact.
+        c.move_end();
+        let rev_before = c.text_revision;
+        c.delete_to_line_end();
+        assert_eq!(c.text(), "你好\n第二行");
+        assert_eq!(c.text_revision, rev_before);
     }
 }
