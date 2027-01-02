@@ -46,6 +46,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Union, get_args, get_origin, get_type_hints
 
+from ._listener import accept_retry_delay
 from .source_identity import is_prepared_object_module, source_identity
 
 PROTOCOL = 7
@@ -869,17 +870,29 @@ class _RendezvousBase:
 
     def _accept_loop(self, is_ready, missing_ranks, *, timeout=None, report=None):
         deadline = None if timeout is None else time.monotonic() + timeout
+        last_accept_error = None
         while not is_ready():
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 raise TimeoutError(
                     f"tensor-parallel ranks {missing_ranks()} did not join {self.address[0]}:{self.address[1]}"
-                )
+                ) from last_accept_error
             self.listener.settimeout(remaining)
             try:
                 sock, origin = self.listener.accept()
-            except TimeoutError:
+            except OSError as error:
+                delay = accept_retry_delay(error)
+                if delay is None:
+                    raise
+                if delay:
+                    if report is not None and last_accept_error is None:
+                        report(f"retrying rank connection after accept failed: {error}")
+                    last_accept_error = error
+                    if deadline is not None:
+                        delay = min(delay, max(0.0, deadline - time.monotonic()))
+                    time.sleep(delay)
                 continue
+            last_accept_error = None
             handshake_deadline = time.monotonic() + _HANDSHAKE_SECONDS
             if deadline is not None:
                 handshake_deadline = min(handshake_deadline, deadline)

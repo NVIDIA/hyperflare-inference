@@ -3,6 +3,7 @@
 
 """Tests for checkpoint fabric helper configuration and loopback stream admission."""
 
+import errno
 import socket
 import struct
 import sys
@@ -35,7 +36,8 @@ def test_fabric_transport_sends_the_host_device_selection_to_its_helper(tmp_path
             transport.close()
 
 
-def test_fabric_source_fails_fast_when_transport_helper_exits_early(tmp_path, monkeypatch):
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_fabric_source_fails_fast_when_transport_helper_exits_early(tmp_path, monkeypatch, exhausted):
     """FabricSource.join() raises promptly if checkpoint-transport exits before all streams connect."""
     helper = tmp_path / "flare"
     helper.write_text(
@@ -51,9 +53,17 @@ def test_fabric_source_fails_fast_when_transport_helper_exits_early(tmp_path, mo
     monkeypatch.setattr("ignition.cli.runtime.binary", lambda: helper)
     monkeypatch.setattr(environment, "_roce_devices", ())
 
+    if exhausted:
+        def fail_accept(listener):
+            raise OSError(errno.EMFILE, "too many open files")
+
+        monkeypatch.setattr(socket.socket, "accept", fail_accept)
+
     fabric = FabricSource(object(), b"k" * 32, "id", world=2, ring=False, streams=2)
     try:
         started = time.monotonic()
+        fabric.thread.join(timeout=5)
+        assert not fabric.thread.is_alive()
         with pytest.raises(RuntimeError, match="checkpoint fabric admission failed") as exc_info:
             fabric.join()
         elapsed = time.monotonic() - started
