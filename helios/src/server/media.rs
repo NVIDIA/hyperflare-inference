@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     time::Instant,
 };
@@ -44,7 +47,8 @@ pub(super) enum Output {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Stage {
     Queued,
     Conditioning,
@@ -112,6 +116,7 @@ struct Outputs {
     next_id: u64,
     jobs: Vec<Weak<Job>>,
     totals: MediaSnapshot,
+    last_video: Option<(Output, u32, u64)>,
 }
 
 #[derive(Default)]
@@ -130,9 +135,12 @@ pub(super) struct Job {
     id: u64,
     output: Output,
     start: Instant,
+    #[cfg(test)]
+    test_elapsed_ns: AtomicU64,
     total: u32,
     outputs: Arc<Mutex<Outputs>>,
-    admitted: AtomicBool,
+    admitted_ns: AtomicU64,
+    expected_video_ns: Option<u64>,
     encoded: AtomicBool,
     decoded: AtomicBool,
     finished: AtomicBool,
@@ -145,12 +153,33 @@ pub(super) struct Job {
 
 impl Job {
     fn elapsed_ns(&self) -> u64 {
+        #[cfg(test)]
+        if let ns @ 1.. = self.test_elapsed_ns.load(Relaxed) {
+            return ns;
+        }
         (self.start.elapsed().as_nanos() as u64).max(1)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_elapsed_ns(&self, ns: u64) {
+        assert!(ns > 0);
+        self.test_elapsed_ns.store(ns, Relaxed);
+    }
+
     pub fn admitted(&self) {
-        self.progress_ns.store(self.elapsed_ns(), Relaxed);
-        self.admitted.store(true, Relaxed);
+        let now = self.elapsed_ns();
+        self.progress_ns.store(now, Relaxed);
+        self.admitted_ns.store(now, Release);
+    }
+
+    fn service_ns(&self, elapsed: u64) -> Option<u64> {
+        let start = self.admitted_ns.load(Acquire);
+        (start != 0).then(|| elapsed.saturating_sub(start))
+    }
+
+    pub(super) fn video_timing(&self) -> Option<(u64, u64)> {
+        let expected = self.expected_video_ns?;
+        Some((self.service_ns(self.elapsed_ns())?, expected))
     }
 
     // Only the model worker writes diffusion progress. It never locks the registry.
@@ -158,14 +187,14 @@ impl Job {
         let now = self.elapsed_ns();
         let previous = self.progress_ns.swap(now, Relaxed);
         match kind {
-            GraphKind::DiffusionEncode => self.encoded.store(true, Relaxed),
+            GraphKind::DiffusionEncode => self.encoded.store(true, Release),
             GraphKind::DiffusionDenoise => {
                 if steps > 1 {
                     self.step_ns.store(now.saturating_sub(previous), Relaxed);
                 }
-                self.steps.store(steps.into(), Relaxed);
+                self.steps.store(steps.into(), Release);
             }
-            GraphKind::DiffusionDecode => self.decoded.store(true, Relaxed),
+            GraphKind::DiffusionDecode => self.decoded.store(true, Release),
             _ => {}
         }
     }
@@ -190,6 +219,7 @@ impl Job {
     }
 
     pub fn finish(&self) {
+        let elapsed = self.elapsed_ns();
         let mut outputs = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
         if self.finished.swap(true, Relaxed) {
             return;
@@ -205,17 +235,27 @@ impl Job {
             Output::Transcript { .. } => totals.transcripts_ready += 1,
         }
         totals.last = Some((self.observe(), Instant::now()));
+        if let Output::Diffusion { resolution, .. } = self.output
+            && matches!(resolution.output_kind, DiffusionOutputKind::Video { .. })
+            && let Some(ns) = self.service_ns(elapsed).filter(|&ns| ns > 0)
+        {
+            outputs.last_video = Some((self.output, self.total, ns));
+        }
     }
 
-    fn observe(&self) -> Observation {
-        let steps = self.steps.load(Relaxed);
+    pub(super) fn observe(&self) -> Observation {
+        // Read in reverse publication order. Seeing decode also makes the worker's
+        // last step visible, and seeing a step makes encode and admission visible.
+        let decoded = self.decoded.load(Acquire);
+        let steps = self.steps.load(Acquire);
+        let encoded = self.encoded.load(Acquire);
         let stage = match self.output {
             Output::Speech { .. } => Stage::Speech,
             Output::Transcript { .. } => Stage::Transcribe,
-            Output::Diffusion { .. } if !self.admitted.load(Relaxed) => Stage::Queued,
-            Output::Diffusion { .. } if self.decoded.load(Relaxed) => Stage::Finalizing,
+            Output::Diffusion { .. } if self.admitted_ns.load(Acquire) == 0 => Stage::Queued,
+            Output::Diffusion { .. } if decoded => Stage::Finalizing,
             Output::Diffusion { .. } if steps >= self.total.into() => Stage::Decode,
-            Output::Diffusion { .. } if self.encoded.load(Relaxed) => Stage::Denoise,
+            Output::Diffusion { .. } if encoded => Stage::Denoise,
             Output::Diffusion {
                 conditioned: true, ..
             } => Stage::Conditioning,
@@ -256,9 +296,15 @@ impl MediaMetrics {
             id: outputs.next_id,
             output,
             start,
+            #[cfg(test)]
+            test_elapsed_ns: AtomicU64::default(),
             total,
             outputs: self.outputs.clone(),
-            admitted: AtomicBool::default(),
+            admitted_ns: AtomicU64::default(),
+            // Pin the estimate at submission so another completion cannot move it mid-job.
+            expected_video_ns: outputs.last_video
+                .filter(|&(kind, steps, _)| kind == output && steps == total)
+                .map(|(_, _, ns)| ns),
             encoded: AtomicBool::default(),
             decoded: AtomicBool::default(),
             finished: AtomicBool::default(),
@@ -414,6 +460,27 @@ impl HttpState {
 }
 
 #[cfg(test)]
+pub(super) fn test_video_job(media: &MediaMetrics) -> Arc<Job> {
+    media.begin(
+        Output::Diffusion {
+            resolution: DiffusionResolution {
+                width: 640,
+                height: 360,
+                patch_tokens: 256,
+                output_kind: DiffusionOutputKind::Video {
+                    frames: 24,
+                    fps: 24,
+                    has_audio: false,
+                },
+            },
+            conditioned: false,
+        },
+        Instant::now(),
+        8,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::dashboard::WorkerView;
@@ -422,6 +489,32 @@ mod tests {
         ratatui::{Terminal, backend::TestBackend},
     };
     use std::time::Duration;
+
+    #[test]
+    fn video_estimate_uses_only_a_finished_matching_output_and_excludes_queue_time() {
+        let media = MediaMetrics::default();
+        let first = test_video_job(&media);
+        let output = first.output;
+        assert_eq!(first.service_ns(100), None);
+        first.set_elapsed_ns(100);
+        first.admitted();
+        let queued = test_video_job(&media);
+        first.set_elapsed_ns(170);
+        first.finish();
+        first.set_elapsed_ns(240);
+        first.finish();
+        assert_eq!(queued.expected_video_ns, None);
+        let next = test_video_job(&media);
+        assert_eq!(next.expected_video_ns, Some(70));
+        assert_eq!(next.video_timing(), None);
+        next.set_elapsed_ns(100);
+        next.admitted();
+        assert_eq!(next.video_timing(), Some((0, 70)));
+        assert_eq!(media.begin(output, Instant::now(), 4).expected_video_ns, None);
+        let Output::Diffusion { resolution, .. } = output else { unreachable!() };
+        let edit = Output::Diffusion { resolution, conditioned: true };
+        assert_eq!(media.begin(edit, Instant::now(), 8).expected_video_ns, None);
+    }
 
     fn image(metrics: &MediaMetrics) -> Arc<Job> {
         let resolution = DiffusionResolution {
