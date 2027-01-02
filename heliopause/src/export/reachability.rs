@@ -182,6 +182,7 @@ pub(crate) struct Reachability {
     inactive: Vec<(u64, u64)>,
     reached: HashMap<String, ReachSource>,
     pending: VecDeque<String>,
+    checked_pending: usize,
     blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), Vec<(usize, u64)>>,
     unresolved: HashMap<u64, UnresolvedEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
@@ -208,6 +209,7 @@ impl Reachability {
             inactive: merge_ranges(inactive.to_vec()),
             reached: HashMap::new(),
             pending: VecDeque::new(),
+            checked_pending: 0,
             blobs: HashMap::new(),
             unresolved: HashMap::new(),
             tail: None,
@@ -779,18 +781,28 @@ impl Reachability {
         self.scan_contents(name, 0, offset, data, false)
     }
 
-    pub(crate) fn take(&mut self) -> ExportResult<Option<Allocation>> {
-        let Some(name) = self.pending.pop_front() else {
+    /// Validate the entire newly reached suffix before copying any more storage.
+    /// Discovery only appends to the queue. Its checked prefix shrinks on each pop.
+    pub(crate) fn take_checked(
+        &mut self,
+        mut check: impl FnMut(&Allocation, &Self) -> ExportResult<()>,
+    ) -> ExportResult<Option<Allocation>> {
+        let Some(name) = self.pending.front() else {
             return Ok(None);
         };
-        let allocation = self.allocations[&name].clone();
+        let allocation = self.allocations[name].clone();
         for relocation in &allocation.relocations {
             self.reference_from(&relocation.target.allocation, || ReachSource::Allocation {
-                source: name.clone(),
+                source: allocation.name.clone(),
                 offset: relocation.offset,
                 pointer: None,
             })?;
         }
+        for name in self.pending.range(self.checked_pending..) {
+            check(&self.allocations[name], self)?;
+        }
+        self.pending.pop_front();
+        self.checked_pending = self.pending.len();
         Ok(Some(allocation))
     }
 }
@@ -2023,7 +2035,7 @@ mod tests {
         ];
         let mut reach = Reachability::new(&allocs, &[], &[], &["root-alloc".into()]).unwrap();
         assert_eq!(
-            reach.take().unwrap().unwrap().name,
+            reach.take_checked(|_, _| Ok(())).unwrap().unwrap().name,
             "root-alloc"
         );
 
