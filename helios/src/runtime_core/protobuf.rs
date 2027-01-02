@@ -432,7 +432,9 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
     })
 }
 
-fn normalize_execution(execution: &mut Option<wire::Execution>) -> Result<()> {
+/// Expand omitted rectangular speculative capacities (`packed_token_capacity == 0`) to
+/// `batch_capacity * token_capacity` before graph selection reads the catalog.
+pub(super) fn normalize_execution(execution: &mut Option<wire::Execution>) -> Result<()> {
     if let Some(execution) = execution {
         for graph in &mut execution.graphs {
             if graph.kind == "speculative" && graph.packed_token_capacity == 0 {
@@ -824,6 +826,7 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
                 functions: convert(v.functions, size)?,
                 min_compute_sms: v.min_compute_sms,
                 max_cluster_size: v.max_cluster_size,
+                allocations: v.allocations,
             })
         })?,
         execution: value.execution,
@@ -2161,6 +2164,7 @@ pub(super) fn payload_rank(
                 functions: convert(graph.functions.clone(), size)?,
                 min_compute_sms: graph.min_compute_sms,
                 max_cluster_size: graph.max_cluster_size,
+                allocations: graph.allocations.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2366,6 +2370,7 @@ mod payload_tests {
                 functions: vec![0],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             events: vec!["ready".into()],
             peers: vec![],
@@ -2611,6 +2616,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                     Graph {
                         name: "tune".into(),
@@ -2621,6 +2627,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                     Graph {
                         name: "worker_launch".into(),
@@ -2631,6 +2638,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                     Graph {
                         name: "worker_launch_2".into(),
@@ -2641,6 +2649,7 @@ mod payload_tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     },
                 ],
                 reservations: vec![],
@@ -2730,6 +2739,7 @@ mod payload_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         };
         let encoded_index = legacy_index.encode_to_vec();
         let decoded_index = wire::GraphIndex::decode(encoded_index.as_slice()).unwrap();
@@ -2745,6 +2755,7 @@ mod payload_tests {
             functions: vec![0],
             min_compute_sms: 0,
             max_cluster_size: 0,
+            allocations: vec![],
         };
         let encoded_payload = legacy_payload_graph.encode_to_vec();
         let decoded_payload = payload::Graph::decode(encoded_payload.as_slice()).unwrap();
@@ -2776,6 +2787,18 @@ mod payload_tests {
         let core_bounded = payload_rank(&body, [12, 0], &placements).unwrap();
         assert_eq!(core_bounded.graphs[0].min_compute_sms, 64);
         assert_eq!(core_bounded.graphs[0].max_cluster_size, 16);
+        assert!(core_bounded.graphs[0].allocations.is_empty());
+
+        // Additive tag 9 round-trips cleanly into format::Graph.
+        let with_reach = payload::Graph {
+            allocations: vec!["graph_pool".into(), "shared_w".into()],
+            ..bounded
+        };
+        let encoded_reach = with_reach.encode_to_vec();
+        let decoded_reach = payload::Graph::decode(encoded_reach.as_slice()).unwrap();
+        body.graphs = vec![decoded_reach];
+        let core_reach = payload_rank(&body, [12, 0], &placements).unwrap();
+        assert_eq!(core_reach.graphs[0].allocations, vec!["graph_pool", "shared_w"]);
     }
 
     #[test]

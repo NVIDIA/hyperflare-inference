@@ -1987,6 +1987,7 @@ mod tests {
                         functions: vec![],
                         min_compute_sms: 0,
                         max_cluster_size: 0,
+                        allocations: vec![],
                     });
                 }
                 let mut rank_payloads = Vec::new();
@@ -3486,6 +3487,7 @@ mod tests {
                     functions: vec![],
                     min_compute_sms: 0,
                     max_cluster_size: 0,
+                    allocations: vec![],
                 }],
                 payloads: vec![pwire::PayloadDescriptor {
                     id: id.as_bytes().to_vec(),
@@ -3833,6 +3835,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             payloads: vec![pwire::PayloadDescriptor {
                 id: w_id.as_bytes().to_vec(),
@@ -4123,6 +4126,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             payloads: vec![pwire::PayloadDescriptor {
                 id: w_id.as_bytes().to_vec(),
@@ -4450,6 +4454,7 @@ mod tests {
                 functions: vec![],
                 min_compute_sms: 0,
                 max_cluster_size: 0,
+                allocations: vec![],
             }],
             prepared_weights: Some(pwire::PreparedWeightCatalog {
                 version: 1,
