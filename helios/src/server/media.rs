@@ -44,7 +44,8 @@ pub(super) enum Output {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Stage {
     Queued,
     Conditioning,
@@ -112,6 +113,7 @@ struct Outputs {
     next_id: u64,
     jobs: Vec<Weak<Job>>,
     totals: MediaSnapshot,
+    last_video: Option<(Output, u32, u64)>,
 }
 
 #[derive(Default)]
@@ -132,7 +134,8 @@ pub(super) struct Job {
     start: Instant,
     total: u32,
     outputs: Arc<Mutex<Outputs>>,
-    admitted: AtomicBool,
+    admitted_ns: AtomicU64,
+    pub(super) expected_video_ns: Option<u64>,
     encoded: AtomicBool,
     decoded: AtomicBool,
     finished: AtomicBool,
@@ -149,8 +152,14 @@ impl Job {
     }
 
     pub fn admitted(&self) {
-        self.progress_ns.store(self.elapsed_ns(), Relaxed);
-        self.admitted.store(true, Relaxed);
+        let now = self.elapsed_ns();
+        self.progress_ns.store(now, Relaxed);
+        self.admitted_ns.store(now, Relaxed);
+    }
+
+    pub(super) fn service_ns(&self) -> Option<u64> {
+        let start = self.admitted_ns.load(Relaxed);
+        (start != 0).then(|| self.elapsed_ns().saturating_sub(start))
     }
 
     // Only the model worker writes diffusion progress. It never locks the registry.
@@ -205,14 +214,20 @@ impl Job {
             Output::Transcript { .. } => totals.transcripts_ready += 1,
         }
         totals.last = Some((self.observe(), Instant::now()));
+        if let Output::Diffusion { resolution, .. } = self.output
+            && matches!(resolution.output_kind, DiffusionOutputKind::Video { .. })
+            && let Some(ns) = self.service_ns().filter(|&ns| ns > 0)
+        {
+            outputs.last_video = Some((self.output, self.total, ns));
+        }
     }
 
-    fn observe(&self) -> Observation {
+    pub(super) fn observe(&self) -> Observation {
         let steps = self.steps.load(Relaxed);
         let stage = match self.output {
             Output::Speech { .. } => Stage::Speech,
             Output::Transcript { .. } => Stage::Transcribe,
-            Output::Diffusion { .. } if !self.admitted.load(Relaxed) => Stage::Queued,
+            Output::Diffusion { .. } if self.admitted_ns.load(Relaxed) == 0 => Stage::Queued,
             Output::Diffusion { .. } if self.decoded.load(Relaxed) => Stage::Finalizing,
             Output::Diffusion { .. } if steps >= self.total.into() => Stage::Decode,
             Output::Diffusion { .. } if self.encoded.load(Relaxed) => Stage::Denoise,
@@ -258,7 +273,11 @@ impl MediaMetrics {
             start,
             total,
             outputs: self.outputs.clone(),
-            admitted: AtomicBool::default(),
+            admitted_ns: AtomicU64::default(),
+            // Pin the estimate at submission so another completion cannot move it mid-job.
+            expected_video_ns: outputs.last_video
+                .filter(|&(kind, steps, _)| kind == output && steps == total)
+                .map(|(_, _, ns)| ns),
             encoded: AtomicBool::default(),
             decoded: AtomicBool::default(),
             finished: AtomicBool::default(),
@@ -414,6 +433,27 @@ impl HttpState {
 }
 
 #[cfg(test)]
+pub(super) fn test_video_job() -> Arc<Job> {
+    MediaMetrics::default().begin(
+        Output::Diffusion {
+            resolution: DiffusionResolution {
+                width: 640,
+                height: 360,
+                patch_tokens: 256,
+                output_kind: DiffusionOutputKind::Video {
+                    frames: 24,
+                    fps: 24,
+                    has_audio: false,
+                },
+            },
+            conditioned: false,
+        },
+        Instant::now(),
+        8,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::dashboard::WorkerView;
@@ -422,6 +462,25 @@ mod tests {
         ratatui::{Terminal, backend::TestBackend},
     };
     use std::time::Duration;
+
+    #[test]
+    fn video_estimate_uses_only_a_finished_matching_output_and_excludes_queue_time() {
+        let media = MediaMetrics::default();
+        let output = test_video_job().output;
+        let first = media.begin(output, Instant::now() - Duration::from_secs(100), 8);
+        assert_eq!(first.service_ns(), None);
+        first.admitted();
+        let queued = media.begin(output, Instant::now(), 8);
+        first.finish();
+        assert_eq!(queued.expected_video_ns, None);
+        let next = media.begin(output, Instant::now(), 8);
+        let measured = next.expected_video_ns.unwrap();
+        assert!(measured > 0 && measured < 100_000_000_000);
+        assert_eq!(media.begin(output, Instant::now(), 4).expected_video_ns, None);
+        let Output::Diffusion { resolution, .. } = output else { unreachable!() };
+        let edit = Output::Diffusion { resolution, conditioned: true };
+        assert_eq!(media.begin(edit, Instant::now(), 8).expected_video_ns, None);
+    }
 
     fn image(metrics: &MediaMetrics) -> Arc<Job> {
         let resolution = DiffusionResolution {

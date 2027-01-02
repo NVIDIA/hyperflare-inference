@@ -1619,6 +1619,16 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
 - **`GET /v1/videos` and `GET /v1/videos/{id}`.** Lists all retained jobs
   (newest first) or returns a single job's status (`queued`, `in_progress`,
   `completed`, `failed`), percentage `progress`, `completed_at`, and `error`.
+  Active jobs include `stage` (`queued`, `conditioning`, `encode`, `denoise`,
+  `decode`, or `finalizing`), `completed_steps`, and `total_steps`. Steps count
+  denoising only. Decode can include substantial work after the final step.
+  If the preceding completed video on this runtime matches the output variant,
+  conditioning mode and step count at submission, progress uses elapsed time
+  since admission divided by that video's admission-to-publication time.
+  `estimated_seconds_remaining` rounds up to whole seconds and is absent
+  before admission, without a match, or once the estimate expires. Contention
+  can change the actual time. Without a match, progress counts encode, each
+  denoise step and publication as one unit each. Only completed jobs reach 100.
 - **`GET /v1/videos/{id}/content`.** Streams the completed fast-start MP4
   (`video/mp4`, H.264 High 4:2:0 BT.709 limited-range via hardware NVENC plus
   verbatim 16-bit FLAC when the core co-emits `AUDIO_PCM_F32`), supporting

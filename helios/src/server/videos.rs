@@ -29,6 +29,7 @@ use super::{
     HttpState,
     diffusion_runtime::{DiffusionEvent, DiffusionGeneration, DiffusionRequest},
     http, images, models,
+    media::{Job, Stage},
     protocol::Protocol,
 };
 use crate::{
@@ -92,11 +93,63 @@ pub struct VideoJobRecord {
     pub error: Option<VideoJobError>,
 }
 
+#[derive(Serialize)]
+pub(super) struct VideoJobView {
+    #[serde(flatten)]
+    record: VideoJobRecord,
+    #[serde(flatten)]
+    live: Option<VideoProgress>,
+}
+
+#[derive(Serialize)]
+struct VideoProgress {
+    stage: Stage,
+    completed_steps: u64,
+    total_steps: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_seconds_remaining: Option<u64>,
+}
+
 struct ActiveVideoJob {
+    job: Arc<Job>,
     record: VideoJobRecord,
     cancel_flag: Arc<AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
     deleted: Arc<AtomicBool>,
+}
+
+impl ActiveVideoJob {
+    fn view(&self) -> VideoJobView {
+        let mut record = self.record.clone();
+        let sample = self.job.observe();
+        let mut remaining = None;
+        if sample.stage != Stage::Queued {
+            record.status = VideoJobStatus::InProgress;
+            record.progress = match (self.job.service_ns(), self.job.expected_video_ns) {
+                (Some(elapsed), Some(expected)) => {
+                    remaining = expected.checked_sub(elapsed)
+                        .filter(|&ns| ns > 0)
+                        .map(|ns| ns.div_ceil(1_000_000_000));
+                    (u128::from(elapsed) * 100 / u128::from(expected)).min(99) as u8
+                }
+                // Without a prior duration, count completed encode and denoise graphs.
+                // Reserve the decode unit until the MP4 and its metadata are published.
+                _ if matches!(sample.stage, Stage::Denoise | Stage::Decode | Stage::Finalizing) => {
+                    ((sample.steps + 1) * 100 / (u64::from(sample.total) + 2)).min(99) as u8
+                }
+                _ => 0,
+            };
+        }
+        VideoJobView {
+            record,
+            live: Some(VideoProgress {
+                stage: sample.stage,
+                completed_steps: sample.steps,
+                total_steps: sample.total,
+                estimated_seconds_remaining: remaining,
+            }),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -262,6 +315,7 @@ impl VideoStore {
     fn register_active(
         &self,
         record: VideoJobRecord,
+        job: Arc<Job>,
         cancel_flag: Arc<AtomicBool>,
         cancel_notify: Arc<tokio::sync::Notify>,
     ) -> std::io::Result<Arc<AtomicBool>> {
@@ -270,6 +324,7 @@ impl VideoStore {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).insert(
             record.id.clone(),
             ActiveVideoJob {
+                job,
                 record,
                 cancel_flag,
                 cancel_notify,
@@ -277,19 +332,6 @@ impl VideoStore {
             },
         );
         Ok(deleted)
-    }
-
-    fn update_progress(&self, id: &str, step: u32, total_steps: u32) {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(job) = active.get_mut(id) {
-            job.record.status = VideoJobStatus::InProgress;
-            let pct = if total_steps > 0 {
-                ((u64::from(step) * 99) / u64::from(total_steps)).min(99) as u8
-            } else {
-                0
-            };
-            job.record.progress = job.record.progress.max(pct);
-        }
     }
 
     fn persist_completed_job(&self, id: &str, mp4_bytes: &[u8], deleted: &AtomicBool) -> bool {
@@ -371,7 +413,7 @@ impl VideoStore {
         }
         let Some(mut record) = ({
             let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            active.get(id).map(|j| j.record.clone())
+            active.get(id).map(|j| j.view().record)
         }) else {
             return;
         };
@@ -404,7 +446,7 @@ impl VideoStore {
         }
     }
 
-    pub(super) fn get(&self, id: &str) -> Option<VideoJobRecord> {
+    pub(super) fn get(&self, id: &str) -> Option<VideoJobView> {
         if !is_valid_video_id(id) {
             return None;
         }
@@ -414,13 +456,13 @@ impl VideoStore {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
         {
-            return Some(job.record.clone());
+            return Some(job.view());
         }
-        self.read_record_from_disk(id)
+        self.read_record_from_disk(id).map(|record| VideoJobView { record, live: None })
     }
 
-    pub(super) fn list(&self) -> Vec<VideoJobRecord> {
-        let mut by_id: HashMap<String, VideoJobRecord> = HashMap::new();
+    pub(super) fn list(&self) -> Vec<VideoJobView> {
+        let mut by_id: HashMap<String, VideoJobView> = HashMap::new();
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -433,15 +475,16 @@ impl VideoStore {
                 if let Ok(bytes) = fs::read(&path)
                     && let Ok(record) = serde_json::from_slice::<VideoJobRecord>(&bytes)
                 {
-                    by_id.insert(record.id.clone(), record);
+                    by_id.insert(record.id.clone(), VideoJobView { record, live: None });
                 }
             }
         }
         for (id, job) in self.active.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            by_id.insert(id.clone(), job.record.clone());
+            by_id.insert(id.clone(), job.view());
         }
-        let mut items: Vec<VideoJobRecord> = by_id.into_values().collect();
-        items.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        let mut items: Vec<VideoJobView> = by_id.into_values().collect();
+        items.sort_by(|a, b| b.record.created_at.cmp(&a.record.created_at)
+            .then_with(|| b.record.id.cmp(&a.record.id)));
         items
     }
 
@@ -1564,10 +1607,11 @@ async fn register_and_spawn_video_job(
     tokio::spawn(async move {
         let _ingress_guard = ingress_guard;
         let reg_store = store.clone();
+        let job = generation.job.clone();
         let reg_cancel_flag = cancel_flag.clone();
         let reg_cancel_notify = cancel_notify.clone();
         let reg_result = tokio::task::spawn_blocking(move || {
-            reg_store.register_active(record, reg_cancel_flag, reg_cancel_notify)
+            reg_store.register_active(record, job, reg_cancel_flag, reg_cancel_notify)
         })
         .await;
         let deleted = match reg_result {
@@ -1656,9 +1700,7 @@ async fn drive_video_job(
             ev = generation.events.recv() => ev,
         };
         match next_event {
-            Some(DiffusionEvent::Progress { step, total_steps }) => {
-                store.update_progress(&id, step, total_steps);
-            }
+            Some(DiffusionEvent::Progress { .. }) => continue,
             Some(DiffusionEvent::CompletedVideo(video)) => {
                 break video;
             }
@@ -1916,10 +1958,10 @@ pub(super) async fn content(
 
     let lookup_id = id.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let Some(record) = store.get(&lookup_id) else {
+        let Some(view) = store.get(&lookup_id) else {
             return Err((StatusCode::NOT_FOUND, format!("video '{lookup_id}' not found")));
         };
-        match record.status {
+        match view.record.status {
             VideoJobStatus::Queued | VideoJobStatus::InProgress => {
                 return Err((
                     StatusCode::CONFLICT,
@@ -2076,6 +2118,8 @@ mod tests {
     use super::*;
     use crate::model::{Modality, contract::OutputKind};
 
+    use super::super::media::test_video_job as video_job;
+
     fn test_video_caps() -> CoreCapabilities {
         CoreCapabilities {
             input_modalities: vec![Modality::Text],
@@ -2181,8 +2225,8 @@ mod tests {
         let reopened =
             VideoStore::open_with_limits(dir.clone(), 1200, Duration::from_secs(3600)).unwrap();
         let recovered = reopened.get("vid_stale").unwrap();
-        assert_eq!(recovered.status, VideoJobStatus::Failed);
-        assert_eq!(recovered.error.unwrap().code, "server_restarted");
+        assert_eq!(recovered.record.status, VideoJobStatus::Failed);
+        assert_eq!(recovered.record.error.unwrap().code, "server_restarted");
 
         // Reject path traversal IDs.
         assert!(!is_valid_video_id("../escape"));
@@ -2202,13 +2246,23 @@ mod tests {
             completed_at: None,
             error: None,
         };
+        let job = video_job();
         let del1 = reopened
             .register_active(
                 rec1,
+                job.clone(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
             .unwrap();
+        job.admitted();
+        job.completed(crate::execution::GraphKind::DiffusionEncode, 0);
+        job.completed(crate::execution::GraphKind::DiffusionDenoise, 8);
+        let view = serde_json::to_value(reopened.get("vid_old").unwrap()).unwrap();
+        assert_eq!(view["stage"], "decode");
+        assert_eq!(view["completed_steps"], 8);
+        assert_eq!(view["progress"], 90);
+        assert!(view.get("estimated_seconds_remaining").is_none());
         assert!(reopened.persist_completed_job("vid_old", &vec![0u8; 700], &del1));
         reopened.maybe_sweep();
         std::thread::sleep(Duration::from_millis(20));
@@ -2228,6 +2282,7 @@ mod tests {
         let del2 = reopened
             .register_active(
                 rec2,
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
@@ -2875,7 +2930,7 @@ mod tests {
             "recover_on_startup() must remove leftover .mp4 for interrupted jobs"
         );
         let recovered = reopened.get("vid_stale_001").unwrap();
-        assert_eq!(recovered.status, VideoJobStatus::Failed);
+        assert_eq!(recovered.record.status, VideoJobStatus::Failed);
 
         // 3. Racing delete() against fail_job() must never resurrect <id>.json on disk.
         let rec = VideoJobRecord {
@@ -2893,7 +2948,7 @@ mod tests {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let deleted = reopened
-            .register_active(rec, cancel_flag, cancel_notify)
+            .register_active(rec, video_job(), cancel_flag, cancel_notify)
             .unwrap();
         // Simulate delete() setting deleted=true and unlinking files while fail_job runs.
         assert!(reopened.delete("vid_race_001"));
@@ -3097,6 +3152,7 @@ mod tests {
         let del1 = store
             .register_active(
                 rec1,
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
@@ -3126,7 +3182,7 @@ mod tests {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let _del2 = store
-            .register_active(rec2, cancel_flag.clone(), cancel_notify.clone())
+            .register_active(rec2, video_job(), cancel_flag.clone(), cancel_notify.clone())
             .unwrap();
         assert!(store.delete("vid_cancel_001"));
         assert!(cancel_flag.load(Ordering::Acquire));
@@ -3743,6 +3799,7 @@ mod tests {
         let del = store
             .register_active(
                 rec,
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
@@ -3799,6 +3856,7 @@ mod tests {
         let del_keep = store
             .register_active(
                 rec_keep,
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
@@ -3822,6 +3880,7 @@ mod tests {
         let del_victim = store
             .register_active(
                 rec_victim,
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
@@ -3892,6 +3951,7 @@ mod tests {
         let del1 = store
             .register_active(
                 rec_deleted,
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
@@ -3915,6 +3975,7 @@ mod tests {
         let del2 = store
             .register_active(
                 rec_err,
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
