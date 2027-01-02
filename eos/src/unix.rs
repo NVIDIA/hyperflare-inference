@@ -124,6 +124,8 @@ enum PopulationMode {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ThpPolicy {
+    enabled: ThpEnabled,
+    defrag: ThpDefrag,
     page_size: usize,
     hpage_pmd_size: Option<usize>,
     mode: PopulationMode,
@@ -408,6 +410,8 @@ fn detect_thp_policy() -> ThpPolicy {
     let hpage_pmd_size = read_hpage_pmd_size(base_page_size);
     let mode = select_population_mode(enabled, defrag, hpage_pmd_size);
     ThpPolicy {
+        enabled,
+        defrag,
         page_size: base_page_size,
         hpage_pmd_size,
         mode,
@@ -647,15 +651,19 @@ fn populate_chunk(ptr: *mut u8, len: usize, page_size: usize) -> io::Result<()> 
     }
 }
 
-fn populate_chunks(
+fn populate_chunks_cancellable(
     ptr: *mut u8,
     len: usize,
     chunk_bytes: usize,
     page_size: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let chunk_bytes = chunk_bytes.max(page_size.max(1));
     let mut offset = 0usize;
     while offset < len {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Ok(());
+        }
         let step = (len - offset).min(chunk_bytes);
         // SAFETY: `offset + step <= len` and `offset` stays page-aligned when `ptr` and
         // `chunk_bytes` are page-aligned.
@@ -663,6 +671,15 @@ fn populate_chunks(
         offset += step;
     }
     Ok(())
+}
+
+fn populate_chunks(
+    ptr: *mut u8,
+    len: usize,
+    chunk_bytes: usize,
+    page_size: usize,
+) -> io::Result<()> {
+    populate_chunks_cancellable(ptr, len, chunk_bytes, page_size, None)
 }
 
 /// Pre-fault an arbitrary writable byte range `[ptr, ptr + len)` into resident host RAM without
@@ -720,15 +737,21 @@ pub unsafe fn prefault_writable_range(ptr: *mut u8, len: usize) -> io::Result<()
 /// whole-range `madvise` to collapse all sub-VMAs back into one VMA before CUDA or
 /// RDMA host registration.
 #[cfg(target_os = "linux")]
-fn populate_adaptive_with(
+#[allow(clippy::too_many_arguments)]
+fn populate_adaptive_with_cancel(
     base_ptr: *mut u8,
     bytes: usize,
     hpage_size: usize,
     page_size: usize,
     fallback_needs_nohugepage: bool,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     mut read_free_hugepages: impl FnMut() -> Option<u64>,
     mut read_compact_stall: impl FnMut() -> Option<u64>,
 ) -> io::Result<()> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    if is_cancelled() {
+        return Ok(());
+    }
     let base = base_ptr as usize;
     let Some(end) = base.checked_add(bytes) else {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
@@ -741,13 +764,13 @@ fn populate_adaptive_with(
         if fallback_needs_nohugepage {
             advise_range(base_ptr, bytes, libc::MADV_NOHUGEPAGE);
         }
-        return populate_chunks(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size);
+        return populate_chunks_cancellable(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size, cancel);
     };
 
     // Single exact PMD mapping: no sub-range split is needed.
     if aligned_start == base && aligned_end == end && bytes == hpage_size {
         let required = buddyinfo_required_hugepages(1, 1);
-        let low_hugepages = read_free_hugepages().is_some_and(|free| free < required);
+        let low_hugepages = read_free_hugepages().is_none_or(|free| free < required);
         if low_hugepages {
             if fallback_needs_nohugepage {
                 advise_range(base_ptr, bytes, libc::MADV_NOHUGEPAGE);
@@ -755,7 +778,7 @@ fn populate_adaptive_with(
         } else {
             advise_range(base_ptr, bytes, libc::MADV_HUGEPAGE);
         }
-        return populate_chunks(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size);
+        return populate_chunks_cancellable(base_ptr, bytes, POPULATE_CHUNK_BYTES, page_size, cancel);
     }
 
     if fallback_needs_nohugepage {
@@ -785,7 +808,10 @@ fn populate_adaptive_with(
 
     let prefix_len = aligned_start - base;
     if prefix_len > 0 {
-        populate_chunks(base_ptr, prefix_len, POPULATE_CHUNK_BYTES, page_size)?;
+        populate_chunks_cancellable(base_ptr, prefix_len, POPULATE_CHUNK_BYTES, page_size, cancel)?;
+    }
+    if is_cancelled() {
+        return Ok(());
     }
 
     let total_hugepages = ((aligned_end - aligned_start) / hpage_size) as u64;
@@ -797,10 +823,13 @@ fn populate_adaptive_with(
     let mut consecutive_compact_stalls = 0u32;
 
     while offset < interior_end {
+        if is_cancelled() {
+            return Ok(());
+        }
         let len = (interior_end - offset).min(chunk_bytes);
         let chunk_hugepages = (len / hpage_size) as u64;
         let required = buddyinfo_required_hugepages(chunk_hugepages, total_hugepages);
-        if read_free_hugepages().is_some_and(|free| free < required) {
+        if read_free_hugepages().is_none_or(|free| free < required) {
             fell_back = true;
             break;
         }
@@ -838,13 +867,19 @@ fn populate_adaptive_with(
         chunk_bytes = chunk_bytes.saturating_mul(2).min(max_chunk);
     }
 
+    if is_cancelled() {
+        return Ok(());
+    }
     if offset < bytes {
         // SAFETY: `offset < bytes` and `offset` is PMD-aligned (hence page-aligned).
         // When `fallback_needs_nohugepage` is true, the unsplit mapping already carries
         // `MADV_NOHUGEPAGE` and `[offset, bytes)` was never advised `MADV_HUGEPAGE`.
         let tail_ptr = unsafe { base_ptr.add(offset) };
         let tail_len = bytes - offset;
-        populate_chunks(tail_ptr, tail_len, POPULATE_CHUNK_BYTES, page_size)?;
+        populate_chunks_cancellable(tail_ptr, tail_len, POPULATE_CHUNK_BYTES, page_size, cancel)?;
+    }
+    if is_cancelled() {
+        return Ok(());
     }
 
     // All pages are populated writable; unify VMA flags across the whole mapping so Linux
@@ -856,6 +891,28 @@ fn populate_adaptive_with(
     };
     advise_range(base_ptr, bytes, final_advice);
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn populate_adaptive_with(
+    base_ptr: *mut u8,
+    bytes: usize,
+    hpage_size: usize,
+    page_size: usize,
+    fallback_needs_nohugepage: bool,
+    read_free_hugepages: impl FnMut() -> Option<u64>,
+    read_compact_stall: impl FnMut() -> Option<u64>,
+) -> io::Result<()> {
+    populate_adaptive_with_cancel(
+        base_ptr,
+        bytes,
+        hpage_size,
+        page_size,
+        fallback_needs_nohugepage,
+        None,
+        read_free_hugepages,
+        read_compact_stall,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -923,24 +980,117 @@ pub fn map_host(bytes: usize) -> io::Result<usize> {
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn population_mode_allows_nonblocking_thp_prefault(mode: PopulationMode) -> bool {
-    matches!(
-        mode,
-        PopulationMode::EagerHugepage | PopulationMode::KernelDefaultOpportunistic
-    )
+fn select_mapped_host_prefault_mode(
+    enabled: ThpEnabled,
+    defrag: ThpDefrag,
+    hpage_pmd_size: Option<usize>,
+) -> crate::MappedHostPrefaultMode {
+    // Fail closed when THP sysfs is absent, unreadable, or unrecognized so kernels without
+    // CONFIG_TRANSPARENT_HUGEPAGE or restricted containers keep conservative no-op behavior.
+    if matches!(enabled, ThpEnabled::Never | ThpEnabled::Unknown)
+        || matches!(defrag, ThpDefrag::Unknown)
+        || hpage_pmd_size.is_none()
+    {
+        return crate::MappedHostPrefaultMode::Disabled;
+    }
+    match select_population_mode(enabled, defrag, hpage_pmd_size) {
+        PopulationMode::EagerHugepage | PopulationMode::KernelDefaultOpportunistic => {
+            crate::MappedHostPrefaultMode::ParallelNonblocking
+        }
+        PopulationMode::AdaptiveHugepage { .. } => crate::MappedHostPrefaultMode::Adaptive,
+        PopulationMode::BasePages => crate::MappedHostPrefaultMode::Disabled,
+    }
+}
+
+/// Select the `MappedHost` pre-faulting strategy from the host's Linux THP sysfs policy.
+///
+/// Always returns [`MappedHostPrefaultMode::Disabled`] on non-Linux targets or when Linux THP
+/// sysfs is absent, unreadable, or unrecognized.
+pub fn mapped_host_prefault_mode() -> crate::MappedHostPrefaultMode {
+    #[cfg(target_os = "linux")]
+    {
+        let policy = detect_thp_policy();
+        select_mapped_host_prefault_mode(policy.enabled, policy.defrag, policy.hpage_pmd_size)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::MappedHostPrefaultMode::Disabled
+    }
 }
 
 /// Reports whether Linux transparent huge page faults are non-blocking and active on this host,
 /// meaning eager hugepage-strided pre-faulting can populate PMDs without triggering synchronous
 /// direct reclaim or compaction stalls. Always returns `false` on non-Linux targets.
 pub fn thp_prefault_is_nonblocking() -> bool {
+    mapped_host_prefault_mode() == crate::MappedHostPrefaultMode::ParallelNonblocking
+}
+
+/// Populate already-mapped Linux anonymous spans using buddy-gated adaptive THP
+/// (`MADV_HUGEPAGE` + `MADV_POPULATE_WRITE`) while preserving a single merged VMA per span for
+/// subsequent CUDA or RDMA host registration.
+///
+/// No-op when the host's THP policy is not [`MappedHostPrefaultMode::Adaptive`] (including
+/// unknown/unreadable THP sysfs) or on non-Linux targets.
+///
+/// When `cancel` becomes `true` before completion, this function returns `Ok(())` immediately
+/// without running the final unifying `madvise` pass; cancelled callers must unmap the spans
+/// rather than registering them with CUDA or RDMA.
+///
+/// # Safety
+///
+/// For every `(address, bytes)` in `spans` with `address != 0 && bytes > 0`,
+/// `[address, address + bytes)` must be a live, writable, page-aligned private anonymous
+/// mapping owned by the caller.
+pub unsafe fn populate_mapped_host_adaptive(
+    spans: &[(usize, usize)],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        population_mode_allows_nonblocking_thp_prefault(detect_thp_policy().mode)
+        if spans.is_empty() || cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let policy = detect_thp_policy();
+        if select_mapped_host_prefault_mode(policy.enabled, policy.defrag, policy.hpage_pmd_size)
+            != crate::MappedHostPrefaultMode::Adaptive
+        {
+            return Ok(());
+        }
+        let PopulationMode::AdaptiveHugepage {
+            fallback_needs_nohugepage,
+        } = policy.mode
+        else {
+            return Ok(());
+        };
+        let hpage_size = policy
+            .hpage_pmd_size
+            .expect("adaptive mode requires validated hpage_pmd_size");
+        let page_size = policy.page_size.max(1);
+        let allowed_nodes = read_mems_allowed_list();
+        for &(address, bytes) in spans {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            if address == 0 || bytes == 0 {
+                continue;
+            }
+            populate_adaptive_with_cancel(
+                address as *mut u8,
+                bytes,
+                hpage_size,
+                page_size,
+                fallback_needs_nohugepage,
+                Some(cancel),
+                || read_buddyinfo_free_hugepages(hpage_size, page_size, allowed_nodes.as_deref()),
+                read_compact_stall,
+            )?;
+        }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        false
+        let _ = (spans, cancel);
+        Ok(())
     }
 }
 
@@ -2733,6 +2883,8 @@ VmFlags: rd wr mr mw me ac hg sd
             std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").is_ok();
 
         let eager_policy = ThpPolicy {
+            enabled: ThpEnabled::Madvise,
+            defrag: ThpDefrag::Never,
             page_size: base_page,
             hpage_pmd_size: Some(2 << 20),
             mode: PopulationMode::EagerHugepage,
@@ -2752,6 +2904,8 @@ VmFlags: rd wr mr mw me ac hg sd
         unsafe { unmap_host(eager_addr, bytes) };
 
         let base_policy = ThpPolicy {
+            enabled: ThpEnabled::Never,
+            defrag: ThpDefrag::Never,
             page_size: base_page,
             hpage_pmd_size: None,
             mode: PopulationMode::BasePages,
@@ -2855,27 +3009,205 @@ VmFlags: rd wr mr mw me ac hg sd
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn thp_prefault_is_nonblocking_only_for_nonblocking_hugepage_modes() {
-        assert!(population_mode_allows_nonblocking_thp_prefault(
-            PopulationMode::EagerHugepage
-        ));
-        assert!(population_mode_allows_nonblocking_thp_prefault(
-            PopulationMode::KernelDefaultOpportunistic
-        ));
-        assert!(!population_mode_allows_nonblocking_thp_prefault(
-            PopulationMode::BasePages
-        ));
-        assert!(!population_mode_allows_nonblocking_thp_prefault(
-            PopulationMode::AdaptiveHugepage {
-                fallback_needs_nohugepage: false,
+    fn populate_adaptive_with_cancel_stops_before_touching_when_cancelled() {
+        use std::sync::atomic::AtomicBool;
+
+        let hpage_size = 2 << 20;
+        let bytes = 4 << 20;
+        let mapping = MappingGuard::map(bytes).unwrap();
+        let cancel = AtomicBool::new(true);
+        let mut buddy_reads = 0usize;
+        populate_adaptive_with_cancel(
+            mapping.ptr().cast::<u8>(),
+            bytes,
+            hpage_size,
+            page_size().max(1),
+            false,
+            Some(&cancel),
+            || {
+                buddy_reads += 1;
+                Some(128)
+            },
+            || Some(0),
+        )
+        .unwrap();
+        assert_eq!(buddy_reads, 0, "cancelled call must not fault or probe buddyinfo");
+
+        // Cancellation triggered mid-loop stops before populating subsequent chunks.
+        let mid_cancel = AtomicBool::new(false);
+        let mut mid_buddy_reads = 0usize;
+        populate_adaptive_with_cancel(
+            mapping.ptr().cast::<u8>(),
+            bytes,
+            hpage_size,
+            page_size().max(1),
+            false,
+            Some(&mid_cancel),
+            || {
+                mid_buddy_reads += 1;
+                mid_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(128)
+            },
+            || Some(0),
+        )
+        .unwrap();
+        assert_eq!(
+            mid_buddy_reads, 1,
+            "mid-loop cancellation must stop after the active chunk"
+        );
+
+        // Zero-length or null spans to `populate_mapped_host_adaptive` succeed without touching memory.
+        let active = AtomicBool::new(false);
+        unsafe {
+            populate_mapped_host_adaptive(&[], &active).unwrap();
+            populate_mapped_host_adaptive(&[(0, bytes), (mapping.ptr() as usize, 0)], &active)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn select_mapped_host_prefault_mode_fails_closed_on_unknown_and_missing_pmd() {
+        use crate::MappedHostPrefaultMode as Mode;
+
+        let pmd = Some(2 << 20);
+        let all_enabled = [
+            ThpEnabled::Always,
+            ThpEnabled::Madvise,
+            ThpEnabled::Never,
+            ThpEnabled::Unknown,
+        ];
+        let all_defrag = [
+            ThpDefrag::Always,
+            ThpDefrag::Defer,
+            ThpDefrag::DeferPlusMadvise,
+            ThpDefrag::Madvise,
+            ThpDefrag::Never,
+            ThpDefrag::Unknown,
+        ];
+
+        for enabled in all_enabled {
+            for defrag in all_defrag {
+                assert_eq!(
+                    select_mapped_host_prefault_mode(enabled, defrag, None),
+                    Mode::Disabled,
+                    "missing PMD must disable prefaulting for ({enabled:?}, {defrag:?})"
+                );
+                let expected = match (enabled, defrag) {
+                    (ThpEnabled::Never | ThpEnabled::Unknown, _) | (_, ThpDefrag::Unknown) => {
+                        Mode::Disabled
+                    }
+                    (ThpEnabled::Always | ThpEnabled::Madvise, ThpDefrag::Never | ThpDefrag::Defer)
+                    | (
+                        ThpEnabled::Always,
+                        ThpDefrag::Madvise | ThpDefrag::DeferPlusMadvise,
+                    ) => Mode::ParallelNonblocking,
+                    (
+                        ThpEnabled::Madvise,
+                        ThpDefrag::Madvise | ThpDefrag::Always | ThpDefrag::DeferPlusMadvise,
+                    )
+                    | (ThpEnabled::Always, ThpDefrag::Always) => Mode::Adaptive,
+                };
+                assert_eq!(
+                    select_mapped_host_prefault_mode(enabled, defrag, pmd),
+                    expected,
+                    "unexpected MappedHostPrefaultMode for ({enabled:?}, {defrag:?})"
+                );
             }
-        ));
-        assert!(!population_mode_allows_nonblocking_thp_prefault(
-            PopulationMode::AdaptiveHugepage {
-                fallback_needs_nohugepage: true,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn populate_adaptive_fails_closed_when_buddyinfo_is_unreadable() {
+        let base_page = page_size().max(1);
+        let stride = read_hpage_pmd_size(base_page)
+            .filter(|&size| size <= (16 << 20))
+            .unwrap_or(2 << 20)
+            .max(base_page * 2);
+
+        // Multi-PMD span: unreadable buddyinfo (`None`) falls back immediately on first chunk,
+        // never requests `MADV_HUGEPAGE`, and finishes with `MADV_NOHUGEPAGE` on a single VMA.
+        let bytes = 3 * stride;
+        let mut buddy_checks = 0usize;
+        let mut stall_checks = 0usize;
+        let mapping = MappingGuard::map(bytes).unwrap();
+        populate_adaptive_with_cancel(
+            mapping.ptr().cast::<u8>(),
+            bytes,
+            stride,
+            base_page,
+            true,
+            None,
+            || {
+                buddy_checks += 1;
+                None
+            },
+            || {
+                stall_checks += 1;
+                Some(0)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            buddy_checks, 1,
+            "unreadable buddyinfo must fall back on first chunk without retrying"
+        );
+        assert_eq!(
+            stall_checks, 0,
+            "unreadable buddyinfo must not issue MADV_HUGEPAGE chunk population"
+        );
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let start = mapping.ptr() as usize;
+            let end = start + bytes;
+            let matching = parse_smaps_intersecting_vmas(&smaps, start, end);
+            assert_eq!(matching.len(), 1, "fallback must keep a single merged VMA");
+            if let Some(flags) = &matching[0].vm_flags {
+                assert!(
+                    !flags.iter().any(|f| f == "hg"),
+                    "unreadable buddyinfo must not leave VM_HUGEPAGE set: {flags:?}"
+                );
             }
-        ));
+        }
+
+        // Single exact PMD span (PMD-aligned): unreadable buddyinfo (`None`) also fails closed to
+        // base pages without setting `VM_HUGEPAGE`.
+        let single_mapping = MappingGuard::map(2 * stride).unwrap();
+        let single_base = (single_mapping.ptr() as usize)
+            .checked_next_multiple_of(stride)
+            .expect("PMD-aligned address inside 2*stride mapping");
+        let single_ptr = single_base as *mut u8;
+        let mut single_buddy_checks = 0usize;
+        populate_adaptive_with_cancel(
+            single_ptr,
+            stride,
+            stride,
+            base_page,
+            true,
+            None,
+            || {
+                single_buddy_checks += 1;
+                None
+            },
+            || Some(0),
+        )
+        .unwrap();
+        assert_eq!(single_buddy_checks, 1);
+        if let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") {
+            let start = single_base;
+            let end = start + stride;
+            let matching = parse_smaps_intersecting_vmas(&smaps, start, end);
+            assert!(!matching.is_empty());
+            for vma in &matching {
+                if let Some(flags) = &vma.vm_flags {
+                    assert!(
+                        !flags.iter().any(|f| f == "hg"),
+                        "single-PMD unreadable buddyinfo must not leave VM_HUGEPAGE set: {flags:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -968,9 +968,17 @@ device weight uploads. Fixed `MappedHost` spans round outward to the serving
 kernel's page size before coalescing so a core exported on a smaller-page host
 maps on a larger-page kernel; same-flag spans that then overlap or touch share
 one VMA and a single registration plan, and overlapping spans with different
-registration flags are rejected. Linux `MADV_HUGEPAGE` advice and ordered
-2 MiB-strided pre-faulting run only when Linux transparent huge page policy is
-non-blocking (matching `eos::map_host`). Host registration runs in `512 MiB`-aligned
+registration flags are rejected. When Linux transparent huge page policy is
+non-blocking (or opportunistic under `enabled=always`), `reserve_mapped_host_vmas`
+advises `MADV_HUGEPAGE` where non-blocking and `finalize_mapped_host_vmas` runs
+ordered 2 MiB-strided parallel pre-faulting in package allocation order (matching
+`eos::map_host`). When Linux uses synchronous defrag (`madvise`, `always`, or
+`defer+madvise` with known `enabled` in `{always, madvise}`),
+`finalize_mapped_host_vmas` populates each coalesced fixed span in package
+allocation order through `eos`'s buddy-gated adaptive `MADV_HUGEPAGE` +
+`MADV_POPULATE_WRITE` path (failing closed when THP sysfs or `/proc/buddyinfo` is
+unreadable), unifying VMA flags into a single merged VMA per span before
+`cuMemHostRegister_v2`. Host registration runs in `512 MiB`-aligned
 chunks
 (extending any cut that splits a `MappedHost` allocation to that allocation's
 page-aligned end before resynchronizing to the next `512 MiB` boundary, because
