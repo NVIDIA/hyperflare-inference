@@ -1329,6 +1329,7 @@ fn collect_lower_files_deleted_by_opaque_dir(
     repo_root: &Path,
     upper_dir: &Path,
     rel_dir: &Path,
+    upper_dir_exists: bool,
     gitignore: Option<&Gitignore>,
     seen_paths: &mut BTreeSet<String>,
     out: &mut Vec<RawFileChange>,
@@ -1354,18 +1355,43 @@ fn collect_lower_files_deleted_by_opaque_dir(
             if is_ignored_rel(repo_root, &rel, true, gitignore) {
                 continue;
             }
+            let child_upper_dir_exists = if upper_dir_exists {
+                let upper_child = upper_dir.join(&rel);
+                match fs::symlink_metadata(&upper_child) {
+                    Ok(upper_meta) if !is_overlay_whiteout_meta(&upper_meta) => {
+                        if upper_meta.is_file() || upper_meta.file_type().is_symlink() {
+                            // `walk_overlay_upper` emits the replacing file/symlink at `rel`, and
+                            // `apply_entry_state` removes the old directory; never traverse through
+                            // an upper symlink or emit conflicting child deletions beneath `rel`.
+                            continue;
+                        }
+                        upper_meta.is_dir()
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
             collect_lower_files_deleted_by_opaque_dir(
-                repo_root, upper_dir, &rel, gitignore, seen_paths, out,
+                repo_root,
+                upper_dir,
+                &rel,
+                child_upper_dir_exists,
+                gitignore,
+                seen_paths,
+                out,
             )?;
         } else if meta.is_file() || meta.file_type().is_symlink() {
             if is_ignored_rel(repo_root, &rel, false, gitignore) {
                 continue;
             }
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            let upper_path = upper_dir.join(&rel);
-            let recreated_as_entry = fs::symlink_metadata(&upper_path).is_ok_and(|m| {
-                (m.is_file() || m.file_type().is_symlink()) && !is_overlay_whiteout(&upper_path)
-            });
+            let recreated_as_entry = upper_dir_exists && {
+                let upper_path = upper_dir.join(&rel);
+                fs::symlink_metadata(&upper_path).is_ok_and(|m| {
+                    (m.is_file() || m.file_type().is_symlink()) && !is_overlay_whiteout_meta(&m)
+                })
+            };
             if !recreated_as_entry && seen_paths.insert(rel_str.clone()) {
                 let before = read_entry_state(&lower_path, &meta);
                 out.push(RawFileChange {
@@ -1415,7 +1441,7 @@ fn walk_overlay_upper(
                     continue;
                 }
                 collect_lower_files_deleted_by_opaque_dir(
-                    repo_root, upper_dir, &rel, gitignore, seen_paths, out,
+                    repo_root, upper_dir, &rel, false, gitignore, seen_paths, out,
                 )?;
             } else if lower_meta.is_file() || lower_meta.file_type().is_symlink() {
                 if is_ignored_rel(repo_root, &rel, false, gitignore) {
@@ -1444,7 +1470,7 @@ fn walk_overlay_upper(
                     Ok(lower_meta) if lower_meta.is_dir() => {
                         if is_overlay_opaque_dir(&upper_path) {
                             collect_lower_files_deleted_by_opaque_dir(
-                                repo_root, upper_dir, &rel, gitignore, seen_paths, out,
+                                repo_root, upper_dir, &rel, true, gitignore, seen_paths, out,
                             )?;
                         }
                         true
@@ -2627,6 +2653,7 @@ mod tests {
             repo.path(),
             upper.path(),
             Path::new("sub"),
+            true,
             None,
             &mut seen,
             &mut out,
@@ -2635,6 +2662,30 @@ mod tests {
         assert!(
             out.is_empty(),
             "opaque-dir scan must not leak external entries through a symlink"
+        );
+
+        // apply_overlay_subtree with is_repo_root=false must refuse a symlink dest_dir.
+        fs::write(upper.path().join("evil.txt"), "pwned\n").unwrap();
+        let mut git_promoted = false;
+        let err = apply_overlay_subtree(
+            upper.path(),
+            &repo.path().join("sub"),
+            false,
+            &mut git_promoted,
+        )
+        .expect_err("apply_overlay_subtree must fail closed on symlink dest_dir");
+        assert!(
+            matches!(err, WorkspaceError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied, got {err:?}"
+        );
+        assert!(!outside.path().join("evil.txt").exists());
+        assert_eq!(
+            fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
+            "top-secret\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("victim.txt")).unwrap(),
+            "keep-me\n"
         );
 
         // apply_entry_state must fail closed on writes, nested writes, and deletions through a
@@ -2969,6 +3020,198 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside.path().join("a.txt")).unwrap(),
             "outside-a\n"
+        );
+
+        // 4. Single-worker merge_workspaces_into_repo (apply_accepted_overlay ->
+        //    apply_overlay_subtree) replacing pre-existing `sub -> outside` with a real directory.
+        let repo_single = TempDir::new().unwrap();
+        init_git_repo(repo_single.path());
+        std::os::unix::fs::symlink(outside.path(), repo_single.path().join("sub")).unwrap();
+        let ws_single = backend.create_branch(repo_single.path(), 5).unwrap();
+        let mut es = ws_single.tool_executor(logs.path().to_path_buf());
+        let shs = es
+            .shell(
+                "single-replace-symlink",
+                "rm sub && mkdir sub && printf 'single-a\\n' > sub/a.txt",
+                None,
+                Some(15),
+                &AllowAllAuthorizer,
+                ShellStreamHooks::default(),
+            )
+            .await;
+        assert!(!shs.is_error, "single-worker shell failed: {}", shs.content);
+        let single_merged =
+            merge_workspaces_into_repo(repo_single.path(), &[("worker-1".into(), &ws_single)])
+                .unwrap();
+        drop(ws_single);
+        assert!(single_merged.conflicts.is_empty(), "{:?}", single_merged.conflicts);
+        let sub_meta = fs::symlink_metadata(repo_single.path().join("sub")).unwrap();
+        assert!(sub_meta.is_dir() && !sub_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_to_string(repo_single.path().join("sub/a.txt")).unwrap(),
+            "single-a\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("secret.txt")).unwrap(),
+            "outside-secret\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outside.path().join("a.txt")).unwrap(),
+            "outside-a\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn opaque_dir_replacing_lower_subdir_with_file_or_symlink_never_traverses_or_conflicts() {
+        let outside_with_match = TempDir::new().unwrap();
+        let outside_empty = TempDir::new().unwrap();
+        fs::write(outside_with_match.path().join("old.txt"), "outside-old\n").unwrap();
+        fs::write(outside_with_match.path().join("keep.txt"), "outside-keep\n").unwrap();
+
+        let logs = TempDir::new().unwrap();
+        let backend = OverlayfsBackend;
+        let probe = TempDir::new().unwrap();
+        init_git_repo(probe.path());
+        if let Err(reason) = OverlayfsBackend::is_available_for(probe.path()) {
+            eprintln!("skipping overlayfs test: {reason}");
+            return;
+        }
+
+        // 1. `rm -rf dir && mkdir dir && echo x > dir/sub` across diff(), promote_to_repo(), and
+        //    2-worker merge_workspaces_into_repo() must emit only `dir/sub` (no conflicting child
+        //    deletion `dir/sub/old.txt`).
+        for use_promote in [true, false] {
+            let repo = TempDir::new().unwrap();
+            init_git_repo(repo.path());
+            fs::create_dir_all(repo.path().join("dir/sub")).unwrap();
+            fs::write(repo.path().join("dir/sub/old.txt"), "lower-old\n").unwrap();
+
+            let w1 = backend.create_branch(repo.path(), 0).unwrap();
+            let mut e1 = w1.tool_executor(logs.path().to_path_buf());
+            let sh = e1
+                .shell(
+                    "opaque-dir-to-file",
+                    "rm -rf dir && mkdir dir && printf 'x\\n' > dir/sub",
+                    None,
+                    Some(15),
+                    &AllowAllAuthorizer,
+                    ShellStreamHooks::default(),
+                )
+                .await;
+            assert!(!sh.is_error, "shell failed: {}", sh.content);
+
+            let diff = w1.diff().unwrap();
+            assert!(
+                diff.files.iter().any(|f| f.rel_path == "dir/sub"),
+                "expected dir/sub in diff: {:?}",
+                diff.files
+            );
+            assert!(
+                !diff.files.iter().any(|f| f.rel_path == "dir/sub/old.txt"),
+                "must not emit child deletion beneath replaced file dir/sub: {:?}",
+                diff.files
+            );
+
+            if use_promote {
+                w1.promote_to_repo().unwrap();
+                drop(w1);
+            } else {
+                let w2 = backend.create_branch(repo.path(), 1).unwrap();
+                let mut e2 = w2.tool_executor(logs.path().to_path_buf());
+                assert!(
+                    !e2.write("keep.txt", "keep-w2\n", &AllowAllAuthorizer)
+                        .await
+                        .is_error
+                );
+                let merged = merge_workspaces_into_repo(
+                    repo.path(),
+                    &[("worker-1".into(), &w1), ("worker-2".into(), &w2)],
+                )
+                .unwrap();
+                drop(w1);
+                drop(w2);
+                assert!(
+                    merged.conflicts.is_empty(),
+                    "opaque dir replacing subdir with file must not self-conflict: {:?}",
+                    merged.conflicts
+                );
+            }
+            assert!(fs::symlink_metadata(repo.path().join("dir/sub")).unwrap().is_file());
+            assert_eq!(fs::read_to_string(repo.path().join("dir/sub")).unwrap(), "x\n");
+        }
+
+        // 2. `rm -rf dir && mkdir dir && ln -s <outside> dir/sub` with `<outside>/old.txt` both
+        //    present and absent, across diff(), promote_to_repo(), and 2-worker merge.
+        for outside_dir in [outside_with_match.path(), outside_empty.path()] {
+            for use_promote in [true, false] {
+                let repo = TempDir::new().unwrap();
+                init_git_repo(repo.path());
+                fs::create_dir_all(repo.path().join("dir/sub")).unwrap();
+                fs::write(repo.path().join("dir/sub/old.txt"), "lower-old\n").unwrap();
+
+                let w1 = backend.create_branch(repo.path(), 2).unwrap();
+                let mut e1 = w1.tool_executor(logs.path().to_path_buf());
+                let outside_str = outside_dir.to_string_lossy();
+                let sh = e1
+                    .shell(
+                        "opaque-dir-to-symlink",
+                        &format!("rm -rf dir && mkdir dir && ln -s '{outside_str}' dir/sub"),
+                        None,
+                        Some(15),
+                        &AllowAllAuthorizer,
+                        ShellStreamHooks::default(),
+                    )
+                    .await;
+                assert!(!sh.is_error, "shell failed: {}", sh.content);
+
+                let diff = w1.diff().unwrap();
+                assert!(diff.files.iter().any(|f| f.rel_path == "dir/sub"));
+                assert!(
+                    !diff.files.iter().any(|f| f.rel_path == "dir/sub/old.txt"),
+                    "must not traverse upper symlink dir/sub or emit child deletion: {:?}",
+                    diff.files
+                );
+
+                if use_promote {
+                    w1.promote_to_repo().unwrap();
+                    drop(w1);
+                } else {
+                    let w2 = backend.create_branch(repo.path(), 3).unwrap();
+                    let mut e2 = w2.tool_executor(logs.path().to_path_buf());
+                    assert!(
+                        !e2.write("keep.txt", "keep-w2\n", &AllowAllAuthorizer)
+                            .await
+                            .is_error
+                    );
+                    let merged = merge_workspaces_into_repo(
+                        repo.path(),
+                        &[("worker-1".into(), &w1), ("worker-2".into(), &w2)],
+                    )
+                    .unwrap();
+                    drop(w1);
+                    drop(w2);
+                    assert!(
+                        merged.conflicts.is_empty(),
+                        "opaque dir replacing subdir with symlink must not self-conflict: {:?}",
+                        merged.conflicts
+                    );
+                }
+
+                let link_meta = fs::symlink_metadata(repo.path().join("dir/sub")).unwrap();
+                assert!(link_meta.file_type().is_symlink());
+                assert_eq!(fs::read_link(repo.path().join("dir/sub")).unwrap(), outside_dir);
+            }
+        }
+
+        // External files remain untouched throughout all symlink-replacement cases.
+        assert_eq!(
+            fs::read_to_string(outside_with_match.path().join("old.txt")).unwrap(),
+            "outside-old\n"
+        );
+        assert_eq!(
+            fs::read_to_string(outside_with_match.path().join("keep.txt")).unwrap(),
+            "outside-keep\n"
         );
     }
 }
