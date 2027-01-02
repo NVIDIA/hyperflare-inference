@@ -2131,6 +2131,10 @@ impl Run {
         if options.memory_limit.is_none() {
             options.memory_limit = self.server.config_memory_limit;
         }
+        if !self.adapter_dirs.is_empty() {
+            options.adapter_transient_headroom_bytes =
+                flare_helios::runtime_core::DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES;
+        }
         options
     }
 }
@@ -2348,6 +2352,7 @@ impl ServingOptions {
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             cluster_rank,
             stream_priority: self.cuda_stream_priority.unwrap_or_default(),
+            adapter_transient_headroom_bytes: 0,
         }
     }
 }
@@ -5320,6 +5325,18 @@ mod cache_cli_tests {
         assert!(opts.windows(2).any(|w| w == ["--adapter-dir", "/srv/adapters-a"]));
         assert!(opts.windows(2).any(|w| w == ["--adapter-dir", "/srv/adapters-b"]));
         assert_eq!(run.run_args().adapter_dirs, run.adapter_dirs);
+        assert_eq!(
+            run.run_args().load_options().adapter_transient_headroom_bytes,
+            flare_helios::runtime_core::DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES
+        );
+        let parsed_no_adapters = Cli::try_parse_from(["flare", "run", "model.core"]).unwrap();
+        let Command::Run(run_no_adapters) = parsed_no_adapters.command else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            run_no_adapters.load_options().adapter_transient_headroom_bytes,
+            0
+        );
 
         let parsed_default_json =
             Cli::try_parse_from(["flare", "models", "adapters", "--json"]).unwrap();

@@ -607,8 +607,19 @@ rank budget. Discrete GPUs use free CUDA device memory. Integrated GPUs share
 one host budget, bounded on Linux by `MemAvailable` and the CUDA device total.
 
 Automatic and greedy sizing retain the 64 MiB driver margin, the core reserve,
-and any unified-memory host reserves across three probed device memory classes
-(`discrete`, `unified_dedicated`, and `unified_shared`). On `unified_shared`
+any per-rank dynamic-adapter transient headroom, and any unified-memory host
+reserves across three probed device memory classes (`discrete`,
+`unified_dedicated`, and `unified_shared`). When dynamic adapters are
+configured via `--adapter-dir`, `[paths].adapter_dirs`, or compatible adapters
+present in `<core_cache>/adapters`, pre-load deployment selection and Orbit
+placement reserve a 512 MiB per-rank default when explicit adapter directories
+are configured, and core load refines that reserve from signed adapter rank
+manifests (shared staging and ordered scratch slots by `max`, private
+allocations summed across up to 4 stacked adapters, plus 64 MiB module
+headroom, or 512 MiB when explicit directories contain no compatible adapters
+yet, and 0 when no adapters are configured or present). Stacking more than 4
+large adapters concurrently under default automatic sizing requires an explicit
+`--memory-limit`. On `unified_shared`
 hosts ([Windows RTX Spark](windows.md)), automatic sizing without
 `--memory-limit` starts the combined host and device budget at half of
 installed RAM, capped at 80% of initially free unified memory. When Windows

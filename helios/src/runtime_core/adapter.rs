@@ -26,7 +26,7 @@ use super::{
     },
     format::{Graph, Memory, invalid},
     payload::{self, DeviceLoadPlan, Files as _},
-    protection::{AuthorizedKind, Publisher, VerifiedCore},
+    protection::{AuthorizedCore, AuthorizedKind, Publisher, VerifiedCore},
     sleep::{RankVmmState, ResolvedDeviceRelocation},
 };
 use crate::{
@@ -43,6 +43,22 @@ use crate::{
         GraphKind, PatchPhase, ResolvedAdapter, canonical_scale, merge_va_ranges, union_va_ranges,
     },
 };
+
+/// CUDA VMM physical allocation granularity used for conservative pre-load adapter headroom
+/// estimation on discrete GPUs before a CUDA context is initialized (2 MiB).
+pub(crate) const ADAPTER_VMM_GRANULARITY_BYTES: u64 = 2 << 20;
+
+/// Per-rank VRAM headroom reserved for one-time CUDA module and graph-executable metadata during
+/// dynamic adapter cohort preparation.
+pub(crate) const ADAPTER_MODULE_HEADROOM_BYTES: u64 = 64 << 20;
+
+/// Default per-rank transient VRAM headroom reserved when `--adapter-dir` or
+/// `[paths].adapter_dirs` is explicitly configured but no compatible adapters are present yet.
+pub const DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES: u64 = 512 << 20;
+
+/// Maximum number of simultaneously stacked adapters whose private allocations are summed when
+/// estimating per-rank transient VRAM across a directory of compatible adapters.
+const MAX_ESTIMATED_STACKED_ADAPTERS: usize = 4;
 
 /// Publisher verification policy reused from `flare run` for authenticating adapter cores.
 #[derive(Clone, Debug)]
@@ -2251,6 +2267,405 @@ fn is_safe_ref_component(name: &str) -> bool {
     )
 }
 
+/// Classification of an adapter device allocation matching `CohortRankSession::prepare`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdapterAllocationClass {
+    Staging,
+    Private,
+    Scratch,
+}
+
+fn classify_adapter_allocation(is_private: bool, is_staging: bool) -> AdapterAllocationClass {
+    if is_staging && !is_private {
+        AdapterAllocationClass::Staging
+    } else if is_private {
+        AdapterAllocationClass::Private
+    } else {
+        AdapterAllocationClass::Scratch
+    }
+}
+
+/// Compute `(staging_bytes, scratch_slot_bytes, private_bytes)` for one adapter rank manifest
+/// using the same allocation classification (`staging`, ordered zero-payload `scratch` slots,
+/// and `private` payload/relocation/scale buffers) and VMM granularity rounding as
+/// `CohortRankSession::prepare`.
+fn estimate_rank_body_transient_bytes(
+    rank_body: &crate::core::schema::wire::RankBody,
+    model_graphs: &[super::protobuf::wire::GraphContract],
+    staging_buffer_name: &str,
+    granularity: u64,
+) -> (u64, Vec<u64>, u64) {
+    let gran = granularity.max(1);
+    let mut payload_allocs: HashSet<&str> = HashSet::new();
+    for init in &rank_body.initializers {
+        payload_allocs.insert(init.allocation.as_str());
+    }
+    for strided in &rank_body.strided_initializers {
+        for field in &strided.fields {
+            payload_allocs.insert(field.allocation.as_str());
+        }
+    }
+
+    let exec_buffers = rank_body
+        .execution
+        .as_ref()
+        .map(|exec| exec.buffers.as_slice())
+        .unwrap_or(&[]);
+
+    let mut scale_allocs: HashSet<&str> = HashSet::new();
+    for graph in model_graphs {
+        for binding in &graph.inputs {
+            if binding.source == super::protobuf::wire::ValueSource::AdapterScale as i32
+                && let Some(buf) = exec_buffers.iter().find(|b| b.name == binding.buffer)
+                && let Some(reference) = buf.reference.as_ref()
+            {
+                scale_allocs.insert(reference.allocation.as_str());
+            }
+        }
+    }
+
+    let staging_alloc_name = if staging_buffer_name.is_empty() {
+        None
+    } else {
+        exec_buffers
+            .iter()
+            .find(|b| b.name == staging_buffer_name)
+            .and_then(|b| b.reference.as_ref())
+            .map(|reference| reference.allocation.as_str())
+    };
+
+    let mut staging_bytes = 0u64;
+    let mut scratch_slots: Vec<u64> = Vec::new();
+    let mut private_bytes = 0u64;
+    for alloc in &rank_body.allocations {
+        if alloc.memory != super::protobuf::wire::Memory::Device as i32 || alloc.nbytes == 0 {
+            continue;
+        }
+        let mapped_len = alloc.nbytes.div_ceil(gran).saturating_mul(gran);
+        let is_private = payload_allocs.contains(alloc.name.as_str())
+            || !alloc.relocations.is_empty()
+            || scale_allocs.contains(alloc.name.as_str());
+        let is_staging = staging_alloc_name == Some(alloc.name.as_str());
+        match classify_adapter_allocation(is_private, is_staging) {
+            AdapterAllocationClass::Staging => {
+                staging_bytes = staging_bytes.max(mapped_len);
+            }
+            AdapterAllocationClass::Private => {
+                private_bytes = private_bytes.saturating_add(mapped_len);
+            }
+            AdapterAllocationClass::Scratch => {
+                scratch_slots.push(mapped_len);
+            }
+        }
+    }
+    (staging_bytes, scratch_slots, private_bytes)
+}
+
+/// Aggregate per-rank `(rank_id, staging_bytes, scratch_slot_bytes, private_bytes)` estimates
+/// across compatible adapters into one per-rank peak transient VRAM reservation.
+///
+/// Shared staging and each scratch slot are shared across a cohort (`max`), while private
+/// allocations sum across up to `MAX_ESTIMATED_STACKED_ADAPTERS` adapters per rank, plus
+/// `ADAPTER_MODULE_HEADROOM_BYTES` for CUDA module and graph-executable metadata.
+fn aggregate_adapter_transient_peak(
+    per_adapter_ranks: &[Vec<(u32, u64, Vec<u64>, u64)>],
+) -> u64 {
+    if per_adapter_ranks.is_empty() {
+        return 0;
+    }
+    struct RankPeak {
+        max_staging: u64,
+        max_scratch_slots: Vec<u64>,
+        privates: Vec<u64>,
+    }
+    let mut by_rank: BTreeMap<u32, RankPeak> = BTreeMap::new();
+    for adapter_ranks in per_adapter_ranks {
+        for (rank_id, staging, scratch_slots, private_bytes) in adapter_ranks {
+            let entry = by_rank.entry(*rank_id).or_insert_with(|| RankPeak {
+                max_staging: 0,
+                max_scratch_slots: Vec::new(),
+                privates: Vec::new(),
+            });
+            entry.max_staging = entry.max_staging.max(*staging);
+            for (slot_idx, &slot_bytes) in scratch_slots.iter().enumerate() {
+                if slot_idx >= entry.max_scratch_slots.len() {
+                    entry.max_scratch_slots.push(slot_bytes);
+                } else {
+                    entry.max_scratch_slots[slot_idx] =
+                        entry.max_scratch_slots[slot_idx].max(slot_bytes);
+                }
+            }
+            entry.privates.push(*private_bytes);
+        }
+    }
+    let mut overall_peak = 0u64;
+    for mut peak in by_rank.into_values() {
+        peak.privates.sort_unstable_by(|a, b| b.cmp(a));
+        let private_budget: u64 = peak
+            .privates
+            .iter()
+            .take(MAX_ESTIMATED_STACKED_ADAPTERS)
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let scratch_budget: u64 = peak
+            .max_scratch_slots
+            .iter()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let rank_total = peak
+            .max_staging
+            .saturating_add(scratch_budget)
+            .saturating_add(private_budget)
+            .saturating_add(ADAPTER_MODULE_HEADROOM_BYTES);
+        overall_peak = overall_peak.max(rank_total);
+    }
+    overall_peak
+}
+
+struct BaseRankSpanContext<'a> {
+    allocs: Vec<(&'a str, u64, u64)>,
+    inits: RankSignedInitializers,
+}
+
+/// Check that every adapter base span on a rank falls within a non-sized device fixed allocation
+/// on the corresponding base core rank AND matches `base_span_metadata_commitment` (zero payload
+/// reads, matching `NativeAdapterController::verify_rank_base_spans`).
+fn adapter_spans_verified_for_base_rank(
+    adapter_spans: &[super::protobuf::wire::AdapterBaseSpan],
+    base_rank: &BaseRankSpanContext<'_>,
+) -> bool {
+    if adapter_spans.is_empty() {
+        return false;
+    }
+    for span in adapter_spans {
+        if span.byte_length == 0 {
+            return false;
+        }
+        let Some(va_start) = span.fixed_va.checked_add(span.byte_offset) else {
+            return false;
+        };
+        let Some(va_end) = va_start.checked_add(span.byte_length) else {
+            return false;
+        };
+        let idx = base_rank
+            .allocs
+            .partition_point(|&(_, base_va, _)| base_va <= va_start);
+        let Some((alloc_name, base_va, base_end)) =
+            idx.checked_sub(1).and_then(|i| base_rank.allocs.get(i).copied())
+        else {
+            return false;
+        };
+        if va_start < base_va || va_end > base_end {
+            return false;
+        }
+        let actual_offset = va_start - base_va;
+        let Ok(expected) = base_span_metadata_commitment(
+            &base_rank.inits,
+            alloc_name,
+            actual_offset,
+            span.byte_length,
+        ) else {
+            return false;
+        };
+        if expected.as_slice() != span.base_payload_sha256.as_slice() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Match an adapter's rank manifests against the local ranks present on this host (matching
+/// `NativeAdapterController::inspect_candidate` for both single-host and multi-host TP ranks).
+/// Returns only the matched local rank manifests when every local base rank is covered and
+/// passes base-span VA containment and signed initializer metadata commitment checks.
+fn select_matching_local_adapter_ranks<'a>(
+    base_ranks_by_id: &HashMap<u32, BaseRankSpanContext<'_>>,
+    adapter_ranks: &'a [crate::core::schema::wire::RankBody],
+) -> Option<Vec<&'a crate::core::schema::wire::RankBody>> {
+    if base_ranks_by_id.is_empty() || adapter_ranks.is_empty() {
+        return None;
+    }
+    let mut matched = Vec::with_capacity(base_ranks_by_id.len());
+    for (&rank_id, base_rank) in base_ranks_by_id {
+        let rank_body = adapter_ranks.iter().find(|r| r.rank == rank_id)?;
+        if !adapter_spans_verified_for_base_rank(&rank_body.adapter_base_spans, base_rank) {
+            return None;
+        }
+        matched.push(rank_body);
+    }
+    Some(matched)
+}
+
+/// Estimate the per-rank transient VRAM headroom to reserve before KV cache sizing when dynamic
+/// weight-patching adapters are configured for `authorized`.
+///
+/// Scans verified compatible adapters in `adapter_roots` using metadata-only signature
+/// verification (no companion file opens, no payload reads, and no CUDA context), computing the
+/// peak VMM-aligned `staging` + `scratch` + `private` allocation footprint plus
+/// `ADAPTER_MODULE_HEADROOM_BYTES`. When no compatible adapters are present yet:
+/// - returns `DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES` if `explicit_adapter_dirs` is `true`
+///   (`--adapter-dir` or `[paths].adapter_dirs` configured for hot-dropped adapters);
+/// - returns `0` if `explicit_adapter_dirs` is `false` so default runs with an empty managed
+///   `<core_cache>/adapters` directory keep 100% of their KV cache budget.
+pub fn estimate_adapter_transient_headroom_bytes(
+    authorized: &AuthorizedCore,
+    adapter_roots: &[PathBuf],
+    trust: &AdapterTrustPolicy,
+    explicit_adapter_dirs: bool,
+) -> u64 {
+    let fallback = if explicit_adapter_dirs {
+        DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES
+    } else {
+        0
+    };
+    let AuthorizedKind::Payload(payload_core) = &authorized.kind else {
+        return fallback;
+    };
+    let base_verified = payload_core.source().verified();
+    let base_core = base_verified.core();
+    let Some(base_deployment) = base_verified.deployment() else {
+        return fallback;
+    };
+    let Some(base_tp) = crate::core::schema::effective_tensor_parallel(base_deployment) else {
+        return fallback;
+    };
+    let base_ranks = base_verified.ranks();
+    if base_ranks.is_empty() {
+        return fallback;
+    }
+    let mut base_ranks_by_id: HashMap<u32, BaseRankSpanContext<'_>> =
+        HashMap::with_capacity(base_ranks.len());
+    for base_rank in base_ranks {
+        let Ok(inits) = crate::core::schema::rank_signed_initializers(base_rank) else {
+            return fallback;
+        };
+        let mut allocs: Vec<(&str, u64, u64)> = base_rank
+            .allocations
+            .iter()
+            .filter(|a| {
+                a.memory == super::protobuf::wire::Memory::Device as i32
+                    && a.sizing.is_none()
+                    && a.nbytes > 0
+            })
+            .filter_map(|a| {
+                let start = a.address?;
+                let end = start.checked_add(a.nbytes)?;
+                Some((a.name.as_str(), start, end))
+            })
+            .collect();
+        allocs.sort_unstable_by_key(|&(_, start, _)| start);
+        base_ranks_by_id.insert(base_rank.rank, BaseRankSpanContext { allocs, inits });
+    }
+
+    let roots = deduplicate_adapter_roots(adapter_roots.to_vec());
+    let mut candidates = Vec::new();
+    for root in &roots {
+        collect_candidate_entries_for_root(root, &mut candidates);
+    }
+
+    let mut seen_cores: HashSet<[u8; 32]> = HashSet::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut per_adapter_ranks: Vec<Vec<(u32, u64, Vec<u64>, u64)>> = Vec::new();
+
+    for (hint_id, path) in candidates {
+        if let Some(ref id) = hint_id
+            && seen_ids.contains(id)
+        {
+            continue;
+        }
+        let Ok((publisher_namespace, adapter_verified)) =
+            VerifiedCore::verify_tensor_parallel_metadata_only(
+                &path,
+                &trust.publishers,
+                base_tp,
+                None,
+            )
+        else {
+            continue;
+        };
+        if !trust.is_namespace_accepted(&publisher_namespace) {
+            continue;
+        }
+        let Ok(adapter_auth) = adapter_verified.authorize(&publisher_namespace) else {
+            continue;
+        };
+        let adapter_verified = adapter_auth.verified();
+        let adapter_core = adapter_verified.core();
+        let Some(adapter_info) = adapter_core.adapter.as_ref() else {
+            continue;
+        };
+        if adapter_info.base_model_identity != base_core.model_identity {
+            continue;
+        }
+        let Some(adapter_dep) = adapter_verified.deployment() else {
+            continue;
+        };
+        if adapter_dep.architecture.as_slice() != base_deployment.architecture.as_slice() {
+            continue;
+        }
+        let Some(model_contract) = adapter_dep
+            .contract
+            .as_ref()
+            .and_then(|c| c.model_contract.as_ref())
+        else {
+            continue;
+        };
+        if validate_contract_mode(model_contract).ok() != Some(ContractMode::Adapter) {
+            continue;
+        }
+        let has_patch_phase = PatchPhase::ALL.iter().any(|phase| {
+            let expected_op = match phase {
+                PatchPhase::Begin => super::protobuf::wire::GraphOperation::PatchBegin as i32,
+                PatchPhase::Accumulate => {
+                    super::protobuf::wire::GraphOperation::PatchAccumulate as i32
+                }
+                PatchPhase::Commit => super::protobuf::wire::GraphOperation::PatchCommit as i32,
+            };
+            model_contract.graphs.iter().any(|g| g.kind == expected_op)
+        });
+        if !has_patch_phase {
+            continue;
+        }
+        let adapter_ranks = adapter_verified.ranks();
+        let Some(matched_local_ranks) =
+            select_matching_local_adapter_ranks(&base_ranks_by_id, adapter_ranks)
+        else {
+            continue;
+        };
+        let Ok(core_id): std::result::Result<[u8; 32], _> =
+            adapter_core.core_id.as_slice().try_into()
+        else {
+            continue;
+        };
+        let id = hint_id.unwrap_or_else(|| adapter_info.adapter_name.clone());
+        if seen_ids.contains(&id) || !seen_cores.insert(core_id) {
+            continue;
+        }
+        seen_ids.insert(id);
+
+        let rank_estimates: Vec<(u32, u64, Vec<u64>, u64)> = matched_local_ranks
+            .into_iter()
+            .map(|rank_body| {
+                let (staging, scratch_slots, private_bytes) = estimate_rank_body_transient_bytes(
+                    rank_body,
+                    &model_contract.graphs,
+                    &adapter_info.staging_buffer,
+                    ADAPTER_VMM_GRANULARITY_BYTES,
+                );
+                (rank_body.rank, staging, scratch_slots, private_bytes)
+            })
+            .collect();
+        per_adapter_ranks.push(rank_estimates);
+    }
+
+    let discovered_peak = aggregate_adapter_transient_peak(&per_adapter_ranks);
+    if discovered_peak > 0 {
+        discovered_peak
+    } else {
+        fallback
+    }
+}
+
 /// Deduplicate adapter search roots while preserving priority order, matching by canonical path
 /// when resolvable and falling back to the raw path.
 fn deduplicate_adapter_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
@@ -3695,5 +4110,648 @@ mod tests {
 
         FAIL_PATCH_MEM_CREATE.store(false, Ordering::SeqCst);
         FAIL_RELOAD_SYNC.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn estimate_rank_body_transient_bytes_classifies_staging_scratch_and_private() {
+        use crate::core::schema::wire as cwire;
+        use super::super::protobuf::wire as rwire;
+
+        let rank_body = cwire::RankBody {
+            rank: 0,
+            allocations: vec![
+                // Shared staging buffer (221 MiB -> rounds to 222 MiB at 2 MiB granularity).
+                cwire::Allocation {
+                    name: "adapter_staging".into(),
+                    nbytes: 221 * (1 << 20),
+                    memory: rwire::Memory::Device as i32,
+                    ..Default::default()
+                },
+                // Zero-payload scratch slot 0 (65 MiB -> rounds to 66 MiB).
+                cwire::Allocation {
+                    name: "adapter_scratch_0".into(),
+                    nbytes: 65 * (1 << 20),
+                    memory: rwire::Memory::Device as i32,
+                    ..Default::default()
+                },
+                // Zero-payload scratch slot 1 (1 MiB -> rounds to 2 MiB).
+                cwire::Allocation {
+                    name: "adapter_scratch_1".into(),
+                    nbytes: 1 << 20,
+                    memory: rwire::Memory::Device as i32,
+                    ..Default::default()
+                },
+                // Private payload weights (3 MiB -> rounds to 4 MiB).
+                cwire::Allocation {
+                    name: "adapter_weights".into(),
+                    nbytes: 3 * (1 << 20),
+                    memory: rwire::Memory::Device as i32,
+                    ..Default::default()
+                },
+                // Private scalar allocation referenced by ValueSource::AdapterScale (4 B -> 2 MiB).
+                cwire::Allocation {
+                    name: "adapter_scale_alloc".into(),
+                    nbytes: 4,
+                    memory: rwire::Memory::Device as i32,
+                    ..Default::default()
+                },
+                // Host allocation is ignored for device VRAM headroom.
+                cwire::Allocation {
+                    name: "host_buf".into(),
+                    nbytes: 128 * (1 << 20),
+                    memory: rwire::Memory::MappedHost as i32,
+                    ..Default::default()
+                },
+            ],
+            initializers: vec![cwire::Initializer {
+                allocation: "adapter_weights".into(),
+                destination_offset: 0,
+                source: None,
+            }],
+            execution: Some(rwire::Execution {
+                buffers: vec![
+                    rwire::Buffer {
+                        name: "staging_buf".into(),
+                        nbytes: 221 * (1 << 20),
+                        reference: Some(rwire::Reference {
+                            allocation: "adapter_staging".into(),
+                            offset: 0,
+                        }),
+                        ..Default::default()
+                    },
+                    rwire::Buffer {
+                        name: "scale_buf".into(),
+                        nbytes: 4,
+                        reference: Some(rwire::Reference {
+                            allocation: "adapter_scale_alloc".into(),
+                            offset: 0,
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let model_graphs = vec![rwire::GraphContract {
+            graph: "patch_accumulate".into(),
+            kind: rwire::GraphOperation::PatchAccumulate as i32,
+            inputs: vec![rwire::ValueBinding {
+                buffer: "scale_buf".into(),
+                source: rwire::ValueSource::AdapterScale as i32,
+                indexing: rwire::InputIndexing::Scalar as i32,
+                value_offset: 0,
+                padding: 0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+
+        let (staging, scratch_slots, private_bytes) = estimate_rank_body_transient_bytes(
+            &rank_body,
+            &model_graphs,
+            "staging_buf",
+            ADAPTER_VMM_GRANULARITY_BYTES,
+        );
+        assert_eq!(staging, 222 << 20);
+        assert_eq!(scratch_slots, vec![66 << 20, 2 << 20]);
+        assert_eq!(private_bytes, (4 + 2) << 20);
+    }
+
+    #[test]
+    fn aggregate_adapter_transient_peak_shares_staging_and_caps_stacked_private() {
+        // Empty adapter list reserves 0 bytes.
+        assert_eq!(aggregate_adapter_transient_peak(&[]), 0);
+
+        // 5 adapters on rank 0 with distinct staging/scratch/private footprints:
+        // staging shares via max (300 MiB), scratch slots share via max (64 + 16 MiB),
+        // private sums top 4 adapters (50 + 40 + 30 + 20 = 140 MiB, ignoring 10 MiB 5th),
+        // plus 64 MiB module headroom = 584 MiB.
+        let mib = 1u64 << 20;
+        let adapters = vec![
+            vec![(0, 100 * mib, vec![32 * mib, 16 * mib], 10 * mib)],
+            vec![(0, 300 * mib, vec![64 * mib], 50 * mib)],
+            vec![(0, 200 * mib, vec![48 * mib, 8 * mib], 40 * mib)],
+            vec![(0, 150 * mib, vec![16 * mib], 30 * mib)],
+            vec![(0, 120 * mib, vec![24 * mib], 20 * mib)],
+        ];
+        assert_eq!(
+            aggregate_adapter_transient_peak(&adapters),
+            (300 + 64 + 16 + 140) * mib + ADAPTER_MODULE_HEADROOM_BYTES
+        );
+    }
+
+    #[test]
+    fn adapter_spans_verified_for_base_rank_checks_va_and_commitment() {
+        use super::super::protobuf::wire as rwire;
+
+        let inits = RankSignedInitializers::default();
+        let base_rank = BaseRankSpanContext {
+            allocs: vec![("weights", 0x8000_0000u64, 0x8100_0000u64)],
+            inits,
+        };
+        let good_commit =
+            base_span_metadata_commitment(&base_rank.inits, "weights", 0x1000, 0x2000)
+                .unwrap()
+                .to_vec();
+        let good = rwire::AdapterBaseSpan {
+            allocation: "weights".into(),
+            fixed_va: 0x8000_0000,
+            byte_offset: 0x1000,
+            byte_length: 0x2000,
+            base_payload_sha256: good_commit,
+        };
+        assert!(adapter_spans_verified_for_base_rank(&[good], &base_rank));
+        assert!(!adapter_spans_verified_for_base_rank(&[], &base_rank));
+
+        // Same VA range but wrong base weight commitment (e.g. BF16 vs MXFP8 build) must be rejected.
+        let wrong_commitment = rwire::AdapterBaseSpan {
+            allocation: "weights".into(),
+            fixed_va: 0x8000_0000,
+            byte_offset: 0x1000,
+            byte_length: 0x2000,
+            base_payload_sha256: vec![0xAB; 32],
+        };
+        assert!(!adapter_spans_verified_for_base_rank(
+            &[wrong_commitment],
+            &base_rank
+        ));
+
+        let mismatched_va = rwire::AdapterBaseSpan {
+            allocation: "weights".into(),
+            fixed_va: 0x9000_0000,
+            byte_offset: 0,
+            byte_length: 0x1000,
+            base_payload_sha256: vec![0; 32],
+        };
+        assert!(!adapter_spans_verified_for_base_rank(
+            &[mismatched_va],
+            &base_rank
+        ));
+    }
+
+    #[test]
+    fn select_matching_local_adapter_ranks_supports_multihost_rank_subset() {
+        use crate::core::schema::wire as cwire;
+        use super::super::protobuf::wire as rwire;
+
+        // Simulate multi-host TP=2 rank 1 where this host only has base rank 1 loaded,
+        // while the adapter core manifest contains both rank 0 and rank 1.
+        let r1_inits = RankSignedInitializers::default();
+        let r1_commit = base_span_metadata_commitment(&r1_inits, "weights_r1", 0x2000, 0x4000)
+            .unwrap()
+            .to_vec();
+        let base_ranks_by_id = HashMap::from([(
+            1u32,
+            BaseRankSpanContext {
+                allocs: vec![("weights_r1", 0x8100_0000u64, 0x8200_0000u64)],
+                inits: r1_inits,
+            },
+        )]);
+        let adapter_ranks = vec![
+            cwire::RankBody {
+                rank: 0,
+                adapter_base_spans: vec![rwire::AdapterBaseSpan {
+                    allocation: "weights_r0".into(),
+                    fixed_va: 0x8000_0000,
+                    byte_offset: 0,
+                    byte_length: 0x1000,
+                    base_payload_sha256: vec![0; 32],
+                }],
+                ..Default::default()
+            },
+            cwire::RankBody {
+                rank: 1,
+                adapter_base_spans: vec![rwire::AdapterBaseSpan {
+                    allocation: "weights_r1".into(),
+                    fixed_va: 0x8100_0000,
+                    byte_offset: 0x2000,
+                    byte_length: 0x4000,
+                    base_payload_sha256: r1_commit,
+                }],
+                ..Default::default()
+            },
+        ];
+
+        let matched = select_matching_local_adapter_ranks(&base_ranks_by_id, &adapter_ranks)
+            .expect("rank 1 local subset must match 2-rank adapter");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].rank, 1);
+
+        // Missing local rank or empty base map fails closed.
+        let missing_rank = HashMap::from([(
+            2u32,
+            BaseRankSpanContext {
+                allocs: vec![("weights_r1", 0x8100_0000u64, 0x8200_0000u64)],
+                inits: RankSignedInitializers::default(),
+            },
+        )]);
+        assert!(select_matching_local_adapter_ranks(&missing_rank, &adapter_ranks).is_none());
+        assert!(select_matching_local_adapter_ranks(&HashMap::new(), &adapter_ranks).is_none());
+    }
+
+    #[test]
+    fn estimate_adapter_transient_headroom_bytes_handles_tp_zero_fallback_and_commitment_shadowing() {
+        use crate::core::PayloadId;
+        use crate::core::export::{
+            self, Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+        use crate::core::schema::wire as pw;
+        use super::super::protobuf::wire as rwire;
+        use ring::signature::KeyPair;
+
+        let root = std::env::temp_dir().join(format!(
+            "flare-adapter-headroom-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Adapter Headroom Test".into(),
+            namespace: "headroom-test".into(),
+            public_key,
+            development: false,
+        };
+        let trust = AdapterTrustPolicy::new(vec![publisher.clone()], Vec::new());
+
+        let write_tmp = |name: &str, bytes: &[u8]| -> PathBuf {
+            let p = root.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        let base_weights = vec![0x42u8; 64];
+        let base_weights_id = PayloadId::of(&base_weights);
+        let base_weights_path = write_tmp("base_w.bin", &base_weights);
+        let cubin = b"fake cubin".to_vec();
+        let graph = b"fake graph".to_vec();
+        let cubin_path = write_tmp("k.cubin", &cubin);
+        let graph_path = write_tmp("g.graph", &graph);
+
+        let base_rank = pw::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp0".into(),
+            context: Some(rwire::Context::default()),
+            allocations: vec![pw::Allocation {
+                name: "base_weights".into(),
+                nbytes: 64,
+                alignment: 256,
+                address: Some(0x8000_0000),
+                memory: rwire::Memory::Device as i32,
+                sizing: None,
+                relocations: vec![],
+            }],
+            initializers: vec![pw::Initializer {
+                allocation: "base_weights".into(),
+                destination_offset: 0,
+                source: Some(pw::PayloadUse {
+                    slice: Some(pw::PayloadSlice {
+                        payload_id: base_weights_id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: 64,
+                    }),
+                    role: pw::PayloadRole::Weights as i32,
+                }),
+            }],
+            modules: vec![pw::Module {
+                name: "kernel".into(),
+                cubin: 0,
+                globals: vec![],
+            }],
+            functions: vec![pw::Function {
+                module: "kernel".into(),
+                symbol: "decode".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            }],
+            graphs: vec![pw::Graph {
+                name: "decode".into(),
+                flags: 0,
+                resource: 1,
+                node_count: 1,
+                edge_count: 0,
+                functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            execution: Some(rwire::Execution {
+                abi_version: 2,
+                max_active: 4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let expected_inits = crate::core::schema::rank_signed_initializers(&base_rank).unwrap();
+        let valid_commitment =
+            base_span_metadata_commitment(&expected_inits, "base_weights", 0, 64)
+                .unwrap()
+                .to_vec();
+
+        // Base deployment intentionally sets tensor_parallel = 0 (protobuf valid -> ranks.len() == 1).
+        let base_dir = root.join("base-core");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let base_req = PublishRequest {
+            core: pw::CoreBody {
+                model_identity: "headroom-test/model".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(rwire::FrontendSettings::default()),
+                sampling_defaults: Some(rwire::DefaultSamplingParameters::default()),
+                publisher: Some(pw::PublisherMetadata {
+                    namespace: "headroom-test".into(),
+                    official_source: "https://huggingface.co/headroom-test/model".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                payloads: vec![],
+                body: pw::DeploymentBody {
+                    deployment_id: "sm120-tp0".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 0,
+                    contract: Some(rwire::ServingContract {
+                        model_id: "headroom-test/model".into(),
+                        identity: "headroom-test".into(),
+                        max_sequence_tokens: 8,
+                        prefill_chunk_size: 1,
+                        pages: 1,
+                        state_rows: 1,
+                        page_tokens: 1,
+                        model_contract: Some(rwire::ModelContract {
+                            vocabulary: 8,
+                            graphs: vec![rwire::GraphContract {
+                                graph: "decode".into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: base_rank,
+                    payloads: vec![PublishPayload {
+                        role: pw::PayloadRole::Weights,
+                        relative: "weights/base.safetensors".into(),
+                        source: export::pin_file(&base_weights_path, 64).unwrap().into(),
+                        id: base_weights_id,
+                        tensor: None,
+                    }],
+                    resources: vec![
+                        PublishResource {
+                            kind: pw::ExecutableKind::Cubin,
+                            path: cubin_path.clone(),
+                            nbytes: cubin.len() as u64,
+                        },
+                        PublishResource {
+                            kind: pw::ExecutableKind::Graph,
+                            path: graph_path.clone(),
+                            nbytes: graph.len() as u64,
+                        },
+                    ],
+                }],
+            }],
+            core_id: [11u8; 32],
+            public_key,
+            accepted: "headroom-test".into(),
+            no_weights: false,
+        };
+        export::publish(&base_req, &key, Destination::Directory(&base_dir)).unwrap();
+        let base_verified = VerifiedCore::open_tensor_parallel(
+            &base_dir,
+            std::slice::from_ref(&publisher),
+            1,
+            None,
+        )
+        .unwrap();
+        let base_auth = base_verified
+            .authorize_with_progress("headroom-test", false, false, None)
+            .unwrap();
+
+        // 1. Empty adapter root: 0 when implicit managed cache, 512 MiB when explicit --adapter-dir.
+        let empty_root = root.join("empty-adapters");
+        std::fs::create_dir_all(&empty_root).unwrap();
+        assert_eq!(
+            estimate_adapter_transient_headroom_bytes(
+                &base_auth,
+                std::slice::from_ref(&empty_root),
+                &trust,
+                false,
+            ),
+            0
+        );
+        assert_eq!(
+            estimate_adapter_transient_headroom_bytes(
+                &base_auth,
+                std::slice::from_ref(&empty_root),
+                &trust,
+                true,
+            ),
+            DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES
+        );
+
+        let publish_adapter = |dest: &Path, staging_mib: u64, commitment: Vec<u8>, seed: u8| {
+            let w_bytes = vec![seed; 32];
+            let w_id = PayloadId::of(&w_bytes);
+            let w_path = write_tmp(&format!("adapter_w_{seed}.bin"), &w_bytes);
+            let mib = 1u64 << 20;
+            let adapter_rank = pw::RankBody {
+                rank: 0,
+                deployment_id: "sm120-tp1".into(),
+                context: Some(rwire::Context::default()),
+                allocations: vec![
+                    pw::Allocation {
+                        name: "adapter_staging".into(),
+                        nbytes: staging_mib * mib,
+                        alignment: 256,
+                        address: Some(0x9000_0000),
+                        memory: rwire::Memory::Device as i32,
+                        sizing: None,
+                        relocations: vec![],
+                    },
+                    pw::Allocation {
+                        name: "adapter_weights".into(),
+                        nbytes: 4 * mib,
+                        alignment: 256,
+                        address: Some(0xA000_0000),
+                        memory: rwire::Memory::Device as i32,
+                        sizing: None,
+                        relocations: vec![],
+                    },
+                ],
+                initializers: vec![pw::Initializer {
+                    allocation: "adapter_weights".into(),
+                    destination_offset: 0,
+                    source: Some(pw::PayloadUse {
+                        slice: Some(pw::PayloadSlice {
+                            payload_id: w_id.as_bytes().to_vec(),
+                            offset: 0,
+                            nbytes: 32,
+                        }),
+                        role: pw::PayloadRole::Weights as i32,
+                    }),
+                }],
+                adapter_base_spans: vec![rwire::AdapterBaseSpan {
+                    allocation: "base_weights".into(),
+                    fixed_va: 0x8000_0000,
+                    byte_offset: 0,
+                    byte_length: 64,
+                    base_payload_sha256: commitment,
+                }],
+                modules: vec![pw::Module {
+                    name: "kernel".into(),
+                    cubin: 0,
+                    globals: vec![],
+                }],
+                functions: vec![pw::Function {
+                    module: "kernel".into(),
+                    symbol: "patch".into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                }],
+                graphs: vec![pw::Graph {
+                    name: "patch_accumulate".into(),
+                    flags: 0,
+                    resource: 1,
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: vec![0],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                }],
+                execution: Some(rwire::Execution {
+                    abi_version: 2,
+                    max_active: 1,
+                    buffers: vec![rwire::Buffer {
+                        name: "staging_buf".into(),
+                        nbytes: staging_mib * mib,
+                        reference: Some(rwire::Reference {
+                            allocation: "adapter_staging".into(),
+                            offset: 0,
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let req = PublishRequest {
+                core: pw::CoreBody {
+                    model_identity: "headroom-test/adapter".into(),
+                    hardware_identity: "sm120".into(),
+                    frontend: None,
+                    sampling_defaults: None,
+                    publisher: Some(pw::PublisherMetadata {
+                        namespace: "headroom-test".into(),
+                        official_source: "https://huggingface.co/headroom-test/adapter".into(),
+                        ..Default::default()
+                    }),
+                    adapter: Some(rwire::AdapterInfo {
+                        base_model_identity: "headroom-test/model".into(),
+                        adapter_name: "shared-id".into(),
+                        staging_buffer: "staging_buf".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                payloads: vec![],
+                deployments: vec![PublishDeployment {
+                    payloads: vec![],
+                    body: pw::DeploymentBody {
+                        deployment_id: "sm120-tp1".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(rwire::ServingContract {
+                            model_id: "headroom-test/adapter".into(),
+                            identity: "headroom-test".into(),
+                            max_sequence_tokens: 8,
+                            prefill_chunk_size: 1,
+                            pages: 1,
+                            state_rows: 1,
+                            page_tokens: 1,
+                            model_contract: Some(rwire::ModelContract {
+                                vocabulary: 8,
+                                graphs: vec![rwire::GraphContract {
+                                    graph: "patch_accumulate".into(),
+                                    kind: rwire::GraphOperation::PatchAccumulate as i32,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ranks: vec![PublishRank {
+                        body: adapter_rank,
+                        payloads: vec![PublishPayload {
+                            role: pw::PayloadRole::Weights,
+                            relative: "weights/adapter.safetensors".into(),
+                            source: export::pin_file(&w_path, 32).unwrap().into(),
+                            id: w_id,
+                            tensor: None,
+                        }],
+                        resources: vec![
+                            PublishResource {
+                                kind: pw::ExecutableKind::Cubin,
+                                path: cubin_path.clone(),
+                                nbytes: cubin.len() as u64,
+                            },
+                            PublishResource {
+                                kind: pw::ExecutableKind::Graph,
+                                path: graph_path.clone(),
+                                nbytes: graph.len() as u64,
+                            },
+                        ],
+                    }],
+                }],
+                core_id: [seed; 32],
+                public_key,
+                accepted: "headroom-test".into(),
+                no_weights: false,
+            };
+            std::fs::create_dir_all(dest).unwrap();
+            export::publish(&req, &key, Destination::Directory(dest)).unwrap();
+        };
+
+        // 2. Incompatible adapter (same VA, wrong base commitment) under root1/shared-id:
+        //    must be rejected so it causes zero KV shrinkage when explicit_adapter_dirs=false.
+        let root_incompat = root.join("root-incompat");
+        publish_adapter(&root_incompat.join("shared-id"), 16, vec![0x99; 32], 1);
+        assert_eq!(
+            estimate_adapter_transient_headroom_bytes(
+                &base_auth,
+                std::slice::from_ref(&root_incompat),
+                &trust,
+                false,
+            ),
+            0
+        );
+
+        // 3. Compatible adapter under root2/shared-id (same hint_id as the incompatible adapter in root1):
+        //    incompatible build must NOT shadow the compatible build via seen_ids, and base
+        //    deployment tensor_parallel == 0 must resolve via effective_tensor_parallel to 1.
+        let root_compat = root.join("root-compat");
+        publish_adapter(&root_compat.join("shared-id"), 128, valid_commitment, 2);
+        let peak = estimate_adapter_transient_headroom_bytes(
+            &base_auth,
+            &[root_incompat, root_compat],
+            &trust,
+            true,
+        );
+        assert_eq!(
+            peak,
+            (128 << 20) + (4 << 20) + ADAPTER_MODULE_HEADROOM_BYTES
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

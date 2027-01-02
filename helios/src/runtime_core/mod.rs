@@ -7,7 +7,10 @@
 //! Native ownership and reconstruction of prepared CUDA graph cores.
 
 mod adapter;
-pub use adapter::{AdapterTrustPolicy, NativeAdapterController};
+pub use adapter::{
+    AdapterTrustPolicy, DEFAULT_ADAPTER_TRANSIENT_HEADROOM_BYTES, NativeAdapterController,
+    estimate_adapter_transient_headroom_bytes,
+};
 mod archive;
 pub(crate) use archive::legacy_envelope_digest;
 mod cache_memory;

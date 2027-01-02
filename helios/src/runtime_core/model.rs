@@ -1787,8 +1787,11 @@ impl NativeModel {
                     .map(|(m, _)| m.total)
                     .min()
                     .unwrap_or(0);
-                let default_headroom =
-                    super::memory::headroom(&model.server_config, Some(&prepared))?;
+                let default_headroom = super::memory::headroom_for(
+                    &model.server_config,
+                    Some(&prepared),
+                    options.adapter_transient_headroom_bytes,
+                )?;
                 let context_tokens = model.server_config["max_sequence_tokens"]
                     .as_u64()
                     .unwrap_or(0);
@@ -1967,8 +1970,11 @@ impl NativeModel {
                         base.min(wddm.saturating_sub(fixed_mapped_host))
                     })
                 };
-                let default_headroom =
-                    super::memory::headroom(&model.server_config, Some(&prepared))?;
+                let default_headroom = super::memory::headroom_for(
+                    &model.server_config,
+                    Some(&prepared),
+                    options.adapter_transient_headroom_bytes,
+                )?;
                 let est_avail: Vec<u64> = cores
                     .iter()
                     .zip(&model.ranks)

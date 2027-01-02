@@ -868,9 +868,18 @@ fn contract_declares_nvdec_video(contract: &crate::model::PreparedContract) -> b
         .is_some_and(|tokens| tokens.video_feature_token.is_some())
 }
 
+#[cfg(test)]
 pub(super) fn headroom(
     config: &serde_json::Value,
     contract: Option<&crate::model::PreparedContract>,
+) -> Result<u64> {
+    headroom_for(config, contract, 0)
+}
+
+pub(super) fn headroom_for(
+    config: &serde_json::Value,
+    contract: Option<&crate::model::PreparedContract>,
+    adapter_transient_headroom_bytes: u64,
 ) -> Result<u64> {
     let reserve = config
         .get("reserve_bytes")
@@ -895,6 +904,7 @@ pub(super) fn headroom(
         .checked_add(HEADROOM_BYTES)
         .and_then(|bytes| bytes.checked_add(nvenc_reserve))
         .and_then(|bytes| bytes.checked_add(nvdec_reserve))
+        .and_then(|bytes| bytes.checked_add(adapter_transient_headroom_bytes))
         .ok_or_else(|| invalid("memory reserve overflows the device budget"))
 }
 
@@ -3897,7 +3907,11 @@ impl NativeModel {
                 current,
                 loaded,
                 policy,
-                headroom(&self.server_config, Some(prepared))?,
+                headroom_for(
+                    &self.server_config,
+                    Some(prepared),
+                    options.adapter_transient_headroom_bytes,
+                )?,
                 rank.is_unified(),
                 0,
             )?;
@@ -3922,7 +3936,11 @@ impl NativeModel {
         // Peers check local minima before any host enters a collective that maps resources.
         let can_decline_locally = probe || (automatic && self.cluster().is_none());
         // Local host tiers register after cache backing; pool regions register before sizing.
-        let reserve = headroom(&self.server_config, Some(prepared))?;
+        let reserve = headroom_for(
+            &self.server_config,
+            Some(prepared),
+            options.adapter_transient_headroom_bytes,
+        )?;
         let mut contract = prepared.clone();
         // The core also declares graphs excluded by runtime reductions. Their storage
         // requirements must not enlarge the selected cache budget.
@@ -10181,6 +10199,60 @@ Swap:                  0 kB
             headroom(&config, Some(&contract)).unwrap(),
             (64 << 20) + HEADROOM_BYTES + NVDEC_TRANSIENT_HEADROOM_BYTES
         );
+    }
+
+    #[test]
+    fn adapter_transient_headroom_adds_to_default_and_respects_explicit_memory_limit() {
+        let config = serde_json::json!({
+            "reserve_bytes": 64u64 << 20,
+        });
+        let adapter_reserve = 512u64 << 20;
+        let default_headroom = headroom_for(&config, None, adapter_reserve).unwrap();
+        assert_eq!(default_headroom, (64 << 20) + HEADROOM_BYTES + adapter_reserve);
+
+        // Overflow is rejected cleanly.
+        assert!(headroom_for(&config, None, u64::MAX).is_err());
+
+        // Automatic sizing honors the adapter transient reserve; explicit numeric limits override it.
+        let snap = MemorySnapshot {
+            free: 24 << 30,
+            total: 24 << 30,
+        };
+        let auto_budget = limited_budget(
+            snap,
+            0,
+            ServingMemoryBudget::for_device(None, DeviceMemoryClass::Discrete, snap.total),
+            default_headroom,
+            false,
+            0,
+        )
+        .unwrap();
+        let no_adapter_budget = limited_budget(
+            snap,
+            0,
+            ServingMemoryBudget::for_device(None, DeviceMemoryClass::Discrete, snap.total),
+            headroom(&config, None).unwrap(),
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(no_adapter_budget - auto_budget, adapter_reserve);
+
+        let explicit_reserve = 2u64 << 30;
+        let explicit_budget = limited_budget(
+            snap,
+            0,
+            ServingMemoryBudget::for_device(
+                Some(MemoryLimit::Reserve(explicit_reserve)),
+                DeviceMemoryClass::Discrete,
+                snap.total,
+            ),
+            default_headroom,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(explicit_budget, snap.free - explicit_reserve);
     }
 
     #[test]
