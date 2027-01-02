@@ -2,21 +2,138 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Supported ModelOpt projection storage declarations."""
+"""Supported checkpoint projection and expert quantization declarations."""
 
 from collections.abc import Mapping
+
+_MODELOPT_OR_MXFP8_ERROR = "expected modelopt MIXED_PRECISION or mxfp8 with unquantized KV"
+
+
+def _compile_exclusions(patterns):
+    if not isinstance(patterns, (list, tuple)):
+        raise ValueError("mxfp8 excluded modules must be a list or tuple of module names")
+    exact = set()
+    normalized = []
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError(f"mxfp8 excluded module entry must be a nonempty string, got {pattern!r}")
+        if any(not part for part in pattern.split(".")):
+            raise ValueError(f"mxfp8 excluded module entry must not contain empty dot segments, got {pattern!r}")
+        if pattern not in exact:
+            exact.add(pattern)
+            normalized.append(pattern)
+    return tuple(normalized), frozenset(exact)
+
+
+class MXFP8QuantizedLayers:
+    """Immutable per-prefix quantization view for native Hugging Face MXFP8 checkpoints.
+
+    Every non-excluded module prefix resolves to E4M3 weights with per-32 UE8M0
+    block scales stored under ``weight_scale_inv``. Exclusions from
+    ``modules_to_not_convert`` or ``ignored_layers`` match exact module names
+    and dotted parent module prefixes.
+    """
+
+    __slots__ = ("_modules_to_not_convert", "_exact")
+    __iter__ = None
+    weight_scale_name = "weight_scale_inv"
+
+    def __init__(self, modules_to_not_convert=()):
+        normalized, exact = _compile_exclusions(modules_to_not_convert)
+        self._modules_to_not_convert = normalized
+        self._exact = exact
+
+    @property
+    def modules_to_not_convert(self) -> tuple[str, ...]:
+        return self._modules_to_not_convert
+
+    def is_excluded(self, prefix: str) -> bool:
+        """Return True when ``prefix`` or any dotted parent module is excluded."""
+        if not isinstance(prefix, str) or not prefix:
+            return False
+        candidate = prefix
+        while True:
+            if candidate in self._exact:
+                return True
+            if "." not in candidate:
+                return False
+            candidate = candidate.rsplit(".", 1)[0]
+
+    def __contains__(self, key: object) -> bool:
+        return isinstance(key, str) and bool(key) and not self.is_excluded(key)
+
+    def __getitem__(self, key: str) -> dict[str, object]:
+        if not isinstance(key, str) or not key or self.is_excluded(key):
+            raise KeyError(key)
+        return {"quant_algo": "MXFP8", "group_size": 32, "weight_block_size": [1, 32]}
+
+    def get(self, key: object, default=None):
+        try:
+            return self[key]  # type: ignore[index]
+        except KeyError:
+            return default
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, MXFP8QuantizedLayers):
+            return self._exact == other._exact
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"MXFP8QuantizedLayers(modules_to_not_convert={len(self._modules_to_not_convert)})"
+
+
+def _mxfp8_quantized_layers(quant: Mapping) -> MXFP8QuantizedLayers:
+    if quant.get("kv_cache_quant_algo") is not None or quant.get("kv_cache_scheme") is not None:
+        raise ValueError(_MODELOPT_OR_MXFP8_ERROR)
+    if quant.get("fmt") not in (None, "e4m3"):
+        raise ValueError(f"unsupported mxfp8 fmt {quant.get('fmt')!r}; expected 'e4m3'")
+    if quant.get("scale_fmt") not in (None, "ue8m0"):
+        raise ValueError(f"unsupported mxfp8 scale_fmt {quant.get('scale_fmt')!r}; expected 'ue8m0'")
+    block = quant.get("weight_block_size")
+    if (not isinstance(block, list) or len(block) != 2
+            or any(type(dim) is not int for dim in block) or block != [1, 32]):
+        raise ValueError(f"unsupported mxfp8 weight_block_size {block!r}; expected [1, 32]")
+    if quant.get("activation_scheme") != "dynamic":
+        raise ValueError(
+            f"unsupported mxfp8 activation_scheme {quant.get('activation_scheme')!r}; expected 'dynamic'"
+        )
+    group = quant.get("group_size")
+    if group is not None and (type(group) is not int or group != 32):
+        raise ValueError(f"unsupported mxfp8 group_size {group!r}; expected 32")
+    if quant.get("quant_algo") not in (None, "MXFP8"):
+        raise ValueError(f"unsupported mxfp8 quant_algo {quant.get('quant_algo')!r}")
+    if quant.get("weight_scale_encoding") is not None:
+        raise ValueError(f"unsupported mxfp8 weight_scale_encoding {quant.get('weight_scale_encoding')!r}")
+    modules = quant.get("modules_to_not_convert")
+    ignored = quant.get("ignored_layers")
+    if modules is not None and ignored is not None:
+        raise ValueError("mxfp8 config must not declare both modules_to_not_convert and ignored_layers")
+    raw_excluded = modules if modules is not None else ignored
+    return MXFP8QuantizedLayers(() if raw_excluded is None else raw_excluded)
 
 
 def quantized_layers(config):
     quant = config.get("quantization_config")
-    if (not isinstance(quant, Mapping) or quant.get("quant_method") not in ("modelopt", "modelopt_mixed")
+    if not isinstance(quant, Mapping):
+        raise ValueError(_MODELOPT_OR_MXFP8_ERROR)
+    method = quant.get("quant_method")
+    if method == "mxfp8":
+        return _mxfp8_quantized_layers(quant)
+    if (method not in ("modelopt", "modelopt_mixed")
             or quant.get("quant_algo") != "MIXED_PRECISION"
             or quant.get("kv_cache_quant_algo") is not None):
-        raise ValueError("expected modelopt MIXED_PRECISION with unquantized KV")
+        raise ValueError(_MODELOPT_OR_MXFP8_ERROR)
     layers = quant.get("quantized_layers")
     if not isinstance(layers, Mapping):
         raise ValueError("missing quantized_layers mapping")
     return layers
+
+
+def weight_scale_name(layers):
+    """Return the checkpoint scale tensor suffix declared for ``layers``."""
+    if isinstance(layers, MXFP8QuantizedLayers):
+        return MXFP8QuantizedLayers.weight_scale_name
+    return "weight_scale"
 
 
 def linear_format(layers, prefix):
