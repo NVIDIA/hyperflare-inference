@@ -124,6 +124,7 @@ def test_windows_release_archive_bundles_cli_and_desktop_with_notices(
             "flare/LICENSE",
             "flare/NOTICE",
             "flare/THIRD_PARTY_NOTICES.md",
+            "flare/licenses/Oniguruma.txt",
             "flare/licenses/PyTorch.txt",
             "flare/third_party/rust/README.md",
             "flare/third_party/rust/packages.json",
