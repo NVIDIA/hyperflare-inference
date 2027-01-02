@@ -132,20 +132,124 @@ def _compact_lookup_vec(
         tl.store(out_ptr, tl.zeros((HEADS_PER_CTA * 256,), dtype=tl.bfloat16))
 
 
+def _cuda_device_ctx(device: torch.device | str | int):
+    resolved = torch.device(device)
+    return (
+        torch.cuda.device(resolved)
+        if resolved.type == "cuda" and torch.cuda.is_available()
+        else nullcontext()
+    )
+
+
+def _is_fake_or_meta_tensor(tensor: torch.Tensor) -> bool:
+    if not isinstance(tensor, torch.Tensor):
+        return False
+    from torch._guards import detect_fake_mode
+    from torch._subclasses.fake_tensor import is_fake
+    from torch._subclasses.functional_tensor import FunctionalTensor
+
+    current = tensor
+    for _ in range(8):
+        if isinstance(current, FunctionalTensor):
+            current = current.elem
+            continue
+        if torch._is_functional_tensor(current):
+            current = torch._from_functional_tensor(current)
+            continue
+        break
+    return bool(current.is_meta or is_fake(current) or detect_fake_mode((current,)) is not None)
+
+
+def _validate_named_tensor_devices(
+    op_name: str,
+    *named_tensors: tuple[str, torch.Tensor | None],
+) -> torch.device | None:
+    target: torch.device | None = None
+    first_name: str | None = None
+    for name, tensor in named_tensors:
+        if tensor is None:
+            continue
+        if target is None:
+            target = tensor.device
+            first_name = name
+        elif tensor.device != target:
+            raise ValueError(
+                f"{op_name} operands must share one device, "
+                f"got {first_name} on {target} and {name} on {tensor.device}"
+            )
+    return target
+
+
+def _eager_cuda_device_ctx(
+    op_name: str,
+    *named_tensors: tuple[str, torch.Tensor | None],
+):
+    target = _validate_named_tensor_devices(op_name, *named_tensors)
+    if target is None or target.type != "cuda":
+        return nullcontext()
+    from torch.fx.experimental.proxy_tensor import get_proxy_mode
+
+    if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+        return nullcontext()
+    if any(_is_fake_or_meta_tensor(tensor) for _, tensor in named_tensors if tensor is not None):
+        return nullcontext()
+    return _cuda_device_ctx(target)
+
+
+def _validate_staged_lookup_devices(
+    op_name: str,
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    hashes: torch.Tensor,
+    count: torch.Tensor,
+    out: torch.Tensor,
+    timings: torch.Tensor,
+    frame: torch.Tensor,
+    barrier_input: torch.Tensor,
+    barrier_output: torch.Tensor,
+) -> torch.device:
+    target = _validate_named_tensor_devices(
+        op_name,
+        ("weight", weight),
+        ("source", source),
+        ("scales", scales),
+        ("hashes", hashes),
+        ("count", count),
+        ("out", out),
+        ("timings", timings),
+        ("frame", frame),
+        ("barrier_input", barrier_input),
+        ("barrier_output", barrier_output),
+    )
+    assert target is not None
+    return target
+
+
 @torch.library.custom_op("flare::staged_engram", mutates_args=("out", "timings", "barrier_output"))
 def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor,
             hashes: torch.Tensor, count: torch.Tensor, out: torch.Tensor,
             timings: torch.Tensor, frame: torch.Tensor, barrier_input: torch.Tensor,
             barrier_output: torch.Tensor, interval: int, barrier: int, plan: int, event: int) -> None:
-    wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-    lookup_op(plan, weight if weight.shape[-1] == 128 else weight.view(torch.float8_e4m3fn),
-              scales, hashes, count, out, hashes.shape[0], True)
+    target = _validate_staged_lookup_devices(
+        "flare::staged_engram",
+        source, weight, scales, hashes, count, out,
+        timings, frame, barrier_input, barrier_output,
+    )
+    with _cuda_device_ctx(target):
+        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
+        lookup_op(plan, weight if weight.shape[-1] == 128 else weight.view(torch.float8_e4m3fn),
+                  scales, hashes, count, out, hashes.shape[0], True)
 
 
 @_lookup.register_fake
 def _lookup_fake(source, weight, scales, hashes, count, out, timings, frame,
                  barrier_input, barrier_output, interval, barrier, plan, event):
-    pass
+    _validate_staged_lookup_devices(
+        "flare::staged_engram",
+        source, weight, scales, hashes, count, out,
+        timings, frame, barrier_input, barrier_output,
+    )
 
 
 def _validate_compact_lookup_devices(
@@ -160,24 +264,11 @@ def _validate_compact_lookup_devices(
     barrier_input: torch.Tensor,
     barrier_output: torch.Tensor,
 ) -> torch.device:
-    target = weight.device
-    for name, tensor in (
-        ("source", source),
-        ("scales", scales),
-        ("hashes", hashes),
-        ("count", count),
-        ("out", out),
-        ("timings", timings),
-        ("frame", frame),
-        ("barrier_input", barrier_input),
-        ("barrier_output", barrier_output),
-    ):
-        if tensor.device != target:
-            raise ValueError(
-                f"flare::staged_engram_compact operands must share one device, "
-                f"got weight on {target} and {name} on {tensor.device}"
-            )
-    return target
+    return _validate_staged_lookup_devices(
+        "flare::staged_engram_compact",
+        source, weight, scales, hashes, count, out,
+        timings, frame, barrier_input, barrier_output,
+    )
 
 
 @torch.library.custom_op("flare::staged_engram_compact", mutates_args=("out", "timings", "barrier_output"))
@@ -211,12 +302,7 @@ def _lookup_compact(source: torch.Tensor, weight: torch.Tensor, scales: torch.Te
             f"flare::staged_engram_compact requires 8-byte uint8 E8M0 scales with >= {tokens * heads} rows, "
             f"got shape {tuple(scales.shape)} {scales.dtype}"
         )
-    device_ctx = (
-        torch.cuda.device(target)
-        if target.type == "cuda" and torch.cuda.is_available()
-        else nullcontext()
-    )
-    with device_ctx:
+    with _cuda_device_ctx(target):
         wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
         if tokens:
             weight_fp8 = weight.view(torch.float8_e4m3fn)
@@ -329,8 +415,9 @@ class EngramInputs:
                 16 if (type(heads) is int and heads == 16 and world in (None, 1)) else _CANONICAL_HEADS
             )
         _validate_staged_heads(heads, world=world, canonical_heads=canonical_heads)
-        ready = torch.cuda.Event(external=True)
-        ready.record(torch.cuda.current_stream(device))
+        with _cuda_device_ctx(device):
+            ready = torch.cuda.Event(external=True)
+            ready.record(torch.cuda.current_stream(device))
         # Staged rows: 256 FP8 bytes, 128 packed 4-bit bytes, or an explicit table row width.
         return cls(torch.zeros((tokens * heads, resolved_row_bytes), dtype=torch.uint8, device=device),
                    torch.zeros((tokens * heads, scale_bytes), dtype=torch.uint8, device=device),
@@ -568,6 +655,16 @@ class PreparedEngramRequests:
 
     def _hash_window(self, token_ids, starts, history, counts, *, args=None, full_hashes=None, dest=None):
         if args is None:
+            _validate_named_tensor_devices(
+                "PreparedEngramRequests._hash_window",
+                ("token_ids", token_ids),
+                ("starts", starts),
+                ("history", history),
+                ("counts", counts),
+                ("head_indices", self.head_indices),
+                ("row_mapping", self.row_mapping),
+                ("dest", dest),
+            )
             tokens, rows = token_ids.numel(), history.shape[0]
             device = token_ids.device
             mask = torch.ones(tokens, dtype=torch.bool, device=device)
@@ -580,7 +677,24 @@ class PreparedEngramRequests:
             )
             args = (token_ids, mask, starts, slots, history, counts[1:], counts[:1],
                     full_hashes, compressed, requests, tokens)
-        hash_op(self.plan.handle, *args)
+        with _eager_cuda_device_ctx(
+            "PreparedEngramRequests._hash_window",
+            ("token_ids", args[0]),
+            ("mask", args[1]),
+            ("starts", args[2]),
+            ("slots", args[3]),
+            ("history", args[4]),
+            ("num_seqs", args[5]),
+            ("num_tokens", args[6]),
+            ("hash_ids", args[7]),
+            ("compressed", args[8]),
+            ("requests", args[9]),
+            ("full_hashes", full_hashes),
+            ("head_indices", self.head_indices),
+            ("row_mapping", self.row_mapping),
+            ("dest", dest),
+        ):
+            hash_op(self.plan.handle, *args)
         selected = (
             torch.index_select(full_hashes, 1, self.head_indices)
             if self.head_indices is not None else full_hashes
