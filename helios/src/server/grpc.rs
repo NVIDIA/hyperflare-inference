@@ -735,6 +735,7 @@ async fn run_prefill_anchor(
         tools,
         tool_choice: inference::ToolChoice::Auto,
         parallel_tool_calls: true,
+        client_tool_search: false,
         choices: 1,
     };
     inf_request
@@ -1020,6 +1021,7 @@ impl ContinuationService for ContinuationsGrpc {
                     tools: tools.clone(),
                     tool_choice: inference::ToolChoice::Auto,
                     parallel_tool_calls: true,
+                    client_tool_search: false,
                     choices: 1,
                 };
                 validation_req
@@ -2224,6 +2226,7 @@ async fn run_session_turn(
         tools,
         tool_choice: tool_choice.clone(),
         parallel_tool_calls: start.parallel_tool_calls,
+        client_tool_search: false,
         choices: 1,
     };
     if let Err(err) = inf_request.validate() {

@@ -620,11 +620,8 @@ impl Bootstrap {
             .get("wake_on_request_from_config")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let raw_wake_on_request = match object.get("wake_on_request").filter(|v| !v.is_null()) {
-            None => None,
-            Some(Value::Bool(b)) => Some(*b),
-            Some(_) => return Err("server configuration wake_on_request must be a boolean".into()),
-        };
+        let raw_wake_on_request = optional_bool(object, "wake_on_request")?;
+        let drop_hosted_tools = optional_bool(object, "drop_hosted_tools")?.unwrap_or(false);
         let (sleep_on_idle, wake_on_request) = resolve_server_sleep_wake(
             raw_sleep_on_idle,
             sleep_from_config,
@@ -696,6 +693,7 @@ impl Bootstrap {
             prefill_handoff_policy,
             prefill_handoff_lease_ms,
             prefill_api_key,
+            drop_hosted_tools,
             thinking_token_budget: object.get("thinking_token_budget")
                 .filter(|value| !value.is_null())
                 .map(|value| value.as_u64()
@@ -804,6 +802,14 @@ fn reject_for_zero_kv(is_zero_kv: bool, name: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn optional_bool(object: &serde_json::Map<String, Value>, key: &str) -> Result<Option<bool>> {
+    match object.get(key).filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("server configuration {key} must be a boolean").into()),
+    }
 }
 
 fn resolve_server_sleep_wake(
@@ -3242,5 +3248,37 @@ mod tests {
         assert!(
             validate_loaded_image_processor(&bad_width_model, &mut proc, Some(&frontend)).is_err()
         );
+    }
+
+    #[test]
+    fn drop_hosted_tools_parses_as_an_optional_boolean_configuration() {
+        use serde_json::json;
+        assert!(!ServerConfig::default().drop_hosted_tools);
+        let drop_hosted = |value: Value| {
+            optional_bool(
+                json!({"drop_hosted_tools": value}).as_object().unwrap(),
+                "drop_hosted_tools",
+            )
+            .unwrap()
+            .unwrap_or(false)
+        };
+        assert!(!optional_bool(json!({}).as_object().unwrap(), "drop_hosted_tools")
+            .unwrap()
+            .unwrap_or(false));
+        assert!(!drop_hosted(json!(null)));
+        assert!(!drop_hosted(json!(false)));
+        assert!(drop_hosted(json!(true)));
+        for invalid in [json!("true"), json!(1), json!([])] {
+            let error = optional_bool(
+                json!({"drop_hosted_tools": invalid}).as_object().unwrap(),
+                "drop_hosted_tools",
+            )
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                error,
+                "server configuration drop_hosted_tools must be a boolean"
+            );
+        }
     }
 }

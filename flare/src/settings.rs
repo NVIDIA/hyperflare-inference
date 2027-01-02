@@ -47,6 +47,7 @@ pub struct Settings {
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
     pub wake_on_request: bool,
+    pub drop_hosted_tools: bool,
     pub prefix_cache: PrefixCacheOffload,
     pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
@@ -296,6 +297,7 @@ impl Settings {
         let wake_on_request = configuration
             .wake_on_request_override()
             .unwrap_or(sleep_on_idle.is_some());
+        let drop_hosted_tools = configuration.drop_hosted_tools();
         let resolved_api_key = configuration.api_key_with_home(None, Some(home))?;
         let allowed_origins = configuration.allowed_origins()?;
         let mut model_concurrency = std::collections::HashMap::new();
@@ -386,6 +388,7 @@ impl Settings {
             sleep_on_idle,
             sleep_on_idle_level,
             wake_on_request,
+            drop_hosted_tools,
             prefix_cache,
             prefix_cache_background_batch_bytes,
             model_concurrency,
@@ -646,5 +649,20 @@ mod runtime_tests {
         );
         ram_settings.runtime.embedding_table_cache_size = "1G".into();
         assert!(ram_settings.load_options(&["ram_model"]).is_err());
+    }
+
+    #[test]
+    fn drop_hosted_tools_reaches_application_settings() {
+        for (text, expected) in [
+            ("", false),
+            ("[server]\ndrop_hosted_tools=true", true),
+            ("[server]\ndrop_hosted_tools=false", false),
+        ] {
+            let configuration = Configuration::parse(text).unwrap();
+            let settings =
+                Settings::resolve(configuration, Path::new("user"), Path::new("config.toml"))
+                    .unwrap();
+            assert_eq!(settings.drop_hosted_tools, expected);
+        }
     }
 }

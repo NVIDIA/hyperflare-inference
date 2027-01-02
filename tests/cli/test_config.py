@@ -460,6 +460,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "prefill_servers"): '["http://127.0.0.1:8001", "http://127.0.0.1:8002"]',
         ("server", "prefill_handoff_policy"): '"strict"',
         ("server", "prefill_api_key_file"): '"/tmp/prefill.key"',
+        ("server", "drop_hosted_tools"): "true",
         ("defaults", "max_concurrency"): "4",
         ("defaults", "embedding_table_storage"): '"auto"',
         ("models", "max_concurrency"): "2",

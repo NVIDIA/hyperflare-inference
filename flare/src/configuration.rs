@@ -56,6 +56,7 @@ pub struct Server {
     pub prefill_servers: Vec<String>,
     pub prefill_handoff_policy: Option<String>,
     pub prefill_api_key_file: Option<String>,
+    pub drop_hosted_tools: Option<bool>,
 }
 
 #[derive(Default, Deserialize)]
@@ -606,6 +607,10 @@ impl Configuration {
         }
         Ok(normalized)
     }
+
+    pub fn drop_hosted_tools(&self) -> bool {
+        self.server.drop_hosted_tools.unwrap_or(false)
+    }
 }
 
 pub fn parse_embedding_storage(value: &str, key: &str) -> Result<Option<Storage>, Failure> {
@@ -838,5 +843,21 @@ embedding_table_storage = "disk"
         );
         let blank_voice = Configuration::parse("[paths]\naudio_default_voice = \"  \"\n").unwrap();
         assert_eq!(blank_voice.audio_default_voice(Path::new("/home/alice")), None);
+    }
+
+    #[test]
+    fn drop_hosted_tools_defaults_false_and_parses_server_flag() {
+        let default = Configuration::parse("").unwrap();
+        assert_eq!(default.server.drop_hosted_tools, None);
+        assert!(!default.drop_hosted_tools());
+        let enabled =
+            Configuration::parse("[server]\ndrop_hosted_tools = true\n").unwrap();
+        assert_eq!(enabled.server.drop_hosted_tools, Some(true));
+        assert!(enabled.drop_hosted_tools());
+        let disabled =
+            Configuration::parse("[server]\ndrop_hosted_tools = false\n").unwrap();
+        assert_eq!(disabled.server.drop_hosted_tools, Some(false));
+        assert!(!disabled.drop_hosted_tools());
+        assert!(Configuration::parse("[server]\ndrop_hosted_tools = 'yes'\n").is_err());
     }
 }

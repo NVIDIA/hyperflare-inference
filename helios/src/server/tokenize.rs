@@ -133,7 +133,12 @@ fn tokenize(state: &HttpState, body: Value, raw: &[u8], opts: Options) -> Result
     } else {
         let mut decoded = protocol::decode(protocol::Protocol::Chat, body, false)?;
         if decoded.request.tools.iter().any(|tool| tool.strict) {
-            protocol::attach_raw_strict_tool_parameters(protocol::Protocol::Chat, raw, &mut decoded.request.tools)?;
+            protocol::attach_raw_strict_tool_parameters(
+                protocol::Protocol::Chat,
+                raw,
+                &mut decoded.request.tools,
+                protocol::DecodeOptions::default(),
+            )?;
         }
         request::compile_strict_validators_requiring_raw(grammar, &decoded.request)?;
         decoded.request.options.thinking_budget =
