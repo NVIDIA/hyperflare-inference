@@ -116,6 +116,19 @@ impl ServingProfile<'_> {
         host: MemorySnapshot,
         options: &LoadOptions,
     ) -> Result<Option<ServingEstimate>> {
+        let zero_kv = self.deployment.as_ref().map_or_else(
+            || {
+                self.contract.page_tokens == 0
+                    && self
+                        .contract
+                        .model_contract
+                        .as_ref()
+                        .is_some_and(crate::core::schema::is_zero_kv_contract)
+            },
+            DeploymentCapabilities::is_zero_kv,
+        );
+        let options = options.normalized_for_zero_kv(zero_kv);
+        let options = options.as_ref();
         options.validate_limits(Some(self.contract.prefill_chunk_size))?;
         if devices.is_empty() || devices.len() != self.ranks.len() {
             return Err(invalid("model rank count must match selected devices"));
@@ -179,7 +192,7 @@ impl ServingProfile<'_> {
         let totals: Vec<_> = devices.iter().map(|d| d.memory.total).collect();
         let (width, draft) = cap.cache_geometry(options);
         let logical = cap.logical_page_tokens;
-        let ceiling = if cap.page_tokens == 0 {
+        let ceiling = if cap.is_zero_kv() {
             None
         } else {
             memory::page_ceiling_for_draft(
@@ -192,7 +205,7 @@ impl ServingProfile<'_> {
                 draft,
             )?
         };
-        let minimum_kv_pages = if cap.page_tokens == 0 {
+        let minimum_kv_pages = if cap.is_zero_kv() {
             0
         } else {
             memory::minimum_kv_pages(active, cap.page_tokens, ceiling)?
@@ -443,10 +456,12 @@ impl ServingProfile<'_> {
             cache,
             kv_ceiling_pages: ceiling.map(|p| p.maximum),
             kv_extent_pages: extent,
-            preferred_kv_tokens: memory::preferred_kv_tokens(options, cap.has_device_pool),
+            preferred_kv_tokens: (!cap.is_zero_kv())
+                .then(|| memory::preferred_kv_tokens(options, cap.has_device_pool))
+                .flatten(),
             draft_pages_per_request: draft,
             host_kv_floor_pages,
-            kv_limit: (cap.page_tokens != 0).then(|| {
+            kv_limit: (!cap.is_zero_kv()).then(|| {
                 policy::effective_kv_limit_label(
                     options.kv_cache_limit,
                     host_class,
@@ -469,34 +484,34 @@ impl DeploymentCapabilities {
         host: MemorySnapshot,
         options: &LoadOptions,
     ) -> Result<(u64, Budgets)> {
-        let mut trial = options.clone();
+        let mut trial = options.normalized_for_zero_kv(self.is_zero_kv()).into_owned();
         let mut budgets = Budgets::default();
         let prepared = usize::try_from(self.max_active)
             .map_err(|_| invalid("prepared concurrency exceeds usize"))?;
         let host_class =
             policy::most_conservative_memory_class(devices.iter().map(|d| d.memory_class));
-        let max = if options.max_concurrency.is_some() {
-            options.active_slots(prepared)? as u64
+        let max = if trial.max_concurrency.is_some() {
+            trial.active_slots(prepared)? as u64
         } else {
             let class_cap = policy::automatic_concurrency_ceiling(
                 host_class,
-                options.memory_limit,
+                trial.memory_limit,
                 prepared as u64,
             );
             if class_cap < prepared as u64 {
-                let effective_class = host_class.with_memory_limit(options.memory_limit);
+                let effective_class = host_class.with_memory_limit(trial.memory_limit);
                 budgets.concurrency_reason = Some(format!(
                     "capped at {class_cap} of {prepared} for {effective_class} memory class"
                 ));
             }
             class_cap
         };
-        let min = if options.max_concurrency.is_some() {
+        let min = if trial.max_concurrency.is_some() {
             max
         } else {
             1
         };
-        let (_, draft) = self.cache_geometry(options);
+        let (_, draft) = self.cache_geometry(&trial);
         let logical = self.logical_page_tokens;
         let virtual_pages = self
             .ranks
@@ -507,16 +522,15 @@ impl DeploymentCapabilities {
             .unwrap_or(0);
         let any_unified = devices.iter().any(DeviceCapability::is_unified);
         for active in (min..=max).rev() {
-            trial.max_concurrency = Some(active as usize);
             let enforce_stage1 = options.max_concurrency.is_none()
-                && self.page_tokens > 0
+                && !self.is_zero_kv()
                 && logical > 0
-                && policy::enforces_context_before_concurrency(options.kv_cache_limit, active);
+                && policy::enforces_context_before_concurrency(trial.kv_cache_limit, active);
             if active > min && enforce_stage1 {
                 let ceiling = memory::page_ceiling_for_draft(
-                    options.kv_cache_limit,
+                    trial.kv_cache_limit,
                     host_class,
-                    options.memory_limit,
+                    trial.memory_limit,
                     self.max_sequence_tokens,
                     active,
                     logical,
@@ -527,9 +541,9 @@ impl DeploymentCapabilities {
                 let min_pages =
                     memory::minimum_kv_pages(active, self.page_tokens, ceiling).unwrap_or(0);
                 let target_pages = policy::automatic_stage1_kv_target_pages(
-                    options.kv_cache_limit,
+                    trial.kv_cache_limit,
                     self.has_device_pool,
-                    options.pool_vram_limit.is_some(),
+                    trial.pool_vram_limit.is_some(),
                     self.max_sequence_tokens,
                     active,
                     logical,
@@ -539,13 +553,13 @@ impl DeploymentCapabilities {
                     virtual_pages,
                 );
                 let target_tokens = target_pages.saturating_mul(logical);
-                let stage1_check = match options.kv_cache_extend {
+                let stage1_check = match trial.kv_cache_extend {
                     crate::runtime_core::KvCacheExtend::Tokens(_) => {
-                        memory::preferred_kv_tokens(options, self.has_device_pool)
+                        memory::preferred_kv_tokens(&trial, self.has_device_pool)
                             .map(|tokens| (Some(tokens), None))
                     }
                     crate::runtime_core::KvCacheExtend::Ram if !any_unified => {
-                        let preferred = memory::preferred_kv_tokens(options, self.has_device_pool);
+                        let preferred = memory::preferred_kv_tokens(&trial, self.has_device_pool);
                         let host_target = std::num::NonZeroU64::new(target_tokens);
                         (preferred.is_some() || host_target.is_some())
                             .then_some((preferred, host_target))
@@ -556,6 +570,7 @@ impl DeploymentCapabilities {
                         Some((Some(target_tokens), None))
                     }
                 };
+                trial.max_concurrency = Some(active as usize);
                 if let Some((preferred, host_target)) = stage1_check
                     && let Feasibility::Infeasible { reason, .. } = evaluate_memory(
                         self,
@@ -573,6 +588,8 @@ impl DeploymentCapabilities {
                     ));
                     continue;
                 }
+            } else {
+                trial.max_concurrency = Some(active as usize);
             }
             match evaluate_memory(
                 self,

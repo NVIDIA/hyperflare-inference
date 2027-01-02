@@ -378,7 +378,7 @@ fn build_plan(
     if selection.devices.is_empty() {
         return Err("no visible GPU capabilities for planning. Use `flare inspect CORE` for prepared limits".into());
     }
-    let setting_sources = settings::sources(&args, config, matches);
+    let mut setting_sources = settings::sources(&args, config, matches);
     let mut used_nvlink_clique = None;
     let placement = if !explicit {
         // Pinned deployments skip topology selection in the launcher.
@@ -414,7 +414,41 @@ fn build_plan(
                 .ok_or_else(|| format!("GPU {gpu} is absent from the capability probe"))
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let options = args.load_options();
+    let zero_kv = cap.map_or_else(
+        || {
+            contract.page_tokens == 0
+                && contract
+                    .model_contract
+                    .as_ref()
+                    .is_some_and(flare_helios::core::schema::is_zero_kv_contract)
+        },
+        flare_helios::runtime_core::DeploymentCapabilities::is_zero_kv,
+    );
+    let mut options = args.load_options();
+    if zero_kv {
+        let ignored = options.strip_zero_kv_cache_options();
+        if !ignored.is_empty() {
+            eprintln!(
+                "Ignoring {} for this plan: model core has no KV cache.",
+                ignored.join(", ")
+            );
+        }
+        for key in ["kv_cache_limit", "kv_cache_extend"] {
+            setting_sources.insert(key, "auto");
+        }
+        for key in [
+            "lossless_kv_compression",
+            "prefix_cache_memory",
+            "prefix_cache_disk",
+            "prefix_cache_disk_limit",
+            "prefix_cache_pool",
+            "prefix_cache_drain_on_shutdown",
+            "prefix_cache_max_age",
+            "prefix_cache_background_batch_bytes",
+        ] {
+            setting_sources.insert(key, "default");
+        }
+    }
     let estimate = profile.estimate(&devices, selection.host_ram.unwrap_or_default(), &options)?;
     let unified_budget = policy::ServingMemoryBudget::for_unified_host(
         options.memory_limit,
@@ -468,7 +502,7 @@ fn build_plan(
             .host_kv_floor_pages
             .map(|p| p.saturating_mul(c.logical_page_tokens)),
         effective_kv_extension: match e.host_kv_pages {
-            _ if c.page_tokens == 0 => "no KV cache",
+            _ if c.is_zero_kv() => "no KV cache",
             _ if devices.iter().any(flare_helios::runtime_core::DeviceCapability::is_unified) => {
                 "off (unified memory)"
             }
@@ -501,10 +535,7 @@ fn build_plan(
         source(args.server.sleep_on_idle_from_config, idle.is_some()),
         wake,
         source(args.server.wake_on_request_from_config, wake.is_some()),
-        contract
-            .model_contract
-            .as_ref()
-            .is_some_and(flare_helios::core::schema::is_zero_kv_contract),
+        zero_kv,
     )?;
     let default_level = flare_helios::execution::SleepLevel::for_memory_topology(
         devices
@@ -2043,5 +2074,105 @@ mod tests {
             err.contains("does not match the signed envelope"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn zero_kv_encode_plan_strips_kv_and_prefix_cache_flags_on_discrete_and_unified_gpus() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let (core, profile, _, _) =
+            crate::hub::tests::publish_fixture(dir, "encode-tp1", "sm120", "org/encode", |req| {
+                req.core.sampling_defaults = None;
+                let dep = &mut req.deployments[0];
+                let contract = dep.body.contract.as_mut().unwrap();
+                contract.max_active = Some(8);
+                contract.max_sequence_tokens = 8192;
+                contract.prefill_chunk_size = 0;
+                contract.pages = 0;
+                contract.state_rows = 0;
+                contract.snapshots = 0;
+                contract.page_tokens = 0;
+                contract.model_contract = Some(wire::ModelContract {
+                    vocabulary: 256,
+                    graphs: vec![wire::GraphContract {
+                        graph: "encode".into(),
+                        kind: wire::GraphOperation::Encode as i32,
+                        inputs: vec![wire::ValueBinding {
+                            buffer: "token_ids".into(),
+                            source: wire::ValueSource::PromptToken as i32,
+                            indexing: wire::InputIndexing::PackedToken as i32,
+                            ..Default::default()
+                        }],
+                        outputs: vec![wire::OutputBinding {
+                            buffer: "embedding_out".into(),
+                            kind: wire::OutputKind::EmbeddingF32 as i32,
+                            default_variant: true,
+                            ..Default::default()
+                        }],
+                        state_rows_per_request: 0,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                dep.ranks[0].body.graphs[0].name = "encode".into();
+                dep.ranks[0].body.execution = Some(wire::Execution {
+                    max_active: 8,
+                    graphs: vec![wire::ExecutionGraph {
+                        name: "encode".into(),
+                        kind: "encode".into(),
+                        batch_capacity: 8,
+                        token_capacity: 512,
+                        packed_token_capacity: 4096,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            });
+        let config = Configuration::default();
+        let disk_dir = dir.join("pcache");
+        let flags = [
+            "--kv-cache-limit",
+            "context",
+            "--kv-cache-extend",
+            "ram",
+            "--lossless-kv-compression",
+            "gpu",
+            "--prefix-cache-memory",
+            "64G",
+            "--prefix-cache-disk",
+            disk_dir.to_str().unwrap(),
+        ];
+        for integrated in [false, true] {
+            let preview = plan(
+                arguments(dir, &core, &profile, &config, &flags),
+                &config,
+                vec![device([12, 0], integrated)],
+            )
+            .expect("zero-KV plan must ignore KV and prefix-cache flags");
+            assert!(!preview.prefix_cache.enabled);
+            assert_eq!(preview.prefix_cache.memory_bytes, None);
+            assert!(!preview.prefix_cache.disk);
+            assert_eq!(preview.prefix_cache.compression, "off");
+            assert_eq!(preview.kv_cache_limit, "auto");
+            assert_eq!(preview.kv_cache_extend, "auto");
+            assert_eq!(preview.setting_sources.get("kv_cache_limit"), Some(&"auto"));
+            assert_eq!(preview.setting_sources.get("kv_cache_extend"), Some(&"auto"));
+            assert_eq!(
+                preview.setting_sources.get("prefix_cache_memory"),
+                Some(&"default")
+            );
+            assert_eq!(
+                preview.setting_sources.get("lossless_kv_compression"),
+                Some(&"default")
+            );
+            let estimates = preview.estimates.expect("zero-KV core produces estimates");
+            assert_eq!(estimates.memory.prefix_host_bytes, 0);
+            assert_eq!(estimates.memory.prefix_device_bytes_per_rank, 0);
+            assert_eq!(estimates.preferred_kv_tokens, None);
+            assert_eq!(estimates.effective_kv_limit, None);
+            assert_eq!(estimates.effective_kv_extension, "no KV cache");
+            assert_eq!(estimates.device_kv_tokens, 0);
+            assert_eq!(estimates.host_kv_tokens, 0);
+        }
     }
 }

@@ -845,21 +845,8 @@ impl DeploymentCapabilities {
                 ));
             }
         }
-        if self.page_tokens == 0 {
-            if options.prefix_cache.enabled()
-                || options.prefix_cache.compression != crate::offload::KvCompression::Off
-            {
-                return Err(format!(
-                    "{}: does not support prefix-cache offload without a KV cache",
-                    self.deployment_id
-                ));
-            }
-            if options.kv_cache_limit != super::KvCacheLimit::Auto {
-                return Err(format!(
-                    "{}: does not support --kv-cache-limit without a KV cache",
-                    self.deployment_id
-                ));
-            }
+        if self.is_zero_kv() {
+            return Ok(());
         }
         if options.prefix_cache.compression != crate::offload::KvCompression::Off {
             options
@@ -1008,7 +995,12 @@ impl DeploymentCapabilities {
         options: &LoadOptions,
         initial_host_budget: impl FnOnce(u64) -> Result<u64>,
     ) -> Result<PrefixCachePlan> {
-        let cfg = &options.prefix_cache;
+        let default_prefix_cache = crate::offload::PrefixCacheOffload::default();
+        let cfg = if self.is_zero_kv() {
+            &default_prefix_cache
+        } else {
+            &options.prefix_cache
+        };
         let shard = self
             .cluster_world
             .map(|world| (selected_ranks[0].rank as usize, world as usize));
@@ -1136,6 +1128,13 @@ impl DeploymentCapabilities {
             .total())
     }
 
+    /// True when the deployment carries no physical or logical KV page geometry on any rank.
+    pub fn is_zero_kv(&self) -> bool {
+        self.page_tokens == 0
+            && self.logical_page_tokens == 0
+            && self.ranks.iter().all(|r| r.kv_planes.is_empty())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rank_minimums(
         &self,
@@ -1148,6 +1147,10 @@ impl DeploymentCapabilities {
         async_host_ram: MemorySnapshot,
         preferred_tokens: Option<u64>,
     ) -> Result<RankMinimums> {
+        let zero_kv = self.is_zero_kv();
+        let options = options.normalized_for_zero_kv(zero_kv);
+        let options = options.as_ref();
+        let preferred_tokens = (!zero_kv).then_some(preferred_tokens).flatten();
         let integrated = rank_class.is_unified();
         let context_overhead = pre_context_overhead_bytes(self.architecture, rank.uses_tma);
         let fixed = if integrated {
@@ -1861,6 +1864,11 @@ fn evaluate_memory(
     host_extend_target: Option<NonZeroU64>,
     mut budgets: Option<&mut plan::Budgets>,
 ) -> Result<Feasibility> {
+    let zero_kv = cap.is_zero_kv();
+    let options = options.normalized_for_zero_kv(zero_kv);
+    let options = options.as_ref();
+    let preferred_tokens = (!zero_kv).then_some(preferred_tokens).flatten();
+    let host_extend_target = (!zero_kv).then_some(host_extend_target).flatten();
     options
         .prefix_cache
         .validate_compression()
@@ -2614,12 +2622,16 @@ fn select_from_matching<'a>(
     let mut fit = |cand: &DeploymentCapabilities,
                    shared_ceiling: SharedMemoryCeiling,
                    require_target: bool| -> Result<_> {
-        let cand_pref = match options.kv_cache_limit {
-            KvCacheLimit::Tokens(tokens) => Some(tokens.get()),
-            _ if has_offload_alternative && options.pool_vram_limit.is_none() => {
-                Some(super::memory::DEFAULT_KV_TARGET.min(cand.max_sequence_tokens))
+        let cand_pref = if cand.is_zero_kv() {
+            None
+        } else {
+            match options.kv_cache_limit {
+                KvCacheLimit::Tokens(tokens) => Some(tokens.get()),
+                _ if has_offload_alternative && options.pool_vram_limit.is_none() => {
+                    Some(super::memory::DEFAULT_KV_TARGET.min(cand.max_sequence_tokens))
+                }
+                _ => None,
             }
-            _ => None,
         };
         let c_max = cand.effective_active_for_class(options, host_class);
         let mut trials = vec![c_max];
@@ -2705,7 +2717,7 @@ fn select_from_matching<'a>(
         for ceiling in initial.trials() {
             let mut resident_fit = false;
             for &cand in &capable {
-                if !no_fit && (cand.offloads_weights() || cand.page_tokens == 0) {
+                if !no_fit && (cand.offloads_weights() || cand.is_zero_kv()) {
                     continue;
                 }
                 let previous = feasible.iter_mut().find(|(_, other, _)| other.index == cand.index);
@@ -7400,10 +7412,85 @@ mod tests {
         assert_eq!(estimate.cache.ranks[0].state_bytes, 0);
         assert_eq!(estimate.cache.ranks[0].kv_bytes, 0);
 
-        // Zero-KV capabilities still reject KV-only flags.
-        let mut with_kv_limit = LoadOptions::default();
-        with_kv_limit.kv_cache_limit = KvCacheLimit::Context;
-        assert!(cap.check_requested_capabilities(&with_kv_limit).is_err());
+        // Zero-KV capabilities, feasibility checks, and pre-context estimates strip KV-cache and
+        // prefix-cache options consistently across discrete and unified-memory hosts.
+        let mut with_kv_and_prefix = LoadOptions::default();
+        with_kv_and_prefix.kv_cache_limit = KvCacheLimit::Context;
+        with_kv_and_prefix.kv_cache_extend = KvCacheExtend::Ram;
+        with_kv_and_prefix.prefix_cache.compression = crate::offload::KvCompression::Gpu;
+        with_kv_and_prefix.prefix_cache.memory_bytes = Some(128 * GIB);
+        with_kv_and_prefix.prefix_cache.disk = Some(std::path::PathBuf::from("/tmp/prefix-cache"));
+        with_kv_and_prefix.prefix_cache.disk_limit = Some(10 * GIB);
+        assert!(cap.check_requested_capabilities(&with_kv_and_prefix).is_ok());
+
+        let unified_sm120 = DeviceCapability {
+            architecture: [12, 0],
+            memory_class: DeviceMemoryClass::UnifiedDedicated,
+            memory: MemorySnapshot {
+                free: 16 * GIB,
+                total: 32 * GIB,
+            },
+            installed_ram_bytes: Some(32 * GIB),
+            multi_processor_count: Some(20),
+        };
+        assert_eq!(
+            cap.check_feasibility(
+                &[unified_sm120],
+                ram(16 * GIB, 32 * GIB),
+                None,
+                &with_kv_and_prefix,
+            )
+            .expect("unified zero-KV feasibility check must succeed"),
+            Feasibility::Feasible
+        );
+
+        let mut token_extend_no_tier = LoadOptions {
+            kv_cache_limit: KvCacheLimit::Context,
+            kv_cache_extend: KvCacheExtend::Tokens(NonZeroU64::new(512_000).unwrap()),
+            ..Default::default()
+        };
+        token_extend_no_tier.prefix_cache.compression = crate::offload::KvCompression::Cpu;
+        assert_eq!(
+            cap.check_feasibility(
+                &[discrete_gpu(24, 32)],
+                ram(64 * GIB, 64 * GIB),
+                None,
+                &token_extend_no_tier,
+            )
+            .expect("discrete zero-KV feasibility with compression and token extend must succeed"),
+            Feasibility::Feasible
+        );
+
+        let flagged_estimate = profile
+            .estimate(
+                &[discrete_gpu(24, 32)],
+                ram(64 * GIB, 64 * GIB),
+                &with_kv_and_prefix,
+            )
+            .expect("zero-KV estimate must strip KV and prefix-cache options")
+            .expect("payload deployment produces a serving estimate");
+        assert_eq!(flagged_estimate.memory.prefix_host_bytes, 0);
+        assert_eq!(flagged_estimate.memory.prefix_device_bytes_per_rank, 0);
+        assert_eq!(flagged_estimate.preferred_kv_tokens, None);
+        assert_eq!(flagged_estimate.kv_limit, None);
+        assert_eq!(flagged_estimate.device_kv_pages, 0);
+        assert_eq!(flagged_estimate.host_kv_pages, 0);
+
+        let stripped = with_kv_and_prefix.strip_zero_kv_cache_options();
+        assert_eq!(
+            stripped,
+            vec![
+                "kv_cache_limit",
+                "kv_cache_extend",
+                "lossless_kv_compression",
+                "prefix_cache_memory",
+                "prefix_cache_disk",
+                "prefix_cache_disk_limit",
+            ]
+        );
+        assert_eq!(with_kv_and_prefix.kv_cache_limit, KvCacheLimit::Auto);
+        assert_eq!(with_kv_and_prefix.kv_cache_extend, KvCacheExtend::Auto);
+        assert!(!with_kv_and_prefix.prefix_cache.enabled());
     }
 
     #[test]

@@ -863,7 +863,7 @@ pub fn automatic_stage1_kv_target_pages(
 /// Resolved KV page bounds separating automatic concurrency floor from upper ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResolvedKvLimit {
-    /// Core has no KV cache (`zero_kv`); `Auto` is a clean no-op.
+    /// Core has no KV cache (`zero_kv`); KV-cache limits resolve to a no-op.
     ZeroKvNoop,
     /// Uncapped KV growth (`memory` mode) with the `8,192`-token/slot minimum floor.
     Uncapped { minimum_pages: u64 },
@@ -913,10 +913,7 @@ pub fn resolve_kv_cache_limit(
     draft_page_offset: u64,
 ) -> Result<ResolvedKvLimit, String> {
     if zero_kv {
-        return match mode {
-            KvCacheLimit::Auto => Ok(ResolvedKvLimit::ZeroKvNoop),
-            _ => Err("KV cache limits are not supported for models without a KV cache".into()),
-        };
+        return Ok(ResolvedKvLimit::ZeroKvNoop);
     }
     if context == 0 || page_tokens == 0 {
         return Err("KV cache limit requires a positive context and page size".into());
@@ -2590,47 +2587,28 @@ mod tests {
     }
 
     #[test]
-    fn kv_limit_auto_noops_on_zero_kv_diffusion_cores_while_explicit_rejects() {
-        assert_eq!(
-            resolve_kv_cache_limit(
-                KvCacheLimit::Auto,
-                true,
-                DeviceMemoryClass::Discrete,
-                None,
-                0,
-                1,
-                0,
-                0,
-            )
-            .unwrap(),
-            ResolvedKvLimit::ZeroKvNoop
-        );
-        assert!(
-            resolve_kv_cache_limit(
-                KvCacheLimit::Context,
-                true,
-                DeviceMemoryClass::Discrete,
-                None,
-                0,
-                1,
-                0,
-                0,
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_kv_cache_limit(
-                KvCacheLimit::Memory,
-                true,
-                DeviceMemoryClass::Discrete,
-                None,
-                0,
-                1,
-                0,
-                0,
-            )
-            .is_err()
-        );
+    fn kv_limit_noops_on_zero_kv_cores_for_all_modes() {
+        for mode in [
+            KvCacheLimit::Auto,
+            KvCacheLimit::Context,
+            KvCacheLimit::Memory,
+            KvCacheLimit::Tokens(NonZeroU64::new(4096).unwrap()),
+        ] {
+            assert_eq!(
+                resolve_kv_cache_limit(
+                    mode,
+                    true,
+                    DeviceMemoryClass::Discrete,
+                    None,
+                    0,
+                    1,
+                    0,
+                    0,
+                )
+                .unwrap(),
+                ResolvedKvLimit::ZeroKvNoop
+            );
+        }
     }
 
     // -------------------------------------------------------------------------
