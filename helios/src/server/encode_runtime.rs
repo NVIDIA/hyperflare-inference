@@ -1782,7 +1782,7 @@ impl EncodeWorker {
             || !self.active_requests.is_empty()
             || executor.outstanding() > 0
         {
-            if self.stop.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) || self.sleep_handles.is_admin_cancelled() {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "prepared encode runtime is stopping",
@@ -2012,6 +2012,7 @@ pub struct EncodeRuntime {
     sleep_state: Arc<Mutex<SleepStatus>>,
     sleep_phase: Arc<AtomicU64>,
     adapter_pause_epoch: Arc<AtomicU64>,
+    admin_cancel: Arc<AtomicBool>,
 }
 
 impl EncodeRuntime {
@@ -2118,6 +2119,7 @@ impl EncodeRuntime {
         let (admin_tx, admin_rx) = mpsc::sync_channel(4);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let admin_cancel = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>> = Arc::new(OnceLock::new());
@@ -2130,6 +2132,7 @@ impl EncodeRuntime {
         let worker_catalog = (*catalog).clone();
         let worker_admission_gate = admission_gate.clone();
         let worker_stop = stop.clone();
+        let worker_admin_cancel = admin_cancel.clone();
         let worker_health = healthy.clone();
         let worker_finished = finished.clone();
         let worker_metrics = metrics.clone();
@@ -2163,6 +2166,7 @@ impl EncodeRuntime {
                     adapter_pause_epoch: worker_adapter_pause_epoch,
                     metrics: worker_metrics.clone(),
                     healthy: worker_health.clone(),
+                    admin_cancel: worker_admin_cancel,
                 };
                 let mut worker = EncodeWorker::new(
                     worker_catalog,
@@ -2243,6 +2247,7 @@ impl EncodeRuntime {
                 sleep_state,
                 sleep_phase,
                 adapter_pause_epoch,
+                admin_cancel,
             }),
             Ok(Err(error)) => {
                 let shutdown = thread.join().unwrap_or(Shutdown {
@@ -2582,7 +2587,12 @@ impl EncodeRuntime {
         self.admin_request(EncodeAdminCommand::Wake)
     }
 
+    pub(super) fn cancel_admin_drains(&self) {
+        self.admin_cancel.store(true, Ordering::Release);
+    }
+
     pub fn request_stop(&self) {
+        self.admin_cancel.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
     }
 
@@ -2599,6 +2609,7 @@ impl EncodeRuntime {
     }
 
     pub fn close(&self) -> Shutdown {
+        self.admin_cancel.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self
             .thread
@@ -4197,6 +4208,7 @@ pub(crate) mod tests {
             adapter_pause_epoch: Arc::new(AtomicU64::new(0)),
             metrics,
             healthy: Arc::new(AtomicBool::new(true)),
+            admin_cancel: Arc::new(AtomicBool::new(false)),
         };
         let worker = EncodeWorker::new(
             catalog,

@@ -29970,3 +29970,316 @@ fn queued_audio_request_readmits_when_checkpoint_publications_change() {
     assert_eq!(waiting_live.consumed_tokens, 70);
     assert_eq!(waiting_live.reused_prompt_tokens(), 70);
 }
+
+#[test]
+fn server_close_preserves_http_grace_window_cancels_admin_drains_and_stops_after_drain() {
+    use super::super::{HttpControl, Server, listener, serve_http_until_shutdown};
+    use axum::{Router, routing::get};
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+        time::{Duration, Instant},
+    };
+
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let model = state.runtime.as_text().unwrap().clone();
+    let runtime_stop = Arc::clone(&model.stop);
+    let admin_cancel = Arc::clone(&model.balloon_cancel);
+
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<std::net::SocketAddr>(1);
+    let (in_flight_tx, in_flight_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+    let blocking_started = Arc::new(std::sync::Barrier::new(2));
+    let observed_stop = Arc::new(AtomicBool::new(false));
+
+    let bs = Arc::clone(&blocking_started);
+    let rs = Arc::clone(&runtime_stop);
+    let obs = Arc::clone(&observed_stop);
+    let thread_state = state.clone();
+    let thread_runtime = state.runtime.clone();
+    let http_alive = Arc::new(AtomicBool::new(true));
+
+    let http_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            // Simulate a detached `spawn_blocking` admin task waiting on the native worker
+            // that can only finish once `runtime.request_stop()` runs before `Runtime::drop`.
+            tokio::task::spawn_blocking(move || {
+                bs.wait();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !rs.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if rs.load(Ordering::Acquire) {
+                    obs.store(true, Ordering::Release);
+                }
+            });
+
+            let app = Router::new().route(
+                "/grace",
+                get({
+                    let in_flight_tx = in_flight_tx.clone();
+                    let release_rx = Arc::clone(&release_rx);
+                    move || {
+                        let in_flight_tx = in_flight_tx.clone();
+                        let release_rx = Arc::clone(&release_rx);
+                        async move {
+                            let _ = in_flight_tx.send(());
+                            if let Some(rx) = release_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            "grace-completed"
+                        }
+                    }
+                }),
+            );
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = tcp.local_addr().unwrap();
+            let http_listener = listener::HttpListener::with_limits(tcp, false, 16);
+            ready_tx.send(addr).unwrap();
+            serve_http_until_shutdown(http_listener, app, stop_rx, thread_state, thread_runtime)
+                .await
+        })
+    });
+
+    blocking_started.wait();
+    let addr = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let server = Arc::new(Server {
+        address: addr,
+        runtime: state.runtime.clone(),
+        control: Mutex::new(HttpControl {
+            stop: Some(stop_tx),
+            thread: Some(http_thread),
+        }),
+        shutdown: Mutex::new(None),
+        dashboard: Mutex::new(None),
+        state: state.clone(),
+        http_alive,
+    });
+
+    // Open a real in-flight HTTP request that stays open across `Server::close()` entry.
+    let client = std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"GET /grace HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    });
+
+    in_flight_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let closer = {
+        let server = Arc::clone(&server);
+        std::thread::spawn(move || server.close())
+    };
+
+    // Wait deterministically until `Server::close()` publishes shutdown to `flare-http`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !*state.shutdown_tx.borrow() {
+        assert!(
+            Instant::now() < deadline,
+            "Server::close() did not signal shutdown_tx"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // While the in-flight HTTP request is still draining within the grace window:
+    // 1. Admin drains (sleep / cache resize) are cancelled immediately.
+    // 2. Native runtime `stop` is NOT set yet, so the worker stays healthy for active requests.
+    assert!(
+        admin_cancel.load(Ordering::Acquire),
+        "Server::close() must cancel admin drains before joining flare-http"
+    );
+    assert!(
+        !runtime_stop.load(Ordering::Acquire),
+        "Server::close() must not set runtime.stop while HTTP grace window is draining"
+    );
+    assert!(
+        model.healthy(),
+        "runtime must remain healthy during the HTTP shutdown grace window"
+    );
+    assert!(
+        !observed_stop.load(Ordering::Acquire),
+        "detached blocking task must not observe runtime.stop before HTTP drain completes"
+    );
+
+    // Release the in-flight HTTP request; it must complete cleanly within the grace window,
+    // after which `serve_http_until_shutdown` sets `runtime.stop` before dropping Tokio.
+    release_tx.send(()).unwrap();
+    let response = client.join().unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK"),
+        "in-flight request during grace window failed: {response:?}"
+    );
+    assert!(
+        response.ends_with("grace-completed"),
+        "unexpected grace response body: {response:?}"
+    );
+
+    let shutdown = closer.join().unwrap();
+    assert!(shutdown.drained);
+    assert!(
+        runtime_stop.load(Ordering::Acquire),
+        "serve_http_until_shutdown did not set runtime.stop after HTTP drain"
+    );
+    assert!(
+        observed_stop.load(Ordering::Acquire),
+        "detached spawn_blocking task timed out instead of observing runtime.stop before Runtime::drop"
+    );
+}
+
+#[test]
+fn wait_for_ingress_drain_aborts_promptly_on_shutdown_while_runtime_is_healthy() {
+    use std::time::Duration;
+
+    let (sender, _receiver) = mpsc::sync_channel(4);
+    let state = http_state(sender, None);
+    let _permit = super::super::acquire_ingress(&state.accepting, &state.ingress_slots)
+        .unwrap_or_else(|_| panic!("initial ingress acquisition failed"));
+    *state.accepting.lock().unwrap() = false;
+    assert!(state.runtime.healthy());
+
+    let signal_state = state.clone();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let drained = rt.block_on(async move {
+        let signaller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            signal_state.signal_shutdown();
+        });
+        let drained =
+            super::super::wait_for_ingress_drain(&state, Duration::from_secs(30)).await;
+        signaller.await.unwrap();
+        assert!(
+            state.runtime.healthy(),
+            "runtime should still be healthy while wait_for_ingress_drain aborts on shutdown_tx"
+        );
+        drained
+    });
+    assert!(
+        !drained,
+        "wait_for_ingress_drain must return false immediately when shutdown_tx is signaled"
+    );
+}
+
+#[test]
+fn handle_sleep_and_wake_abort_on_admin_drain_cancel_without_stopping_worker() {
+    use std::time::Duration;
+
+    struct RejectIfCalledController;
+    impl crate::execution::SleepController for RejectIfCalledController {
+        fn validate(&self, _: crate::execution::SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn sleep(
+            &self,
+            _: crate::execution::SleepLevel,
+        ) -> Result<crate::execution::SleepOutcome> {
+            panic!("controller.sleep() must not be called when admin drain is cancelled");
+        }
+        fn wake(&self) -> Result<crate::execution::WakeOutcome> {
+            panic!("controller.wake() must not be called when admin drain is cancelled");
+        }
+        fn status(&self) -> crate::execution::SleepStatus {
+            crate::execution::SleepStatus::default()
+        }
+    }
+    struct IdleExecutor(ExecutionManifest);
+    impl RuntimeExecutor for IdleExecutor {
+        fn manifest(&self) -> &ExecutionManifest {
+            &self.0
+        }
+        fn can_submit_step(&self, _: usize, _: bool, _: bool) -> bool {
+            false
+        }
+        fn next_fence(&self) -> Result<Fence> {
+            Ok(Fence(1))
+        }
+        fn submit_step(
+            &mut self,
+            _: usize,
+            _: &[crate::execution::Upload<'_>],
+            _: bool,
+            _: bool,
+        ) -> Result<Option<Fence>> {
+            Ok(None)
+        }
+        fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+            Ok(None)
+        }
+        fn park(&self) -> bool {
+            false
+        }
+        fn outstanding(&self) -> usize {
+            0
+        }
+        fn has_copy_gate(&self) -> bool {
+            false
+        }
+        fn set_offload_background_urgent(&self, _: bool) {}
+        fn close(&mut self) -> Shutdown {
+            Shutdown {
+                drained: true,
+                error: None,
+            }
+        }
+    }
+
+    let fixture = Fixture::new();
+    let (sender, receiver) = mpsc::channel();
+    let (incoming, _generation) = fixture.incoming(vec![0; 8], 4);
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+    let cancel = AtomicBool::new(true);
+    let mut worker = fixture.worker(receiver);
+    worker.attach_balloon_cancel(&cancel);
+    *worker.sleep_controller.lock().unwrap() = Some(Arc::new(RejectIfCalledController));
+    let _ = worker.admit().unwrap();
+    assert!(worker.active[0].is_some());
+    assert!(!worker.stop.load(Ordering::Acquire));
+
+    let mut executor = IdleExecutor(crate::model::testing::manifest(&fixture.config));
+    let sleep_err = worker
+        .handle_sleep_inner(
+            &mut executor,
+            crate::execution::SleepLevel::Level1,
+            Duration::from_secs(30),
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(sleep_err, Error::Admission(AdmissionError::Unavailable(_))),
+        "expected AdmissionError::Unavailable on cancelled sleep drain, got {sleep_err:?}"
+    );
+    assert!(
+        worker.active[0].is_some(),
+        "cancelling admin sleep drain must leave active inference requests running"
+    );
+    assert!(
+        !worker.stop.load(Ordering::Acquire),
+        "cancelling admin sleep drain must not set worker.stop"
+    );
+
+    let wake_err = worker
+        .handle_wake(&mut executor, crate::execution::WakeMode::Blocking)
+        .unwrap_err();
+    assert!(
+        matches!(wake_err, Error::Admission(AdmissionError::Unavailable(_))),
+        "expected AdmissionError::Unavailable on cancelled wake entry, got {wake_err:?}"
+    );
+}

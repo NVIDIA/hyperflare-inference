@@ -1947,6 +1947,7 @@ struct DiffusionWorker {
     admission_gate: Arc<Mutex<DiffusionAdmissionGate>>,
     admin_rx: mpsc::Receiver<DiffusionAdminCommand>,
     stop: Arc<AtomicBool>,
+    admin_cancel: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     metrics: Arc<super::metrics::Metrics>,
     sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
@@ -1974,6 +1975,7 @@ impl DiffusionWorker {
         admission_gate: Arc<Mutex<DiffusionAdmissionGate>>,
         admin_rx: mpsc::Receiver<DiffusionAdminCommand>,
         stop: Arc<AtomicBool>,
+        admin_cancel: Arc<AtomicBool>,
         healthy: Arc<AtomicBool>,
         metrics: Arc<super::metrics::Metrics>,
         sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
@@ -1998,6 +2000,7 @@ impl DiffusionWorker {
             admission_gate,
             admin_rx,
             stop,
+            admin_cancel,
             healthy,
             metrics,
             sleep_controller,
@@ -2351,6 +2354,7 @@ impl DiffusionWorker {
             adapter_pause_epoch: self.adapter_pause_epoch.clone(),
             metrics: self.metrics.clone(),
             healthy: self.healthy.clone(),
+            admin_cancel: self.admin_cancel.clone(),
         }
     }
 
@@ -2398,7 +2402,7 @@ impl DiffusionWorker {
             || self.preparing_image.is_some()
             || executor.outstanding() > 0
         {
-            if self.stop.load(Ordering::Acquire) {
+            if self.stop.load(Ordering::Acquire) || self.admin_cancel.load(Ordering::Acquire) {
                 return Err(Error::admission(
                     AdmissionError::Unavailable,
                     "prepared diffusion runtime is stopping",
@@ -2561,6 +2565,7 @@ pub struct DiffusionRuntime {
     admission_gate: Arc<Mutex<DiffusionAdmissionGate>>,
     admin_tx: mpsc::SyncSender<DiffusionAdminCommand>,
     stop: Arc<AtomicBool>,
+    admin_cancel: Arc<AtomicBool>,
     healthy: Arc<AtomicBool>,
     config: Arc<ModelConfig>,
     catalog: Arc<DiffusionCatalog>,
@@ -2721,6 +2726,7 @@ impl DiffusionRuntime {
         let (admin_tx, admin_rx) = mpsc::sync_channel(4);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let stop = Arc::new(AtomicBool::new(false));
+        let admin_cancel = Arc::new(AtomicBool::new(false));
         let healthy = Arc::new(AtomicBool::new(false));
         let finished = Arc::new((Mutex::new(false), Condvar::new()));
         let sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>> = Arc::new(OnceLock::new());
@@ -2733,6 +2739,7 @@ impl DiffusionRuntime {
         let worker_config = config.clone();
         let worker_admission_gate = admission_gate.clone();
         let worker_stop = stop.clone();
+        let worker_admin_cancel = admin_cancel.clone();
         let worker_health = healthy.clone();
         let worker_finished = finished.clone();
         let worker_metrics = metrics.clone();
@@ -2767,6 +2774,7 @@ impl DiffusionRuntime {
                     worker_admission_gate,
                     admin_rx,
                     worker_stop,
+                    worker_admin_cancel,
                     worker_health.clone(),
                     worker_metrics.clone(),
                     worker_sleep_controller,
@@ -2843,6 +2851,7 @@ impl DiffusionRuntime {
                 admission_gate,
                 admin_tx,
                 stop,
+                admin_cancel,
                 healthy,
                 config,
                 catalog,
@@ -3051,7 +3060,12 @@ impl DiffusionRuntime {
         let _ = self.metrics.async_transfers.set(channels);
     }
 
+    pub(super) fn cancel_admin_drains(&self) {
+        self.admin_cancel.store(true, Ordering::Release);
+    }
+
     pub fn request_stop(&self) {
+        self.admin_cancel.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
     }
 
@@ -3137,6 +3151,7 @@ impl DiffusionRuntime {
         {
             return shutdown;
         }
+        self.admin_cancel.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         let shutdown = match thread {

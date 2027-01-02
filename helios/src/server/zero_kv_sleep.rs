@@ -214,6 +214,7 @@ pub(crate) struct ZeroKvSleepHandles<T> {
     pub(crate) adapter_pause_epoch: Arc<AtomicU64>,
     pub(crate) metrics: Arc<super::metrics::Metrics>,
     pub(crate) healthy: Arc<AtomicBool>,
+    pub(crate) admin_cancel: Arc<AtomicBool>,
 }
 
 impl<T> Clone for ZeroKvSleepHandles<T> {
@@ -226,11 +227,16 @@ impl<T> Clone for ZeroKvSleepHandles<T> {
             adapter_pause_epoch: self.adapter_pause_epoch.clone(),
             metrics: self.metrics.clone(),
             healthy: self.healthy.clone(),
+            admin_cancel: self.admin_cancel.clone(),
         }
     }
 }
 
 impl<T> ZeroKvSleepHandles<T> {
+    pub(crate) fn is_admin_cancelled(&self) -> bool {
+        self.admin_cancel.load(Ordering::Acquire)
+    }
+
     pub(crate) fn sleeping_level(&self) -> Option<SleepLevel> {
         let status = *self.sleep_state.lock().unwrap_or_else(|e| e.into_inner());
         if !status.is_sleeping {
@@ -292,6 +298,12 @@ impl<T> ZeroKvSleepHandles<T> {
         timeout: Duration,
         drain: impl FnOnce(&mut E, Duration) -> Result<()>,
     ) -> Result<super::runtime::SleepReport> {
+        if self.is_admin_cancelled() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "native runtime is stopping",
+            ));
+        }
         let controller = require_sleep_controller(&self.sleep_controller)?;
         if let Some(current) = self.sleeping_level() {
             if current == level {
@@ -360,6 +372,12 @@ impl<T> ZeroKvSleepHandles<T> {
         let admission_pause = AdmissionPauseGuard::pause(self.admission_gate.clone());
         let drain_result: Result<()> = (|| {
             drain(executor, timeout)?;
+            if self.is_admin_cancelled() {
+                return Err(Error::admission(
+                    AdmissionError::Unavailable,
+                    "native runtime is stopping",
+                ));
+            }
             executor.validate_peers_sleep(level)?;
             executor.synchronize_idle()?;
             Ok(())
@@ -417,6 +435,12 @@ impl<T> ZeroKvSleepHandles<T> {
         &self,
         executor: &mut E,
     ) -> Result<super::runtime::WakeReport> {
+        if self.is_admin_cancelled() {
+            return Err(Error::admission(
+                AdmissionError::Unavailable,
+                "native runtime is stopping",
+            ));
+        }
         let controller = require_sleep_controller(&self.sleep_controller)?;
         let Some(current_level) = self.sleeping_level() else {
             return Ok(super::runtime::WakeReport {
@@ -553,5 +577,87 @@ mod tests {
         assert_eq!(word.load(Ordering::Acquire), (2 << 2) | SLEEP_PHASE_SLEEPING);
         set_sleep_phase(&word, SLEEP_PHASE_AWAKE);
         assert_eq!(word.load(Ordering::Acquire), (3 << 2) | SLEEP_PHASE_AWAKE);
+    }
+
+    #[test]
+    fn handle_sleep_and_wake_abort_when_admin_cancel_is_set() {
+        struct RejectController;
+        impl SleepController for RejectController {
+            fn validate(&self, _: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep(&self, _: SleepLevel) -> Result<SleepOutcome> {
+                panic!("controller.sleep() must not run after admin_cancel");
+            }
+            fn wake(&self) -> Result<WakeOutcome> {
+                panic!("controller.wake() must not run after admin_cancel");
+            }
+            fn status(&self) -> SleepStatus {
+                SleepStatus::default()
+            }
+        }
+        struct UnusedExecutor;
+        impl ZeroKvSleepExecutor for UnusedExecutor {
+            fn has_async_transfers(&self) -> bool {
+                false
+            }
+            fn synchronize_idle(&self) -> Result<()> {
+                Ok(())
+            }
+            fn validate_peers_sleep(&mut self, _: SleepLevel) -> Result<()> {
+                Ok(())
+            }
+            fn sleep_peers(&mut self, _: SleepLevel, _: Duration) -> Result<Option<SleepOutcome>> {
+                Ok(None)
+            }
+            fn downgrade_peers(&mut self, _: Duration) -> Result<Option<SleepOutcome>> {
+                Ok(None)
+            }
+            fn wake_peers(
+                &mut self,
+                _: SleepLevel,
+                _: Duration,
+            ) -> Result<Option<WakeOutcome>> {
+                Ok(None)
+            }
+            fn coordinates_wake_tuning(&self) -> bool {
+                false
+            }
+            fn replay_wake_tuning(&mut self, _: Duration) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let (tx, _rx) = mpsc::sync_channel::<()>(1);
+        let controller = Arc::new(OnceLock::<Arc<dyn SleepController>>::new());
+        let _ = controller.set(Arc::new(RejectController));
+        let handles = ZeroKvSleepHandles {
+            admission_gate: Arc::new(Mutex::new(AdmissionGate {
+                accepting: true,
+                sender: tx,
+            })),
+            sleep_controller: controller,
+            sleep_state: Arc::new(Mutex::new(SleepStatus::default())),
+            sleep_phase: Arc::new(AtomicU64::new(SLEEP_PHASE_AWAKE)),
+            adapter_pause_epoch: Arc::new(AtomicU64::new(0)),
+            metrics: Arc::new(super::super::metrics::Metrics::new(0, 0, 0, 0)),
+            healthy: Arc::new(AtomicBool::new(true)),
+            admin_cancel: Arc::new(AtomicBool::new(true)),
+        };
+        let mut exec = UnusedExecutor;
+        let sleep_err = handles
+            .handle_sleep(&mut exec, SleepLevel::Level1, Duration::from_secs(30), |_, _| {
+                panic!("drain must not run when admin_cancel is already set");
+            })
+            .unwrap_err();
+        assert!(matches!(
+            sleep_err,
+            Error::Admission(AdmissionError::Unavailable(_))
+        ));
+        let wake_err = handles.handle_wake(&mut exec).unwrap_err();
+        assert!(matches!(
+            wake_err,
+            Error::Admission(AdmissionError::Unavailable(_))
+        ));
     }
 }
