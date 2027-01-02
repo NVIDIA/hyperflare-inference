@@ -1561,7 +1561,10 @@ tokenizes/echoes without GPU submission unless prompt scoring is requested.
   selectively restores only the union of dirtied base-weight virtual-address
   ranges from core storage when leaving a non-base cohort, and executes the
   target cohort's captured patch graphs while holding adapter VMM allocations
-  transiently only for the switch.
+  transiently only for the switch. If image or video preparation leaves a CUDA
+  stream undrained, subsequent requests requiring a cohort switch fail closed
+  with HTTP 503 (`server_unavailable`) while active-cohort requests continue
+  serving without mutating VMM weights.
 - **Negative prompts.** User-supplied `negative_prompt` is intentionally
   unsupported on both `/v1/images/generations` and `/v1/images/edits`. Omitted,
   `null`, or empty-string (`""`) `negative_prompt` values are accepted; a
