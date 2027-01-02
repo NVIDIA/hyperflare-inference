@@ -55,7 +55,7 @@ impl<L> Node<L> {
         self.children.len() as u32
     }
 
-    pub(crate) fn child_keys(&self) -> &[PrefixKey] {
+    pub fn child_keys(&self) -> &[PrefixKey] {
         &self.children
     }
 
