@@ -135,6 +135,8 @@ pub(super) struct Job {
     id: u64,
     output: Output,
     start: Instant,
+    #[cfg(test)]
+    test_elapsed_ns: AtomicU64,
     total: u32,
     outputs: Arc<Mutex<Outputs>>,
     admitted_ns: AtomicU64,
@@ -151,7 +153,17 @@ pub(super) struct Job {
 
 impl Job {
     fn elapsed_ns(&self) -> u64 {
+        #[cfg(test)]
+        if let ns @ 1.. = self.test_elapsed_ns.load(Relaxed) {
+            return ns;
+        }
         (self.start.elapsed().as_nanos() as u64).max(1)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_elapsed_ns(&self, ns: u64) {
+        assert!(ns > 0);
+        self.test_elapsed_ns.store(ns, Relaxed);
     }
 
     pub fn admitted(&self) {
@@ -207,10 +219,7 @@ impl Job {
     }
 
     pub fn finish(&self) {
-        self.finish_at(self.elapsed_ns());
-    }
-
-    fn finish_at(&self, elapsed: u64) {
+        let elapsed = self.elapsed_ns();
         let mut outputs = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
         if self.finished.swap(true, Relaxed) {
             return;
@@ -287,6 +296,8 @@ impl MediaMetrics {
             id: outputs.next_id,
             output,
             start,
+            #[cfg(test)]
+            test_elapsed_ns: AtomicU64::default(),
             total,
             outputs: self.outputs.clone(),
             admitted_ns: AtomicU64::default(),
@@ -485,16 +496,20 @@ mod tests {
         let first = test_video_job(&media);
         let output = first.output;
         assert_eq!(first.service_ns(100), None);
-        first.admitted_ns.store(100, Release);
+        first.set_elapsed_ns(100);
+        first.admitted();
         let queued = test_video_job(&media);
-        first.finish_at(170);
-        first.finish_at(240);
+        first.set_elapsed_ns(170);
+        first.finish();
+        first.set_elapsed_ns(240);
+        first.finish();
         assert_eq!(queued.expected_video_ns, None);
         let next = test_video_job(&media);
         assert_eq!(next.expected_video_ns, Some(70));
         assert_eq!(next.video_timing(), None);
+        next.set_elapsed_ns(100);
         next.admitted();
-        assert_eq!(next.video_timing().unwrap().1, 70);
+        assert_eq!(next.video_timing(), Some((0, 70)));
         assert_eq!(media.begin(output, Instant::now(), 4).expected_video_ns, None);
         let Output::Diffusion { resolution, .. } = output else { unreachable!() };
         let edit = Output::Diffusion { resolution, conditioned: true };

@@ -2217,6 +2217,81 @@ mod tests {
     }
 
     #[test]
+    fn video_store_reports_matching_eta_in_detail_and_list_until_expiry() {
+        use crate::execution::GraphKind;
+
+        let dir = std::env::temp_dir().join(format!("flare-video-eta-{}", images::os_random_seed()));
+        let store = VideoStore::open(dir.clone()).unwrap();
+        let media = MediaMetrics::default();
+        let register = |id: &str| {
+            let job = test_video_job(&media);
+            let record = VideoJobRecord {
+                id: id.into(),
+                object: "video".into(),
+                model: "test".into(),
+                status: VideoJobStatus::Queued,
+                progress: 0,
+                size: "640x360".into(),
+                seconds: "1".into(),
+                created_at: images::unix_timestamp_secs(),
+                completed_at: None,
+                error: None,
+            };
+            let deleted = store.register_active(
+                record, job.clone(), Arc::default(), Arc::default(),
+            ).unwrap();
+            (job, deleted)
+        };
+        let detail = |id: &str| serde_json::to_value(store.get(id).unwrap()).unwrap();
+
+        // Five seconds in the queue, then 60 seconds from admission to publication.
+        let (first, deleted) = register("vid_first");
+        first.set_elapsed_ns(5_000_000_000);
+        first.admitted();
+        first.completed(GraphKind::DiffusionEncode, 0);
+        first.completed(GraphKind::DiffusionDenoise, 8);
+        let cold = detail("vid_first");
+        assert_eq!(cold["stage"], "decode");
+        assert_eq!(cold["completed_steps"], 8);
+        assert_eq!(cold["progress"], 90);
+        assert!(cold.get("estimated_seconds_remaining").is_none());
+        first.completed(GraphKind::DiffusionDecode, 8);
+        assert_eq!(detail("vid_first")["stage"], "finalizing");
+        assert_eq!(media.snapshot().videos_ready, 0);
+        first.set_elapsed_ns(65_000_000_000);
+        assert!(store.persist_completed_job("vid_first", &[1], &deleted));
+        assert_eq!(media.snapshot().videos_ready, 1);
+
+        let (repeat, deleted) = register("vid_repeat");
+        assert!(detail("vid_repeat").get("estimated_seconds_remaining").is_none());
+        repeat.set_elapsed_ns(2_000_000_000);
+        repeat.admitted();
+        repeat.completed(GraphKind::DiffusionEncode, 0);
+        repeat.set_elapsed_ns(22_250_000_000);
+        repeat.completed(GraphKind::DiffusionDenoise, 8);
+        let live = detail("vid_repeat");
+        assert_eq!(live["stage"], "decode");
+        assert_eq!(live["completed_steps"], 8);
+        assert_eq!(live["progress"], 33);
+        assert_eq!(live["estimated_seconds_remaining"], 40);
+        let list = serde_json::to_value(store.list()).unwrap();
+        assert!(list.as_array().unwrap().contains(&live));
+
+        repeat.set_elapsed_ns(62_000_000_000);
+        repeat.completed(GraphKind::DiffusionDecode, 8);
+        let expired = detail("vid_repeat");
+        assert_eq!(expired["stage"], "finalizing");
+        assert_eq!(expired["completed_steps"], 8);
+        assert_eq!(expired["progress"], 99);
+        assert!(expired.get("estimated_seconds_remaining").is_none());
+        assert!(store.persist_completed_job("vid_repeat", &[2], &deleted));
+        let done = detail("vid_repeat");
+        assert_eq!(done["progress"], 100);
+        assert!(done.get("estimated_seconds_remaining").is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn video_store_recovers_stale_jobs_and_evicts_by_size() {
         let dir = std::env::temp_dir().join(format!(
             "flare_video_store_test_{}_{}",
@@ -2266,31 +2341,15 @@ mod tests {
             completed_at: None,
             error: None,
         };
-        let media = MediaMetrics::default();
-        let job = test_video_job(&media);
         let del1 = reopened
             .register_active(
                 rec1,
-                job.clone(),
+                video_job(),
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(tokio::sync::Notify::new()),
             )
             .unwrap();
-        job.admitted();
-        job.completed(crate::execution::GraphKind::DiffusionEncode, 0);
-        job.completed(crate::execution::GraphKind::DiffusionDenoise, 8);
-        let view = serde_json::to_value(reopened.get("vid_old").unwrap()).unwrap();
-        assert_eq!(view["stage"], "decode");
-        assert_eq!(view["completed_steps"], 8);
-        assert_eq!(view["progress"], 90);
-        assert!(view.get("estimated_seconds_remaining").is_none());
-        job.completed(crate::execution::GraphKind::DiffusionDecode, 8);
-        let finalizing = reopened.get("vid_old").unwrap().live.unwrap();
-        assert_eq!(finalizing.stage, Stage::Finalizing);
-        assert_eq!(finalizing.completed_steps, 8);
-        assert_eq!(media.snapshot().videos_ready, 0);
         assert!(reopened.persist_completed_job("vid_old", &vec![0u8; 700], &del1));
-        assert_eq!(media.snapshot().videos_ready, 1);
         reopened.maybe_sweep();
         std::thread::sleep(Duration::from_millis(20));
 
