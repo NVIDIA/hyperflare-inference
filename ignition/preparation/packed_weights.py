@@ -27,7 +27,8 @@ class PackedWeights:
         self.storage = storage
         self.device = torch.device("cuda", storage.device)
         self.chunk_bytes = chunk_bytes
-        self.pool = torch.cuda.MemPool(storage._allocator.allocator())
+        with torch.cuda.device(storage.device):
+            self.pool = torch.cuda.MemPool(storage._allocator.allocator())
         storage._preparation_pools.add(self.pool.id)
         self.chunks, self.offsets, self.padding = [], [], []
         self.memo = {}

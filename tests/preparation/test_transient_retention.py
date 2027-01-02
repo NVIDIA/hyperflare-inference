@@ -127,6 +127,7 @@ def test_capture_drains_after_prepare_and_sync_before_capture(monkeypatch):
     stream = SimpleNamespace(wait_stream=lambda value: None,
                              synchronize=lambda: events.append('sync'))
     monkeypatch.setattr(capture, 'ForwardCache', Cache)
+    monkeypatch.setattr(capture.torch.cuda, 'device', lambda device=None: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, 'current_stream', lambda device: stream)
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
     monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
@@ -159,6 +160,7 @@ def test_uncompiled_warmup_retains_transient_backing_before_capture(monkeypatch)
 
     stream = SimpleNamespace(wait_stream=lambda value: None,
                              synchronize=lambda: events.append('sync'))
+    monkeypatch.setattr(capture.torch.cuda, 'device', lambda device=None: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, 'current_stream', lambda device: stream)
     monkeypatch.setattr(capture, '_warmup_stream', lambda device: stream)
     monkeypatch.setattr(capture, '_seed_warmup_workspaces', lambda stream, device: None)
@@ -204,6 +206,7 @@ def test_capture_forwards_trims_unused_storage_at_entry_and_before_capture(monke
         events.append('capture_end')
 
     stream = SimpleNamespace(wait_stream=lambda value: None, synchronize=lambda: None)
+    monkeypatch.setattr(capture.torch.cuda, 'device', lambda device=None: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, 'current_stream', lambda device: stream)
     monkeypatch.setattr(capture, '_warmup_stream', lambda device: stream)
     monkeypatch.setattr(capture, '_seed_warmup_workspaces', lambda stream, device: None)
@@ -724,6 +727,7 @@ def compiled_warmup(monkeypatch):
 
     stream = SimpleNamespace(wait_stream=lambda value: None, synchronize=lambda: events.append("sync"))
     monkeypatch.setattr(capture, "ForwardCache", Cache)
+    monkeypatch.setattr(capture.torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: stream)
     monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *a, **k: None)

@@ -419,6 +419,13 @@ def _canonical_device(device):
     return resolved
 
 
+def _cuda_device_scope(device):
+    """Bind ``device`` when it names a CUDA device, or return a no-op context otherwise."""
+    if torch.device(device).type == "cuda":
+        return torch.cuda.device(device)
+    return nullcontext()
+
+
 def _create_raw_stream(device, *, label):
     """Create a non-blocking CUDA driver stream wrapped in ``ExternalStream``.
 
@@ -964,7 +971,8 @@ def _clear_warmup_cublas_workspaces(
     if _has_live_captured_workspaces(device, pool, warmup_storage, snapshot=snapshot):
         return False
     torch.cuda.synchronize(device)
-    torch._C._cuda_clearCublasWorkspaces()
+    with torch.cuda.device(device):
+        torch._C._cuda_clearCublasWorkspaces()
     torch.cuda.empty_cache()
     if warmup_pool is not None:
         _seed_warmup_workspaces(warm, device, warmup_pool)
@@ -1282,7 +1290,7 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 # Trigger one minimal probe capture inside transient storage so exiting warmup()
                 # synchronizes, releases the transient pool, and reseals the low window before
                 # capturing any serving graph.
-                with warmup():
+                with warmup(), _cuda_device_scope(device):
                     probe_buf = torch.empty((1,), dtype=torch.int8, device=device)
                     probe_graph = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(probe_graph, stream=stream):
@@ -1363,90 +1371,106 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     if coordinator is not None:
                         coordinator.barrier(f"capture {name}", coordinator.ranks)
                     started = monotonic()
-                    stream.wait_stream(torch.cuda.current_stream(device))
-                    exporting = retain_graphs and warmup_storage is not None
-                    graph = torch.cuda.CUDAGraph(keep_graph=True) if exporting else capture_graph(retain_graphs=retain_graphs)
-                    communication = _enter_all(runtime.capture(stream=stream) for runtime in collectives) if collectives else nullcontext()
-                    def memory_detail():
-                        free, total = torch.cuda.mem_get_info(device)
-                        allocated = torch.cuda.memory_allocated(device)
-                        reserved = torch.cuda.memory_reserved(device)
-                        return (f"{free / (1 << 20):.0f} MiB free, "
+                    with _cuda_device_scope(device):
+                        stream.wait_stream(torch.cuda.current_stream(device))
+                        exporting = retain_graphs and warmup_storage is not None
+                        graph = (
+                            torch.cuda.CUDAGraph(keep_graph=True)
+                            if exporting
+                            else capture_graph(retain_graphs=retain_graphs)
+                        )
+                        communication = (
+                            _enter_all(runtime.capture(stream=stream) for runtime in collectives)
+                            if collectives
+                            else nullcontext()
+                        )
+
+                        def memory_detail():
+                            free, total = torch.cuda.mem_get_info(device)
+                            allocated = torch.cuda.memory_allocated(device)
+                            reserved = torch.cuda.memory_reserved(device)
+                            return (
+                                f"{free / (1 << 20):.0f} MiB free, "
                                 f"{allocated / (1 << 20):.0f} MiB allocated, "
                                 f"{reserved / (1 << 20):.0f} MiB reserved, "
-                                f"{(total - free - reserved) / (1 << 20):.0f} MiB outside PyTorch")
-
-                    try:
-                        if progress is not None:
-                            progress(f"capturing {name}: {memory_detail()}")
-                        if before_run is not None:
-                            warm.wait_stream(stream)
-                            with torch.cuda.stream(warm):
-                                before_run(name)
-                            stream.wait_stream(warm)
-                        _check_capture_stream_available(device=device, stream=stream)
-                        allocated_before = _cuda_memory_allocated(device)
-                        with (
-                            _track_capture_min_compute_sms() as sm_tracker,
-                            _track_capture_cooperative_policies() as coop_policies,
-                            _track_capture_kernel_sm_bindings() as kernel_sm_bindings,
-                            _track_capture_grammar_delivery() as grammar_trace,
-                        ):
-                            with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
-                                if not pool_primed:
-                                    # Hold all priming allocations live together so each reserves its
-                                    # own segment before returning to the shared graph pool.
-                                    _primed = tuple(
-                                        torch.empty((size,), dtype=torch.uint8, device=device)
-                                        for size in prime_sizes
-                                    )
-                                    del _primed
-                                    pool_primed = True
-                                function()
-                        min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
-                        all_sm_bindings = list(kernel_sm_bindings)
-                        extra_launches = sm_tracker.get("kernel_launches")
-                        if extra_launches:
-                            all_sm_bindings.extend(extra_launches)
-                        if all_sm_bindings:
-                            from ignition.runtime_patches.static_triton import (
-                                kernel_required_compute_sms,
+                                f"{(total - free - reserved) / (1 << 20):.0f} MiB outside PyTorch"
                             )
 
-                            for binding in all_sm_bindings:
-                                req_sms = kernel_required_compute_sms(
-                                    int(binding.get("reserve_sms", 0)),
-                                    int(binding.get("min_compute_sms", 0)),
-                                )
-                                if req_sms > min_compute_sms:
-                                    min_compute_sms = req_sms
-                        if exporting:
-                            graph = record_export_graph(graph, warmup_storage, owners=(function,))
-                            if seal_low:
-                                warmup_storage.seal_low_window()
-                        elif retain_graphs:
+                        try:
                             if progress is not None:
-                                progress(f"instantiating {name}: {memory_detail()}")
-                            instantiate_graph(graph)
-                        if min_compute_sms > 0:
-                            graph._flare_min_compute_sms = min_compute_sms
-                        if coop_policies:
-                            graph._flare_cooperative_grid_policies = dict(coop_policies)
-                        if all_sm_bindings:
-                            graph._flare_kernel_sm_bindings = tuple(dict(b) for b in all_sm_bindings)
-                        frozen_trace = grammar_trace.freeze()
-                        if (
-                            frozen_trace.published_mailboxes
-                            or frozen_trace.waited_events
-                            or hasattr(graph, "__dict__")
-                        ):
-                            graph._flare_grammar_trace = frozen_trace
-                        _register_captured_graph(graph, name=name, device=device, stream=stream)
-                        graphs[name] = graph
-                        graph = None
-                    except Exception as error:
-                        error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
-                        raise
+                                progress(f"capturing {name}: {memory_detail()}")
+                            if before_run is not None:
+                                warm.wait_stream(stream)
+                                with torch.cuda.stream(warm):
+                                    before_run(name)
+                                stream.wait_stream(warm)
+                            _check_capture_stream_available(device=device, stream=stream)
+                            allocated_before = _cuda_memory_allocated(device)
+                            with (
+                                _track_capture_min_compute_sms() as sm_tracker,
+                                _track_capture_cooperative_policies() as coop_policies,
+                                _track_capture_kernel_sm_bindings() as kernel_sm_bindings,
+                                _track_capture_grammar_delivery() as grammar_trace,
+                            ):
+                                with (
+                                    communication,
+                                    session.capture(),
+                                    torch.cuda.graph(graph, pool=pool, stream=stream),
+                                ):
+                                    if not pool_primed:
+                                        # Hold all priming allocations live together so each reserves its
+                                        # own segment before returning to the shared graph pool.
+                                        _primed = tuple(
+                                            torch.empty((size,), dtype=torch.uint8, device=device)
+                                            for size in prime_sizes
+                                        )
+                                        del _primed
+                                        pool_primed = True
+                                    function()
+                            min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
+                            all_sm_bindings = list(kernel_sm_bindings)
+                            extra_launches = sm_tracker.get("kernel_launches")
+                            if extra_launches:
+                                all_sm_bindings.extend(extra_launches)
+                            if all_sm_bindings:
+                                from ignition.runtime_patches.static_triton import (
+                                    kernel_required_compute_sms,
+                                )
+
+                                for binding in all_sm_bindings:
+                                    req_sms = kernel_required_compute_sms(
+                                        int(binding.get("reserve_sms", 0)),
+                                        int(binding.get("min_compute_sms", 0)),
+                                    )
+                                    if req_sms > min_compute_sms:
+                                        min_compute_sms = req_sms
+                            if exporting:
+                                graph = record_export_graph(graph, warmup_storage, owners=(function,))
+                                if seal_low:
+                                    warmup_storage.seal_low_window()
+                            elif retain_graphs:
+                                if progress is not None:
+                                    progress(f"instantiating {name}: {memory_detail()}")
+                                instantiate_graph(graph)
+                            if min_compute_sms > 0:
+                                graph._flare_min_compute_sms = min_compute_sms
+                            if coop_policies:
+                                graph._flare_cooperative_grid_policies = dict(coop_policies)
+                            if all_sm_bindings:
+                                graph._flare_kernel_sm_bindings = tuple(dict(b) for b in all_sm_bindings)
+                            frozen_trace = grammar_trace.freeze()
+                            if (
+                                frozen_trace.published_mailboxes
+                                or frozen_trace.waited_events
+                                or hasattr(graph, "__dict__")
+                            ):
+                                graph._flare_grammar_trace = frozen_trace
+                            _register_captured_graph(graph, name=name, device=device, stream=stream)
+                            graphs[name] = graph
+                            graph = None
+                        except Exception as error:
+                            error.add_note(f"Graph {name!r} on {device}: {memory_detail()}")
+                            raise
                     collected_gen = None
                     if name in compiled and not retain_forwards:
                         collected_gen = _retire_composite_after_capture(
