@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import threading
 
+from ._listener import accept_retry_delay
 from .checkpoint_source import SourceServer, _exact
 
 
@@ -117,8 +118,11 @@ class FabricSource:
             while len(self.readers) < (self.world - 1) * self.streams and not self.stopping.is_set():
                 try:
                     connection, _ = self.listener.accept()
-                except TimeoutError:
-                    if self.stopping.is_set():
+                except OSError as error:
+                    delay = accept_retry_delay(error)
+                    if delay is None:
+                        raise
+                    if self.stopping.wait(delay):
                         break
                     process = getattr(self.transport, "process", None)
                     if process is not None:
@@ -129,8 +133,6 @@ class FabricSource:
                             raise RuntimeError(
                                 f"checkpoint fabric helper exited ({exit_code}) before all streams connected"
                             )
-                    continue
-                except (ConnectionAbortedError, ConnectionResetError):
                     continue
                 try:
                     connection.settimeout(30)
