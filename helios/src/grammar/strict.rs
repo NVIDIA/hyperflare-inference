@@ -23,6 +23,9 @@ const QWEN_FORBIDDEN_DELIMITERS: &[&str] = &[
     "</tool_call>",
 ];
 const GLM_FORBIDDEN_DELIMITERS: &[&str] = &["</arg_value>", "</tool_call>"];
+/// Most whitespace characters a forced DSML call may emit before its tool block. DeepSeek V4.1's
+/// reference encoder writes two newlines there.
+const FORCED_DSML_LEADING_WHITESPACE: usize = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ToolConstraint<'a> {
@@ -3587,6 +3590,13 @@ impl GrammarCompiler {
             "(@plain_answer | tools_entry)".to_owned()
         };
 
+        // A forced call masks prose and EOS before its block, so an unbounded separator would admit
+        // whitespace until the output limit without ever opening the block.
+        let lead = if plan.require_call {
+            format!("/[ \\t\\r\\n]{{0,{FORCED_DSML_LEADING_WHITESPACE}}}/")
+        } else {
+            "ws".to_owned()
+        };
         if envelope.tool_body_start {
             rules.push_str("start: tool_after_open ws\n");
         } else if let Some(end) = envelope.reasoning_end.as_deref() {
@@ -3595,9 +3605,11 @@ impl GrammarCompiler {
             let mut rg = GrammarWithLexer::from_lark(r_lark);
             rg.name = Some("dsml_reasoning".into());
             subgrammars.push(rg);
-            rules.push_str(&format!("start: @dsml_reasoning ws {body_branches} ws\n"));
+            rules.push_str(&format!(
+                "start: @dsml_reasoning {lead} {body_branches} ws\n"
+            ));
         } else {
-            rules.push_str(&format!("start: ws {body_branches} ws\n"));
+            rules.push_str(&format!("start: {lead} {body_branches} ws\n"));
         }
         self.finish_composed(rules, subgrammars)
     }
@@ -10158,6 +10170,59 @@ SOURCE: /[\s\S]+/
         assert!(rg.allows(256), "{context}: EOS after close delimiter");
         rg.advance(256).unwrap_or_else(|error| panic!("{context}: {error}"));
         assert!(rg.is_stopped(), "{context}: EOS must stop the grammar");
+    }
+
+    #[test]
+    fn forced_dsml_call_bounds_leading_whitespace() {
+        let tok = byte_tokenizer_with_special(&["｜DSML｜"]);
+        let dsml_id = tok.token_to_id("｜DSML｜").unwrap();
+        let compiler =
+            GrammarCompiler::new(&tok, 320, &[256, 257], &[(dsml_id, "｜DSML｜".into())]).unwrap();
+        for sep in ["", " "] {
+            let call = dsml_wire(sep, "exec", "echo HELLO");
+            for reasoning in [false, true] {
+                let (_, mut env, mut plan) =
+                    dsml_custom_setup(dsml_id, sep, "exec", "lark", EXEC_LARK, false, false);
+                let mut prefix = "";
+                if reasoning {
+                    env.reasoning_end = Some("</think>".into());
+                    prefix = "Answer directly.</think>";
+                }
+                let accepts = |plan: &ToolGrammarPlan<'_>, lead: &str| {
+                    let wire = format!("{prefix}{lead}{call}");
+                    accepts_dsml_wire(&compiler, &env, plan, &wire, dsml_id, None)
+                };
+                let longest = " \t\r\n".repeat(FORCED_DSML_LEADING_WHITESPACE)
+                    [..FORCED_DSML_LEADING_WHITESPACE]
+                    .to_owned();
+                let too_long = format!("{longest} ");
+
+                assert!(
+                    accepts(&plan, &too_long),
+                    "an unforced call keeps its separator"
+                );
+
+                plan.require_call = true;
+                for lead in ["", "\n\n", longest.as_str()] {
+                    assert!(accepts(&plan, lead), "{sep:?} {reasoning} {lead:?}");
+                }
+                assert!(!accepts(&plan, &too_long), "{sep:?} {reasoning}");
+
+                let mut grammar = compiler
+                    .compile_with_strict_tools(None, Some(&env), &plan)
+                    .unwrap();
+                for id in encode_dsml_text(&format!("{prefix}{longest}"), dsml_id, None) {
+                    grammar.advance(id).unwrap();
+                }
+                assert_eq!(
+                    (0..320)
+                        .filter(|&id| grammar.allows(id))
+                        .collect::<Vec<_>>(),
+                    [u32::from(b'<')],
+                    "only the tool block may follow the longest separator"
+                );
+            }
+        }
     }
 
     #[test]

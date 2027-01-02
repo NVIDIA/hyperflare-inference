@@ -978,7 +978,8 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   arguments still stream without schema validation (ATEM enforces closed
   `<atem:parameter>` tags while leaving parameter values unconstrained). With
   DSML and `DELIMITED_ARGS_JSON`, optional reasoning and whitespace may precede
-  a forced call, but prose and EOS cannot. In `"auto"` mode, prose may
+  a forced call, but prose and EOS cannot; DSML admits at most eight whitespace
+  characters there. In `"auto"` mode, prose may
   introduce a call without an answer constraint; with `DELIMITED_ARGS_JSON`,
   Lark-constrained prose may also precede a call (as well as tool-only and
   answer-only turns), while JSON answers (`json_object` or `json_schema`)
