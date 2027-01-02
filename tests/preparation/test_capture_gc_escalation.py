@@ -21,6 +21,7 @@ def _stub_capture_env(monkeypatch, stream):
     monkeypatch.setattr(capture, "_seed_capture_cublas_workspaces", lambda *args, **kwargs: None)
     monkeypatch.setattr(capture, "_clear_warmup_cublas_workspaces", lambda *args, **kwargs: True)
     monkeypatch.setattr(capture, "_record_captured_pool", lambda *args, **kwargs: None)
+    monkeypatch.setattr(capture.torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(capture.torch.cuda, "stream", lambda value: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)

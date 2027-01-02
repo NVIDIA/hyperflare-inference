@@ -60,6 +60,7 @@ def _capture_streams(monkeypatch):
 
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: warm)
     monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device: None)
+    monkeypatch.setattr(capture.torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(capture.torch.cuda, "stream", record_stream)
     monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)
@@ -912,6 +913,7 @@ def _install_tracked_capture_env(monkeypatch, graph_factory):
     )
     monkeypatch.setattr(capture, "_warmup_stream", lambda device: warm)
     monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda stream, device, pool=None: None)
+    monkeypatch.setattr(capture.torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "current_stream", lambda device: warm)
     monkeypatch.setattr(capture.torch.cuda, "stream", lambda value: nullcontext())
     monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda device: None)
@@ -3019,3 +3021,240 @@ def test_capture_forwards_primes_disjoint_segments_once_respecting_trim_cublas(m
         assert not [ev for ev in priming_events[first_fwd_idx:] if ev[0] == "alloc"]
     finally:
         capture.reset_captured_graphs(graphs)
+
+
+def _install_capture_device_switcher(monkeypatch, initial_device):
+    active = [initial_device]
+
+    @contextmanager
+    def fake_device(device):
+        previous = active[0]
+        resolved = device if type(device) is int else capture.torch.device(device).index
+        active[0] = previous if resolved is None else resolved
+        try:
+            yield
+        finally:
+            active[0] = previous
+
+    monkeypatch.setattr(capture.torch.cuda, "device", fake_device)
+    return active
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_clear_warmup_cublas_workspaces_binds_target_device(monkeypatch, ambient, target):
+    active = _install_capture_device_switcher(monkeypatch, ambient)
+    events = []
+    warm = SimpleNamespace(synchronize=lambda: None)
+    graph_pool = SimpleNamespace(id=(target, 7))
+    warmup_pool = SimpleNamespace(id=(target, 9))
+
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(capture.torch.cuda, "synchronize", lambda dev: events.append(("sync", dev)))
+    monkeypatch.setattr(
+        capture.torch._C,
+        "_cuda_clearCublasWorkspaces",
+        lambda: events.append(("clear", active[0])),
+    )
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: events.append(("empty_cache",)))
+    monkeypatch.setattr(
+        capture,
+        "_seed_warmup_workspaces",
+        lambda *args: events.append(("reseed", args)),
+    )
+
+    for dev_arg in (f"cuda:{target}", target):
+        events.clear()
+        assert (
+            capture._clear_warmup_cublas_workspaces(
+                warm, dev_arg, graph_pool, warmup_pool,
+            )
+            is True
+        )
+        assert ("clear", target) in events
+        assert active[0] == ambient
+
+    # Ambient device is restored even if clearing workspaces raises.
+    monkeypatch.setattr(
+        capture.torch._C,
+        "_cuda_clearCublasWorkspaces",
+        lambda: (_ for _ in ()).throw(RuntimeError("clear failed")),
+    )
+    with pytest.raises(RuntimeError, match="clear failed"):
+        capture._clear_warmup_cublas_workspaces(warm, f"cuda:{target}", graph_pool, warmup_pool)
+    assert active[0] == ambient
+
+    # Non-CUDA devices return False without entering torch.cuda.device.
+    monkeypatch.setattr(
+        capture.torch.cuda,
+        "device",
+        lambda dev=None: (_ for _ in ()).throw(AssertionError(f"unexpected cuda.device({dev!r})")),
+    )
+    assert capture._clear_warmup_cublas_workspaces(warm, "cpu", graph_pool, warmup_pool) is False
+
+
+@pytest.mark.parametrize("ambient,target", [(0, 1), (1, 0)])
+def test_capture_forwards_binds_target_device_for_probe_graph_capture_and_export(
+    monkeypatch, ambient, target
+):
+    stream, warm, _, _ = _capture_streams(monkeypatch)
+    active = _install_capture_device_switcher(monkeypatch, ambient)
+    events = []
+
+    class FakeGraph:
+        def __init__(self, *, keep_graph=False):
+            events.append(("CUDAGraph", active[0], keep_graph))
+
+        def reset(self):
+            pass
+
+    @contextmanager
+    def fake_graph_ctx(graph, *, pool=None, stream=None):
+        events.append(("graph_ctx", active[0]))
+        yield
+
+    monkeypatch.setattr(capture.torch.cuda, "CUDAGraph", FakeGraph)
+    monkeypatch.setattr(capture.torch.cuda, "graph", fake_graph_ctx)
+    monkeypatch.setattr(capture.torch.cuda, "memory_allocated", lambda dev: 0)
+    monkeypatch.setattr(capture.torch.cuda, "memory_reserved", lambda dev: 0)
+    monkeypatch.setattr(capture.torch.cuda, "mem_get_info", lambda dev: (1 << 30, 2 << 30))
+    monkeypatch.setattr(capture, "_record_captured_pool", lambda *a, **kw: None)
+    monkeypatch.setattr(capture, "_seed_auxiliary_workspaces", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        capture,
+        "record_export_graph",
+        lambda graph, storage, *, owners=(): (events.append(("record_export_graph", active[0])), graph)[1],
+    )
+    monkeypatch.setattr(
+        capture,
+        "capture_graph",
+        lambda *, retain_graphs=False: (events.append(("capture_graph", active[0])), FakeGraph())[1],
+    )
+    monkeypatch.setattr(
+        capture,
+        "instantiate_graph",
+        lambda graph: events.append(("instantiate_graph", active[0])),
+    )
+    monkeypatch.setattr(
+        capture.torch,
+        "empty",
+        lambda *args, **kwargs: SimpleNamespace(zero_=lambda: events.append(("probe_zero", active[0]))),
+    )
+    monkeypatch.setattr(capture, "_seed_warmup_workspaces", lambda *a, **kw: None)
+    monkeypatch.setattr(capture, "_seed_capture_cublas_workspaces", lambda *a, **kw: None)
+    monkeypatch.setattr(capture, "_cuda_memory_snapshot", lambda dev: [])
+    monkeypatch.setattr(capture, "_has_live_captured_workspaces", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        capture.torch._C,
+        "_cuda_clearCublasWorkspaces",
+        lambda: events.append(("clear_cublas", active[0])),
+    )
+    monkeypatch.setattr(capture.torch.cuda, "empty_cache", lambda: None)
+
+    graph_pool = SimpleNamespace(id=(target, 70))
+    warmup_pool_obj = SimpleNamespace(id=(target, 71))
+    ws_pool_obj = SimpleNamespace(id=(target, 72))
+
+    @contextmanager
+    def tracking_transient():
+        events.append(("transient_enter", active[0]))
+        try:
+            yield
+        finally:
+            events.append(("transient_exit", active[0]))
+            storage.seal_low_window()
+
+    @contextmanager
+    def tracking_retain():
+        events.append(("retain_enter", active[0]))
+        try:
+            yield
+        finally:
+            events.append(("retain_exit", active[0]))
+
+    def tracking_warmup_pool():
+        events.append(("warmup_pool", active[0]))
+        return warmup_pool_obj
+
+    def tracking_ws_pool():
+        events.append(("cublas_workspace_pool", active[0]))
+        return ws_pool_obj
+
+    storage = SimpleNamespace(
+        graph_pool=graph_pool,
+        transient=tracking_transient,
+        retain_transient_backing=tracking_retain,
+        warmup_pool=tracking_warmup_pool,
+        cublas_workspace_pool=tracking_ws_pool,
+        trim_unused=lambda: (events.append(("trim_unused", active[0])), 0)[1],
+        integrated=True,
+        seal_low_window=lambda: events.append(("seal_low_window", active[0])),
+    )
+    graphs, _ = capture.capture_forwards(
+        {"decode": _Forward()},
+        {"decode": SimpleNamespace(kind="decode")},
+        session=_session(),
+        device=f"cuda:{target}",
+        stream=stream,
+        pool=graph_pool,
+        warmup_storage=storage,
+        retain_graphs=True,
+        compile_decoder=False,
+    )
+    try:
+        assert ("trim_unused", target) in events
+        assert ("warmup_pool", target) in events
+        assert ("cublas_workspace_pool", target) in events
+        assert ("retain_enter", target) in events
+        assert ("retain_exit", target) in events
+        assert ("transient_enter", target) in events
+        assert ("transient_exit", target) in events
+        assert ("clear_cublas", target) in events
+        assert ("CUDAGraph", target, True) in events
+        assert ("graph_ctx", target) in events
+        assert ("record_export_graph", target) in events
+        if capture.os.name != "nt":
+            assert ("CUDAGraph", target, False) in events
+            assert ("probe_zero", target) in events
+            assert ("seal_low_window", target) in events
+        assert all(ev[1] == target for ev in events)
+        assert active[0] == ambient
+    finally:
+        capture.reset_captured_graphs(graphs)
+
+    # Non-export retain_graphs path binds target device across capture_graph and instantiate_graph,
+    # and restores ambient device on capture failure.
+    events.clear()
+    graphs2, _ = capture.capture_forwards(
+        {"decode": _Forward()},
+        {"decode": SimpleNamespace(kind="decode")},
+        session=_session(),
+        device=f"cuda:{target}",
+        stream=stream,
+        pool=None,
+        warmup_storage=None,
+        retain_graphs=True,
+        compile_decoder=False,
+    )
+    try:
+        assert ("capture_graph", target) in events
+        assert ("graph_ctx", target) in events
+        assert ("instantiate_graph", target) in events
+        assert all(ev[1] == target for ev in events)
+        assert active[0] == ambient
+    finally:
+        capture.reset_captured_graphs(graphs2)
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="capture boom"):
+        capture.capture_forwards(
+            {"decode": lambda: (_ for _ in ()).throw(RuntimeError("capture boom"))},
+            {"decode": SimpleNamespace(kind="decode")},
+            session=_session(),
+            device=f"cuda:{target}",
+            stream=stream,
+            pool=None,
+            warmup_storage=None,
+            retain_graphs=True,
+            compile_decoder=False,
+        )
+    assert active[0] == ambient

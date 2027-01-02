@@ -302,6 +302,7 @@ def test_partial_compile_options_merge_over_defaults_across_entry_points(caches,
     stream = SimpleNamespace(wait_stream=lambda other: None, synchronize=lambda: None)
     for name, value in {
         'current_stream': lambda device: stream,
+        'device': lambda device=None: nullcontext(),
         'stream': lambda s: nullcontext(),
         'CUDAGraph': lambda **kwargs: object(),
         'graph': lambda *args, **kwargs: nullcontext(),
