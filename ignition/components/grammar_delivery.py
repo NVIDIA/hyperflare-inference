@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import threading
 
@@ -264,6 +264,118 @@ def _apply_row_grammar_masks(
             tl.store(Scores + row * V + token, tl.where(allowed, x, -float("inf")), token < V)
 
 
+def _validate_op_devices(op_name: str, operands: tuple[tuple[str, torch.Tensor], ...]) -> torch.device:
+    first_name, first_tensor = operands[0]
+    target = first_tensor.device
+    for name, tensor in operands[1:]:
+        if tensor.device != target:
+            raise ValueError(
+                f"{op_name} operands must share one device, "
+                f"got {first_name} on {target} and {name} on {tensor.device}"
+            )
+    return target
+
+
+def _cuda_device_scope(device: torch.device):
+    return torch.cuda.device(device) if device.type == "cuda" else nullcontext()
+
+
+def _validate_publish_devices(
+    lane_slots,
+    lane_generations,
+    lane_row_offsets,
+    lane_row_counts,
+    live_lanes,
+    packed_row_count,
+    proposed_tokens,
+    state_generation,
+    state_status,
+    last_commit_seq,
+    last_emitted_count,
+    last_emitted_tokens,
+    mailbox,
+    sequence,
+) -> torch.device:
+    return _validate_op_devices(
+        "flare::publish_grammar_proposals",
+        (
+            ("lane_slots", lane_slots),
+            ("lane_generations", lane_generations),
+            ("lane_row_offsets", lane_row_offsets),
+            ("lane_row_counts", lane_row_counts),
+            ("live_lanes", live_lanes),
+            ("packed_row_count", packed_row_count),
+            ("proposed_tokens", proposed_tokens),
+            ("state_generation", state_generation),
+            ("state_status", state_status),
+            ("last_commit_seq", last_commit_seq),
+            ("last_emitted_count", last_emitted_count),
+            ("last_emitted_tokens", last_emitted_tokens),
+            ("mailbox", mailbox),
+            ("sequence", sequence),
+        ),
+    )
+
+
+def _validate_commit_devices(
+    lane_slots,
+    lane_generations,
+    live_lanes,
+    state_generation,
+    emitted_counts,
+    emitted_tokens,
+    sequence,
+    last_commit_seq,
+    last_emitted_count,
+    last_emitted_tokens,
+) -> torch.device:
+    return _validate_op_devices(
+        "flare::record_grammar_commit",
+        (
+            ("lane_slots", lane_slots),
+            ("lane_generations", lane_generations),
+            ("live_lanes", live_lanes),
+            ("state_generation", state_generation),
+            ("emitted_counts", emitted_counts),
+            ("emitted_tokens", emitted_tokens),
+            ("sequence", sequence),
+            ("last_commit_seq", last_commit_seq),
+            ("last_emitted_count", last_emitted_count),
+            ("last_emitted_tokens", last_emitted_tokens),
+        ),
+    )
+
+
+def _validate_wait_devices(
+    source, mailbox, row_mask_index, masks, timings, frame, barrier_input, barrier_output
+) -> torch.device:
+    return _validate_op_devices(
+        "flare::wait_grammar_masks",
+        (
+            ("source", source),
+            ("mailbox", mailbox),
+            ("row_mask_index", row_mask_index),
+            ("masks", masks),
+            ("timings", timings),
+            ("frame", frame),
+            ("barrier_input", barrier_input),
+            ("barrier_output", barrier_output),
+        ),
+    )
+
+
+def _validate_mask_devices(scores, row_mask_index, compact_masks, live_rows) -> torch.device:
+    return _validate_op_devices(
+        "flare::apply_row_grammar_masks",
+        (
+            ("scores", scores),
+            ("row_mask_index", row_mask_index),
+            ("compact_masks", compact_masks),
+            ("live_rows", live_rows),
+        ),
+    )
+
+
 @torch.library.custom_op("flare::publish_grammar_proposals", mutates_args=("mailbox",))
 def publish_grammar_proposals(
     lane_slots: torch.Tensor,
@@ -281,6 +393,22 @@ def publish_grammar_proposals(
     mailbox: torch.Tensor,
     sequence: torch.Tensor,
 ) -> None:
+    target = _validate_publish_devices(
+        lane_slots,
+        lane_generations,
+        lane_row_offsets,
+        lane_row_counts,
+        live_lanes,
+        packed_row_count,
+        proposed_tokens,
+        state_generation,
+        state_status,
+        last_commit_seq,
+        last_emitted_count,
+        last_emitted_tokens,
+        mailbox,
+        sequence,
+    )
     max_lanes = lane_slots.numel()
     capacity = state_generation.numel()
     commit_cap = last_emitted_tokens.shape[1]
@@ -290,30 +418,31 @@ def publish_grammar_proposals(
     proposed_ptr = last_emitted_tokens if proposed_cols == 0 else proposed_tokens
     stride = lane_stride_words(commit_cap)
     block_t = triton.next_power_of_2(max(commit_cap, 1))
-    _copy_grammar_lanes[(max_lanes,)](
-        lane_slots,
-        lane_generations,
-        lane_row_offsets,
-        lane_row_counts,
-        live_lanes,
-        packed_row_count,
-        proposed_ptr,
-        state_generation,
-        state_status,
-        last_commit_seq,
-        last_emitted_count,
-        last_emitted_tokens,
-        mailbox,
-        MAX_LANES=max_lanes,
-        CAPACITY=capacity,
-        COMMIT_CAP=commit_cap,
-        PROPOSED_STRIDE=proposed_stride,
-        PROPOSED_COLS=proposed_cols,
-        LANE_STRIDE=stride,
-        BLOCK_T=block_t,
-        num_warps=1,
-    )
-    _release_grammar_mailbox[(1,)](mailbox, sequence, FLAG=mailbox.numel() - 1, num_warps=1)
+    with _cuda_device_scope(target):
+        _copy_grammar_lanes[(max_lanes,)](
+            lane_slots,
+            lane_generations,
+            lane_row_offsets,
+            lane_row_counts,
+            live_lanes,
+            packed_row_count,
+            proposed_ptr,
+            state_generation,
+            state_status,
+            last_commit_seq,
+            last_emitted_count,
+            last_emitted_tokens,
+            mailbox,
+            MAX_LANES=max_lanes,
+            CAPACITY=capacity,
+            COMMIT_CAP=commit_cap,
+            PROPOSED_STRIDE=proposed_stride,
+            PROPOSED_COLS=proposed_cols,
+            LANE_STRIDE=stride,
+            BLOCK_T=block_t,
+            num_warps=1,
+        )
+        _release_grammar_mailbox[(1,)](mailbox, sequence, FLAG=mailbox.numel() - 1, num_warps=1)
     recorder = _active_trace()
     if recorder is not None:
         recorder.record_publish(int(mailbox.data_ptr()))
@@ -368,7 +497,22 @@ def _publish_grammar_proposals_fake(
     mailbox,
     sequence,
 ):
-    pass
+    _validate_publish_devices(
+        lane_slots,
+        lane_generations,
+        lane_row_offsets,
+        lane_row_counts,
+        live_lanes,
+        packed_row_count,
+        proposed_tokens,
+        state_generation,
+        state_status,
+        last_commit_seq,
+        last_emitted_count,
+        last_emitted_tokens,
+        mailbox,
+        sequence,
+    )
 
 
 @torch.library.custom_op(
@@ -387,13 +531,7 @@ def record_grammar_commit(
     last_emitted_count: torch.Tensor,
     last_emitted_tokens: torch.Tensor,
 ) -> None:
-    max_lanes = lane_slots.numel()
-    capacity = state_generation.numel()
-    commit_cap = last_emitted_tokens.shape[1]
-    emitted_cols = emitted_tokens.shape[1] if emitted_tokens.ndim == 2 else 1
-    emitted_stride = emitted_tokens.stride(0) if emitted_tokens.ndim == 2 else 1
-    block_t = triton.next_power_of_2(max(commit_cap, 1))
-    _record_grammar_commit[(max_lanes,)](
+    target = _validate_commit_devices(
         lane_slots,
         lane_generations,
         live_lanes,
@@ -404,13 +542,32 @@ def record_grammar_commit(
         last_commit_seq,
         last_emitted_count,
         last_emitted_tokens,
-        CAPACITY=capacity,
-        COMMIT_CAP=commit_cap,
-        EMITTED_STRIDE=emitted_stride,
-        EMITTED_COLS=emitted_cols,
-        BLOCK_T=block_t,
-        num_warps=1,
     )
+    max_lanes = lane_slots.numel()
+    capacity = state_generation.numel()
+    commit_cap = last_emitted_tokens.shape[1]
+    emitted_cols = emitted_tokens.shape[1] if emitted_tokens.ndim == 2 else 1
+    emitted_stride = emitted_tokens.stride(0) if emitted_tokens.ndim == 2 else 1
+    block_t = triton.next_power_of_2(max(commit_cap, 1))
+    with _cuda_device_scope(target):
+        _record_grammar_commit[(max_lanes,)](
+            lane_slots,
+            lane_generations,
+            live_lanes,
+            state_generation,
+            emitted_counts,
+            emitted_tokens,
+            sequence,
+            last_commit_seq,
+            last_emitted_count,
+            last_emitted_tokens,
+            CAPACITY=capacity,
+            COMMIT_CAP=commit_cap,
+            EMITTED_STRIDE=emitted_stride,
+            EMITTED_COLS=emitted_cols,
+            BLOCK_T=block_t,
+            num_warps=1,
+        )
 
 
 @record_grammar_commit.register_fake
@@ -426,7 +583,18 @@ def _record_grammar_commit_fake(
     last_emitted_count,
     last_emitted_tokens,
 ):
-    pass
+    _validate_commit_devices(
+        lane_slots,
+        lane_generations,
+        live_lanes,
+        state_generation,
+        emitted_counts,
+        emitted_tokens,
+        sequence,
+        last_commit_seq,
+        last_emitted_count,
+        last_emitted_tokens,
+    )
 
 
 @torch.library.custom_op(
@@ -446,21 +614,27 @@ def _wait_grammar_masks(
     barrier: int,
     event: int,
 ) -> None:
+    target = _validate_wait_devices(
+        source, mailbox, row_mask_index, masks, timings, frame, barrier_input, barrier_output
+    )
     del mailbox, row_mask_index, masks
     recorder = _active_trace()
     if recorder is not None:
         recorder.record_wait(int(event))
-    if interval >= 0:
-        wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
-        return
-    wait_external_event(source.device, event, label="grammar readiness wait")
+    with _cuda_device_scope(target):
+        if interval >= 0:
+            wait_for_readiness(source, event, timings, frame, interval, barrier_input, barrier_output, barrier)
+            return
+        wait_external_event(source.device, event, label="grammar readiness wait")
 
 
 @_wait_grammar_masks.register_fake
 def _wait_grammar_masks_fake(
     source, mailbox, row_mask_index, masks, timings, frame, barrier_input, barrier_output, interval, barrier, event
 ):
-    pass
+    _validate_wait_devices(
+        source, mailbox, row_mask_index, masks, timings, frame, barrier_input, barrier_output
+    )
 
 
 @torch.library.custom_op("flare::apply_row_grammar_masks", mutates_args=("scores",))
@@ -470,25 +644,27 @@ def apply_row_grammar_masks(
     compact_masks: torch.Tensor,
     live_rows: torch.Tensor,
 ) -> None:
+    target = _validate_mask_devices(scores, row_mask_index, compact_masks, live_rows)
     rows, vocab = scores.shape
     max_mask_rows, words = compact_masks.shape
     block = 1024
-    _apply_row_grammar_masks[(rows, triton.cdiv(vocab, block), 1)](
-        scores,
-        row_mask_index,
-        compact_masks,
-        live_rows,
-        V=vocab,
-        WORDS=words,
-        MAX_MASK_ROWS=max_mask_rows,
-        BLOCK=block,
-        num_warps=4,
-    )
+    with _cuda_device_scope(target):
+        _apply_row_grammar_masks[(rows, triton.cdiv(vocab, block), 1)](
+            scores,
+            row_mask_index,
+            compact_masks,
+            live_rows,
+            V=vocab,
+            WORDS=words,
+            MAX_MASK_ROWS=max_mask_rows,
+            BLOCK=block,
+            num_warps=4,
+        )
 
 
 @apply_row_grammar_masks.register_fake
 def _apply_row_grammar_masks_fake(scores, row_mask_index, compact_masks, live_rows):
-    pass
+    _validate_mask_devices(scores, row_mask_index, compact_masks, live_rows)
 
 
 @dataclass
@@ -573,8 +749,9 @@ class GrammarDeliveryState:
             else host_allocator("grammar_proposal_mailbox", (words_total,), torch.int64)
         )
         mailbox.host_view.zero_()
-        ready = torch.cuda.Event(external=True)
-        ready.record(torch.cuda.current_stream(device))
+        with torch.cuda.device(device):
+            ready = torch.cuda.Event(external=True)
+            ready.record(torch.cuda.current_stream(device))
         single_row_offsets = persistent_copy(torch.arange(capacity, dtype=torch.int32, device=device))
         single_row_counts = persistent_copy(torch.ones((capacity,), dtype=torch.int32, device=device))
         record_numeric_tensor(single_row_offsets)

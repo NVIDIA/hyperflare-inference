@@ -11,6 +11,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ignition.preparation.triton import eager_triton_device_scope
+
 
 @dataclass(frozen=True)
 class StateRegion:
@@ -100,8 +102,9 @@ def gather_rows(source, rows, destination):
     output = destination.view(destination.shape[0], -1)
     if source.is_cuda:
         # Place column tiles on gridDim.x (limit 2^31 - 1) so >64 MiB state rows never exceed gridDim.y (65,535).
-        torch.library.wrap_triton(_gather_rows)[(triton.cdiv(output.shape[1], 1024), output.shape[0])](
-            source, rows, output, source.stride(0), output.stride(0), rows.stride(0), output.shape[1], 1024)
+        with eager_triton_device_scope(source, rows, output):
+            torch.library.wrap_triton(_gather_rows)[(triton.cdiv(output.shape[1], 1024), output.shape[0])](
+                source, rows, output, source.stride(0), output.stride(0), rows.stride(0), output.shape[1], 1024)
     else:
         output.copy_(source[rows, :output.shape[1]])
     return destination
@@ -123,11 +126,12 @@ def gather_rows_three(sources, rows, destinations):
     out_first, out_second, out_third = (value.view(value.shape[0], -1) for value in destinations)
     if first.is_cuda:
         width = max(out_first.shape[1], out_second.shape[1], out_third.shape[1])
-        torch.library.wrap_triton(_gather_rows_three)[(triton.cdiv(width, 1024), out_first.shape[0])](
-            first, second, third, rows, out_first, out_second, out_third,
-            first.stride(0), second.stride(0), third.stride(0),
-            out_first.stride(0), out_second.stride(0), out_third.stride(0), rows.stride(0),
-            out_first.shape[1], out_second.shape[1], out_third.shape[1], 1024)
+        with eager_triton_device_scope(first, second, third, rows, out_first, out_second, out_third):
+            torch.library.wrap_triton(_gather_rows_three)[(triton.cdiv(width, 1024), out_first.shape[0])](
+                first, second, third, rows, out_first, out_second, out_third,
+                first.stride(0), second.stride(0), third.stride(0),
+                out_first.stride(0), out_second.stride(0), out_third.stride(0), rows.stride(0),
+                out_first.shape[1], out_second.shape[1], out_third.shape[1], 1024)
     else:
         for source, output in zip((first, second, third), (out_first, out_second, out_third), strict=True):
             gather_rows(source, rows, output)
@@ -156,8 +160,9 @@ def save_hidden(source, destination, slots, active):
     Inactive destinations retain their bytes.
     """
     if destination.is_cuda:
-        torch.library.wrap_triton(_save_hidden)[(source.shape[0],)](source, destination, slots, active, source.stride(0),
-            destination.stride(0), source.shape[1], triton.next_power_of_2(source.shape[1]))
+        with eager_triton_device_scope(source, destination, slots, active):
+            torch.library.wrap_triton(_save_hidden)[(source.shape[0],)](source, destination, slots, active, source.stride(0),
+                destination.stride(0), source.shape[1], triton.next_power_of_2(source.shape[1]))
     else:
         selected = active.bool()
         destination[slots[selected]] = source[selected]
@@ -180,9 +185,10 @@ def scatter_rows(source, rows, destination, active, *, memory_capacity=None, all
             raise ValueError("memory_capacity must be a nonempty int64 tensor on the destination device")
     if source.is_cuda:
         capacity_tensor = rows if memory_capacity is None else memory_capacity
-        torch.library.wrap_triton(_scatter_rows)[(triton.cdiv(source.shape[1], 1024), source.shape[0])](
-            source, rows, output, active, capacity_tensor, source.stride(0), source.stride(1), output.stride(0),
-            source.shape[1], output.shape[0], 1024, memory_capacity is not None, bool(allow_zero))
+        with eager_triton_device_scope(source, rows, output, active, capacity_tensor):
+            torch.library.wrap_triton(_scatter_rows)[(triton.cdiv(source.shape[1], 1024), source.shape[0])](
+                source, rows, output, active, capacity_tensor, source.stride(0), source.stride(1), output.stride(0),
+                source.shape[1], output.shape[0], 1024, memory_capacity is not None, bool(allow_zero))
     else:
         limit = output.shape[0] if memory_capacity is None else int(memory_capacity[0].item())
         in_bounds = (rows >= 0) if allow_zero else (rows > 0)
