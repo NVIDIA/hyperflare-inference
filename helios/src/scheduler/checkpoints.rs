@@ -10,7 +10,7 @@ use super::*;
 
 pub(super) type SelectionCache = HashMap<(RequestHandle, bool), (CheckpointAccounting, bool, bool)>;
 
-pub(super) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
+pub(crate) struct PlanningScope<'a>(&'a std::cell::RefCell<Option<SelectionCache>>);
 
 impl Drop for PlanningScope<'_> {
     fn drop(&mut self) {
@@ -835,7 +835,13 @@ impl LiveRequest {
 }
 
 impl RequestScheduler {
-    pub(super) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) fn uncached_checkpoint_selections() -> usize {
+        tests::SELECTIONS.get()
+    }
+
+    pub(crate) fn checkpoint_planning_scope(&self) -> PlanningScope<'_> {
+        debug_assert!(self.checkpoint_selections.borrow().is_none());
         *self.checkpoint_selections.borrow_mut() = Some(HashMap::new());
         PlanningScope(&self.checkpoint_selections)
     }
@@ -1088,6 +1094,22 @@ impl RequestScheduler {
 
     fn checkpoint_selection(&self, request: &LiveRequest) -> (CheckpointAccounting, bool, bool) {
         self.checkpoint_selection_cached(request, true)
+    }
+
+    pub(super) fn with_planned_checkpoints<T>(
+        &self, request: &LiveRequest, inspect: impl FnOnce(&CheckpointAccounting) -> T,
+    ) -> T {
+        let select = || self.checkpoint_selection_uncached(request, true);
+        if let Some(cache) = self.checkpoint_selections.borrow_mut().as_mut() {
+            return inspect(&cache.entry((request.handle, true)).or_insert_with(select).0);
+        }
+        inspect(&select().0)
+    }
+
+    pub(super) fn plans_checkpoint_cut(&self, request: &LiveRequest, endpoint: usize) -> bool {
+        self.with_planned_checkpoints(request, |accounting| {
+            self.leader_checkpoint_cuts(request, accounting).any(|end| end == endpoint)
+        })
     }
 
     fn checkpoint_selection_cached(
@@ -1615,11 +1637,11 @@ impl RequestScheduler {
         (accounting, unknown, budget)
     }
 
-    fn next_checkpoint_cut(
+    fn prefill_checkpoint_cuts<'a>(
         &self,
         request: &LiveRequest,
-        accounting: &CheckpointAccounting,
-    ) -> Option<usize> {
+        accounting: &'a CheckpointAccounting,
+    ) -> impl DoubleEndedIterator<Item = usize> + 'a {
         let start = Self::prefill_cursor(request);
         let rows = self.policy.prefill_merge_min_rows;
         let min_end = if rows > 0 && start as u64 == request.prefix_tokens {
@@ -1632,13 +1654,39 @@ impl RequestScheduler {
         } else {
             request.message_boundaries.last().copied()
         };
-        accounting
-            .cuts
-            .iter()
-            .map(|cut| cut.endpoint)
-            .find(|&end| {
-                end > start && (end >= min_end || Some(end) == kept || end == request.prompt_tokens)
-            })
+        let prompt = request.prompt_tokens;
+        accounting.cuts.iter().map(|cut| cut.endpoint).filter(move |&end| {
+            end > start && (end >= min_end || Some(end) == kept || end == prompt)
+        })
+    }
+
+    fn next_checkpoint_cut(
+        &self,
+        request: &LiveRequest,
+        accounting: &CheckpointAccounting,
+    ) -> Option<usize> {
+        self.prefill_checkpoint_cuts(request, accounting).next()
+    }
+
+    pub(super) fn leader_checkpoint_cuts<'a>(
+        &'a self,
+        request: &'a LiveRequest,
+        accounting: &'a CheckpointAccounting,
+    ) -> impl DoubleEndedIterator<Item = usize> + 'a {
+        let start = Self::prefill_cursor(request);
+        let capacity = self.limits.prefill_chunk_size;
+        self.prefill_checkpoint_cuts(request, accounting).filter(move |&end| {
+            if !self.policy.prefill_tail_merge
+                || request.preserve_message_anchor
+                || end == request.prompt_tokens
+            {
+                return true;
+            }
+            // Do not promise a stop that a full chunk can extend to prompt end.
+            // Skip preceding whole chunks without walking the prompt.
+            let chunk = start + (end - start - 1) / capacity * capacity;
+            self.prefill_work_from(request, chunk, capacity, Some(end)) == end - chunk
+        })
     }
 
     pub(super) fn estimated_checkpoint_cut(&self, request: &LiveRequest) -> Option<usize> {
@@ -2989,6 +3037,76 @@ mod tests {
             fence: Fence(1),
         };
         assert!(cold_large.checkpoint_copy_allowed(h_large, armed_sys).unwrap());
+    }
+
+    #[test]
+    fn borrowed_prefill_slope_expiry_invalidates_checkpoint_planning_once() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 4);
+        scheduler.graph_durations(&super::super::tests::duration_graphs(2)).unwrap();
+        observe_prefill(&mut scheduler, 256, 256, 0, 8_000_000);
+        observe_prefill(&mut scheduler, 512, 512, 0, 14_000_000);
+        observe_prefill(&mut scheduler, 512, 512, 65_536, 20_000_000);
+        let price = |s: &RequestScheduler| {
+            s.costs.prefill_duration(GraphKind::Prefill, 256, 256, 65_536).unwrap()
+        };
+        let stamp = scheduler.prefix_coalesce_stamp();
+        let ttl = scheduler.policy.estimate_ttl_ns;
+        scheduler.advance_to(ttl - 1).unwrap();
+        assert_eq!(scheduler.prefix_coalesce_stamp(), stamp);
+        let borrowed = price(&scheduler);
+        scheduler.advance_to(ttl).unwrap();
+        assert!(price(&scheduler) < borrowed);
+        let expired = scheduler.prefix_coalesce_stamp();
+        assert_ne!(expired, stamp);
+        scheduler.advance_to(ttl + 1).unwrap();
+        assert_eq!(scheduler.prefix_coalesce_stamp(), expired);
+    }
+
+    #[test]
+    fn leader_selection_skips_unrelated_blocks_and_checks_partial_endpoints() {
+        let mut scheduler = super::super::tests::scheduler(2, 32, 4);
+        let mut prompt = super::super::tests::spec(70, 8);
+        let handle = scheduler.admit(prompt.clone()).unwrap();
+        prompt.prompt[63] += 1;
+        let unrelated = scheduler.plan_admission(&prompt).unwrap();
+        let before = SELECTIONS.get();
+        assert!(scheduler.inflight_prefix_leader(&unrelated).is_none());
+        assert_eq!(SELECTIONS.get(), before);
+
+        prompt.prompt[63] -= 1;
+        prompt.prompt[69] += 1;
+        let partial = scheduler.plan_admission(&prompt).unwrap();
+        assert!(scheduler.inflight_prefix_leader(&partial).is_none());
+        prompt.prompt[69] -= 1;
+        let same = scheduler.plan_admission(&prompt).unwrap();
+        let leader = scheduler.inflight_prefix_leader(&same).unwrap();
+        assert_eq!((leader.handle, leader.matched_tokens), (handle, 70));
+    }
+
+    #[test]
+    fn merged_message_cuts_do_not_defer_prefix_followers() {
+        let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+        scheduler.prefill_graphs(&[64, 128, 256, 512]).unwrap();
+        scheduler.policy.checkpoint_extra_work_fraction = 1.0;
+        linear_costs(&mut scheduler);
+        let mut prompt = super::super::tests::spec(512, 3);
+        prompt.message_boundaries = vec![128, 448];
+        let handle = scheduler.admit(prompt).unwrap();
+        let [short, tail, full] = [128, 448, 512].map(|depth| {
+            scheduler.plan_admission(&super::super::tests::spec(depth, 3)).unwrap()
+        });
+        let first = scheduler.inflight_prefix_leader(&short).unwrap();
+        let last = scheduler.inflight_prefix_leader(&tail).unwrap();
+        scheduler.policy.prefill_merge_min_rows = 129;
+        assert!(scheduler.inflight_prefix_leader(&short).is_none());
+        assert!(!scheduler.is_prefix_leader_active(first));
+        assert!(scheduler.is_prefix_leader_active(last));
+        scheduler.policy.prefill_tail_merge = true;
+        assert!(scheduler.inflight_prefix_leader(&tail).is_none());
+        assert!(!scheduler.is_prefix_leader_active(last));
+        assert_eq!(scheduler.inflight_prefix_leader(&full).unwrap().matched_tokens, 512);
+        scheduler.request_mut(handle).unwrap().preserve_message_anchor = true;
+        assert_eq!(scheduler.inflight_prefix_leader(&tail), Some(last));
     }
 
     #[test]
