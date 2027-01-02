@@ -279,6 +279,8 @@ class ScratchArena:
                 # our candidate owner before allocating the selected capacity;
                 # external views, if any, still retain their own valid storage.
                 self.tensor = torch.empty(0, dtype=torch.uint8, device=device)
+                if reallocate and device.type == "cuda":
+                    torch.cuda.empty_cache()
                 self.tensor = torch.empty(capacity, dtype=torch.uint8, device=device)
 
     def views(self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]) -> tuple[torch.Tensor, ...]:
