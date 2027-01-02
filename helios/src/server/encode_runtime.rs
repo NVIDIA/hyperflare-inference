@@ -2875,6 +2875,7 @@ pub(crate) mod tests {
             persistent_workers: vec![],
             video_outputs: vec![],
             audio_output_graphs: vec![],
+            stream_priority: Default::default(),
             cache: None,
             engram: None,
             grammar_delivery: None,

@@ -28,7 +28,7 @@ use std::{
     marker::PhantomData,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -46,11 +46,23 @@ pub(super) const WEBSOCKET_PING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum time spent waiting for a trailing `Delivery::Complete` after sending a terminal event.
 const WEBSOCKET_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Point-in-time WebSocket connection and continuation-cache telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct WebSocketMetricsSnapshot {
+    pub active_connections: u64,
+    pub connection_capacity: u64,
+    pub connections_total: u64,
+    pub rejections_total: u64,
+    pub cache_bytes: u64,
+    pub cache_capacity_bytes: u64,
+}
+
 /// Concurrency and connection-local cache byte budgets shared across WebSocket sessions.
 pub(super) struct WebSocketLimits {
     slots: Arc<Semaphore>,
-    #[cfg(test)]
     max_connections: usize,
+    accepted_connections: AtomicU64,
+    rejected_connections: AtomicU64,
     global_cache_bytes: AtomicUsize,
     global_cache_max_bytes: usize,
 }
@@ -66,8 +78,9 @@ impl WebSocketLimits {
         let max_connections = max_connections.max(1);
         Self {
             slots: Arc::new(Semaphore::new(max_connections)),
-            #[cfg(test)]
             max_connections,
+            accepted_connections: AtomicU64::new(0),
+            rejected_connections: AtomicU64::new(0),
             global_cache_bytes: AtomicUsize::new(0),
             global_cache_max_bytes,
         }
@@ -80,7 +93,16 @@ impl WebSocketLimits {
     }
 
     fn try_acquire(&self) -> std::result::Result<OwnedSemaphorePermit, ()> {
-        self.slots.clone().try_acquire_owned().map_err(|_| ())
+        match self.slots.clone().try_acquire_owned() {
+            Ok(permit) => {
+                self.accepted_connections.fetch_add(1, Ordering::Relaxed);
+                Ok(permit)
+            }
+            Err(_) => {
+                self.rejected_connections.fetch_add(1, Ordering::Relaxed);
+                Err(())
+            }
+        }
     }
 
     fn try_reserve_cache(&self, bytes: usize) -> bool {
@@ -98,15 +120,24 @@ impl WebSocketLimits {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn active_connections(&self) -> usize {
         self.max_connections
             .saturating_sub(self.slots.available_permits())
     }
 
-    #[cfg(test)]
     pub(super) fn cached_bytes(&self) -> usize {
         self.global_cache_bytes.load(Ordering::Acquire)
+    }
+
+    pub(super) fn metrics_snapshot(&self) -> WebSocketMetricsSnapshot {
+        WebSocketMetricsSnapshot {
+            active_connections: self.active_connections() as u64,
+            connection_capacity: self.max_connections as u64,
+            connections_total: self.accepted_connections.load(Ordering::Relaxed),
+            rejections_total: self.rejected_connections.load(Ordering::Relaxed),
+            cache_bytes: self.cached_bytes() as u64,
+            cache_capacity_bytes: self.global_cache_max_bytes as u64,
+        }
     }
 }
 
@@ -1858,5 +1889,43 @@ mod tests {
             .unwrap();
         assert!(matches!(close_msg, ClientWsMessage::Close(_)));
         server_task.abort();
+    }
+
+    #[test]
+    fn websocket_limits_metrics_snapshot_tracks_connections_rejections_and_cache() {
+        let limits = Arc::new(WebSocketLimits::new(2, 1024));
+        assert_eq!(
+            limits.metrics_snapshot(),
+            WebSocketMetricsSnapshot {
+                active_connections: 0,
+                connection_capacity: 2,
+                connections_total: 0,
+                rejections_total: 0,
+                cache_bytes: 0,
+                cache_capacity_bytes: 1024,
+            }
+        );
+        let p1 = limits.try_acquire().unwrap();
+        let p2 = limits.try_acquire().unwrap();
+        assert!(limits.try_acquire().is_err());
+        assert!(limits.try_reserve_cache(400));
+        assert!(!limits.try_reserve_cache(700));
+        assert_eq!(
+            limits.metrics_snapshot(),
+            WebSocketMetricsSnapshot {
+                active_connections: 2,
+                connection_capacity: 2,
+                connections_total: 2,
+                rejections_total: 1,
+                cache_bytes: 400,
+                cache_capacity_bytes: 1024,
+            }
+        );
+        drop(p1);
+        limits.release_cache(400);
+        assert_eq!(limits.metrics_snapshot().active_connections, 1);
+        assert_eq!(limits.metrics_snapshot().cache_bytes, 0);
+        drop(p2);
+        assert_eq!(limits.metrics_snapshot().active_connections, 0);
     }
 }

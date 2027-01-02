@@ -3505,7 +3505,8 @@ impl Transfers {
             layers: Vec::with_capacity(binding.shared.index.tables.len()),
         };
         for (i, table) in binding.shared.index.tables.iter().enumerate() {
-            let stream = Stream::open(manifest.context, manifest.device)?;
+            let stream =
+                Stream::open_with_priority(manifest.context, manifest.device, manifest.stream_priority)?;
             let lane = if binding.shared.layers[i].per_rank {
                 binding.rank
             } else {

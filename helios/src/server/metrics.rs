@@ -24,6 +24,9 @@ pub(super) fn input_metrics(
     vec![
         ("input_decoded_images_total", "counter", "Images decoded from encoded request sources.", preparation.decoded_images),
         ("input_prepared_images_total", "counter", "Images resized and converted into vision input tensors.", preparation.prepared_images),
+        ("input_decoded_videos_total", "counter", "Video MP4 clips probed and admitted for frame extraction.", preparation.decoded_videos),
+        ("input_decoded_video_frames_total", "counter", "Video frames decoded from MP4 input clips.", preparation.decoded_video_frames),
+        ("input_prepared_video_chunks_total", "counter", "Temporal video chunks resized and packed into vision input tensors.", preparation.prepared_video_chunks),
         ("input_decoded_source_bytes", "gauge", "Decoded source bytes retained for one-use image preparation.", preparation.decoded_source_bytes),
         ("input_decoded_source_capacity", "gauge", "Maximum decoded source bytes retained across requests.", preparation.decoded_source_capacity),
         ("input_cache_metadata_hits_total", "counter", "Coalesced source-description lookups served by host retention.", stats.metadata_hits),
@@ -195,6 +198,9 @@ pub struct Snapshot {
     /// when it declares none. Times verification steps per second, the weight bandwidth consumed.
     #[serde(default)]
     pub decode_weight_bytes: u64,
+    /// Unused target-model forward token positions across completed progressing sampling CUDA graphs.
+    #[serde(default)]
+    pub graph_padding_tokens: u64,
 }
 
 impl Snapshot {
@@ -349,6 +355,71 @@ const HOST_TOKEN_COUNTS: Buckets<8> = Buckets {
     bounds: [64, 256, 1024, 4096, 16384, 65536, 262144, u64::MAX],
     per_unit: 1,
 };
+
+/// Active request lanes (`1..=REQUEST_LANES`, up to `64`) progressing in one text-model step.
+const STEP_REQUEST_COUNTS: Buckets<9> = Buckets {
+    bounds: [1, 2, 4, 8, 12, 16, 32, 64, u64::MAX],
+    per_unit: 1,
+};
+
+/// Completed denoising iterations per diffusion generation, resolving distilled turbo
+/// schedules (`4..8` steps) separately from standard `20..100`-step schedules.
+const DIFFUSION_STEP_COUNTS: Buckets<13> = Buckets {
+    bounds: [1, 2, 4, 8, 12, 16, 20, 28, 30, 40, 50, 100, u64::MAX],
+    per_unit: 1,
+};
+
+/// End-to-end `/v1/audio/speech` real-time factor (`elapsed / audio_duration`, `< 1` faster
+/// than real time), observed in micro-RTF units (`1_000_000 == 1.0`).
+const AUDIO_RTF: Buckets<15> = Buckets {
+    bounds: [
+        10_000,
+        25_000,
+        50_000,
+        100_000,
+        250_000,
+        500_000,
+        750_000,
+        900_000,
+        1_000_000,
+        1_250_000,
+        1_500_000,
+        2_000_000,
+        5_000_000,
+        10_000_000,
+        u64::MAX,
+    ],
+    per_unit: 1_000_000,
+};
+
+/// Simulated client audio playback buffer deficit across multi-chunk streaming speech
+/// responses, with a leading zero bucket isolating continuous zero-underrun streams.
+const UNDERRUN_SECONDS: Buckets<13> = Buckets {
+    bounds: [
+        0,
+        MS,
+        5 * MS,
+        10 * MS,
+        25 * MS,
+        50 * MS,
+        100 * MS,
+        250 * MS,
+        500 * MS,
+        S,
+        2500 * MS,
+        5 * S,
+        u64::MAX,
+    ],
+    per_unit: S,
+};
+
+/// Modality output produced by one completed diffusion generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DiffusionOutputMetric {
+    Image,
+    Video { frames: u32 },
+    Audio,
+}
 
 /// Fixed-bucket Prometheus histogram: per-bucket observations and the sum of the
 /// observed values, both in observation units.
@@ -578,7 +649,7 @@ pub(super) struct Metrics {
     pub(super) finished: [AtomicU64; FinishReason::LABELS.len()],
     pub admitted: AtomicU64,
     admission_gpu_prefix_tokens: Histogram<3>,
-    pub http_requests: [AtomicU64; 11],
+    pub http_requests: [AtomicU64; 14],
     pub completed: AtomicU64,
     request_e2e: Histogram<21>,
     request_choices: Histogram<6>,
@@ -597,6 +668,25 @@ pub(super) struct Metrics {
     request_max_tokens: Histogram<21>,
     request_preemptions: Histogram<9>,
     model_step_tokens: Histogram<21>,
+    model_step_requests: Histogram<9>,
+    graph_padding_tokens: AtomicU64,
+    audio_input_duration: Histogram<21>,
+    time_to_first_audio: Histogram<21>,
+    audio_speech_e2e: Histogram<21>,
+    audio_output_duration: Histogram<21>,
+    audio_speech_rtf: Histogram<15>,
+    audio_stream_underrun: Histogram<13>,
+    diffusion_queue: Histogram<21>,
+    diffusion_inference: Histogram<21>,
+    diffusion_e2e: Histogram<21>,
+    diffusion_decode: Histogram<21>,
+    diffusion_denoise_step: Histogram<19>,
+    diffusion_steps: Histogram<13>,
+    generated_images: AtomicU64,
+    generated_image_previews: AtomicU64,
+    generated_videos: AtomicU64,
+    generated_video_frames: AtomicU64,
+    video_mux: Histogram<19>,
     admission_rejections: [AtomicU64; AdmissionLimit::ALL.len()],
     pub reasoning_budget_cuts: AtomicU64,
     pub cancelled: AtomicU64,
@@ -988,6 +1078,7 @@ impl Metrics {
             host_bytes_out: self.host_bytes_out.load(Ordering::Relaxed),
             host_bytes_in: self.host_bytes_in.load(Ordering::Relaxed),
             decode_weight_bytes: self.decode_weight_bytes,
+            graph_padding_tokens: self.graph_padding_tokens.load(Ordering::Relaxed),
             ..Snapshot::default()
         };
         for (i, counts) in self.draft_lengths.iter().enumerate() {
@@ -1036,14 +1127,127 @@ impl Metrics {
     pub const HTTP_REQUEST_VIDEOS: usize = 8;
     pub const HTTP_REQUEST_EMBEDDINGS: usize = 9;
     pub const HTTP_REQUEST_RERANK: usize = 10;
+    pub const HTTP_REQUEST_AUDIO_SPEECH: usize = 11;
+    pub const HTTP_REQUEST_AUDIO_TRANSCRIPTIONS: usize = 12;
+    pub const HTTP_REQUEST_AUDIO_TRANSLATIONS: usize = 13;
 
-    /// Records one completed text-model step that computed `tokens` prompt tokens
-    /// and committed generated tokens in total. A step in which no lane made
-    /// progress, such as one whose every lane failed, is not observed.
-    pub(super) fn model_step(&self, tokens: u64) {
+    /// Records one completed text-model step with `tokens` active prompt plus committed
+    /// generated tokens across `requests` distinct progressing request lanes and
+    /// `padding_tokens` unused target-model forward token positions.
+    pub(super) fn model_step_with_occupancy(
+        &self,
+        tokens: u64,
+        requests: u64,
+        padding_tokens: u64,
+    ) {
         if tokens != 0 {
             self.model_step_tokens.observe(&TOKEN_COUNTS, tokens);
+            if requests != 0 {
+                self.model_step_requests
+                    .observe(&STEP_REQUEST_COUNTS, requests);
+            }
+            if padding_tokens != 0 {
+                self.graph_padding_tokens
+                    .fetch_add(padding_tokens, Ordering::Relaxed);
+            }
         }
+    }
+
+    /// Records decoded and resampled input audio duration (`samples_per_channel / sample_rate`).
+    pub(super) fn observe_audio_input(&self, samples_per_channel: usize, sample_rate: u32) {
+        if samples_per_channel == 0 || sample_rate == 0 {
+            return;
+        }
+        let duration_ns = ((samples_per_channel as u128).saturating_mul(u128::from(S))
+            / u128::from(sample_rate))
+        .min(u128::from(u64::MAX - 1)) as u64;
+        self.audio_input_duration
+            .observe(&REQUEST_SECONDS, duration_ns);
+    }
+
+    /// Records the server-side interval from `/v1/audio/speech` generation admission to
+    /// the first offered audio chunk (or completed payload for buffered responses).
+    pub(super) fn observe_first_audio(&self, elapsed_ns: u64) {
+        self.time_to_first_audio
+            .observe(&REQUEST_SECONDS, elapsed_ns);
+    }
+
+    /// Records one completed `/v1/audio/speech` response with total server elapsed time
+    /// `elapsed_ns`, synthesized output duration `output_audio_ns`, and optional cumulative
+    /// streaming playback buffer deficit `stream_underrun_ns` (observed for completed
+    /// streaming responses that emitted at least two audio chunks).
+    pub(super) fn speech_completed(
+        &self,
+        elapsed_ns: u64,
+        output_audio_ns: u64,
+        stream_underrun_ns: Option<u64>,
+    ) {
+        self.audio_speech_e2e.observe(&REQUEST_SECONDS, elapsed_ns);
+        if output_audio_ns > 0 {
+            self.audio_output_duration
+                .observe(&REQUEST_SECONDS, output_audio_ns);
+            let rtf_micros = ((elapsed_ns as u128).saturating_mul(1_000_000)
+                / u128::from(output_audio_ns))
+            .min(u128::from(u64::MAX - 1)) as u64;
+            self.audio_speech_rtf.observe(&AUDIO_RTF, rtf_micros);
+        }
+        if let Some(underrun_ns) = stream_underrun_ns {
+            self.audio_stream_underrun
+                .observe(&UNDERRUN_SECONDS, underrun_ns);
+        }
+    }
+
+    pub(super) fn diffusion_preview_emitted(&self) {
+        self.generated_image_previews
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records one completed diffusion generation at `completed_at_ns`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn diffusion_completed(
+        &self,
+        arrival_ns: u64,
+        first_scheduled_ns: Option<u64>,
+        completed_at_ns: u64,
+        denoise_gpu_ns: u64,
+        denoise_steps: u32,
+        decode_gpu_ns: u64,
+        output: DiffusionOutputMetric,
+    ) {
+        self.diffusion_e2e
+            .observe(&REQUEST_SECONDS, completed_at_ns.saturating_sub(arrival_ns));
+        if let Some(scheduled) = first_scheduled_ns {
+            self.diffusion_queue
+                .observe(&REQUEST_SECONDS, scheduled.saturating_sub(arrival_ns));
+            self.diffusion_inference.observe(
+                &REQUEST_SECONDS,
+                completed_at_ns.saturating_sub(scheduled),
+            );
+        }
+        self.diffusion_decode
+            .observe(&REQUEST_SECONDS, decode_gpu_ns);
+        if denoise_steps > 0 {
+            let steps = u64::from(denoise_steps);
+            self.diffusion_steps.observe(&DIFFUSION_STEP_COUNTS, steps);
+            self.diffusion_denoise_step
+                .observe(&TOKEN_SECONDS, denoise_gpu_ns / steps);
+        }
+        match output {
+            DiffusionOutputMetric::Image => {
+                self.generated_images.fetch_add(1, Ordering::Relaxed);
+            }
+            DiffusionOutputMetric::Video { frames } => {
+                self.generated_videos.fetch_add(1, Ordering::Relaxed);
+                self.generated_video_frames
+                    .fetch_add(u64::from(frames), Ordering::Relaxed);
+            }
+            DiffusionOutputMetric::Audio => {}
+        }
+    }
+
+    /// Records wall-clock MP4 container muxing and persistence duration for `/v1/videos`.
+    pub(super) fn observe_video_mux(&self, elapsed_ns: u64) {
+        self.video_mux.observe(&TOKEN_SECONDS, elapsed_ns);
     }
 
     pub(super) fn admission_rejected(&self, limit: AdmissionLimit) {
@@ -1766,6 +1970,9 @@ impl Metrics {
             "videos",
             "embeddings",
             "rerank",
+            "audio_speech",
+            "audio_transcriptions",
+            "audio_translations",
         ]
         .into_iter()
         .zip(&self.http_requests)
@@ -2136,6 +2343,31 @@ impl Metrics {
                 "Bytes copied from the host store into GPU pages and rows.",
                 self.host_bytes_in.load(Ordering::Relaxed),
             ),
+            (
+                "graph_padding_tokens_total",
+                "Unused target-model forward token positions across completed progressing sampling CUDA graphs.",
+                self.graph_padding_tokens.load(Ordering::Relaxed),
+            ),
+            (
+                "generated_images_total",
+                "Completed diffusion image outputs emitted by diffusion_decode.",
+                self.generated_images.load(Ordering::Relaxed),
+            ),
+            (
+                "generated_image_previews_total",
+                "Intermediate partial_images preview frames emitted during diffusion denoising.",
+                self.generated_image_previews.load(Ordering::Relaxed),
+            ),
+            (
+                "generated_videos_total",
+                "Completed diffusion video clips emitted by diffusion_decode.",
+                self.generated_videos.load(Ordering::Relaxed),
+            ),
+            (
+                "generated_video_frames_total",
+                "Encoded video frames across completed diffusion video clips.",
+                self.generated_video_frames.load(Ordering::Relaxed),
+            ),
         ] {
             metric(&mut text, name, "counter", help, value);
         }
@@ -2287,6 +2519,86 @@ impl Metrics {
             "model_step_tokens",
             "Prompt tokens computed plus generated tokens committed by each completed text-model step.",
             &TOKEN_COUNTS,
+        );
+        self.model_step_requests.render(
+            &mut text,
+            "model_step_requests",
+            "Distinct active request lanes that computed prompt tokens or committed generated tokens in each completed text-model step.",
+            &STEP_REQUEST_COUNTS,
+        );
+        for (histogram, name, help) in [
+            (
+                &self.audio_input_duration,
+                "audio_input_duration_seconds",
+                "Decoded and resampled input audio duration in seconds across audio transcriptions, translations, chat input_audio, and speech voice references.",
+            ),
+            (
+                &self.time_to_first_audio,
+                "time_to_first_audio_seconds",
+                "Server-side /v1/audio/speech generation admission to the first offered audio chunk or completed buffered payload.",
+            ),
+            (
+                &self.audio_speech_e2e,
+                "audio_speech_e2e_seconds",
+                "Server-side /v1/audio/speech generation admission to completed audio response delivery.",
+            ),
+            (
+                &self.audio_output_duration,
+                "audio_output_duration_seconds",
+                "Synthesized output audio duration in seconds for completed /v1/audio/speech responses.",
+            ),
+            (
+                &self.diffusion_queue,
+                "diffusion_queue_seconds",
+                "Diffusion arrival to first submitted graph step for completed diffusion generations.",
+            ),
+            (
+                &self.diffusion_inference,
+                "diffusion_inference_seconds",
+                "First submitted graph step to completed diffusion_decode output for completed diffusion generations.",
+            ),
+            (
+                &self.diffusion_e2e,
+                "diffusion_e2e_seconds",
+                "Diffusion arrival to completed diffusion_decode output for completed diffusion generations.",
+            ),
+            (
+                &self.diffusion_decode,
+                "diffusion_decode_seconds",
+                "Rank-max GPU execution duration of the terminal diffusion_decode graph for completed diffusion generations.",
+            ),
+        ] {
+            histogram.render(&mut text, name, help, &REQUEST_SECONDS);
+        }
+        self.audio_speech_rtf.render(
+            &mut text,
+            "audio_speech_rtf",
+            "Server-side /v1/audio/speech processing duration divided by synthesized audio duration (< 1 denotes faster than real time).",
+            &AUDIO_RTF,
+        );
+        self.audio_stream_underrun.render(
+            &mut text,
+            "audio_stream_underrun_seconds",
+            "Cumulative simulated client audio playback buffer deficit across completed multi-chunk streaming /v1/audio/speech responses (bucket le=\"0\" counts zero-underrun streams).",
+            &UNDERRUN_SECONDS,
+        );
+        self.diffusion_denoise_step.render(
+            &mut text,
+            "diffusion_denoise_step_seconds",
+            "Mean rank-max GPU execution duration per completed diffusion_denoise step for completed diffusion generations.",
+            &TOKEN_SECONDS,
+        );
+        self.diffusion_steps.render(
+            &mut text,
+            "diffusion_steps",
+            "Completed denoising steps per completed diffusion generation.",
+            &DIFFUSION_STEP_COUNTS,
+        );
+        self.video_mux.render(
+            &mut text,
+            "video_mux_seconds",
+            "Wall-clock MP4 container muxing and persistence duration for completed /v1/videos jobs.",
+            &TOKEN_SECONDS,
         );
         let _ = writeln!(
             text,
@@ -3700,10 +4012,10 @@ mod tests {
         });
         metrics.launched(GraphKind::Restore);
         let _parked = [metrics.park_request(false), metrics.park_request(false)];
-        metrics.model_step(3);
-        metrics.model_step(20);
+        metrics.model_step_with_occupancy(3, 1, 0);
+        metrics.model_step_with_occupancy(20, 1, 0);
         // A step in which no lane made progress is not observed.
-        metrics.model_step(0);
+        metrics.model_step_with_occupancy(0, 0, 0);
         for limit in [
             AdmissionLimit::HttpSlots,
             AdmissionLimit::HttpSlots,
@@ -4256,5 +4568,147 @@ fn vllm_spec_decode_aliases_and_prompt_emitted_parity_counters_match_flare_metri
             warm_spec.lines().any(|value| value == line),
             "missing warm spec line {line}"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn multimodal_audio_diffusion_step_occupancy_and_input_metrics_round_trip() {
+    let metrics = Metrics::new(64, 64, 0, 8);
+    metrics.http_requests[Metrics::HTTP_REQUEST_AUDIO_SPEECH].fetch_add(2, Ordering::Relaxed);
+    metrics.http_requests[Metrics::HTTP_REQUEST_AUDIO_TRANSCRIPTIONS]
+        .fetch_add(3, Ordering::Relaxed);
+    metrics.http_requests[Metrics::HTTP_REQUEST_AUDIO_TRANSLATIONS].fetch_add(1, Ordering::Relaxed);
+
+    // Progressing steps across 1, 3, 32, and 64 lanes exercise the full
+    // STEP_REQUEST_COUNTS grid; a zero-token no-op step records nothing.
+    metrics.model_step_with_occupancy(3, 3, 5);
+    metrics.model_step_with_occupancy(100, 1, 28);
+    metrics.model_step_with_occupancy(32, 32, 0);
+    metrics.model_step_with_occupancy(64, 64, 0);
+    metrics.model_step_with_occupancy(0, 0, 8);
+
+    // 48,000 samples at 16,000 Hz = 3.0 s input audio.
+    metrics.observe_audio_input(48_000, 16_000);
+    metrics.observe_audio_input(0, 16_000);
+
+    // Fast turbo music/TTS synthesis: 300 ms elapsed for 30 s audio -> RTF = 0.01;
+    // streaming voice synthesis: 1.5 s elapsed for 3.0 s audio -> RTF = 0.5, zero underrun;
+    // stalled stream: 4.0 s elapsed for 2.0 s audio -> RTF = 2.0, 250 ms underrun.
+    metrics.observe_first_audio(60 * MS);
+    metrics.speech_completed(300 * MS, 30 * S, None);
+    metrics.observe_first_audio(45 * MS);
+    metrics.speech_completed(1500 * MS, 3 * S, Some(0));
+    metrics.speech_completed(4 * S, 2 * S, Some(250 * MS));
+
+    // Diffusion image (with 2 previews) and 8-step 49-frame video + MP4 muxing.
+    metrics.diffusion_preview_emitted();
+    metrics.diffusion_preview_emitted();
+    metrics.diffusion_completed(
+        100 * MS,
+        Some(150 * MS),
+        2150 * MS,
+        1600 * MS,
+        28,
+        350 * MS,
+        DiffusionOutputMetric::Image,
+    );
+    metrics.diffusion_completed(
+        200 * MS,
+        Some(220 * MS),
+        3720 * MS,
+        2800 * MS,
+        8,
+        600 * MS,
+        DiffusionOutputMetric::Video { frames: 49 },
+    );
+    metrics.observe_video_mux(15 * MS);
+
+    let snap = metrics.snapshot(false);
+    assert_eq!(snap.graph_padding_tokens, 33);
+    let json = snap.json(false);
+    for omitted in [
+        "audio_input_ns",
+        "audio_output_ns",
+        "generated_images",
+        "generated_image_previews",
+        "generated_videos",
+        "generated_video_frames",
+    ] {
+        assert!(json.get(omitted).is_none(), "unexpected Snapshot JSON field {omitted}");
+    }
+    assert_eq!(serde_json::from_value::<Snapshot>(json).unwrap(), snap);
+
+    let prep = crate::frontend::images::ImagePreparationCounts {
+        decoded_images: 10,
+        prepared_images: 8,
+        decoded_videos: 2,
+        decoded_video_frames: 16,
+        prepared_video_chunks: 8,
+        decoded_source_capacity: 1024,
+        decoded_source_bytes: 256,
+    };
+    let in_series = input_metrics(flare_selene::input::InputStats::default(), prep);
+    assert!(in_series.contains(&(
+        "input_decoded_videos_total",
+        "counter",
+        "Video MP4 clips probed and admitted for frame extraction.",
+        2
+    )));
+    assert!(in_series.contains(&(
+        "input_decoded_video_frames_total",
+        "counter",
+        "Video frames decoded from MP4 input clips.",
+        16
+    )));
+    assert!(in_series.contains(&(
+        "input_prepared_video_chunks_total",
+        "counter",
+        "Temporal video chunks resized and packed into vision input tensors.",
+        8
+    )));
+
+    let text = metrics.render();
+    for line in [
+        "flare_http_requests_total{api=\"audio_speech\"} 2",
+        "flare_http_requests_total{api=\"audio_transcriptions\"} 3",
+        "flare_http_requests_total{api=\"audio_translations\"} 1",
+        "flare_model_step_tokens_count 4",
+        "flare_model_step_requests_count 4",
+        "flare_model_step_requests_bucket{le=\"1\"} 1",
+        "flare_model_step_requests_bucket{le=\"4\"} 2",
+        "flare_model_step_requests_bucket{le=\"16\"} 2",
+        "flare_model_step_requests_bucket{le=\"32\"} 3",
+        "flare_model_step_requests_bucket{le=\"64\"} 4",
+        "flare_model_step_requests_sum 100",
+        "flare_graph_padding_tokens_total 33",
+        "flare_audio_input_duration_seconds_count 1",
+        "flare_audio_input_duration_seconds_sum 3",
+        "flare_time_to_first_audio_seconds_count 2",
+        "flare_audio_speech_e2e_seconds_count 3",
+        "flare_audio_output_duration_seconds_count 3",
+        "flare_audio_output_duration_seconds_sum 35",
+        "flare_audio_speech_rtf_bucket{le=\"0.01\"} 1",
+        "flare_audio_speech_rtf_bucket{le=\"0.5\"} 2",
+        "flare_audio_speech_rtf_bucket{le=\"2\"} 3",
+        "flare_audio_speech_rtf_count 3",
+        "flare_audio_stream_underrun_seconds_bucket{le=\"0\"} 1",
+        "flare_audio_stream_underrun_seconds_bucket{le=\"0.25\"} 2",
+        "flare_audio_stream_underrun_seconds_count 2",
+        "flare_diffusion_queue_seconds_count 2",
+        "flare_diffusion_inference_seconds_count 2",
+        "flare_diffusion_e2e_seconds_count 2",
+        "flare_diffusion_decode_seconds_count 2",
+        "flare_diffusion_denoise_step_seconds_count 2",
+        "flare_diffusion_steps_bucket{le=\"8\"} 1",
+        "flare_diffusion_steps_bucket{le=\"28\"} 2",
+        "flare_diffusion_steps_sum 36",
+        "flare_generated_images_total 1",
+        "flare_generated_image_previews_total 2",
+        "flare_generated_videos_total 1",
+        "flare_generated_video_frames_total 49",
+        "flare_video_mux_seconds_count 1",
+    ] {
+        assert!(text.lines().any(|value| value == line), "missing {line}");
     }
 }

@@ -163,6 +163,15 @@ pub(super) fn sources(args: &Run, config: &Configuration, matches: &ArgMatches) 
                 .is_some_and(|s| !s.trim().is_empty()),
             "default",
         ),
+        (
+            "cuda_stream_priority",
+            config
+                .server
+                .cuda_stream_priority
+                .as_ref()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "default",
+        ),
         ("max_concurrency", args.max_concurrency.is_some(), "auto"),
         (
             "memory_limit",

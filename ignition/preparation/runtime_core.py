@@ -228,8 +228,20 @@ class RuntimeCore:
 
     def _capture(self, request, owners, recorder):
         import flare_heliopause
+        from ignition.cli.environment import expandable_segments_env
 
-        self.native_output = flare_heliopause.export_capture(json.dumps(request), owners, recorder)
+        try:
+            self.native_output = flare_heliopause.export_capture(json.dumps(request), owners, recorder)
+        except Exception as error:
+            var_name = expandable_segments_env()
+            # Match the null-context error formatted by heliopause/src/export/capture.rs
+            # when CU_POINTER_ATTRIBUTE_CONTEXT is null on a VMM-backed allocation.
+            if var_name is not None and "is not device memory in the serving context" in str(error):
+                error.add_note(
+                    f"{var_name} enables expandable_segments:True; unset {var_name} or set "
+                    "expandable_segments:False before exporting"
+                )
+            raise
         output = json.loads(self.native_output.summary())
         self.allocations = tuple(Allocation(**a) for a in output["allocations"])
         self.module_globals = output["module_globals"]

@@ -116,6 +116,9 @@ impl Configuration {
                     run.scheduler_policy = policy.to_owned();
                 }
             }
+            if serving.cuda_stream_priority.is_none() {
+                serving.cuda_stream_priority = self.cuda_stream_priority()?;
+            }
             if run.sleep_on_idle.is_none() {
                 if let Some(idle) = self.sleep_on_idle()? {
                     run.sleep_on_idle = Some(idle);
@@ -1205,6 +1208,33 @@ embedding_table_storage = "ram"
         assert_eq!(overridden.server.served_model_name.as_deref(), Some("cli-alias"));
         assert!(overridden.server.wake_on_request);
         assert!(!overridden.server.wake_on_request_from_config);
+    }
+
+    #[test]
+    fn cuda_stream_priority_config_applies_and_cli_override_wins() {
+        let (_, default_run) = configured("", &["flare", "run", "model"], &[]);
+        assert_eq!(
+            default_run.load_options().stream_priority,
+            flare_helios::StreamPriority::Normal
+        );
+        let (_, from_cfg) = configured(
+            "[server]\ncuda_stream_priority = \"high\"\n",
+            &["flare", "run", "model"],
+            &[],
+        );
+        assert_eq!(
+            from_cfg.load_options().stream_priority,
+            flare_helios::StreamPriority::High
+        );
+        let (_, cli_override) = configured(
+            "[server]\ncuda_stream_priority = \"high\"\n",
+            &["flare", "run", "model", "--cuda-stream-priority", "low"],
+            &[],
+        );
+        assert_eq!(
+            cli_override.load_options().stream_priority,
+            flare_helios::StreamPriority::Low
+        );
     }
 
     #[test]

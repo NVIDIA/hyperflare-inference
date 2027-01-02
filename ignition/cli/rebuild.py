@@ -600,6 +600,7 @@ def rebuild(args) -> int:
 
         if not bind_parent_death_signal(int(session_parent_pid)):
             return 1
+    environment.reject_expandable_segments()
 
     ranks = int(getattr(args, "ranks", 1) or 1)
     multi_host = ranks > 1
@@ -710,6 +711,7 @@ def rebuild(args) -> int:
                     ),
                     b12x_environment=model.recipe.b12x_environment,
                     listener_fd=getattr(args, "rendezvous_fd", None),
+                    exporting=True,
                 )
                 rendezvous_owned = True
                 with phase(progress, "Wait for tensor-parallel hosts") as stage:

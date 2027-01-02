@@ -26,7 +26,7 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
 | RPC | Purpose |
 | --- | --- |
 | `GetCapabilities` | Reports loaded `model_id`, aliases, `max_model_len`, `vocab_size`, `max_concurrency`, `strict_tools`, `speculative_grammar_delivery`, `tool_parser_kind`, `allow_logprobs`, `core_parameters`, `default_max_tokens`, `prefill_chunk_size`, sleep state, vision capabilities (`supports_vision`, `max_image_bytes`, `max_images_per_prompt`), and the `reasoning_effort` vocabulary (`reasoning_efforts`, `default_reasoning_effort`): the core's declared list or, when the contract declares none, the levels its prompt encoder or prepared chat template implements, with the level a turn that names none is served. Both are empty when that frontend implements no level; a derived list is advisory and does not reject a turn. |
-| `CreateContinuation` | Creates an in-memory continuation record from initial messages, static tool schemas, `core_parameters`, `cache_salt`, and optional `reasoning_effort`, with optional zero-decode prompt prefill (`prefill: true`). |
+| `CreateContinuation` | Creates an in-memory continuation record from initial messages (including `MessagePart.image_url` on vision cores and up to one base64 WAV `MessagePart.audio_url` on chat-audio cores, isolated under `flare-speech-v1:` in prefix-cache hashing), static tool schemas, `core_parameters`, `cache_salt`, and optional `reasoning_effort`, with optional zero-decode prompt prefill (`prefill: true`). |
 | `GetContinuation` / `DeleteContinuation` | Looks up or removes an in-memory continuation record. When `DeleteContinuation.evict_prefix_cache` is true, Helios also reaps cancelled requests and eagerly evicts unpinned GPU prefix-cache checkpoints along the deleted continuation's branch strictly beyond `evict_stop_continuation_id` (or `parent_continuation_id` when unset) without advancing GDSF cache-pressure inflation, returning `evicted_checkpoints` and `evicted_pages`. |
 | `Append` | Client-streaming zero-decode background prefill (`max_new_tokens = 0`, zero age price) publishing an `Anchor` checkpoint. Clients stream incremental chunks (`flush_prefill: true`) so post-tool prefill overlaps with local command execution. `Append` inherits the parent continuation's resolved `reasoning_effort` template options so subsequent `require_exact_prefix` turns match the prefilled prefix. Setting `AppendHeader.ephemeral_prefix_cache = true` keeps newly published checkpoints in GPU VRAM only (suppressing host-tier offload offers), evicts superseded intermediate `flush_prefill` side-leaves once a later chunk or final prefill replaces them, and eagerly evicts checkpoints published beyond the parent prefix if the stream aborts or fails before completing. |
 | `Session` | Bidirectional single-branch turn stream handling `StartTurn` (immutable inherited headers, grammar-only `TOOL_CHOICE_ALLOWED` subsetting, `require_exact_prefix` verification, structured `AnswerConstraint`, sampling, `continue_final_message`, `reasoning_effort`, `ephemeral_prefix_cache`) and `CancelTurn`. Setting `StartTurn.ephemeral_prefix_cache = true` keeps newly published checkpoints in GPU VRAM only and eagerly evicts checkpoints published beyond the matched parent prefix if the turn is cancelled, disconnected, or errors before saving a continuation. `StartTurn.reasoning_effort` resolves standard level names through the same ladders as the HTTP routes and fails with `invalid_argument` outside a core-declared vocabulary; a turn that names none is served the core-declared `default_reasoning_effort`, or the encoder default when the core declares none. |
@@ -52,7 +52,14 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   `failed_precondition`). `TOOL_CHOICE_ALLOWED` restricts callable tools solely
   in the grammar and output validator without modifying rendered `tools`,
   `tool_choice`, or message 0 (`system`), even when paired with an
-  `AnswerConstraint`. Setting `StartTurn.require_exact_prefix = true` verifies
+  `AnswerConstraint`; passing an empty `allowed_tools` list with
+  `require_tool_call = false` and no `AnswerConstraint` compiles a no-tool wire
+  grammar on supported tool syntaxes (`DelimitedArgsJson`, `Dsml`, `QwenCoder`,
+  `GlmArgumentTags`; `TmlJson` enforces it via `TmlFrameGuard`) unless opted
+  out by custom token stops, `ignore_eos`, or `continue_final_message`, while
+  other tool syntaxes (`Atem`, `GemmaCall`, `MiniMaxXml`, `TaggedJson`,
+  `XmlFunctionElements`, `Xtml`) leave plain-text empty `TOOL_CHOICE_ALLOWED`
+  turns unconstrained. Setting `StartTurn.require_exact_prefix = true` verifies
   token-for-token before admission that the rendered prompt starts with the
   parent continuation's exact token prefix and fails closed with
   `failed_precondition` on any divergence, while `TurnStarted` reports both
@@ -92,6 +99,15 @@ pure-Rust coding agent library and CLI/TUI client targeting this service.
   probes, rewinds, `/btw`, and `/clear`, because all of them continue or replace
   a continuation the server has not yet confirmed. Selene's `--prefix-cache-disk`
   matches replayed prefixes by token hash across server restarts.
+- **Retained reasoning history:** `CreateContinuation`, `Append`, and
+  `StartTurn` render Jinja chat templates with `preserve_thinking: true` and
+  `truncate_history_thinking: false`, so reasoning in completed assistant turns
+  stays in the prompt when a later `user` message follows. Templates that drop
+  that reasoning by default, such as those of Nemotron 3.5 and Gemma 4, would
+  otherwise rewrite tokens the parent continuation already prefilled. A
+  template that drops it and reads neither option still fails
+  `require_exact_prefix` with `failed_precondition`. HTTP routes render each
+  template with its own default.
 - **Sleep drain:** `Worker::handle_sleep_inner` flushes pending outbound Selene
   publications and deferred stores before setting `draining_for_sleep` and
   unmapping VMM physical backing.

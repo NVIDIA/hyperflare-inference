@@ -40,6 +40,7 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_policy: Option<String>,
+    pub cuda_stream_priority: flare_helios::StreamPriority,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
     pub sleep_on_idle: Option<std::time::Duration>,
     pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
@@ -279,6 +280,7 @@ impl Settings {
         };
         let thinking_token_budget = configuration.thinking_token_budget();
         let scheduler_policy = configuration.scheduler_policy()?.map(str::to_owned);
+        let cuda_stream_priority = configuration.cuda_stream_priority()?.unwrap_or_default();
         let sleep_on_idle = configuration
             .sleep_on_idle()?
             .filter(|d| !d.is_zero());
@@ -369,6 +371,7 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_policy,
+            cuda_stream_priority,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
             sleep_on_idle,
             sleep_on_idle_level,
@@ -438,6 +441,7 @@ impl Settings {
             embedding_table_share_from_config: self.embedding_table_share_directory.is_some(),
             prefix_cache: self.prefix_cache.clone(),
             prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
+            stream_priority: self.cuda_stream_priority,
             ..LoadOptions::default()
         };
         Ok(self.runtime.apply_with_embedding_storage(

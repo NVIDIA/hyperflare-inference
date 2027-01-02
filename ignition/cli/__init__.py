@@ -583,6 +583,10 @@ def _parse_rebuild_args(tokens: list[str], *, recipes: Sequence, prog: str):
         publisher_keys=publisher_keys,
         development_publisher=development_publisher,
     )
+    if not wants_help:
+        from . import environment
+
+        environment.reject_expandable_segments()
     try:
         configuration = Configuration.load(config_path)
         profiles = _public_profiles(profile_args, configuration)
@@ -659,6 +663,11 @@ def parse_args(argv=None, *, recipes=(), prog="ignition", extra_commands=()):
             sub.exit(0)
         bare_sub.print_help()
         bare_sub.exit(0)
+
+    if command == "export":
+        from . import environment
+
+        environment.reject_expandable_segments()
 
     configuration = Configuration.load(config_path)
     model_name = raw_model if raw_model is not None else configuration.model

@@ -293,6 +293,7 @@ impl NativeResources {
             peer_copy_graphs,
             video_outputs: Vec::new(),
             audio_output_graphs: Vec::new(),
+            stream_priority: Default::default(),
         };
         manifest.validate()?;
         Ok(manifest)
