@@ -1150,6 +1150,10 @@ pub struct OrbitRun {
     #[arg(long, value_name = "PATH", help_heading = "Serving options")]
     pub api_key_file: Option<PathBuf>,
 
+    /// Directory on rank zero for video jobs and MP4 files. Use a distinct path per video server.
+    #[arg(long, value_name = "PATH", value_parser = clap::builder::NonEmptyStringValueParser::new(), help_heading = "Serving options")]
+    pub video_dir: Option<String>,
+
     /// Exact browser origin (http://host[:port] or https://host[:port]) permitted on rank zero
     /// for cross-origin WebSocket upgrades and unauthenticated state-changing HTTP requests
     /// (repeatable; overrides rank zero's [server].allowed_origins).
@@ -1226,6 +1230,9 @@ impl OrbitRun {
         if let Some(path) = &self.api_key_file {
             options.extend(["--api-key-file".into(), path.display().to_string()]);
         }
+        if let Some(dir) = &self.video_dir {
+            options.extend(["--video-dir".into(), dir.clone()]);
+        }
         for origin in &self.allow_origin {
             options.extend(["--allow-origin".into(), origin.clone()]);
         }
@@ -1274,6 +1281,7 @@ impl OrbitRun {
             roce_hairpin: self.roce_hairpin,
             transfer_streams: self.transfer_streams,
             api_key_file: self.api_key_file.clone(),
+            video_dir: self.video_dir.as_ref().map(PathBuf::from),
             allow_origin: self.allow_origin.clone(),
             adapter_dirs: self.adapter_dirs.clone(),
             scheduler: self.scheduler.clone(),
@@ -3423,6 +3431,32 @@ mod tests {
             let mut arguments = vec!["flare", "run", "model.safetensors"];
             arguments.extend(flags);
             assert_eq!(run(&arguments).bind_address().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn orbit_video_directory_belongs_to_rank_zero_and_overrides_saved_path() {
+        use clap::{CommandFactory, FromArgMatches};
+        let mut rank = vec!["flare".to_owned(), "run".into(), "model.safetensors".into()];
+        for dir in [None, Some("~/video jobs/a"), Some("/srv/video/b")] {
+            let mut args = vec!["flare", "orbit", "run", "model.safetensors"];
+            if let Some(path) = dir {
+                args.extend(["--video-dir", path]);
+            }
+            let matches = Cli::command().try_get_matches_from(args).unwrap();
+            let Command::Orbit(OrbitArgs {
+                command: OrbitCommand::Run(orbit),
+                ..
+            }) = Cli::from_arg_matches(&matches).unwrap().command
+            else {
+                panic!("expected orbit run");
+            };
+            let options = matches.subcommand_matches("orbit").unwrap().subcommand_matches("run").unwrap();
+            assert!(!orbit.rank_options(options).iter().any(|arg| arg == "--video-dir"));
+            assert_eq!(orbit.run_args().video_dir, dir.map(PathBuf::from));
+            rank.extend(orbit.rank_zero_options());
+            let args: Vec<_> = rank.iter().map(String::as_str).collect();
+            assert_eq!(run(&args).video_dir, dir.map(PathBuf::from));
         }
     }
 
