@@ -1296,10 +1296,7 @@ fn peer_on(
     let model_root = cache::model_root(core_cache_root(args))?;
     let entry = receive_rank(&model_root, &plan, &relay, progress, rank)?;
     let path = entry.directory().join("model.safetensors");
-    let profiles = model_root.join("publishers");
-    fs::create_dir_all(&profiles)?;
-    let profile = profiles.join(format!("{}.json", plan.publisher.fingerprint()));
-    fs::write(&profile, serde_json::to_vec(&vec![&plan.publisher])?)?;
+    let profile = write_publisher_profile_atomic(&model_root.join("publishers"), &plan.publisher)?;
     args.serving.publisher_keys.push(profile);
     let dep_id = (!plan.deployment_id.is_empty()).then_some(plan.deployment_id.as_str());
     let (authorized, _) =
@@ -1639,6 +1636,28 @@ pub(crate) fn write_metadata_file_atomic(
         return Err(err);
     }
     Ok(())
+}
+
+/// Atomically stage a single-publisher JSON profile in
+/// `dir/<fingerprint>-<payload-digest>.json` and return its path.
+///
+/// Including the serialized payload's SHA-256 prefix isolates concurrent startups that share a
+/// signing key across distinct namespaces or flags, and avoids colliding with legacy
+/// `<fingerprint>.json` files written in place by older binaries.
+pub(crate) fn write_publisher_profile_atomic(
+    dir: &Path,
+    publisher: &runtime_core::Publisher,
+) -> Result<PathBuf, Failure> {
+    fs::create_dir_all(dir)?;
+    let payload = serde_json::to_vec(&vec![publisher])?;
+    let digest = ring::digest::digest(&ring::digest::SHA256, &payload);
+    let file_name = format!(
+        "{}-{}.json",
+        publisher.fingerprint(),
+        hex_bytes(&digest.as_ref()[..8]),
+    );
+    write_metadata_file_atomic(dir, &file_name, &payload)?;
+    Ok(dir.join(file_name))
 }
 
 /// Filename for an independent per-rank peer verification marker stored beside a complete
@@ -5695,6 +5714,156 @@ mod tests {
         .to_string();
         assert!(err.contains("--expected-envelope"), "{err}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn write_publisher_profile_atomic_never_exposes_truncated_json_to_concurrent_readers() {
+        let temp = tempfile::tempdir().unwrap();
+        let publisher = runtime_core::Publisher {
+            name: "Test".into(),
+            namespace: "test-publisher".into(),
+            public_key: [1; 32],
+            development: false,
+        };
+        let profiles = temp.path().join("publishers");
+
+        let profile = write_publisher_profile_atomic(&profiles, &publisher).unwrap();
+        let file_name = profile.file_name().unwrap().to_str().unwrap();
+        assert!(
+            file_name.starts_with(&format!("{}-", publisher.fingerprint()))
+                && file_name.ends_with(".json"),
+            "unexpected content-addressed profile filename: {file_name}"
+        );
+        assert_ne!(profile, profiles.join(format!("{}.json", publisher.fingerprint())));
+
+        let start = Arc::new(std::sync::Barrier::new(3));
+        let done = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        thread::scope(|scope| {
+            let writers: Vec<_> = (0..2)
+                .map(|_| {
+                    let start = Arc::clone(&start);
+                    let profiles = &profiles;
+                    let publisher = &publisher;
+                    let expected = &profile;
+                    scope.spawn(move || {
+                        start.wait();
+                        for _ in 0..250 {
+                            let written =
+                                write_publisher_profile_atomic(profiles, publisher).unwrap();
+                            assert_eq!(&written, expected);
+                        }
+                    })
+                })
+                .collect();
+            let start_reader = Arc::clone(&start);
+            let done_reader = Arc::clone(&done);
+            let reads_reader = Arc::clone(&reads);
+            let profile_reader = profile.clone();
+            let home_reader = temp.path().to_path_buf();
+            let expected_fp = publisher.fingerprint();
+            let reader = scope.spawn(move || {
+                start_reader.wait();
+                while !done_reader.load(Ordering::Acquire)
+                    || reads_reader.load(Ordering::Acquire) == 0
+                {
+                    let loaded = flare::trust::publishers(
+                        std::slice::from_ref(&profile_reader),
+                        false,
+                        || Ok(home_reader.clone()),
+                    )
+                    .expect("concurrent reader must never observe truncated publisher profile JSON");
+                    assert_eq!(loaded.len(), 1);
+                    assert_eq!(loaded[0].fingerprint(), expected_fp);
+                    reads_reader.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap();
+        });
+
+        assert!(reads.load(Ordering::Acquire) > 0);
+        let leftovers: Vec<_> = fs::read_dir(&profiles)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(core_cache::METADATA_TEMP_PREFIX))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "atomic publisher writes must not leave temp files: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn write_publisher_profile_atomic_isolates_same_key_across_namespaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let profiles = temp.path().join("publishers");
+        let pub_a = runtime_core::Publisher {
+            name: "Org A".into(),
+            namespace: "org-a".into(),
+            public_key: [7; 32],
+            development: false,
+        };
+        let pub_b = runtime_core::Publisher {
+            name: "Org B".into(),
+            namespace: "org-b".into(),
+            public_key: [7; 32],
+            development: false,
+        };
+        assert_eq!(pub_a.fingerprint(), pub_b.fingerprint());
+
+        // Pre-seed a legacy `<fingerprint>.json` file and verify atomic writes never clobber
+        // or seal it read-only.
+        fs::create_dir_all(&profiles).unwrap();
+        let legacy = profiles.join(format!("{}.json", pub_a.fingerprint()));
+        fs::write(&legacy, b"legacy-sentinel").unwrap();
+
+        let path_a = write_publisher_profile_atomic(&profiles, &pub_a).unwrap();
+        let path_b = write_publisher_profile_atomic(&profiles, &pub_b).unwrap();
+        assert_ne!(path_a, path_b);
+        assert_ne!(path_a, legacy);
+        assert_ne!(path_b, legacy);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let home = temp.path().to_path_buf();
+        thread::scope(|scope| {
+            for (pub_ref, expected_path, expected_ns) in [
+                (&pub_a, &path_a, "org-a"),
+                (&pub_b, &path_b, "org-b"),
+            ] {
+                let barrier = Arc::clone(&barrier);
+                let profiles = &profiles;
+                let home = home.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..100 {
+                        let written = write_publisher_profile_atomic(profiles, pub_ref).unwrap();
+                        assert_eq!(&written, expected_path);
+                        let loaded = flare::trust::publishers(
+                            std::slice::from_ref(&written),
+                            false,
+                            || Ok(home.clone()),
+                        )
+                        .unwrap();
+                        assert_eq!(loaded.len(), 1);
+                        assert_eq!(loaded[0].namespace, expected_ns);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(fs::read(&legacy).unwrap(), b"legacy-sentinel");
+        fs::write(&legacy, b"legacy-still-writable").unwrap();
+        let leftovers: Vec<_> = fs::read_dir(&profiles)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(core_cache::METADATA_TEMP_PREFIX))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
 }

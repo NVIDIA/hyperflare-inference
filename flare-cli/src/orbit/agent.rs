@@ -5102,11 +5102,10 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     } else {
         None
     };
-    let profile = agent
-        .cache
-        .join("publishers")
-        .join(format!("{}.json", publisher.fingerprint()));
-    fs::write(&profile, serde_json::to_vec(&vec![&publisher])?)?;
+    let profile = crate::distribution::write_publisher_profile_atomic(
+        &agent.cache.join("publishers"),
+        &publisher,
+    )?;
     let mut command = Command::new(&binary);
     command.arg("run");
     if let Some(core_path) = &core {
@@ -14858,5 +14857,137 @@ exit 0
             (retry_limit..Duration::from_secs(5)).contains(&elapsed),
             "{elapsed:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orbit_run_stages_publisher_keys_atomically_for_concurrent_groups() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let harness = harness(91);
+        let _ = pair_accept_first(&harness);
+        // Remove the pre-created `publishers/` dir to verify `run()` recreates it cleanly.
+        let publishers_dir = harness.agent.cache.join("publishers");
+        let _ = fs::remove_dir_all(&publishers_dir);
+
+        // Stub `flare` binary validates that `--publisher-keys` points to a readable, non-empty
+        // JSON array containing the publisher namespace, then prints it and exits 0.
+        let script = r#"#!/bin/sh
+set -eu
+key_file=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--publisher-keys" ]; then
+        key_file="$2"
+        shift 2
+    else
+        shift
+    fi
+done
+[ -n "$key_file" ] || exit 11
+content=$(cat "$key_file")
+case "$content" in
+    '['*'"namespace":"test-publisher"'*']') printf 'ok:%s\n' "$key_file" ;;
+    *) printf 'corrupt:%s\n' "$content" >&2; exit 12 ;;
+esac
+"#;
+        fs::write(&harness.agent.executable, script).unwrap();
+        fs::set_permissions(&harness.agent.executable, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let core_path = harness.temp.path().join("model.safetensors");
+        fs::write(&core_path, b"core bytes").unwrap();
+        let pub_info = publisher();
+        let expected_prefix = format!(
+            "ok:{}/{}-",
+            publishers_dir.display(),
+            pub_info.fingerprint()
+        );
+        let gpus = fake_gpus();
+        let barrier = std::sync::Barrier::new(2);
+
+        thread::scope(|scope| {
+            for (idx, gpu) in gpus.iter().enumerate() {
+                let harness = &harness;
+                let barrier = &barrier;
+                let pub_info = &pub_info;
+                let expected_prefix = &expected_prefix;
+                let core_path = &core_path;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for round in 0..8 {
+                        let grant = Signed::sign(
+                            &harness.controller,
+                            &Grant {
+                                group: format!("concurrent-pub-{idx}-{round}"),
+                                name: "concurrent-pub".into(),
+                                core: Core {
+                                    export: "export".into(),
+                                    length: 10,
+                                    files: vec!["model.safetensors".into()],
+                                    source: Some(Source {
+                                        public_key: harness.agent.key.public().to_hex(),
+                                        path: core_path.display().to_string(),
+                                    }),
+                                    envelope_digest: [0u8; 32],
+                                    tensor_parallel: Some(1),
+                                    deployment_id: None,
+                                },
+                                members: vec![Member {
+                                    rank: 0,
+                                    name: harness.agent.name.clone(),
+                                    public_key: harness.agent.key.public().to_hex(),
+                                    address: harness.address.clone(),
+                                    gpus: vec![gpu.uuid.clone()],
+                                    rank_bytes: None,
+                                }],
+                                rendezvous: String::new(),
+                                serving: vec![],
+                                rank_zero: vec!["--port".into(), format!("{}", 8100 + idx)],
+                                roce_ring: false,
+                                transfer_fabric: None,
+                                roce_chain: false,
+                                roce_hairpin: false,
+                                single_host: true,
+                                spec_digest: None,
+                                rendezvous_token: None,
+                                issued: now(),
+                                expires: now() + 60,
+                            },
+                        )
+                        .unwrap();
+                        let mut session = connect(harness, &harness.controller);
+                        session
+                            .request(
+                                frame::RUN,
+                                &json!({"grant": grant, "rank": 0, "publisher": pub_info}),
+                            )
+                            .unwrap();
+                        let (lines, code) = collect(&mut session);
+                        assert_eq!(code, 0, "rank {idx} round {round} failed: {lines:?}");
+                        assert!(
+                            lines
+                                .iter()
+                                .any(|line| line.starts_with(expected_prefix.as_str())
+                                    && line.ends_with(".json")),
+                            "missing ok output with prefix {expected_prefix}: {lines:?}"
+                        );
+                    }
+                });
+            }
+        });
+
+        let staged_files: Vec<_> = fs::read_dir(&publishers_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(staged_files.len(), 1, "expected one content-addressed profile: {staged_files:?}");
+        let loaded = flare::trust::publishers(
+            &staged_files,
+            false,
+            || Ok(harness.temp.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].fingerprint(), pub_info.fingerprint());
+        assert_eq!(loaded[0].namespace, pub_info.namespace);
     }
 }
