@@ -255,22 +255,59 @@ complete page chain, tail count, bucket digest, and row slot.
 - `Retry` takes no copy; `Deferred` releases the pin and schedules retry after
   store progress. On store progress, one resident `StoreReason::Queue` retry
   (across `DiskStore`, `CompositeStore`, and `PooledStore`) may precede ordinary
-  publications: the worker prefers the deepest consumed prefix (FIFO on ties)
-  and resolves to its rootmost pending ancestor in the pass so a child never
+  publications: the worker prefers the deepest consumed prefix (FIFO on ties),
+  including a deferred Queue descendant behind a claimed frontier entry, and
+  resolves to its rootmost pending ancestor in the pass so a child never
   precedes an unsubmitted parent or compaction heir. After a promoted copy
   queues, at least one ordinary copy must queue before another promotion (reset
   on sleep drain). Waiting holds no GPU pin and does not reserve capacity
-  against restores or admission; an evicted candidate is still abandoned. Prefix
-  depth is a scheduling heuristic, not a measured prefill-time estimate. Before
-  re-submitting a non-fresh deferred `StoreReason::Slabs` publication, the
-  worker checks `can_retry_slabs` (default `true`; `CompositeStore` returns
-  `false` while disk spills sit at `MAX_SPILLS`, already cover the shortfall, or
-  cannot start any parked spill due to the 50 ms `ENOSPC` backoff, pending
-  ancestor/reclaim blocks, or a latched disk-reservation stall; `MemoryStore`
-  returns `false` when free and reclaimable clean slots cannot cover the
-  checkpoint and no thinning, drain pruning, interior-row compaction, or pool
-  retirement can make progress; fresh publications bypass the gate). Identical
-  repeated `Retry` outcomes do not mark worker progress. On `ENOSPC` or quota
+  against restores or admission; an evicted candidate is still abandoned. A
+  deferred entry is retried only after a wakeup edge of its kind opens: store
+  progress opens a store wakeup edge while store-deferred waiters exist, and
+  store progress, worker progress from store events, or a copyout-resource
+  change opens a copyout wakeup edge while copyout-deferred waiters exist. Each
+  opened edge receives the next sequence number, and each deferred checkpoint
+  records the checked edge, the last edge sequence for which it was examined. A
+  completed GPU step with no store progress whose only copyout-resource change
+  is the completion fence opens no edge for a store-only deferred queue, so
+  only a backlog already owed for an open edge sweeps it. Each wakeup edge is
+  swept in bounded batches. A frontier entry is a deferred checkpoint with no
+  deferred ancestor, covering store checkpoints and deferred headroom
+  copyouts; each pass claims at most 16 deferred entries, taking frontier
+  entries owed for the active edges first and spending the remaining budget
+  on same-pass cascade promotions. Frontier selection prefers the oldest retry
+  epoch (the pass epoch in which an entry was last claimed) and rotates
+  through the remaining frontier on later worker turns while reporting
+  progress until every eligible frontier entry has been examined for that
+  edge. A pass that continues a partially swept edge is a backlog pass; it
+  sweeps and builds publications for the entries it claims even when no new
+  store progress occurred. Unclaimed entries stay carried: they retain only
+  their prefix keys, block descendants, and build no publication; a pass
+  builds a checkpoint's published page chain only when a claimed entry reaches
+  `can_retry_slabs` or `store`. When an entry leaves the deferred set, carried
+  descendants whose nearest deferred or pending ancestor is that entry are
+  promoted within the remaining pass budget, preserving same-pass cascade for
+  successful lineages across non-deferred intermediate checkpoints. A fresh or
+  reoffered checkpoint blocked behind a carried ancestor records that
+  ancestor's checked edge, not the current pass's edge, so it remains
+  retryable when a later backlog pass examines that ancestor. Queue deferral
+  events assign their FIFO sequence on arrival, including on quiet passes. A
+  quiet pass opens no wakeup edge for existing deferred waiters, owes no
+  backlog, and has no fresh or reoffered publication; it prunes evicted
+  deferred entries in place without building pass maps or publications. A
+  pass woken only by a copyout edge, like a backlog pass, still sweeps the
+  entries it claims and builds their publications without store progress.
+  Prefix depth is a scheduling heuristic, not a measured prefill-time
+  estimate. Before re-submitting a non-fresh deferred `StoreReason::Slabs`
+  publication, the worker checks `can_retry_slabs` (default `true`;
+  `CompositeStore` returns `false` while disk spills sit at `MAX_SPILLS`,
+  already cover the shortfall, or cannot start any parked spill due to the
+  50 ms `ENOSPC` backoff, pending ancestor/reclaim blocks, or a latched
+  disk-reservation stall; `MemoryStore` returns `false` when free and
+  reclaimable clean slots cannot cover the checkpoint and no thinning, drain
+  pruning, interior-row compaction, or pool retirement can make progress;
+  fresh publications bypass the gate). Identical repeated `Retry` outcomes do
+  not mark worker progress. On `ENOSPC` or quota
   exhaustion, parked copies stay in DRAM. A capture streamed directly to disk
   instead rolls back its reservation and releases its GPU pin. During the 50 ms backoff after a space error, `DiskStore` also defers fresh
   and reoffered streamed disk captures with `Retry(Budget)` (without blocking

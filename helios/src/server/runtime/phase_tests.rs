@@ -2710,6 +2710,8 @@ struct FakeStore {
     lookup_calls: usize,
     store_outcomes: VecDeque<flare_selene::StoreOutcome>,
     progress: u64,
+    /// Disk space or quota ran out: Budget and Queue retries wait for backoff.
+    disk_write_backoff: bool,
     inbound_in_flight: usize,
     outbound_in_flight: usize,
     stored: Vec<flare_selene::PublishedCheckpoint>,
@@ -2772,6 +2774,7 @@ impl FakeStore {
             lookup_calls: 0,
             store_outcomes: VecDeque::new(),
             progress: 0,
+            disk_write_backoff: false,
             inbound_in_flight: 0,
             outbound_in_flight: 0,
             stored: Vec::new(),
@@ -3009,6 +3012,7 @@ impl flare_selene::HostStore for FakeStore {
     fn stats(&self) -> flare_selene::StoreStats {
         flare_selene::StoreStats {
             progress: self.progress,
+            disk_write_backoff: self.disk_write_backoff,
             inbound_in_flight: self.inbound_in_flight,
             outbound_in_flight: self.outbound_in_flight,
             inbound_rate: self.inbound_rate,
@@ -8970,6 +8974,55 @@ fn native_prompt_rejects_invalid_requested_logprob_ids() {
     assert!(validate(&fixture.config, &incoming.prompt).is_err());
 }
 
+/// Create a ready checkpoint for the prefix ending before the final token of
+/// `tokens` through the scheduler's inbound publication path, then release its
+/// request so eviction, cascade, and retry policy can consider it. The full
+/// token sequence lets callers build branching lineages that share a prefix.
+fn checkpoint_tokens(
+    worker: &mut Worker<'_>,
+    tokens: &[u32],
+) -> crate::cache::CheckpointId {
+    let end = tokens.len() - 1;
+    let spec = RequestSpec {
+        prompt: tokens.to_vec(),
+        message_boundaries: vec![],
+        conditioning: vec![],
+        max_new_tokens: 1,
+        grammar_constrained: false,
+        prompt_logprobs: false,
+        prefill_only: false,
+        growable_output: true,
+        preserve_message_anchor: false,
+        cache_write_policy: Default::default(),
+    };
+    let plan = worker.scheduler.plan_admission(&spec).unwrap();
+    let key = plan.history().key_at(end as u64).unwrap();
+    let pages = (end as u64 - plan.resident_tokens()) as usize / 64;
+    let admitted = worker
+        .scheduler
+        .admit_planned(
+            spec,
+            plan,
+            Some(crate::scheduler::InboundRequest {
+                key,
+                consumed_tokens: end as u64,
+                pages,
+                split_child: None,
+                ephemeral: false,
+            }),
+        )
+        .unwrap();
+    worker.scheduler.finish_inbound(key, true).unwrap();
+    let id = worker
+        .scheduler
+        .request(admitted.handle)
+        .unwrap()
+        .prefix()
+        .unwrap();
+    worker.scheduler.cancel(admitted.handle).unwrap();
+    id
+}
+
 /// Create a ready checkpoint through the scheduler's inbound publication path,
 /// then release its request so eviction policy can consider it.
 fn unpinned_checkpoint(
@@ -9926,6 +9979,74 @@ fn local_copyout_discards_an_evicted_unpinned_deferral() {
     assert!(fake_store(&mut worker).stored.is_empty());
 }
 
+
+#[test]
+fn publication_loss_for_deferred_copyout_does_not_increment_abandoned_metric() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 3;
+    fixture.config.limits.max_sequence_tokens = 192;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_copyouts, [id]);
+
+    worker.pending.clear();
+    worker.scheduler.fail_next_publication_from_ancestry();
+    worker.service_store().unwrap();
+    assert!(fake_store(&mut worker).stored.is_empty());
+    assert!(worker.deferred_copyouts.is_empty());
+    for (reason, abandoned) in fixture.metrics.host_retry_abandoned.iter().enumerate() {
+        assert_eq!(
+            abandoned.load(Ordering::Relaxed),
+            0,
+            "copyout publication loss must not increment host_retry_abandoned[{reason}]"
+        );
+    }
+}
+
+#[test]
+fn publication_loss_for_store_retry_counts_reason_bucket() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(Retry(StoreReason::Slabs));
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 7, 64);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+    let _ = worker.scheduler.take_publications();
+
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).progress += 1;
+    worker.scheduler.fail_next_publication_from_ancestry();
+    worker.service_store().unwrap();
+    assert!(fake_store(&mut worker).stored.is_empty());
+    assert!(worker.deferred_stores.is_empty());
+    let slabs = StoreReason::Slabs as usize;
+    assert_eq!(
+        fixture.metrics.host_retry_abandoned[slabs].load(Ordering::Relaxed),
+        1
+    );
+    for (reason, abandoned) in fixture.metrics.host_retry_abandoned.iter().enumerate() {
+        if reason != slabs {
+            assert_eq!(
+                abandoned.load(Ordering::Relaxed),
+                0,
+                "store publication loss must not increment host_retry_abandoned[{reason}]"
+            );
+        }
+    }
+}
 
 #[test]
 fn local_copyout_rechecks_headroom_after_each_queued_pin() {
@@ -15235,6 +15356,1077 @@ fn service_store_skips_unready_slab_retries_without_starving_ready_ones() {
     assert_eq!(
         fixture.metrics.host_retry_success.load(Ordering::Relaxed),
         2
+    );
+}
+
+#[test]
+fn deferred_copyout_without_headroom_does_not_rebuild_publications() {
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 3;
+    fixture.config.limits.max_sequence_tokens = 192;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_copyouts, [id]);
+
+    // Neither a quiet pass nor store progress changes the headroom, so the copyout
+    // is re-deferred without building its publication: export headroom is checked
+    // by checkpoint id, before any page chain is walked.
+    let builds = PUBLICATION_BUILDS.get();
+    for _ in 0..8 {
+        assert!(!worker.service_store().unwrap());
+    }
+    assert_eq!(
+        PUBLICATION_BUILDS.get(),
+        builds,
+        "non-retried deferred copyouts must not rebuild publications"
+    );
+    for _ in 0..8 {
+        fake_store(&mut worker).progress += 1;
+        worker.service_store().unwrap();
+    }
+    assert_eq!(
+        PUBLICATION_BUILDS.get(),
+        builds,
+        "deferred copyouts without export headroom must not rebuild publications"
+    );
+    assert_eq!(worker.deferred_copyouts, [id]);
+
+    // Once the admission leaves, the copyout is built and submitted exactly once.
+    worker.pending.clear();
+    fake_store(&mut worker)
+        .store_outcomes
+        .push_back(flare_selene::StoreOutcome::Queued);
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(fake_store(&mut worker).stored[0].id, id);
+    assert_eq!(PUBLICATION_BUILDS.get(), builds + 1);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(pins(&worker, id), 1);
+}
+
+#[test]
+fn deferred_store_without_progress_does_not_rebuild_publications() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(Retry(StoreReason::Slabs));
+    worker.attach_store(Some(Box::new(store)));
+
+    // Defer a parent and its descendant; the descendant is blocked by the
+    // deferred parent and lands in deferred_stores without a store attempt.
+    let parent = unpinned_checkpoint(&mut worker, 7, 64);
+    let child = unpinned_checkpoint(&mut worker, 7, 256);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Slabs), (child, StoreReason::Slabs)]
+    );
+
+    // Without store progress, each worker-loop turn only needs the deferred
+    // prefixes to keep descendants blocked; it must not call publication() and
+    // rebuild the full page chain for every deferred checkpoint.
+    let builds = PUBLICATION_BUILDS.get();
+    for _ in 0..8 {
+        assert!(!worker.service_store().unwrap());
+    }
+    assert_eq!(
+        PUBLICATION_BUILDS.get(),
+        builds,
+        "non-retried deferred stores must not rebuild publications"
+    );
+    assert_eq!(
+        worker.deferred_stores,
+        [(parent, StoreReason::Slabs), (child, StoreReason::Slabs)]
+    );
+
+    // A reoffered descendant is still held behind its deferred parent, although
+    // the parent's publication is no longer built to learn its prefix. Only the
+    // reoffer itself (a fresh publication) is built.
+    for _ in 0..8 {
+        worker.scheduler.reoffer_publication(child);
+        worker.service_store().unwrap();
+        assert_eq!(fake_store(&mut worker).stored.len(), 1);
+        assert_eq!(
+            worker.deferred_stores,
+            [(parent, StoreReason::Slabs), (child, StoreReason::Slabs)]
+        );
+    }
+    assert_eq!(PUBLICATION_BUILDS.get(), builds + 8);
+    // Every retained waiter is a live, publishable checkpoint.
+    for &(id, _) in &worker.deferred_stores {
+        assert!(worker.scheduler.cache().checkpoint(id).is_ok());
+        assert!(worker.scheduler.publication(id).is_some());
+    }
+}
+
+#[test]
+fn deferred_store_retry_builds_publications_only_for_attempted_entries() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    for reason in [
+        StoreReason::Queue,
+        StoreReason::Budget,
+        StoreReason::Inflight,
+        StoreReason::Slabs,
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.max_sequence_tokens = 1024;
+        fixture.config.limits.pages = 64;
+        fixture.config.limits.snapshots = 16;
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store.store_outcomes.extend([Retry(reason), Retry(reason)]);
+        worker.attach_store(Some(Box::new(store)));
+
+        // A three-checkpoint lineage and an unrelated checkpoint are all refused.
+        let root = unpinned_checkpoint(&mut worker, 7, 64);
+        let middle = unpinned_checkpoint(&mut worker, 7, 128);
+        let leaf = unpinned_checkpoint(&mut worker, 7, 256);
+        let other = unpinned_checkpoint(&mut worker, 12, 64);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(
+            fake_store(&mut worker).stored.iter().map(|p| p.id).collect::<Vec<_>>(),
+            [root, other]
+        );
+        let deferred = [
+            (root, reason),
+            (middle, reason),
+            (leaf, reason),
+            (other, reason),
+        ];
+        assert_eq!(worker.deferred_stores, deferred);
+
+        // Store progress retries the waiters. `root` and `other` reach the store
+        // again (or, for Slabs, its slab gate, which still refuses them), and only
+        // those two are built: `middle` and `leaf` stay blocked behind `root` without
+        // a page chain walk.
+        if reason == StoreReason::Slabs {
+            fake_store(&mut worker).retry_slabs_ready = Some(HashSet::new());
+        }
+        for _ in 0..8 {
+            fake_store(&mut worker).stored.clear();
+            if reason != StoreReason::Slabs {
+                fake_store(&mut worker)
+                    .store_outcomes
+                    .extend([Retry(reason), Retry(reason)]);
+            }
+            fake_store(&mut worker).progress += 1;
+            let builds = PUBLICATION_BUILDS.get();
+            worker.service_store().unwrap();
+            assert_eq!(
+                fake_store(&mut worker).stored.len(),
+                usize::from(reason != StoreReason::Slabs) * 2,
+                "{reason:?}"
+            );
+            assert_eq!(
+                PUBLICATION_BUILDS.get() - builds,
+                2,
+                "{reason:?}: only entries reaching the store are built"
+            );
+            assert_eq!(worker.deferred_stores, deferred, "{reason:?}");
+        }
+        for &(id, _) in &worker.deferred_stores {
+            assert!(worker.scheduler.cache().checkpoint(id).is_ok());
+            assert!(worker.scheduler.publication(id).is_some());
+        }
+    }
+}
+
+#[test]
+fn deferred_store_waits_out_disk_write_backoff_without_building_publications() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    for reason in [StoreReason::Budget, StoreReason::Queue] {
+        let mut fixture = Fixture::new();
+        fixture.config.limits.pages = 2;
+        let (_sender, receiver) = mpsc::channel();
+        let mut worker = fixture.worker(receiver);
+        let mut store = FakeStore::new(None);
+        store.store_outcomes.push_back(Retry(reason));
+        worker.attach_store(Some(Box::new(store)));
+        let id = unpinned_checkpoint(&mut worker, 0, 64);
+        assert!(worker.service_store().unwrap());
+        assert_eq!(worker.deferred_stores, [(id, reason)]);
+
+        // Store progress normally retries a deferred publication, but while the disk
+        // is out of space Budget and Queue retries wait for the backoff to expire.
+        fake_store(&mut worker).disk_write_backoff = true;
+        let builds = PUBLICATION_BUILDS.get();
+        for _ in 0..8 {
+            fake_store(&mut worker).progress += 1;
+            worker.service_store().unwrap();
+        }
+        assert_eq!(fake_store(&mut worker).stored.len(), 1, "{reason:?}");
+        assert_eq!(
+            PUBLICATION_BUILDS.get(),
+            builds,
+            "{reason:?}"
+        );
+        assert_eq!(worker.deferred_stores, [(id, reason)]);
+
+        // The progress edge that ends the backoff retries it.
+        fake_store(&mut worker).disk_write_backoff = false;
+        fake_store(&mut worker).store_outcomes.push_back(Queued);
+        fake_store(&mut worker).progress += 1;
+        assert!(worker.service_store().unwrap());
+        assert_eq!(fake_store(&mut worker).stored.len(), 2);
+        assert_eq!(fake_store(&mut worker).stored[1].id, id);
+        assert_eq!(PUBLICATION_BUILDS.get(), builds + 1);
+        assert!(worker.deferred_stores.is_empty());
+        assert_eq!(pins(&worker, id), 1);
+    }
+}
+
+#[test]
+fn progress_tick_retries_at_most_budget_of_deferred_stores() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    const DEFERRED: usize = 64;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 128;
+    fixture.config.limits.pages = 256;
+    fixture.config.limits.snapshots = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Inflight),
+        DEFERRED,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    let ids: Vec<_> = (0..DEFERRED as u32)
+        .map(|token| unpinned_checkpoint(&mut worker, token, 64))
+        .collect();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), DEFERRED);
+
+    // One progress edge must not retry every deferred checkpoint: a saturated
+    // host store would otherwise spend O(deferred extent) every time any
+    // completion advances store progress.
+    let mut retried = HashSet::new();
+    for tick in 0..DEFERRED.div_ceil(DEFERRED_RETRY_BUDGET) {
+        fake_store(&mut worker).stored.clear();
+        fake_store(&mut worker).store_outcomes.clear();
+        fake_store(&mut worker).store_outcomes.extend(std::iter::repeat_n(
+            Retry(StoreReason::Inflight),
+            DEFERRED,
+        ));
+        fake_store(&mut worker).progress += 1;
+        worker.service_store().unwrap();
+        let attempted: Vec<_> = fake_store(&mut worker)
+            .stored
+            .iter()
+            .map(|publication| publication.id)
+            .collect();
+        assert!(
+            attempted.len() <= DEFERRED_RETRY_BUDGET,
+            "tick {tick}: retried {} deferred checkpoints",
+            attempted.len()
+        );
+        for id in attempted {
+            assert!(retried.insert(id), "tick {tick}: retried {id:?} twice");
+        }
+        assert_eq!(worker.deferred_stores.len(), DEFERRED);
+    }
+    assert_eq!(retried.len(), ids.len(), "every deferred checkpoint rotates through retries");
+}
+
+#[test]
+fn progress_tick_claims_only_frontier_of_deferred_chain() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    const DEPTH: usize = 64;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 64 * DEPTH + 64;
+    fixture.config.limits.pages = DEPTH as u32 + 8;
+    fixture.config.limits.snapshots = DEPTH as u32 + 8;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        DEPTH,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    // A single lineage: every deferred checkpoint is an ancestor of the next.
+    let ids: Vec<_> = (1..=DEPTH)
+        .map(|depth| unpinned_checkpoint(&mut worker, 7, 64 * depth))
+        .collect();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), DEPTH);
+
+    // Only the rootmost checkpoint can become unblocked; descendants stay
+    // behind it without an ancestry walk or page-chain build.
+    for _ in 0..4 {
+        fake_store(&mut worker).stored.clear();
+        fake_store(&mut worker).store_outcomes.clear();
+        fake_store(&mut worker).store_outcomes.extend(std::iter::repeat_n(
+            Retry(StoreReason::Queue),
+            DEPTH,
+        ));
+        fake_store(&mut worker).progress += 1;
+        let claimed = worker.scheduler.publication_ancestry_builds();
+        worker.service_store().unwrap();
+        assert_eq!(
+            fake_store(&mut worker)
+                .stored
+                .iter()
+                .map(|publication| publication.id)
+                .collect::<Vec<_>>(),
+            [ids[0]]
+        );
+        assert_eq!(
+            worker.scheduler.publication_ancestry_builds() - claimed,
+            1,
+            "only the frontier checkpoint may be claimed for retry"
+        );
+        assert_eq!(worker.deferred_stores.len(), DEPTH);
+    }
+}
+
+#[test]
+fn progress_tick_retries_at_most_budget_of_deferred_copyouts() {
+    const DEFERRED: usize = 64;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 128;
+    fixture.config.limits.pages = 256;
+    fixture.config.limits.snapshots = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let ids: Vec<_> = (0..DEFERRED as u32)
+        .map(|token| unpinned_checkpoint(&mut worker, token, 64))
+        .collect();
+    assert!(worker.service_store().unwrap());
+    fake_store(&mut worker).stored.clear();
+    // Checkpoints waiting for export headroom share the retry budget.
+    worker.deferred_copyouts = ids.clone();
+    let mut retried = HashSet::new();
+    for tick in 0..DEFERRED.div_ceil(DEFERRED_RETRY_BUDGET) {
+        fake_store(&mut worker).stored.clear();
+        fake_store(&mut worker).progress += 1;
+        worker.service_store().unwrap();
+        let attempted: Vec<_> = fake_store(&mut worker)
+            .stored
+            .iter()
+            .map(|publication| publication.id)
+            .collect();
+        assert!(
+            attempted.len() <= DEFERRED_RETRY_BUDGET,
+            "tick {tick}: retried {} deferred copyouts",
+            attempted.len()
+        );
+        for id in attempted {
+            assert!(retried.insert(id), "tick {tick}: retried {id:?} twice");
+        }
+        assert_eq!(worker.deferred_copyouts.len(), DEFERRED - retried.len());
+    }
+    assert_eq!(retried.len(), ids.len(), "every deferred copyout rotates through retries");
+}
+
+#[test]
+fn progress_tick_cascade_respects_retry_budget() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    const DEPTH: usize = 64;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 64 * DEPTH + 64;
+    fixture.config.limits.pages = DEPTH as u32 + 8;
+    fixture.config.limits.snapshots = DEPTH as u32 + 8;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        DEPTH,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    let ids: Vec<_> = (1..=DEPTH)
+        .map(|depth| unpinned_checkpoint(&mut worker, 7, 64 * depth))
+        .collect();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), DEPTH);
+
+    // One fresh root cascades through its deferred lineage until the budget is
+    // spent; the rest rotate through later progress ticks.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend(std::iter::repeat_n(
+        Queued,
+        DEPTH,
+    ));
+    fake_store(&mut worker).progress += 1;
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker)
+        .stored
+        .iter()
+        .map(|publication| publication.id)
+        .collect();
+    assert_eq!(submitted, ids[..DEFERRED_RETRY_BUDGET]);
+    assert_eq!(worker.deferred_stores.len(), DEPTH - DEFERRED_RETRY_BUDGET);
+    assert_eq!(worker.deferred_stores[0].0, ids[DEFERRED_RETRY_BUDGET]);
+}
+
+#[test]
+fn branching_sibling_promotion_preserves_parent_before_child() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(Retry(StoreReason::Queue));
+    worker.attach_store(Some(Box::new(store)));
+
+    let prefix = vec![7u32; 64];
+    let parent = checkpoint_tokens(&mut worker, &[prefix.as_slice(), &[9]].concat());
+    let child1 = checkpoint_tokens(
+        &mut worker,
+        &[prefix.as_slice(), &[8u32; 64], &[9]].concat(),
+    );
+    let child2 = checkpoint_tokens(
+        &mut worker,
+        &[prefix.as_slice(), &[10u32; 64], &[9]].concat(),
+    );
+    let grandchild2 = checkpoint_tokens(
+        &mut worker,
+        &[prefix.as_slice(), &[10u32; 64], &[11u32; 64], &[9]].concat(),
+    );
+    assert_eq!(worker.scheduler.cache().checkpoint(child1).unwrap().parent(), Some(parent));
+    assert_eq!(worker.scheduler.cache().checkpoint(child2).unwrap().parent(), Some(parent));
+    assert_eq!(worker.scheduler.cache().checkpoint(grandchild2).unwrap().parent(), Some(child2));
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        worker.deferred_stores,
+        [
+            (parent, StoreReason::Queue),
+            (child1, StoreReason::Queue),
+            (child2, StoreReason::Queue),
+            (grandchild2, StoreReason::Queue),
+        ]
+    );
+
+    // Reoffer the grandchild fresh for the parent-success pass. Promotion must
+    // insert child2 ahead of its pending grandchild while appending child1
+    // behind it; advancing the sibling insertion cursor past grandchild2 would
+    // let the grandchild submit before child2.
+    worker.scheduler.reoffer_publication(grandchild2);
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    fake_store(&mut worker).progress += 1;
+    worker.service_store().unwrap();
+    let submitted: Vec<_> = fake_store(&mut worker)
+        .stored
+        .iter()
+        .map(|publication| publication.id)
+        .collect();
+    assert_eq!(
+        submitted,
+        [parent, child2, child1],
+        "grandchild2 must wait behind child2"
+    );
+}
+
+#[test]
+fn progress_edge_backlog_sweeps_bounded_store_batches_without_new_edge() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    const DEFERRED: usize = 20;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 128;
+    fixture.config.limits.pages = 256;
+    fixture.config.limits.snapshots = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Slabs),
+        DEFERRED,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    let ids: Vec<_> = (0..DEFERRED as u32)
+        .map(|token| unpinned_checkpoint(&mut worker, token, 64))
+        .collect();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), DEFERRED);
+
+    // Only the last deferred checkpoint fits slabs; the first 16 entries check
+    // the slab gate without starting a transfer or advancing store progress.
+    fake_store(&mut worker).retry_slabs_ready = Some([ids[DEFERRED - 1]].into_iter().collect());
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert!(fake_store(&mut worker).stored.is_empty());
+    assert_eq!(worker.deferred_stores.len(), DEFERRED);
+
+    // Without any new progress edge or resource change, the next pass must
+    // continue the sweep and reach the ready checkpoint.
+    let progress = worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .map(|publication| publication.id)
+            .collect::<Vec<_>>(),
+        [ids[DEFERRED - 1]]
+    );
+    assert!(progress);
+    assert_eq!(worker.deferred_stores.len(), DEFERRED - 1);
+}
+
+#[test]
+fn decode_completion_without_deferred_copyouts_does_not_sweep_deferred_stores() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(Retry(StoreReason::Slabs));
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 7, 64);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+    assert!(worker.deferred_copyouts.is_empty());
+
+    let edge = worker.next_deferred_edge;
+    let copyout_edge = worker.deferred_copyout_edge;
+    let sweeps = worker.deferred_sweeps;
+    let ancestry_builds = worker.scheduler.publication_ancestry_builds();
+    let completed = worker.scheduler.completed();
+    // Every completed GPU decode step advances `scheduler.completed()`, which
+    // `CopyoutResources` captures. With no deferred copyouts there is no waiter
+    // to wake, so the quiet pass must keep its fast path and leave edges alone.
+    worker
+        .scheduler
+        .advance_retirement(Fence(completed.0 + 1))
+        .unwrap();
+    assert!(worker.scheduler.completed() > completed);
+    assert!(!worker.service_store().unwrap());
+    assert_eq!(worker.next_deferred_edge, edge);
+    assert_eq!(worker.deferred_copyout_edge, copyout_edge);
+    assert_eq!(worker.deferred_sweeps, sweeps, "quiet decode pass must not sweep");
+    assert_eq!(worker.scheduler.publication_ancestry_builds(), ancestry_builds);
+    assert_eq!(worker.deferred_stores, [(id, StoreReason::Slabs)]);
+}
+
+#[test]
+fn progress_edge_backlog_sweeps_bounded_copyout_batches_without_new_edge() {
+    const DEFERRED: usize = 20;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = DEFERRED as u32 + 2;
+    fixture.config.limits.snapshots = DEFERRED as u32 + 8;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let ids: Vec<_> = (0..DEFERRED as u32)
+        .map(|token| unpinned_checkpoint(&mut worker, token, 64))
+        .collect();
+    // Pinned checkpoints are not reclaimable, so the queued admission leaves no
+    // export headroom until it drains.
+    for id in &ids {
+        worker.scheduler.pin_checkpoint(*id).unwrap();
+    }
+    let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_copyouts.len(), DEFERRED);
+    assert!(fake_store(&mut worker).stored.is_empty());
+
+    // Headroom clears once; the first pass retries only the budget, and the
+    // next pass must continue without another resource or progress change.
+    worker.pending.clear();
+    fake_store(&mut worker).stored.clear();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), DEFERRED_RETRY_BUDGET);
+    assert_eq!(
+        worker.deferred_copyouts.len(),
+        DEFERRED - DEFERRED_RETRY_BUDGET
+    );
+    let mut retried: Vec<_> = fake_store(&mut worker)
+        .stored
+        .iter()
+        .map(|publication| publication.id)
+        .collect();
+    fake_store(&mut worker).stored.clear();
+    assert!(worker.service_store().unwrap());
+    retried.extend(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .map(|publication| publication.id),
+    );
+    assert_eq!(retried.len(), DEFERRED);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert!(ids.iter().all(|id| retried.contains(id)));
+}
+
+#[test]
+fn queue_promotion_scores_deferred_descendant_depth() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 8192;
+    fixture.config.limits.pages = 128;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([Retry(StoreReason::Queue), Retry(StoreReason::Queue)]);
+    worker.attach_store(Some(Box::new(store)));
+    let deep_parent = unpinned_checkpoint(&mut worker, 7, 64);
+    let deep_child = unpinned_checkpoint(&mut worker, 7, 4096);
+    let shallow = unpinned_checkpoint(&mut worker, 8, 128);
+    assert_eq!(
+        worker.scheduler.cache().checkpoint(deep_child).unwrap().parent(),
+        Some(deep_parent)
+    );
+    assert!(worker.service_store().unwrap());
+    assert_eq!(
+        worker.deferred_stores,
+        [
+            (deep_parent, StoreReason::Queue),
+            (deep_child, StoreReason::Queue),
+            (shallow, StoreReason::Queue),
+        ]
+    );
+
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    fake_store(&mut worker).progress += 1;
+    worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker).stored[0].id,
+        deep_parent,
+        "deep deferred Queue descendant must promote its root ahead of shallow"
+    );
+}
+
+#[test]
+fn queue_promotion_promotes_slab_parent_of_deferred_queue_descendant() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 8192;
+    fixture.config.limits.pages = 128;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let deep_parent = unpinned_checkpoint(&mut worker, 7, 64);
+    let deep_child = unpinned_checkpoint(&mut worker, 7, 4096);
+    assert_eq!(
+        worker.scheduler.cache().checkpoint(deep_child).unwrap().parent(),
+        Some(deep_parent)
+    );
+    assert!(worker.service_store().unwrap());
+    worker.deferred_stores = vec![
+        (deep_parent, StoreReason::Slabs),
+        (deep_child, StoreReason::Queue),
+    ];
+    let shallow = unpinned_checkpoint(&mut worker, 8, 128);
+
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend([
+        Queued,
+        Retry(StoreReason::Queue),
+    ]);
+    fake_store(&mut worker).progress += 1;
+    worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker).stored[0].id,
+        deep_parent,
+        "Queue descendant must promote its deferred Slabs root"
+    );
+    assert_eq!(
+        fake_store(&mut worker).stored[1].id,
+        shallow,
+        "the fresh shallow publication competes behind the promoted deferred lineage"
+    );
+}
+
+#[test]
+fn cascade_promotes_descendant_across_non_deferred_intermediate() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 1024;
+    fixture.config.limits.pages = 64;
+    fixture.config.limits.snapshots = 16;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let a = unpinned_checkpoint(&mut worker, 7, 64);
+    let b = unpinned_checkpoint(&mut worker, 7, 128);
+    let c = unpinned_checkpoint(&mut worker, 7, 256);
+    assert_eq!(worker.scheduler.cache().checkpoint(b).unwrap().parent(), Some(a));
+    assert_eq!(worker.scheduler.cache().checkpoint(c).unwrap().parent(), Some(b));
+    assert!(worker.service_store().unwrap());
+    worker.deferred_stores = vec![(a, StoreReason::Queue), (c, StoreReason::Queue)];
+
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend([Queued, Queued]);
+    fake_store(&mut worker).progress += 1;
+    worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .map(|publication| publication.id)
+            .collect::<Vec<_>>(),
+        [a, c],
+        "c must cascade when its nearest deferred ancestor a leaves the deferred set"
+    );
+}
+
+#[test]
+fn worker_warm_index_sleep_flushes_deferred_stores_beyond_retry_budget() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    const DEFERRED: usize = 20;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 32;
+    fixture.config.limits.snapshots = 32;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(32, 2 << 20, 2, 2));
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Slabs),
+        DEFERRED,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    let ids: Vec<_> = (0..DEFERRED as u32)
+        .map(|token| unpinned_checkpoint(&mut worker, token, 64))
+        .collect();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), DEFERRED);
+    fake_store(&mut worker).retry_slabs_ready =
+        Some([ids[DEFERRED - 1]].into_iter().collect());
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).progress += 1;
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+    let timeout = std::time::Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            timeout,
+            None,
+            Some(true),
+        )
+        .expect("warm_index sleep must flush deferred stores across bounded passes");
+    assert!(
+        started.elapsed() < timeout / 2,
+        "warm_index flush waited on deferred stores that can progress"
+    );
+    assert!(
+        fake_store(&mut worker)
+            .stored
+            .iter()
+            .any(|publication| publication.id == ids[DEFERRED - 1]),
+        "flush must continue past the first budgeted batch to submit the ready deferred store"
+    );
+}
+
+#[test]
+fn worker_warm_index_sleep_flushes_deferred_copyouts_beyond_retry_budget() {
+    const DEFERRED: usize = 20;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = DEFERRED as u32 + 2;
+    fixture.config.limits.snapshots = DEFERRED as u32 + 8;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_tx, rx) = mpsc::sync_channel(8);
+    let mut worker = fixture.worker(rx);
+    let controller = Arc::new(MockBalloonController::new(
+        fixture.config.limits.pages,
+        2 << 20,
+        2,
+        2,
+    ));
+    *worker.sleep_controller.lock().unwrap() = Some(controller);
+    worker.attach_store(Some(Box::new(FakeStore::new(None))));
+    let ids: Vec<_> = (0..DEFERRED as u32)
+        .map(|token| unpinned_checkpoint(&mut worker, token, 64))
+        .collect();
+    for id in &ids {
+        worker.scheduler.pin_checkpoint(*id).unwrap();
+    }
+    let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
+    worker.pending.push_back(incoming);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_copyouts.len(), DEFERRED);
+    assert!(fake_store(&mut worker).stored.is_empty());
+
+    // Headroom clears once requests drain for sleep; the flush must sweep all
+    // deferred copyouts across bounded passes instead of stopping after 16.
+    worker.pending.clear();
+    for id in &ids {
+        worker.scheduler.unpin_checkpoint(*id).unwrap();
+    }
+    fake_store(&mut worker).stored.clear();
+    let mut exec = SyncBalloonExecutor::new(&fixture.config);
+    let timeout = std::time::Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    worker
+        .handle_sleep(
+            &mut exec,
+            crate::execution::SleepLevel::Level1,
+            timeout,
+            None,
+            Some(true),
+        )
+        .expect("warm_index sleep must flush deferred copyouts across bounded passes");
+    assert!(
+        started.elapsed() < timeout / 2,
+        "warm_index flush waited on deferred copyouts that can progress"
+    );
+    let stored: Vec<_> = fake_store(&mut worker)
+        .stored
+        .iter()
+        .map(|publication| publication.id)
+        .collect();
+    assert_eq!(stored.len(), DEFERRED);
+    assert!(ids.iter().all(|id| stored.contains(id)));
+}
+
+#[test]
+fn queue_promotion_includes_deep_lineage_root_under_retry_budget() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    const SHALLOW: usize = 20;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 8192;
+    fixture.config.limits.pages = 128;
+    fixture.config.limits.snapshots = 32;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        SHALLOW + 1,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    // Put the deep lineage last so an epoch-only 16-entry slice would omit it.
+    for token in 0..SHALLOW as u32 {
+        unpinned_checkpoint(&mut worker, token, 64);
+    }
+    let deep_parent = unpinned_checkpoint(&mut worker, 100, 64);
+    let deep_child = unpinned_checkpoint(&mut worker, 100, 4096);
+    assert_eq!(
+        worker.scheduler.cache().checkpoint(deep_child).unwrap().parent(),
+        Some(deep_parent)
+    );
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), SHALLOW + 2);
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        SHALLOW + 2,
+    ));
+    fake_store(&mut worker).progress += 1;
+    worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker).stored[0].id,
+        deep_parent,
+        "deepest Queue lineage root must be in the budgeted batch and promoted first"
+    );
+}
+
+#[test]
+fn backlog_ancestor_present_cascades_fresh_descendant() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 8192;
+    fixture.config.limits.pages = 256;
+    fixture.config.limits.snapshots = 128;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        20,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    let roots: Vec<_> = (0..20u32)
+        .map(|token| unpinned_checkpoint(&mut worker, token, 64))
+        .collect();
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), 20);
+    let parent = roots[19];
+    let child = unpinned_checkpoint(&mut worker, 19, 4096);
+    assert_eq!(
+        worker.scheduler.cache().checkpoint(child).unwrap().parent(),
+        Some(parent)
+    );
+
+    // Pass 1: open a store-progress edge and claim only the first 16 roots;
+    // `parent` is carried unexamined (checked = 0). The fresh child blocks
+    // behind it and must inherit the ancestor's checked edge, not current_edge.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        16,
+    ));
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), 21);
+    assert!(worker.deferred_retry_backlog);
+    assert_eq!(worker.deferred_retry_checked.get(&child), Some(&0));
+
+    // Pass 2: backlog continuation with no new edge; `parent` succeeds with
+    // `Present` (no transfer, no resource change). The child must cascade and
+    // be attempted now instead of being stranded.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    assert!(worker.service_store().unwrap());
+    assert!(
+        !worker.deferred_stores.iter().any(|(id, _)| *id == child),
+        "fresh descendant must cascade when its carried backlog ancestor leaves"
+    );
+    assert!(
+        fake_store(&mut worker).stored.iter().any(|p| p.id == child),
+        "cascaded descendant must reach store() on the backlog pass"
+    );
+}
+
+#[test]
+fn backlog_ancestor_present_cascades_reoffered_descendant() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 8192;
+    fixture.config.limits.pages = 256;
+    fixture.config.limits.snapshots = 128;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        21,
+    ));
+    worker.attach_store(Some(Box::new(store)));
+    for token in 0..19u32 {
+        unpinned_checkpoint(&mut worker, token, 64);
+    }
+    let parent = unpinned_checkpoint(&mut worker, 19, 64);
+    let child = unpinned_checkpoint(&mut worker, 19, 4096);
+    assert_eq!(
+        worker.scheduler.cache().checkpoint(child).unwrap().parent(),
+        Some(parent)
+    );
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), 21);
+
+    // Pass 1: reopen an edge, claim the first 16 roots, carry `parent`
+    // unexamined, and reoffer the already-deferred child through
+    // `take_publications()` (so it bypasses `bufs.at`). Its checked edge must
+    // follow the carried ancestor rather than current_edge.
+    worker.scheduler.reoffer_publication(child);
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend(std::iter::repeat_n(
+        Retry(StoreReason::Queue),
+        16,
+    ));
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(worker.deferred_stores.len(), 21);
+    assert!(worker.deferred_retry_backlog);
+    assert_eq!(worker.deferred_retry_checked.get(&child), Some(&0));
+
+    // Pass 2: backlog continuation; `parent` leaves via `Present` and the
+    // reoffered child must cascade instead of staying stranded.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    assert!(worker.service_store().unwrap());
+    assert!(
+        !worker.deferred_stores.iter().any(|(id, _)| *id == child),
+        "reoffered descendant must cascade when its carried backlog ancestor leaves"
+    );
+    assert!(
+        fake_store(&mut worker).stored.iter().any(|p| p.id == child),
+        "cascaded reoffered descendant must reach store() on the backlog pass"
+    );
+}
+
+#[test]
+fn quiet_deferred_queue_event_keeps_fifo_promotion_order() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 8;
+    fixture.config.limits.max_sequence_tokens = 192;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.push_back(Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let a = unpinned_checkpoint(&mut worker, 0, 64);
+    assert!(worker.service_store().unwrap());
+
+    // A Quiet pass receives a Queue deferral event (as a HostStore may emit).
+    // It must assign A's FIFO sequence immediately rather than skipping the
+    // differential tail because no sweep is owed.
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Deferred {
+            checkpoint: a,
+            reason: StoreReason::Queue,
+        });
+    worker.service_store().unwrap();
+    assert_eq!(worker.deferred_stores, [(a, StoreReason::Queue)]);
+    let seq_a = *worker.queue_retry_seq.get(&a).expect("quiet event must assign FIFO seq");
+
+    // A later equal-depth fresh Queue deferral (B) and A reoffer share a pass.
+    let b = unpinned_checkpoint(&mut worker, 1, 64);
+    worker.scheduler.reoffer_publication(a);
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend([
+        Retry(StoreReason::Queue),
+        Retry(StoreReason::Queue),
+    ]);
+    worker.service_store().unwrap();
+    assert_eq!(
+        worker.deferred_stores.len(),
+        2,
+        "both equal-depth Queue deferrals remain"
+    );
+    let seq_b = *worker.queue_retry_seq.get(&b).expect("fresh deferral gets seq");
+    assert!(
+        seq_a < seq_b,
+        "earlier Queue deferral must keep FIFO priority: {seq_a} < {seq_b}"
+    );
+
+    // A progress tick promotes the smaller-sequence equal-depth root first.
+    fake_store(&mut worker).stored.clear();
+    fake_store(&mut worker).store_outcomes.clear();
+    fake_store(&mut worker).store_outcomes.extend([Queued, Queued]);
+    fake_store(&mut worker).progress += 1;
+    worker.service_store().unwrap();
+    assert_eq!(
+        fake_store(&mut worker).stored[0].id,
+        a,
+        "Queue promotion must preserve FIFO tie-break after a quiet event"
     );
 }
 
