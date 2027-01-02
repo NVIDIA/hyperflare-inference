@@ -2618,6 +2618,23 @@ def main():
                      "queued chat-audio request covered by a published prefix checkpoint must admit without an audio slot"),
                 ],
             )
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/grammar_delivery.rs",
+                "grammar_delivery::tests::multi_host_pipelined_process_frame_does_not_deadlock_rekey_or_take_slot",
+                [
+                    ("grammar worker skips slot control polling during mailbox wait",
+                     "        if cancelled.load(Ordering::Acquire) {\n"
+                     "            return false;\n"
+                     "        }\n"
+                     "        poll_control();",
+                     "        if cancelled.load(Ordering::Acquire) {\n"
+                     "            return false;\n"
+                     "        }\n"
+                     "        let _ = &mut poll_control;",
+                     "rekey_slot deadlocked behind pipelined ProcessFrame"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

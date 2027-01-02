@@ -14,10 +14,10 @@
 //! releases a mapped 32-bit flag waited on by the grammar transfer stream.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -862,10 +862,110 @@ fn evaluate_frame_lanes(
     );
 }
 
+#[derive(Clone, Copy)]
+struct StagingPtrs {
+    row_mask_index: usize,
+    masks: usize,
+    ready: usize,
+}
+
 struct Staging {
     row_mask_index: PinnedHost,
     masks: PinnedHost,
     ready: PinnedHost,
+}
+
+impl Staging {
+    fn ptrs(&self) -> StagingPtrs {
+        StagingPtrs {
+            row_mask_index: self.row_mask_index.address(),
+            masks: self.masks.address(),
+            ready: self.ready.address(),
+        }
+    }
+}
+
+#[cfg(test)]
+struct HostStaging {
+    row_mask_index: *mut i32,
+    row_mask_index_len: usize,
+    masks: *mut i32,
+    masks_len: usize,
+    ready: *mut AtomicU32,
+}
+
+#[cfg(test)]
+// SAFETY: `HostStaging` owns heap allocations exclusively written by `flare-grammar` while live
+// and read by tests only after atomic `ready` synchronization; freed in `Drop` after worker join.
+unsafe impl Send for HostStaging {}
+#[cfg(test)]
+unsafe impl Sync for HostStaging {}
+
+#[cfg(test)]
+impl HostStaging {
+    fn new(descriptor: &Descriptor) -> Self {
+        let index_len = descriptor.max_packed_rows;
+        let masks_len = descriptor.max_packed_rows * descriptor.mask_words;
+        let row_mask_index =
+            Box::into_raw(vec![-1i32; index_len].into_boxed_slice()) as *mut i32;
+        let masks = Box::into_raw(vec![-1i32; masks_len].into_boxed_slice()) as *mut i32;
+        let ready = Box::into_raw(Box::new(AtomicU32::new(0)));
+        Self {
+            row_mask_index,
+            row_mask_index_len: index_len,
+            masks,
+            masks_len,
+            ready,
+        }
+    }
+
+    fn ptrs(&self) -> StagingPtrs {
+        StagingPtrs {
+            row_mask_index: self.row_mask_index as usize,
+            masks: self.masks as usize,
+            ready: self.ready as usize,
+        }
+    }
+
+    fn ready_flag(&self) -> u32 {
+        // SAFETY: `self.ready` points to a valid `AtomicU32` owned by `self`.
+        unsafe { (*self.ready).load(Ordering::Acquire) }
+    }
+}
+
+#[cfg(test)]
+impl Drop for HostStaging {
+    fn drop(&mut self) {
+        // SAFETY: each raw pointer was allocated with `Box::into_raw` in `HostStaging::new`
+        // and `Drop` runs only after the worker thread exits and drops its `Arc` clone.
+        unsafe {
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                self.row_mask_index,
+                self.row_mask_index_len,
+            )));
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                self.masks,
+                self.masks_len,
+            )));
+            drop(Box::from_raw(self.ready));
+        }
+    }
+}
+
+enum WorkerStaging {
+    Pinned(Arc<[Staging; STAGING_FRAMES]>),
+    #[cfg(test)]
+    Host(Arc<[HostStaging; STAGING_FRAMES]>),
+}
+
+impl WorkerStaging {
+    fn ptrs(&self, frame: usize) -> StagingPtrs {
+        match self {
+            Self::Pinned(frames) => frames[frame].ptrs(),
+            #[cfg(test)]
+            Self::Host(frames) => frames[frame].ptrs(),
+        }
+    }
 }
 
 // SAFETY: `Staging` holds pinned CUDA host buffers whose lifetime is bounded by `Shared`
@@ -1178,7 +1278,7 @@ struct FrameJob {
     dma_rows: usize,
 }
 
-enum Command {
+enum SlotCommand {
     Register {
         slot: usize,
         generation: u64,
@@ -1205,9 +1305,131 @@ enum Command {
         generation: u64,
         reply: mpsc::SyncSender<(Option<(Box<dyn GrammarEvaluator>, Option<Error>)>, bool)>,
     },
+}
+
+enum FrameCommand {
     ProcessFrame(FrameJob),
     CancelRelease,
     Shutdown,
+}
+
+#[derive(Default)]
+struct QueueState {
+    slot_ops: VecDeque<SlotCommand>,
+    frame_ops: VecDeque<FrameCommand>,
+    closed: bool,
+    worker_exited: bool,
+}
+
+/// Priority-split command queue shared between [`Controller`] callers and `flare-grammar`.
+///
+/// Slot-management commands (`Register`, `Rekey`, `ConfirmCommitted`, `Unregister`, `Take`)
+/// travel in their own FIFO queue drained both between frame jobs and while
+/// `wait_for_mailbox_flag` waits on Rank 0's GPU mailbox. This breaks the multi-host
+/// four-way circular wait where synchronous `rekey_slot` or `take_slot` calls on the
+/// coordinator thread otherwise queue behind a pipelined `ProcessFrame(N+1)` whose mailbox
+/// wait depends on the coordinator thread flushing `GRAMMAR_MASKS(N)` to remote peers.
+struct WorkerQueue {
+    state: Mutex<QueueState>,
+    cvar: Condvar,
+    /// Exact length of `state.slot_ops`, updated under `state` with `Release` ordering so
+    /// `wait_for_mailbox_flag` checks for pending slot work with a single lock-free load.
+    slot_pending: AtomicUsize,
+}
+
+impl WorkerQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(QueueState::default()),
+            cvar: Condvar::new(),
+            slot_pending: AtomicUsize::new(0),
+        }
+    }
+
+    fn send_slot(&self, command: SlotCommand) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "flare-grammar worker is closed",
+            ));
+        }
+        if state.worker_exited {
+            return Err(Error::execution(
+                ExecutionError::Worker,
+                "flare-grammar worker channel disconnected",
+            ));
+        }
+        state.slot_ops.push_back(command);
+        self.slot_pending
+            .store(state.slot_ops.len(), Ordering::Release);
+        self.cvar.notify_one();
+        Ok(())
+    }
+
+    fn send_frame(&self, command: FrameCommand) -> Result<()> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(Error::execution(
+                ExecutionError::Closed,
+                "flare-grammar worker is closed",
+            ));
+        }
+        if state.worker_exited {
+            return Err(Error::execution(
+                ExecutionError::Worker,
+                "flare-grammar worker channel disconnected",
+            ));
+        }
+        state.frame_ops.push_back(command);
+        self.cvar.notify_one();
+        Ok(())
+    }
+
+    fn close_and_shutdown(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.closed {
+            state.closed = true;
+            if !state.worker_exited {
+                state.frame_ops.push_back(FrameCommand::Shutdown);
+            }
+            self.cvar.notify_all();
+        }
+    }
+
+    fn drain_slot_ops(
+        &self,
+        buf: &mut Vec<SlotCommand>,
+        slots: &mut [Option<SlotEntry>; REQUEST_LANES],
+        request_capacity: usize,
+    ) {
+        if self.slot_pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        buf.clear();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            buf.extend(state.slot_ops.drain(..));
+            self.slot_pending.store(0, Ordering::Release);
+        }
+        for cmd in buf.drain(..) {
+            apply_slot_command(slots, request_capacity, cmd);
+        }
+    }
+}
+
+/// Ensures any panic or exit of `flare-grammar` marks the queue exited and drops queued
+/// synchronous replies so callers blocked in `rekey_slot` or `take_slot` wake promptly.
+struct WorkerAliveGuard(Arc<WorkerQueue>);
+
+impl Drop for WorkerAliveGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.worker_exited = true;
+        state.slot_ops.clear();
+        state.frame_ops.clear();
+        self.0.slot_pending.store(0, Ordering::Release);
+    }
 }
 
 /// Shared host controller and background `flare-grammar` worker for one rank group.
@@ -1226,7 +1448,7 @@ pub struct Controller {
     cancelled: Arc<AtomicBool>,
     has_replication: Arc<AtomicBool>,
     replication: Arc<Mutex<Option<ReplicationSink>>>,
-    sender: Mutex<Option<mpsc::Sender<Command>>>,
+    queue: Option<Arc<WorkerQueue>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1237,8 +1459,8 @@ unsafe impl Sync for Controller {}
 impl Drop for Controller {
     fn drop(&mut self) {
         self.cancel();
-        if let Some(sender) = self.sender.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = sender.send(Command::Shutdown);
+        if let Some(queue) = &self.queue {
+            queue.close_and_shutdown();
         }
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
@@ -1277,6 +1499,14 @@ fn allocate_staging_buffers(
     Ok((staging, unconstrained_index))
 }
 
+enum BuildStaging {
+    #[cfg(any(test, feature = "test-tools"))]
+    None,
+    Cuda(usize, i32),
+    #[cfg(test)]
+    Host(Arc<[HostStaging; STAGING_FRAMES]>),
+}
+
 impl Controller {
     /// Allocate two-frame pinned staging buffers and spawn the `flare-grammar` worker thread
     /// for a single local rank (`world == 1`).
@@ -1303,7 +1533,7 @@ impl Controller {
         completion_token_capacity: usize,
         world: usize,
         is_peer: bool,
-        cuda: Option<(usize, i32)>,
+        staging_mode: BuildStaging,
         worker_name: Option<&'static str>,
     ) -> Result<Arc<Self>> {
         if !(1..=16).contains(&world) {
@@ -1313,21 +1543,25 @@ impl Controller {
             ));
         }
         descriptor.validate(request_capacity, completion_token_capacity)?;
-        let (staging, unconstrained_index) = match cuda {
-            Some((context, device)) => {
+        let (staging, unconstrained_index, worker_staging) = match staging_mode {
+            BuildStaging::Cuda(context, device) => {
                 let (staging, unconstrained_index) =
                     allocate_staging_buffers(&descriptor, context, device)?;
-                (Some(staging), Some(unconstrained_index))
+                let worker_staging = Some(WorkerStaging::Pinned(Arc::clone(&staging)));
+                (Some(staging), Some(unconstrained_index), worker_staging)
             }
-            None => (None, None),
+            #[cfg(test)]
+            BuildStaging::Host(host_staging) => (None, None, Some(WorkerStaging::Host(host_staging))),
+            #[cfg(any(test, feature = "test-tools"))]
+            BuildStaging::None => (None, None, None),
         };
         let frames = Arc::new(Mutex::new(FrameTable::new(world)));
         let cancelled = Arc::new(AtomicBool::new(false));
         let has_replication = Arc::new(AtomicBool::new(false));
         let replication = Arc::new(Mutex::new(None));
-        let (sender, worker) = if let Some(name) = worker_name {
-            let (tx, rx) = mpsc::channel();
-            let worker_staging = staging.clone();
+        let (queue, worker) = if let Some(name) = worker_name {
+            let queue = Arc::new(WorkerQueue::new());
+            let worker_queue = Arc::clone(&queue);
             let worker_frames = Arc::clone(&frames);
             let worker_cancelled = Arc::clone(&cancelled);
             let worker_has_replication = Arc::clone(&has_replication);
@@ -1337,7 +1571,7 @@ impl Controller {
                 .name(name.into())
                 .spawn(move || {
                     run_grammar_worker(
-                        rx,
+                        worker_queue,
                         worker_staging,
                         worker_frames,
                         worker_cancelled,
@@ -1353,7 +1587,7 @@ impl Controller {
                         error,
                     ))
                 })?;
-            (Some(tx), Some(handle))
+            (Some(queue), Some(handle))
         } else {
             (None, None)
         };
@@ -1372,7 +1606,7 @@ impl Controller {
             cancelled,
             has_replication,
             replication,
-            sender: Mutex::new(sender),
+            queue,
             worker: Mutex::new(worker),
         }))
     }
@@ -1393,7 +1627,7 @@ impl Controller {
             completion_token_capacity,
             world,
             false,
-            Some((context, device)),
+            BuildStaging::Cuda(context, device),
             Some("flare-grammar"),
         )
     }
@@ -1413,7 +1647,7 @@ impl Controller {
             completion_token_capacity,
             1,
             true,
-            Some((context, device)),
+            BuildStaging::Cuda(context, device),
             None,
         )
     }
@@ -1440,9 +1674,32 @@ impl Controller {
             completion_token_capacity,
             world,
             false,
-            None,
+            BuildStaging::None,
             Some("flare-grammar-test"),
         )
+    }
+
+    #[cfg(test)]
+    fn new_for_test_with_host_staging(
+        descriptor: Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+    ) -> Result<(Arc<Self>, Arc<[HostStaging; STAGING_FRAMES]>)> {
+        descriptor.validate(request_capacity, completion_token_capacity)?;
+        let host_staging = Arc::new([
+            HostStaging::new(&descriptor),
+            HostStaging::new(&descriptor),
+        ]);
+        let controller = Self::build(
+            descriptor,
+            request_capacity,
+            completion_token_capacity,
+            1,
+            false,
+            BuildStaging::Host(Arc::clone(&host_staging)),
+            Some("flare-grammar-test"),
+        )?;
+        Ok((controller, host_staging))
     }
 
     #[cfg(any(test, feature = "test-tools"))]
@@ -1457,7 +1714,7 @@ impl Controller {
             completion_token_capacity,
             1,
             true,
-            None,
+            BuildStaging::None,
             None,
         )
     }
@@ -1553,7 +1810,7 @@ impl Controller {
         gens[slot] = generation;
         self.active_slots
             .fetch_or(1u64 << slot, Ordering::Release);
-        if let Err(error) = self.send(Command::Register {
+        if let Err(error) = self.send_slot(SlotCommand::Register {
             slot,
             generation,
             evaluator,
@@ -1583,7 +1840,7 @@ impl Controller {
             ));
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if let Err(error) = self.send(Command::Rekey {
+        if let Err(error) = self.send_slot(SlotCommand::Rekey {
             slot,
             old_generation,
             new_generation,
@@ -1654,7 +1911,7 @@ impl Controller {
         if slot >= self.request_capacity {
             return Ok(());
         }
-        self.send(Command::ConfirmCommitted {
+        self.send_slot(SlotCommand::ConfirmCommitted {
             slot,
             generation,
             seq,
@@ -1674,7 +1931,7 @@ impl Controller {
                 self.active_slots
                     .fetch_and(!(1u64 << slot), Ordering::Release);
             }
-            let _ = self.send(Command::Unregister { slot, generation });
+            let _ = self.send_slot(SlotCommand::Unregister { slot, generation });
         }
     }
 
@@ -1689,7 +1946,7 @@ impl Controller {
             return Ok(None);
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        if let Err(error) = self.send(Command::Take {
+        if let Err(error) = self.send_slot(SlotCommand::Take {
             slot,
             generation,
             reply: reply_tx,
@@ -1874,17 +2131,18 @@ impl Controller {
         Ok(())
     }
 
-    fn send(&self, command: Command) -> Result<()> {
-        let guard = self.sender.lock().unwrap_or_else(|e| e.into_inner());
-        let sender = guard.as_ref().ok_or_else(|| {
+    fn send_slot(&self, command: SlotCommand) -> Result<()> {
+        let queue = self.queue.as_ref().ok_or_else(|| {
             Error::execution(ExecutionError::Closed, "flare-grammar worker is closed")
         })?;
-        sender.send(command).map_err(|_| {
-            Error::execution(
-                ExecutionError::Worker,
-                "flare-grammar worker channel disconnected",
-            )
-        })
+        queue.send_slot(command)
+    }
+
+    fn send_frame(&self, command: FrameCommand) -> Result<()> {
+        let queue = self.queue.as_ref().ok_or_else(|| {
+            Error::execution(ExecutionError::Closed, "flare-grammar worker is closed")
+        })?;
+        queue.send_frame(command)
     }
 
     pub fn cancel(&self) {
@@ -1896,7 +2154,7 @@ impl Controller {
             }
             return;
         }
-        if self.send(Command::CancelRelease).is_err() {
+        if self.send_frame(FrameCommand::CancelRelease).is_err() {
             let frames = self.frames.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(staging) = self.staging.as_ref() {
                 release_active_unready_frames(&frames, staging, &self.descriptor);
@@ -1966,18 +2224,27 @@ impl Controller {
     }
 }
 
+fn release_frame_if_unready_ptrs(
+    staging: StagingPtrs,
+    descriptor: &Descriptor,
+    dma_rows: usize,
+    generation: u32,
+) {
+    let flag_ptr = staging.ready as *const AtomicU32;
+    // SAFETY: `staging.ready` is a 4-byte aligned host/mapped allocation owned by `Controller`.
+    if unsafe { &*flag_ptr }.load(Ordering::Acquire) != generation {
+        write_fail_closed_staging_ptrs(staging, descriptor, dma_rows);
+        publish_staging_ready_ptrs(staging, generation);
+    }
+}
+
 fn release_frame_if_unready(
     staging: &Staging,
     descriptor: &Descriptor,
     dma_rows: usize,
     generation: u32,
 ) {
-    let flag_ptr = staging.ready.address() as *const AtomicU32;
-    // SAFETY: `staging.ready` is a 4-byte aligned mapped-host allocation owned by `Controller`.
-    if unsafe { &*flag_ptr }.load(Ordering::Acquire) != generation {
-        write_fail_closed_staging(staging, descriptor, dma_rows);
-        publish_staging_ready(staging, generation);
-    }
+    release_frame_if_unready_ptrs(staging.ptrs(), descriptor, dma_rows, generation);
 }
 
 fn release_active_unready_frames(
@@ -1994,10 +2261,67 @@ fn release_active_unready_frames(
     }
 }
 
+fn apply_slot_command(
+    slots: &mut [Option<SlotEntry>; REQUEST_LANES],
+    request_capacity: usize,
+    command: SlotCommand,
+) {
+    match command {
+        SlotCommand::Register {
+            slot,
+            generation,
+            evaluator,
+        } => {
+            apply_slot_register(slots, request_capacity, slot, generation, evaluator);
+        }
+        SlotCommand::Rekey {
+            slot,
+            old_generation,
+            new_generation,
+            reply,
+        } => {
+            let result = apply_slot_rekey(
+                slots,
+                request_capacity,
+                slot,
+                old_generation,
+                new_generation,
+            );
+            let _ = reply.send(result);
+        }
+        SlotCommand::ConfirmCommitted {
+            slot,
+            generation,
+            seq,
+            tokens,
+        } => {
+            apply_slot_confirm_committed(slots, slot, generation, seq, &tokens);
+        }
+        SlotCommand::Unregister { slot, generation } => {
+            apply_slot_unregister(slots, slot, generation);
+        }
+        SlotCommand::Take {
+            slot,
+            generation,
+            reply,
+        } => {
+            let taken = slots
+                .get(slot)
+                .and_then(Option::as_ref)
+                .is_some_and(|entry| entry.generation == generation)
+                .then(|| slots[slot].take())
+                .flatten()
+                .map(|entry| (entry.evaluator, entry.error));
+            let slot_empty = slots.get(slot).is_none_or(Option::is_none);
+            let _ = reply.send((taken, slot_empty));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_grammar_worker(
-    receiver: mpsc::Receiver<Command>,
-    staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
+    queue: Arc<WorkerQueue>,
+    staging: Option<WorkerStaging>,
     frames: Arc<Mutex<FrameTable>>,
     cancelled: Arc<AtomicBool>,
     has_replication: Arc<AtomicBool>,
@@ -2005,59 +2329,35 @@ fn run_grammar_worker(
     descriptor: Descriptor,
     request_capacity: usize,
 ) {
+    let _alive_guard = WorkerAliveGuard(Arc::clone(&queue));
     let mut slots: [Option<SlotEntry>; REQUEST_LANES] = std::array::from_fn(|_| None);
     let mut scratch = WorkerScratch::default();
-    while let Ok(command) = receiver.recv() {
-        match command {
-            Command::Register {
-                slot,
-                generation,
-                evaluator,
-            } => {
-                apply_slot_register(&mut slots, request_capacity, slot, generation, evaluator);
+    let mut slot_buf = Vec::new();
+    enum NextWork {
+        Slot(SlotCommand),
+        Frame(FrameCommand),
+    }
+    loop {
+        let next = {
+            let mut state = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            state = queue
+                .cvar
+                .wait_while(state, |s| s.slot_ops.is_empty() && s.frame_ops.is_empty())
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(slot_cmd) = state.slot_ops.pop_front() {
+                queue
+                    .slot_pending
+                    .store(state.slot_ops.len(), Ordering::Release);
+                NextWork::Slot(slot_cmd)
+            } else if let Some(frame_cmd) = state.frame_ops.pop_front() {
+                NextWork::Frame(frame_cmd)
+            } else {
+                continue;
             }
-            Command::Rekey {
-                slot,
-                old_generation,
-                new_generation,
-                reply,
-            } => {
-                let result = apply_slot_rekey(
-                    &mut slots,
-                    request_capacity,
-                    slot,
-                    old_generation,
-                    new_generation,
-                );
-                let _ = reply.send(result);
-            }
-            Command::ConfirmCommitted {
-                slot,
-                generation,
-                seq,
-                tokens,
-            } => {
-                apply_slot_confirm_committed(&mut slots, slot, generation, seq, &tokens);
-            }
-            Command::Unregister { slot, generation } => {
-                apply_slot_unregister(&mut slots, slot, generation);
-            }
-            Command::Take {
-                slot,
-                generation,
-                reply,
-            } => {
-                let taken = slots
-                    .get(slot)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|entry| entry.generation == generation)
-                    .then(|| slots[slot].take())
-                    .flatten()
-                    .map(|entry| (entry.evaluator, entry.error));
-                let slot_empty = slots.get(slot).is_none_or(Option::is_none);
-                let _ = reply.send((taken, slot_empty));
-            }
-            Command::ProcessFrame(job) => {
+        };
+        match next {
+            NextWork::Slot(cmd) => apply_slot_command(&mut slots, request_capacity, cmd),
+            NextWork::Frame(FrameCommand::ProcessFrame(job)) => {
                 if let Some(staging_frames) = staging.as_ref() {
                     let sink = if has_replication.load(Ordering::Acquire) {
                         replication
@@ -2071,44 +2371,68 @@ fn run_grammar_worker(
                         &job,
                         &mut slots,
                         &mut scratch,
-                        &staging_frames[job.frame],
+                        staging_frames.ptrs(job.frame),
                         &cancelled,
                         sink.as_ref(),
                         &descriptor,
                         request_capacity,
+                        |slots| queue.drain_slot_ops(&mut slot_buf, slots, request_capacity),
                     );
                 }
             }
-            Command::CancelRelease => {
+            NextWork::Frame(FrameCommand::CancelRelease) => {
                 if let Some(staging_frames) = staging.as_ref() {
                     let table = frames.lock().unwrap_or_else(|e| e.into_inner());
-                    release_active_unready_frames(&table, staging_frames, &descriptor);
+                    match staging_frames {
+                        WorkerStaging::Pinned(pinned) => {
+                            release_active_unready_frames(&table, pinned, &descriptor);
+                        }
+                        #[cfg(test)]
+                        WorkerStaging::Host(host) => {
+                            for (idx, (active, generation, dma_rows)) in
+                                table.active_constrained_frames().into_iter().enumerate()
+                            {
+                                if active {
+                                    release_frame_if_unready_ptrs(
+                                        host[idx].ptrs(),
+                                        &descriptor,
+                                        dma_rows,
+                                        generation,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            Command::Shutdown => break,
+            NextWork::Frame(FrameCommand::Shutdown) => break,
         }
     }
 }
 
-fn publish_staging_ready(staging: &Staging, generation: u32) {
+fn publish_staging_ready_ptrs(staging: StagingPtrs, generation: u32) {
     std::sync::atomic::fence(Ordering::Release);
-    let flag_ptr = staging.ready.address() as *const AtomicU32;
-    // SAFETY: `staging.ready` is a 4-byte aligned mapped-host allocation owned by `Shared`
+    let flag_ptr = staging.ready as *const AtomicU32;
+    // SAFETY: `staging.ready` is a 4-byte aligned host/mapped allocation owned by `Controller`
     // for the full worker lifetime.
     unsafe { &*flag_ptr }.store(generation, Ordering::Release);
 }
 
-fn write_fail_closed_staging(staging: &Staging, descriptor: &Descriptor, dma_rows: usize) {
+fn publish_staging_ready(staging: &Staging, generation: u32) {
+    publish_staging_ready_ptrs(staging.ptrs(), generation);
+}
+
+fn write_fail_closed_staging_ptrs(staging: StagingPtrs, descriptor: &Descriptor, dma_rows: usize) {
     let index_slice = unsafe {
         std::slice::from_raw_parts_mut(
-            staging.row_mask_index.address() as *mut i32,
+            staging.row_mask_index as *mut i32,
             descriptor.max_packed_rows,
         )
     };
     if dma_rows > 0 {
         let compact_masks = unsafe {
             std::slice::from_raw_parts_mut(
-                staging.masks.address() as *mut i32,
+                staging.masks as *mut i32,
                 descriptor.max_packed_rows * descriptor.mask_words,
             )
         };
@@ -2124,7 +2448,9 @@ fn write_fail_closed_staging(staging: &Staging, descriptor: &Descriptor, dma_row
 }
 
 /// Spin-wait for the GPU mailbox publication flag to reach `target`, checking `cancelled`
-/// before every flag load so a pre-cancelled worker never dereferences `flag_ptr`.
+/// before every flag load so a pre-cancelled worker never dereferences `flag_ptr` and
+/// servicing pending slot control commands (`poll_control`) so synchronous `rekey_slot` or
+/// `take_slot` calls on the coordinator thread never deadlock behind a pipelined frame wait.
 ///
 /// Returns `true` when `target` is observed and `false` if cancelled first.
 ///
@@ -2134,12 +2460,14 @@ unsafe fn wait_for_mailbox_flag(
     flag_ptr: *const AtomicI64,
     target: i64,
     cancelled: &AtomicBool,
+    mut poll_control: impl FnMut(),
 ) -> bool {
     let mut spins = 0u32;
     loop {
         if cancelled.load(Ordering::Acquire) {
             return false;
         }
+        poll_control();
         if unsafe { (*flag_ptr).load(Ordering::Acquire) } == target {
             return true;
         }
@@ -2188,29 +2516,34 @@ fn process_frame_job(
     job: &FrameJob,
     slots: &mut [Option<SlotEntry>; REQUEST_LANES],
     scratch: &mut WorkerScratch,
-    staging: &Staging,
+    staging: StagingPtrs,
     cancelled: &AtomicBool,
     replication: Option<&ReplicationSink>,
     descriptor: &Descriptor,
     request_capacity: usize,
+    mut poll_control: impl FnMut(&mut [Option<SlotEntry>; REQUEST_LANES]),
 ) {
     let flag_ptr = (job.mailbox_host + (job.mailbox_words - 1) * size_of::<i64>()) as *const AtomicI64;
     let target = job.sequence as i64;
     // SAFETY: `job.mailbox_host` remains mapped while `flare-grammar` is live and uncancelled.
-    if !unsafe { wait_for_mailbox_flag(flag_ptr, target, cancelled) } {
+    if !unsafe {
+        wait_for_mailbox_flag(flag_ptr, target, cancelled, || {
+            poll_control(slots);
+        })
+    } {
         // Release staging only if `CancelRelease` has not already published this generation,
         // avoiding concurrent staging mutation with live GPU DMA.
-        release_frame_if_unready(staging, descriptor, job.dma_rows, job.generation);
+        release_frame_if_unready_ptrs(staging, descriptor, job.dma_rows, job.generation);
         if let Some(sink) = replication {
             let row_mask_index = unsafe {
                 std::slice::from_raw_parts(
-                    staging.row_mask_index.address() as *const i32,
+                    staging.row_mask_index as *const i32,
                     descriptor.max_packed_rows,
                 )
             };
             let compact_masks = unsafe {
                 std::slice::from_raw_parts(
-                    staging.masks.address() as *const i32,
+                    staging.masks as *const i32,
                     descriptor.max_packed_rows * descriptor.mask_words,
                 )
             };
@@ -2225,6 +2558,9 @@ fn process_frame_job(
         }
         return;
     }
+    // Drain any slot commands enqueued concurrently with the GPU mailbox write before
+    // evaluating this frame's lanes.
+    poll_control(slots);
 
     // SAFETY: The GPU published `flag == target` with `scope="sys"` release semantics after
     // completing all mailbox lane writes, and the following frame cannot overwrite the
@@ -2234,13 +2570,13 @@ fn process_frame_job(
     };
     let row_mask_index = unsafe {
         std::slice::from_raw_parts_mut(
-            staging.row_mask_index.address() as *mut i32,
+            staging.row_mask_index as *mut i32,
             descriptor.max_packed_rows,
         )
     };
     let compact_masks = unsafe {
         std::slice::from_raw_parts_mut(
-            staging.masks.address() as *mut i32,
+            staging.masks as *mut i32,
             descriptor.max_packed_rows * descriptor.mask_words,
         )
     };
@@ -2272,7 +2608,7 @@ fn process_frame_job(
             }
         }
     }
-    publish_staging_ready(staging, job.generation);
+    publish_staging_ready_ptrs(staging, job.generation);
     if let Some(sink) = replication {
         send_replicated_staging(
             sink,
@@ -2506,7 +2842,11 @@ impl Transfers {
                 mailbox_words: self.mailbox_words,
                 dma_rows,
             };
-            if let Err(error) = self.binding.controller.send(Command::ProcessFrame(job)) {
+            if let Err(error) = self
+                .binding
+                .controller
+                .send_frame(FrameCommand::ProcessFrame(job))
+            {
                 // The worker channel is already disconnected; serialize the fail-closed release
                 // under `self.frames` with `Controller::cancel()` so `self.stream.synchronize()`
                 // cannot hang on teardown or race with active GPU DMA.
@@ -3124,13 +3464,8 @@ mod tests {
         assert!(controller.rekey_slot(1, 8, 9).is_err());
 
         // Failed register_slot on a closed worker rolls back the active slot bit.
-        if let Some(sender) = controller
-            .sender
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = sender.send(Command::Shutdown);
+        if let Some(queue) = controller.queue.as_ref() {
+            queue.close_and_shutdown();
         }
         let eval_closed = DeterministicSequenceEvaluator {
             allowed_sequence: vec![1],
@@ -3139,6 +3474,284 @@ mod tests {
         };
         assert!(controller.register_slot(2, 1, Box::new(eval_closed)).is_err());
         assert_eq!(controller.active_slot_mask(), 0);
+    }
+
+    #[test]
+    fn multi_host_pipelined_process_frame_does_not_deadlock_rekey_or_take_slot() {
+        let req_cap = 4;
+        let commit_cap = 8;
+        let desc = Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 8,
+            mask_words: 1,
+            commit_token_capacity: commit_cap,
+            readiness_interval: None,
+        };
+        let total_words = mailbox_words(req_cap, commit_cap).unwrap();
+        let stride = lane_stride_words(commit_cap).unwrap();
+        let build_mailbox = |slot: i64, generation: i64, last_commit_seq: i64, emitted: &[i64], proposed: &[i64]| {
+            let mut buf = vec![0i64; total_words];
+            buf[0] = 1; // 1 active lane
+            buf[1] = 1; // 1 packed row
+            let base = MAILBOX_HEADER_WORDS;
+            buf[base] = slot;
+            buf[base + 1] = generation;
+            buf[base + 2] = 0; // row_offset
+            buf[base + 3] = 1; // row_count
+            buf[base + 4] = last_commit_seq;
+            buf[base + 5] = emitted.len() as i64;
+            for (i, &t) in emitted.iter().enumerate() {
+                buf[base + LANE_HEADER_WORDS + i] = t;
+            }
+            for (i, &t) in proposed.iter().enumerate() {
+                buf[base + LANE_HEADER_WORDS + commit_cap + i] = t;
+            }
+            // Sanity check lane stride alignment.
+            assert!(base + stride < total_words);
+            buf.into_boxed_slice()
+        };
+
+        // Declare mailboxes BEFORE `controller` so reverse drop order on any unwind always
+        // cancels and joins `flare-grammar` before freeing the mailbox buffers.
+        let mb1 = build_mailbox(0, 1, 0, &[], &[]);
+        let mb2 = build_mailbox(0, 1, 1, &[10], &[]);
+        let flag1_ptr = (&mb1[total_words - 1] as *const i64) as *const AtomicI64;
+        let flag2_ptr = (&mb2[total_words - 1] as *const i64) as *const AtomicI64;
+
+        let (controller, host_staging) =
+            Controller::new_for_test_with_host_staging(desc, req_cap, commit_cap).unwrap();
+        let (rep_tx, rep_rx) = mpsc::channel();
+        let rep_ready = Arc::new(AtomicUsize::new(0));
+        controller.set_replication_sink(rep_tx, Arc::clone(&rep_ready));
+
+        // Slot 0 runs on pipelined Frames 1 and 2; Slot 1 is idle after Frame 1 and triggers
+        // synchronous `confirm_committed` -> `rekey_slot` -> `take_slot` before Frame 1's
+        // replicated masks are flushed to Peer Rank 1.
+        controller
+            .register_slot(
+                0,
+                1,
+                Box::new(DeterministicSequenceEvaluator {
+                    allowed_sequence: vec![10, 20, 30],
+                    pos: 0,
+                    fail_at: None,
+                }),
+            )
+            .unwrap();
+        controller
+            .register_slot(
+                1,
+                1,
+                Box::new(DeterministicSequenceEvaluator {
+                    allowed_sequence: vec![5, 6],
+                    pos: 0,
+                    fail_at: None,
+                }),
+            )
+            .unwrap();
+
+        let (frame1, gen1, dma1) = controller.begin_frame(1, 0, 1).unwrap();
+        let (frame2, gen2, dma2) = controller.begin_frame(2, 0, 1).unwrap();
+        assert_ne!(frame1, frame2);
+
+        // Pipeline ProcessFrame(1) and ProcessFrame(2) onto `flare-grammar`.
+        controller
+            .send_frame(FrameCommand::ProcessFrame(FrameJob {
+                sequence: 1,
+                frame: frame1,
+                generation: gen1,
+                mailbox_host: mb1.as_ptr() as usize,
+                mailbox_words: total_words,
+                dma_rows: dma1,
+            }))
+            .unwrap();
+        controller
+            .send_frame(FrameCommand::ProcessFrame(FrameJob {
+                sequence: 2,
+                frame: frame2,
+                generation: gen2,
+                mailbox_host: mb2.as_ptr() as usize,
+                mailbox_words: total_words,
+                dma_rows: dma2,
+            }))
+            .unwrap();
+
+        // Rank 0 GPU publishes mailbox flag 1; wait until `flare-grammar` finishes Frame 1,
+        // enqueues `ReplicatedFrame(1)` in `rep_rx`, and enters `wait_for_mailbox_flag(2)`
+        // (while `mb2`'s flag stays 0 because Frame 1's cross-rank collective is waiting on
+        // Peer Rank 1 to receive `ReplicatedFrame(1)`).
+        // SAFETY: `flag1_ptr` points to the aligned final i64 word of `mb1`.
+        unsafe { (*flag1_ptr).store(1, Ordering::Release) };
+        let wait = std::time::Instant::now() + Duration::from_secs(2);
+        while rep_ready.load(Ordering::Acquire) == 0 {
+            assert!(
+                std::time::Instant::now() < wait,
+                "timed out waiting for Frame 1 replicated staging"
+            );
+            thread::yield_now();
+        }
+        assert_eq!(host_staging[frame1].ready_flag(), gen1);
+        assert_eq!(host_staging[frame2].ready_flag(), 0);
+
+        // Arm a bounded watchdog so a deadlock (or mutation bypassing `poll_control`) fails
+        // deterministically instead of hanging the test process.
+        let slot_ops_done = Arc::new(AtomicBool::new(false));
+        let deadlocked = Arc::new(AtomicBool::new(false));
+        let wd_done = Arc::clone(&slot_ops_done);
+        let wd_deadlocked = Arc::clone(&deadlocked);
+        let wd_controller = Arc::clone(&controller);
+        let watchdog = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                if wd_done.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            if !wd_done.load(Ordering::Acquire) {
+                wd_deadlocked.store(true, Ordering::Release);
+                wd_controller.cancel();
+                if let Some(queue) = wd_controller.queue.as_ref() {
+                    queue.close_and_shutdown();
+                }
+            }
+        });
+
+        // Coordinator sends ConfirmCommitted(slot=1, token=5) then synchronous Rekey and Take
+        // BEFORE draining `rep_rx` and while `flag2` is still 0 (blocked in mailbox wait).
+        controller
+            .confirm_committed(1, 1, 1, vec![5])
+            .expect("confirm_committed must enqueue while Frame 2 waits");
+        let rekey_res = controller.rekey_slot(1, 1, 2);
+        let take_res = if rekey_res.is_ok() {
+            controller.take_slot(1, 2)
+        } else {
+            Ok(None)
+        };
+        slot_ops_done.store(true, Ordering::Release);
+        watchdog.join().unwrap();
+
+        assert!(
+            !deadlocked.load(Ordering::Acquire),
+            "rekey_slot deadlocked behind pipelined ProcessFrame"
+        );
+        rekey_res.expect("rekey_slot must complete while ProcessFrame(2) waits on mailbox flag");
+        let (mut reclaimed_eval, reclaimed_err) = take_res
+            .expect("take_slot must complete while ProcessFrame(2) waits on mailbox flag")
+            .expect("rekeyed slot 1 evaluator must be returned");
+        assert!(reclaimed_err.is_none());
+        // Verify FIFO ordering: `confirm_committed(token=5)` ran before `rekey_slot` / `take_slot`,
+        // so the reclaimed evaluator now permits token 6 rather than token 5.
+        let mut mask = [0i32; 1];
+        assert_eq!(reclaimed_eval.compute_speculative_masks(&[], 1, 0, 1, &mut mask).unwrap(), 1);
+        assert_eq!(
+            mask[0],
+            1 << 6,
+            "confirm_committed must apply in FIFO order before take_slot reclaims the evaluator"
+        );
+        assert_eq!(controller.active_slot_mask(), 1u64 << 0);
+
+        // Now the coordinator flushes `ReplicatedFrame(1)` to Peer Rank 1, unblocking the GPU
+        // collective so Rank 0 publishes mailbox flag 2 and `flare-grammar` completes Frame 2.
+        let rep1 = rep_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Frame 1 replicated masks must remain queued in rep_rx");
+        assert_eq!(rep1.sequence, 1);
+        assert_eq!(rep1.compact_masks, vec![1 << 10]);
+        controller.finish_frame(1, 0).unwrap();
+
+        // SAFETY: `flag2_ptr` points to the aligned final i64 word of `mb2`.
+        unsafe { (*flag2_ptr).store(2, Ordering::Release) };
+        let rep2 = rep_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Frame 2 must finish once Rank 0 publishes mailbox flag 2");
+        assert_eq!(rep2.sequence, 2);
+        assert_eq!(rep2.compact_masks, vec![1 << 20]);
+        assert_eq!(host_staging[frame2].ready_flag(), gen2);
+        controller.finish_frame(2, 0).unwrap();
+
+        // Keep mailboxes alive until the worker exits cleanly.
+        drop(controller);
+        drop((mb1, mb2));
+    }
+
+    #[test]
+    fn slot_control_commands_precede_queued_frame_and_worker_exit_fails_closed() {
+        let req_cap = 4;
+        let commit_cap = 8;
+        let desc = Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 8,
+            mask_words: 1,
+            commit_token_capacity: commit_cap,
+            readiness_interval: None,
+        };
+        // Declare `mb` BEFORE `controller` so reverse drop order on any unwind always joins
+        // `flare-grammar` before freeing the mailbox buffer.
+        let total_words = mailbox_words(req_cap, commit_cap).unwrap();
+        let mut mb = vec![0i64; total_words].into_boxed_slice();
+        mb[0] = 1;
+        mb[1] = 1;
+        mb[MAILBOX_HEADER_WORDS] = 2; // slot 2
+        mb[MAILBOX_HEADER_WORDS + 1] = 3; // generation 3
+        mb[MAILBOX_HEADER_WORDS + 2] = 0;
+        mb[MAILBOX_HEADER_WORDS + 3] = 1;
+        let flag_ptr = (&mb[total_words - 1] as *const i64) as *const AtomicI64;
+
+        let (controller, host_staging) =
+            Controller::new_for_test_with_host_staging(desc, req_cap, commit_cap).unwrap();
+        let (rep_tx, rep_rx) = mpsc::channel();
+        controller.set_replication_sink(rep_tx, Arc::new(AtomicUsize::new(0)));
+
+        // Register slot 2, immediately queue Frame 1 referencing slot 2, and publish flag 1;
+        // slot registration must apply before Frame 1 evaluates slot 2.
+        controller
+            .register_slot(
+                2,
+                3,
+                Box::new(DeterministicSequenceEvaluator {
+                    allowed_sequence: vec![7],
+                    pos: 0,
+                    fail_at: None,
+                }),
+            )
+            .unwrap();
+        let (frame, generation, dma) = controller.begin_frame(1, 0, 1).unwrap();
+        controller
+            .send_frame(FrameCommand::ProcessFrame(FrameJob {
+                sequence: 1,
+                frame,
+                generation,
+                mailbox_host: mb.as_ptr() as usize,
+                mailbox_words: total_words,
+                dma_rows: dma,
+            }))
+            .unwrap();
+        // SAFETY: `flag_ptr` points to the aligned final i64 word of `mb`.
+        unsafe { (*flag_ptr).store(1, Ordering::Release) };
+        let rep = rep_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(rep.sequence, 1);
+        assert_eq!(rep.compact_masks, vec![1 << 7]);
+        assert_eq!(host_staging[frame].ready_flag(), generation);
+        controller.finish_frame(1, 0).unwrap();
+
+        // Shutting down the worker causes subsequent rekey/take to fail closed and clear active bit.
+        controller.queue.as_ref().unwrap().close_and_shutdown();
+        if let Some(handle) = controller.worker.lock().unwrap().take() {
+            handle.join().unwrap();
+        }
+        assert!(controller.rekey_slot(2, 3, 4).is_err());
+        assert_eq!(controller.active_slot_mask(), 0);
+        assert!(controller.take_slot(2, 3).is_err());
+
+        drop(controller);
+        drop(mb);
     }
 
     #[test]
@@ -4086,7 +4699,7 @@ mod lifecycle_tests {
         let dangling = std::ptr::NonNull::<AtomicI64>::dangling().as_ptr();
         // SAFETY: `cancelled` is already `true`, so `wait_for_mailbox_flag` must return `false`
         // without dereferencing `dangling`.
-        assert!(!unsafe { wait_for_mailbox_flag(dangling, 7, &cancelled) });
+        assert!(!unsafe { wait_for_mailbox_flag(dangling, 7, &cancelled, || {}) });
 
         let flag = Arc::new(AtomicI64::new(0));
         let flag_writer = Arc::clone(&flag);
@@ -4095,7 +4708,7 @@ mod lifecycle_tests {
             thread::sleep(Duration::from_millis(2));
             flag_writer.store(42, Ordering::Release);
         });
-        assert!(unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 42, &cancelled) });
+        assert!(unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 42, &cancelled, || {}) });
         writer.join().unwrap();
 
         let flag = Arc::new(AtomicI64::new(0));
@@ -4105,7 +4718,7 @@ mod lifecycle_tests {
             thread::sleep(Duration::from_millis(2));
             canceller.store(true, Ordering::Release);
         });
-        assert!(!unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 99, &cancelled) });
+        assert!(!unsafe { wait_for_mailbox_flag(Arc::as_ptr(&flag), 99, &cancelled, || {}) });
         killer.join().unwrap();
     }
 }
