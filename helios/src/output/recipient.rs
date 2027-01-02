@@ -5,7 +5,7 @@
 
 //! Recipient headers with internal message boundaries and ATEM function arguments.
 
-use super::{Event, Input, Termination, tagged::OutputConfig};
+use super::{Event, Input, Termination, ToolLookup, tagged::OutputConfig};
 use crate::Result;
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
@@ -158,18 +158,22 @@ impl RecipientOutput {
                             State::Tool
                         }
                         _ => match resolve_atem_tool(&self.tools, recipient) {
-                            AtemToolLookup::Found(canonical, _) => {
+                            ToolLookup::Found(function) => {
+                                let canonical = function
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(recipient);
                                 self.recipient = Some(canonical.to_owned());
                                 State::Tool
                             }
-                            AtemToolLookup::Ambiguous => {
+                            ToolLookup::Ambiguous => {
                                 return Err("recipient names an ambiguous tool".into());
                             }
-                            AtemToolLookup::NotFound if self.allow_undeclared_tools => {
+                            ToolLookup::NotFound if self.allow_undeclared_tools => {
                                 self.recipient = Some(recipient.to_owned());
                                 State::Tool
                             }
-                            AtemToolLookup::NotFound => {
+                            ToolLookup::NotFound => {
                                 return Err("recipient names an unavailable tool".into());
                             }
                         },
@@ -303,12 +307,6 @@ impl RecipientOutput {
     }
 }
 
-enum AtemToolLookup<'a> {
-    Found(&'a str, &'a Value),
-    Ambiguous,
-    NotFound,
-}
-
 /// Resolves an ATEM recipient or invocation name against registered tools,
 /// preserving the distinction between ambiguous namespaced matches and
 /// undeclared tool names.
@@ -319,28 +317,18 @@ enum AtemToolLookup<'a> {
 /// (for example `bash.bash` -> `bash`, or `lookup.lookup` -> `db__lookup` when
 /// `db__lookup` is the sole namespaced tool named `lookup`), while unregistered
 /// doubled names return `NotFound` so callers preserve them verbatim.
-fn resolve_atem_tool<'a>(tools: &'a [Value], emitted: &str) -> AtemToolLookup<'a> {
-    let classify = |lookup: crate::output::ToolLookup<'a>| match lookup {
-        crate::output::ToolLookup::Found(function) => {
-            match function.get("name").and_then(Value::as_str) {
-                Some(name) => AtemToolLookup::Found(name, function),
-                None => AtemToolLookup::NotFound,
-            }
-        }
-        crate::output::ToolLookup::Ambiguous => AtemToolLookup::Ambiguous,
-        crate::output::ToolLookup::NotFound => AtemToolLookup::NotFound,
-    };
-    match classify(crate::output::lookup_tool_function(tools, emitted)) {
-        AtemToolLookup::NotFound => {}
+fn resolve_atem_tool<'a>(tools: &'a [Value], emitted: &str) -> ToolLookup<'a> {
+    match super::lookup_tool_function(tools, emitted) {
+        ToolLookup::NotFound => {}
         resolved => return resolved,
     }
     let Some((head, tail)) = emitted.split_once('.') else {
-        return AtemToolLookup::NotFound;
+        return ToolLookup::NotFound;
     };
     if head.is_empty() || tail != head {
-        return AtemToolLookup::NotFound;
+        return ToolLookup::NotFound;
     }
-    classify(crate::output::lookup_tool_function(tools, head))
+    super::lookup_tool_function(tools, head)
 }
 
 fn attribute(value: &str) -> String {
@@ -377,13 +365,18 @@ fn parse_atem(text: &str, tools: &[Value]) -> Result<Vec<(String, String, bool)>
             return Err("ATEM function name is empty".into());
         }
         let (name, function, resolved) = match resolve_atem_tool(tools, &name) {
-            AtemToolLookup::Found(canonical, function) => {
-                (canonical.to_owned(), Some(function), true)
+            ToolLookup::Found(function) => {
+                let canonical = function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&name)
+                    .to_owned();
+                (canonical, Some(function), true)
             }
-            AtemToolLookup::Ambiguous => {
+            ToolLookup::Ambiguous => {
                 return Err("ATEM invocation names an ambiguous tool".into());
             }
-            AtemToolLookup::NotFound => (name, None, false),
+            ToolLookup::NotFound => (name, None, false),
         };
         rest = tail;
         let parameters = function.and_then(|f| f.get("parameters"));
