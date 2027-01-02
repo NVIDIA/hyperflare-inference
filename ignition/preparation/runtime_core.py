@@ -559,7 +559,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     """Hand captured handles and preparation metadata to the native exporter."""
     import flare_heliopause
     from .tensor_metadata import live_metadata
-    from .core_snapshot import _OPTIONS
+    from .core_snapshot import _OPTIONS, should_embed_gpu_kv_codec
     from .rebuild_manifest import rebuild_weights_metadata, weight_payload_request
     from .host_memory import release_unused
     from .memory_inventory import collect_inventory, print_inventory, summarize_cuda_segments
@@ -653,10 +653,11 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     if server is not None and "sampling_defaults" in server and server["sampling_defaults"] is None:
         server = {key: value for key, value in server.items() if key != "sampling_defaults"}
     model_contract = prepared.server_config.get("model_contract")
-    has_codec_layout = (
+    embed_gpu_codec = (
         isinstance(model_contract, dict)
         and isinstance(model_contract.get("cache"), dict)
         and bool(model_contract["cache"].get("codec_layout"))
+        and should_embed_gpu_kv_codec()
     )
     workers = getattr(prepared, "persistent_workers", ())
     worker_sm_count = max((worker.worker_sm_count for worker in workers), default=0)
@@ -677,7 +678,7 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             "reserve the persistent worker SM partition; declare Recipe.worker_sm_count on the recipe",
             progress=progress,
         )
-    if has_codec_layout:
+    if embed_gpu_codec:
         from .kv_codec import GPU_CODEC_MODULE_NAME, compile_gpu_codec_cubin
 
         cubin_path = compile_gpu_codec_cubin(
@@ -693,18 +694,18 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
             cache_copy["codec_layout"] = layout_copy
             contract_copy["cache"] = cache_copy
             server = {**server, "model_contract": contract_copy}
-    if has_codec_layout or worker_sm_count > 0:
+    if embed_gpu_codec or worker_sm_count > 0:
         from .kv_codec import codec_sm_headroom_warning, query_codec_sm_partition_budget
 
         partition_budget = query_codec_sm_partition_budget(
             storage.device,
             worker_sm_count=worker_sm_count,
-            reserve_codec=has_codec_layout,
+            reserve_codec=embed_gpu_codec,
         )
         if partition_budget is None:
-            if has_codec_layout and worker_sm_count > 0:
+            if embed_gpu_codec and worker_sm_count > 0:
                 target_desc = "persistent worker and bundled GPU KV codec"
-            elif has_codec_layout:
+            elif embed_gpu_codec:
                 target_desc = "bundled GPU KV codec"
             else:
                 target_desc = "persistent worker"

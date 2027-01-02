@@ -431,12 +431,15 @@ def _members(value):
     return [(f'.{field.name}', getattr(value, field.name)) for field in fields(value)]
 
 
-def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
+def reproduction_arguments(
+    model, plan, *, compiled_forwards=None, multi_host=None, prog=None, embed_gpu_kv_codec=None,
+):
     """Build canonical `<prog> export` arguments reproducing `plan` without host-local paths."""
     from dataclasses import replace
     from pathlib import Path
     from ignition.parameters import ParameterContext
     from ignition.registry import current_prog
+    from .core_snapshot import should_embed_gpu_kv_codec
 
     if model.directory is not None:
         target = Path(model.directory).name
@@ -463,7 +466,11 @@ def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=No
         world_size=plan.world_size,
     )
     program = current_prog() if prog is None else prog
-    return [program, 'export', target, *params.reproduction_args(context)]
+    embed_codec = (
+        should_embed_gpu_kv_codec() if embed_gpu_kv_codec is None else bool(embed_gpu_kv_codec)
+    )
+    export_flags = [] if embed_codec else ['--no-gpu-kv-codec']
+    return [program, 'export', target, *export_flags, *params.reproduction_args(context)]
 
 
 SCOPE_DEPLOYMENT = 'PREPARATION_PARAMETER_SCOPE_DEPLOYMENT'
