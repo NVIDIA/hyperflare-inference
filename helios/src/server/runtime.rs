@@ -32,6 +32,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Prompt {
+    pub service_tier: crate::scheduler::ServiceTier,
     pub tokens: Vec<u32>,
     /// Sorted token counts of exact rendered message prefixes.
     pub message_boundaries: Vec<usize>,
@@ -806,6 +807,7 @@ impl Drop for Generation {
 }
 
 struct Incoming {
+    queued_at: u64,
     _capacity: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
     arrival_ns: u64,
     publications: std::cell::Cell<u64>,
@@ -3452,6 +3454,7 @@ impl ModelRuntime {
             let derived_cache_salt = prompt.derive_cache_salt();
             let host_lookup = prompt.cache_write_policy.allows_gpu_checkpoints();
             let incoming = Incoming {
+                queued_at: 0,
                 _capacity: Some(capacity.clone()),
                 arrival_ns: super::observation::monotonic_ns(),
                 publications: Default::default(),
@@ -6399,6 +6402,11 @@ impl<'a> Worker<'a> {
         }
         self.group_fanout_batch(&mut requests);
         self.begin_pool_lookups(&mut requests);
+        if self.scheduler.request_priority_enabled() {
+            for incoming in &mut requests {
+                incoming.queued_at = self.scheduler.admission_clock();
+            }
+        }
         self.pending.extend(requests);
     }
 
@@ -6749,7 +6757,8 @@ impl<'a> Worker<'a> {
             }
             !cancelled
         });
-        let queue_limit = if self.omni.is_some() {
+        // Omni and priority scheduling need visibility up to the ingress limit.
+        let queue_limit = if self.omni.is_some() || self.scheduler.request_priority_enabled() {
             self.queue_capacity + self.config.limits.max_active
         } else {
             self.queue_capacity
@@ -7428,29 +7437,22 @@ impl<'a> Worker<'a> {
             }
             let resources = AdmissionResources::snapshot(&self.scheduler);
             let now = std::time::Instant::now();
-            let active_cohort = &self.active_cohort;
-            let eligible = |incoming: &Incoming| {
-                &incoming.prompt.cohort == active_cohort
-                    && !incoming
-                        .blocked
-                        .is_some_and(|block| block.is_blocked(resources))
-                    && !incoming.awaits_pool(now)
+            let Some(index) = next_admittable_index(
+                &self.scheduler,
+                &self.parked,
+                &self.pending,
+                &self.active_cohort,
+                resources,
+                now,
+            ) else {
+                break;
             };
-            let parked = self
-                .parked
-                .iter()
-                .position(|(incoming, _)| eligible(incoming));
-            let (mut incoming, parked, position) = match parked {
-                Some(index) => {
-                    let (incoming, parked) = self.parked.remove(index).unwrap();
-                    (incoming, Some(parked), index)
-                }
-                None => {
-                    let Some(index) = self.pending.iter().position(eligible) else {
-                        break;
-                    };
-                    (self.pending.remove(index).unwrap(), None, index)
-                }
+            let (mut incoming, parked, position) = if index < self.parked.len() {
+                let (incoming, parked) = self.parked.remove(index).unwrap();
+                (incoming, Some(parked), index)
+            } else {
+                let index = index - self.parked.len();
+                (self.pending.remove(index).unwrap(), None, index)
             };
             if incoming.cancelled.load(Ordering::Acquire) {
                 if let Some(parked) = &parked {
@@ -7664,6 +7666,14 @@ impl<'a> Worker<'a> {
                 incoming.arrival_ns,
                 parked.as_ref().and_then(|parked| parked.carried.last_output_ns),
             )?;
+            if self.scheduler.request_priority_enabled()
+                && let Err(error) = self.scheduler.set_service_tier(handle, incoming.prompt.service_tier)
+            {
+                self.scheduler.cancel(handle)?;
+                self.release_ephemeral_branch(incoming.ephemeral_branch_salt.take());
+                incoming.fail(error);
+                continue;
+            }
             let slot = handle.slot as usize;
             if let Err(error) = self
                 .scheduler
@@ -7893,6 +7903,9 @@ impl<'a> Worker<'a> {
                 pending_one_shot_park: None,
                 async_grammar: use_async_grammar,
             });
+            if self.scheduler.request_priority_enabled() {
+                self.scheduler.record_text_admission();
+            }
             return Ok((true, true));
         }
         Ok((false, progress))
@@ -10795,28 +10808,95 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// The request admission would take next, as the export headroom check sees it:
-/// the first eligible one, parked before pending, as the admission loop picks.
+enum AdmissionQuery {
+    AdmitNow(std::time::Instant),
+    ExportHeadroom,
+}
+
+fn select_admission_index(
+    scheduler: &RequestScheduler,
+    parked: &VecDeque<(Incoming, Parked<'_>)>,
+    pending: &VecDeque<Incoming>,
+    active_cohort: Option<&crate::execution::AdapterCohort>,
+    resources: AdmissionResources,
+    query: AdmissionQuery,
+) -> Option<usize> {
+    let queue = parked.iter().map(|(incoming, _)| incoming).chain(pending);
+    let reserve_blocked_aged = matches!(query, AdmissionQuery::ExportHeadroom);
+    scheduler.priority_admission(
+        queue.enumerate().filter_map(|(index, incoming)| {
+            if active_cohort.is_some_and(|cohort| &incoming.prompt.cohort != cohort) {
+                return None;
+            }
+            let awaits_pool = match query {
+                AdmissionQuery::AdmitNow(now) => incoming.awaits_pool(now),
+                AdmissionQuery::ExportHeadroom => false,
+            };
+            if matches!(
+                incoming.blocked,
+                Some(AdmissionBlock::StoreInbound | AdmissionBlock::GroupLeader(_) | AdmissionBlock::KvMigration)
+            ) || awaits_pool {
+                return None;
+            }
+            let blocked = incoming.blocked.is_some_and(|block| block.is_blocked(resources));
+            Some((index, incoming.prompt.service_tier, incoming.queued_at, blocked))
+        }),
+        reserve_blocked_aged,
+    )
+}
+
+fn next_admittable_index(
+    scheduler: &RequestScheduler,
+    parked: &VecDeque<(Incoming, Parked<'_>)>,
+    pending: &VecDeque<Incoming>,
+    active_cohort: &crate::execution::AdapterCohort,
+    resources: AdmissionResources,
+    now: std::time::Instant,
+) -> Option<usize> {
+    select_admission_index(
+        scheduler,
+        parked,
+        pending,
+        Some(active_cohort),
+        resources,
+        AdmissionQuery::AdmitNow(now),
+    )
+}
+
+fn next_headroom_index(
+    scheduler: &RequestScheduler,
+    parked: &VecDeque<(Incoming, Parked<'_>)>,
+    pending: &VecDeque<Incoming>,
+    resources: AdmissionResources,
+) -> Option<usize> {
+    select_admission_index(
+        scheduler,
+        parked,
+        pending,
+        None,
+        resources,
+        AdmissionQuery::ExportHeadroom,
+    )
+}
+
+/// Reserve export headroom in admission order, including pending pool lookups.
 fn next_admission(
     scheduler: &RequestScheduler,
     parked: &VecDeque<(Incoming, Parked<'_>)>,
     pending: &VecDeque<Incoming>,
 ) -> Option<crate::scheduler::NextAdmission> {
     let resources = AdmissionResources::snapshot(scheduler);
-    parked
-        .iter()
-        .map(|(incoming, _)| incoming)
-        .chain(pending)
-        .find(|incoming| {
-            !incoming
-                .blocked
-                .is_some_and(|block| block.is_blocked(resources))
-        })
-        .map(|incoming| crate::scheduler::NextAdmission {
-            prompt_tokens: incoming.prompt.tokens.len(),
-            max_new_tokens: incoming.prompt.max_new_tokens,
-            growable: true,
-        })
+    let index = next_headroom_index(scheduler, parked, pending, resources)?;
+    let incoming = if index < parked.len() {
+        &parked[index].0
+    } else {
+        &pending[index - parked.len()]
+    };
+    Some(crate::scheduler::NextAdmission {
+        prompt_tokens: incoming.prompt.tokens.len(),
+        max_new_tokens: incoming.prompt.max_new_tokens,
+        growable: true,
+    })
 }
 
 /// Answers one export request in the iteration it arrived: validate, check
@@ -11903,10 +11983,12 @@ mod tests {
         let outcome = RequestOutcome::new(metrics.clone(), false);
         let incoming = Incoming {
             _capacity: None,
+            queued_at: 0,
             arrival_ns: super::super::observation::monotonic_ns(),
             publications: Default::default(),
             prompt: Prompt {
                 tokens: vec![7],
+                service_tier: Default::default(),
                 message_boundaries: vec![],
                 data: PromptData {
                     positions: vec![[0; 3]],
@@ -13469,6 +13551,7 @@ mod tests {
             prefix_handoff: None,
             prederived_cache_salt: None,
             cohort,
+            service_tier: Default::default(),
         };
 
         let base = make_prompt(None, AdapterCohort::base());

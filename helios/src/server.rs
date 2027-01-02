@@ -184,6 +184,7 @@ pub struct ServerConfig {
     /// on voice-cloning cores when `ref_audio` and `voice` are omitted or `"voice": "default"` is
     /// selected.
     pub audio_default_voice: Option<std::path::PathBuf>,
+    /// `priority.enabled` controls both request validation and text scheduling.
     pub scheduling_policy: crate::scheduler::PolicyConfig,
     pub diffusion_scheduling_policy: crate::scheduler::DiffusionPolicyConfig,
     /// Put the server to sleep automatically after this idle duration with no active requests.
@@ -562,6 +563,7 @@ impl ServingRuntime {
 const GENERATED_WINDOW: Duration = Duration::from_secs(60);
 const GENERATED_SAMPLE_PERIOD: Duration = Duration::from_secs(5);
 pub(crate) struct HttpState {
+    request_priority: bool,
     first_response: Arc<latency::FirstResponseSamples>,
     log_to_stderr: bool,
     runtime: ServingRuntime,
@@ -1231,6 +1233,13 @@ impl Server {
         }
         let diffusion_only = has_diffusion && !has_text && !has_encode;
         let encode_only = has_encode && !has_text && !has_diffusion;
+        let request_priority = config.scheduling_policy.priority.enabled;
+        if diffusion_only && request_priority {
+            return Err("request priority is not supported for diffusion models".into());
+        }
+        if encode_only && request_priority {
+            return Err("request priority is not supported for encode models".into());
+        }
         let mut capabilities =
             crate::model::CoreCapabilities::from_contract(&model.contract, &manifest)?;
         validate_encode_http_capabilities(encode_only, &capabilities)?;
@@ -1402,6 +1411,7 @@ impl Server {
             .saturating_mul(4)
             .min(4096);
         let state = Arc::new(HttpState {
+            request_priority,
             first_response: Arc::new(latency::FirstResponseSamples::default()),
             log_to_stderr: config.log_to_stderr,
             runtime: runtime.clone(),
@@ -3280,6 +3290,7 @@ pub(crate) fn test_pure_diffusion_http_state(
     shutdown_tx: watch::Sender<bool>,
 ) -> HttpState {
     HttpState {
+        request_priority: false,
         first_response: Arc::new(latency::FirstResponseSamples::default()),
         log_to_stderr: false,
         runtime: ServingRuntime::Diffusion(runtime),

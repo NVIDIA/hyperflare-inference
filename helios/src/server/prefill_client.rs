@@ -1306,6 +1306,7 @@ mod tests {
             prefix_handoff: None,
             prederived_cache_salt: None,
             cohort: cohort_a,
+            service_tier: Default::default(),
         };
         assert!(
             prompt
