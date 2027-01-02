@@ -137,14 +137,15 @@ def metrics(url):
         client.close()
 
 
-def trial(url, bodies, duration):
+def trial(url, bodies, duration, *, requests_per_lane=None):
     before_metrics = metrics(url)
     barrier = threading.Barrier(len(bodies) + 1)
     deadline = [0.0]
     def worker(lane, body):
         results = []
         barrier.wait()
-        while time.perf_counter() < deadline[0]:
+        while (len(results) < requests_per_lane if requests_per_lane is not None
+               else time.perf_counter() < deadline[0]):
             row = request(url, body, stream=True)
             row['lane'] = lane
             results.append(row)
@@ -152,7 +153,7 @@ def trial(url, bodies, duration):
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(bodies)) as pool:
         jobs = [pool.submit(worker, lane, body) for lane, body in enumerate(bodies)]
         start = time.perf_counter()
-        deadline[0] = start + duration
+        deadline[0] = start + (duration or 0)
         barrier.wait()
         rows = [row for job in jobs for row in job.result()]
     elapsed = time.perf_counter() - start
@@ -183,6 +184,10 @@ def main():
     parser.add_argument('--seconds', type=float, default=120)
     parser.add_argument('--warmup-seconds', type=float, default=30)
     parser.add_argument('--trials', type=int, default=5)
+    parser.add_argument('--idle-seconds', type=float,
+                        help='Pause before each measured burst after all previous streams finish.')
+    parser.add_argument('--requests-per-lane', type=int,
+                        help='Requests per lane in each idle-mode burst (default: 1).')
     parser.add_argument('--expected-cached-prompt-tokens', type=int)
     parser.add_argument('--pair-index', type=int)
     parser.add_argument('--variant', choices=('baseline', 'candidate'))
@@ -190,6 +195,10 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--reuse-requests', type=Path, help='Read identical requests from a previous measurement JSONL file.')
     args = parser.parse_args()
+    if args.idle_seconds is not None and (not math.isfinite(args.idle_seconds) or args.idle_seconds <= 0):
+        parser.error('--idle-seconds must be finite and positive')
+    if args.requests_per_lane is not None and (args.idle_seconds is None or args.requests_per_lane < 1):
+        parser.error('--requests-per-lane requires --idle-seconds and must be positive')
     concurrencies = [int(c) for c in args.concurrency.split(',')]
     if args.reuse_requests:
         with args.reuse_requests.open() as previous:
@@ -208,7 +217,15 @@ def main():
             if args.warmup_seconds:
                 trial(args.base_url, bodies[:concurrency], args.warmup_seconds)
             for repetition in range(args.trials):
-                result = trial(args.base_url, bodies[:concurrency], args.seconds)
+                if args.idle_seconds is None:
+                    result = trial(args.base_url, bodies[:concurrency], args.seconds)
+                else:
+                    pause_started = time.perf_counter()
+                    time.sleep(args.idle_seconds)
+                    result = trial(args.base_url, bodies[:concurrency], None,
+                                   requests_per_lane=args.requests_per_lane or 1)
+                    result['idle_seconds_before_burst'] = min(
+                        row['started'] for row in result['rows']) - pause_started
                 result['prompt_geometry_valid'] = result['prompt_token_counts'] == [args.prompt_tokens]
                 result['cache_condition_valid'] = (args.expected_cached_prompt_tokens is None
                     or result['cached_prompt_token_counts'] == [args.expected_cached_prompt_tokens])
