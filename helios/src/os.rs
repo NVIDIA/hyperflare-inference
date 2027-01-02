@@ -7,6 +7,9 @@
 
 pub(crate) use flare_eos::*;
 
+#[cfg(any(feature = "runtime-core", feature = "server"))]
+pub(crate) mod file_lock;
+
 /// Process-wide once-cell whose initialization stays retryable on transient errors.
 /// Each static owns its own cold-path mutex so nested caches (driver wrappers calling
 /// `cuda_library()`) form a strict lock hierarchy without re-entering the same lock.
