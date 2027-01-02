@@ -1695,7 +1695,8 @@ Ollama `capabilities`, and `"audio-speech"` in mDNS `protocols`.
   multipart fields and oversized bodies. Uploaded references are resampled to
   the core's `audio_input` geometry and stored under `--audio-voices-dir`
   (`[paths].audio_voices_dir`, default `~/.cache/flare/voices`) as `<id>.json`
-  and `<id>.wav` (bounded by 256 voices and 1 GiB aggregate WAV bytes). `DELETE`
+  and `<id>.wav` (bounded by 256 voices, 1 GiB aggregate WAV and metadata bytes,
+  256-byte voice names, and 16 KiB `ref_text`). `DELETE`
   accepts a voice ID or name, removes both files, and returns
   `{"id": "...", "object": "audio.voice.deleted", "deleted": true}` or HTTP 404.
 
