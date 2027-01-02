@@ -3551,6 +3551,151 @@ fn connect_validates_blob_addresses_rkeys_lanes_psns_and_peer_gid() {
 }
 
 #[test]
+fn concurrent_stop_waits_for_worker_thread_exit() {
+    let slot_bytes = ((RING_WINDOW + 1) * RING_CHUNK_BYTES) as u64;
+    let cluster = MockCluster::new_with_abi(
+        RoceSeqAbi::V16U64,
+        4,
+        1,
+        slot_bytes,
+        0,
+        0,
+        Some(false),
+        None,
+        None,
+        false,
+        0,
+    );
+    for r in 1..4 {
+        cluster.proxies[r].stop();
+    }
+    ring_doorbell_for_op(&cluster, 0, 1, KIND_ONESHOT, slot_bytes as u32, 0, 0);
+    wait_until(
+        || cluster.fabric.total_posted_ops() >= RING_WINDOW * 3,
+        "proxy did not fill RING_WINDOW",
+    );
+    let gate = cluster.fabric.install_poll_cq_gate();
+    wait_until(
+        || gate.0.load(Ordering::Acquire),
+        "proxy did not park inside poll_cq",
+    );
+
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| cluster.proxies[0].stop());
+        wait_until(
+            || !cluster.proxies[0].is_running(),
+            "first stop() did not clear running",
+        );
+        std::thread::sleep(Duration::from_millis(20));
+
+        let t2 = s.spawn(|| {
+            cluster.proxies[0].stop();
+            let _ = tx2.send(());
+        });
+        let returned_early = rx2.recv_timeout(Duration::from_millis(100)).is_ok();
+        gate.1.store(true, Ordering::Release);
+        t2.join().unwrap();
+        assert!(
+            !returned_early,
+            "concurrent RoceProxy::stop() returned while flare-roce worker was still running"
+        );
+    });
+}
+
+#[test]
+fn start_detects_panicked_worker_thread_instead_of_returning_ok() {
+    let cluster = MockCluster::new(2, 1, 64 * 1024, 0, 0, None, None, None, false);
+    cluster.proxies[0].stop();
+    cluster.proxies[1].stop();
+    cluster.proxies[0].inject_panicked_worker_for_test();
+
+    let err = cluster.proxies[0]
+        .start()
+        .expect_err("start() must reject a panicked worker thread");
+    assert!(err.contains("panicked"), "{err}");
+    assert!(cluster.proxies[0].failed());
+    let retry_err = cluster.proxies[0]
+        .start()
+        .expect_err("repeated start() after worker panic must remain failed");
+    assert!(retry_err.contains("panicked"), "{retry_err}");
+}
+
+#[test]
+fn stop_latches_panicked_worker_and_rejects_subsequent_start_and_pause_and_drain() {
+    let cluster = MockCluster::new(2, 1, 64 * 1024, 0, 0, None, None, None, false);
+    cluster.proxies[0].stop();
+    cluster.proxies[1].stop();
+    cluster.proxies[0].inject_panicked_worker_for_test();
+
+    cluster.proxies[0].stop();
+    assert!(cluster.proxies[0].failed());
+    assert!(
+        cluster.proxies[0].error().contains("panicked"),
+        "{}",
+        cluster.proxies[0].error()
+    );
+
+    let start_err = cluster.proxies[0]
+        .start()
+        .expect_err("start() after stop() observed panic must fail closed");
+    assert!(start_err.contains("panicked"), "{start_err}");
+    let pause_err = cluster.proxies[0]
+        .pause_and_drain()
+        .expect_err("pause_and_drain() after stop() observed panic must fail closed");
+    assert!(pause_err.contains("panicked"), "{pause_err}");
+}
+
+#[test]
+fn start_rejects_cleanly_failed_worker_and_stays_failed_on_retry() {
+    let cluster = MockCluster::new(2, 1, 64 * 1024, 0, 0, None, None, None, false);
+    cluster.proxies[1].stop();
+    // Ring doorbell with an unknown op kind so `run_loop` latches `failed = true` and exits cleanly.
+    ring_doorbell_for_op(&cluster, 0, 1, 255, 64, 0, 0);
+    wait_until(
+        || cluster.proxies[0].failed(),
+        "proxy did not latch failure on invalid op kind",
+    );
+    let expected = cluster.proxies[0].error();
+    assert!(!expected.is_empty());
+
+    let err1 = cluster.proxies[0]
+        .start()
+        .expect_err("start() must reject a failed worker even during exit teardown");
+    assert_eq!(err1, expected);
+    assert!(cluster.proxies[0].failed());
+
+    let err2 = cluster.proxies[0]
+        .start()
+        .expect_err("repeated start() must not clear failed latch or resurrect failed proxy");
+    assert_eq!(err2, expected);
+    assert!(cluster.proxies[0].failed());
+}
+
+#[test]
+fn concurrent_stop_and_start_serialize_without_deadlock() {
+    let cluster = MockCluster::new(2, 1, 64 * 1024, 0, 0, None, None, None, false);
+    cluster.proxies[1].stop();
+    for _ in 0..32 {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let t_stop = s.spawn(|| {
+                barrier.wait();
+                cluster.proxies[0].stop();
+            });
+            let t_start = s.spawn(|| {
+                barrier.wait();
+                cluster.proxies[0].start().unwrap();
+            });
+            t_stop.join().unwrap();
+            t_start.join().unwrap();
+        });
+    }
+    cluster.proxies[0].stop();
+    assert!(!cluster.proxies[0].failed());
+}
+
+#[test]
 fn connect_validates_ring_addr_overflow_and_ring_rkey_and_five_endpoint_topology() {
     use crate::execution::roce_fabric::{Fabric, Links, Shape, decode};
 
