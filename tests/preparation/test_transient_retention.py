@@ -266,6 +266,7 @@ def _make_stub_storage(monkeypatch, *, pool_scope=None):
     storage = CoreStorage.__new__(CoreStorage)
     storage.device, storage.rank, storage.world = 0, 0, 1
     storage.pool, storage.numeric_storage = object(), NumericStorage()
+    monkeypatch.setattr(torch.cuda, "device", lambda device=None: nullcontext())
     monkeypatch.setattr(
         torch.cuda,
         "use_mem_pool",
@@ -375,6 +376,7 @@ def test_transient_exit_asserts_no_pinned_allocations(monkeypatch):
     storage._preparation_pools = set()
     storage.seal_low_window = lambda: cleaned.append('seal')
 
+    monkeypatch.setattr(torch.cuda, 'device', lambda device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, 'MemPool', FakePool)
     monkeypatch.setattr(torch.cuda, 'use_mem_pool', lambda pool, device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda device: cleaned.append('sync'))
@@ -439,6 +441,7 @@ def test_retained_storage_uses_distinct_reentrant_preparation_pool(monkeypatch):
         entered.append((pool.id, device))
         yield
 
+    monkeypatch.setattr(torch.cuda, 'device', lambda device=None: nullcontext())
     monkeypatch.setattr(torch.cuda, 'MemPool', FakePool)
     monkeypatch.setattr(torch.cuda, 'use_mem_pool', fake_use_mem_pool)
 

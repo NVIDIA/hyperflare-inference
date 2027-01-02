@@ -762,9 +762,11 @@ def test_trial_graph_pool_registers_and_blocks_premature_workspace_clear(monkeyp
             self.id = (0, 99)
 
     allocator_token = object()
+    monkeypatch.setattr(torch.cuda, "device", lambda dev=None: nullcontext())
     monkeypatch.setattr(torch.cuda, "MemPool", _FakeMemPool)
 
     storage = object.__new__(core_storage.CoreStorage)
+    storage.device = 0
     storage._allocator = SimpleNamespace(allocator=lambda: allocator_token)
     storage._preparation_pools = set()
     storage._trial_graph_pools = set()

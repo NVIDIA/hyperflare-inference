@@ -58,6 +58,10 @@ def packed_storage(monkeypatch):
     def fake_current_stream(device=None):
         assert device == storage.device
         return SimpleNamespace(cuda_stream=0x1234)
+    def fake_device(device=None):
+        assert device == storage.device
+        return nullcontext()
+    monkeypatch.setattr(torch.cuda, "device", fake_device)
     monkeypatch.setattr(torch.cuda, "current_stream", fake_current_stream)
     storage.cuda, storage.granularity, storage.gpudirect = memory, 128, True
     storage.DEVICE_BASE = memory.address
