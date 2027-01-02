@@ -174,6 +174,22 @@ name on candidates blocks duplicate launch.
 reachable, refuse selected running ranks, keep cached cores, and require agent `REMOVE`
 support.
 
+### Independent video servers
+
+Run a single-host video core in separate groups to process different clips
+concurrently. Give each group a distinct job directory on its serving host.
+These commands use paired nodes `east` and `west` and a single-GPU core.
+
+```sh
+flare orbit run "$CORE" --nodes east --name video-east --persistent --detach --video-dir /srv/videos/east
+flare orbit run "$CORE" --nodes west --name video-west --persistent --detach --video-dir /srv/videos/west
+```
+
+Each rank zero resolves `--video-dir` locally. Omitting it preserves the saved
+group option or the serving host's default. The client selects a ready server
+for each submission and sends status, content and delete requests to the same
+server. Each server recovers and expires its own files.
+
 ### GPUs and groups
 
 Agents own rank processes across controller disconnect, sleep, or crash. Ctrl-C in attached

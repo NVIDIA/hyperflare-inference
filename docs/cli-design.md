@@ -423,6 +423,8 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
   `--allow-origin` to rank zero. `--video-dir PATH` sets
   the directory storing `/v1/videos` job records and completed MP4 files
   (default: `[paths].video_dir`, else `~/.cache/flare/videos`).
+  `flare orbit run --video-dir PATH` forwards the path to rank zero for
+  resolution on the serving host.
   `--audio-voices-dir PATH` sets the directory storing `/v1/audio/voices`
   uploaded reference metadata and WAV files (default: `[paths].audio_voices_dir`,
   else `~/.cache/flare/voices`). `--adapter-dir PATH` (repeatable on `flare run`
