@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Relaxed, Release},
+        },
     },
     time::Instant,
 };
@@ -135,7 +138,7 @@ pub(super) struct Job {
     total: u32,
     outputs: Arc<Mutex<Outputs>>,
     admitted_ns: AtomicU64,
-    pub(super) expected_video_ns: Option<u64>,
+    expected_video_ns: Option<u64>,
     encoded: AtomicBool,
     decoded: AtomicBool,
     finished: AtomicBool,
@@ -154,12 +157,17 @@ impl Job {
     pub fn admitted(&self) {
         let now = self.elapsed_ns();
         self.progress_ns.store(now, Relaxed);
-        self.admitted_ns.store(now, Relaxed);
+        self.admitted_ns.store(now, Release);
     }
 
-    pub(super) fn service_ns(&self) -> Option<u64> {
-        let start = self.admitted_ns.load(Relaxed);
-        (start != 0).then(|| self.elapsed_ns().saturating_sub(start))
+    fn service_ns(&self, elapsed: u64) -> Option<u64> {
+        let start = self.admitted_ns.load(Acquire);
+        (start != 0).then(|| elapsed.saturating_sub(start))
+    }
+
+    pub(super) fn video_timing(&self) -> Option<(u64, u64)> {
+        let expected = self.expected_video_ns?;
+        Some((self.service_ns(self.elapsed_ns())?, expected))
     }
 
     // Only the model worker writes diffusion progress. It never locks the registry.
@@ -167,14 +175,14 @@ impl Job {
         let now = self.elapsed_ns();
         let previous = self.progress_ns.swap(now, Relaxed);
         match kind {
-            GraphKind::DiffusionEncode => self.encoded.store(true, Relaxed),
+            GraphKind::DiffusionEncode => self.encoded.store(true, Release),
             GraphKind::DiffusionDenoise => {
                 if steps > 1 {
                     self.step_ns.store(now.saturating_sub(previous), Relaxed);
                 }
-                self.steps.store(steps.into(), Relaxed);
+                self.steps.store(steps.into(), Release);
             }
-            GraphKind::DiffusionDecode => self.decoded.store(true, Relaxed),
+            GraphKind::DiffusionDecode => self.decoded.store(true, Release),
             _ => {}
         }
     }
@@ -199,6 +207,10 @@ impl Job {
     }
 
     pub fn finish(&self) {
+        self.finish_at(self.elapsed_ns());
+    }
+
+    fn finish_at(&self, elapsed: u64) {
         let mut outputs = self.outputs.lock().unwrap_or_else(|e| e.into_inner());
         if self.finished.swap(true, Relaxed) {
             return;
@@ -216,21 +228,25 @@ impl Job {
         totals.last = Some((self.observe(), Instant::now()));
         if let Output::Diffusion { resolution, .. } = self.output
             && matches!(resolution.output_kind, DiffusionOutputKind::Video { .. })
-            && let Some(ns) = self.service_ns().filter(|&ns| ns > 0)
+            && let Some(ns) = self.service_ns(elapsed).filter(|&ns| ns > 0)
         {
             outputs.last_video = Some((self.output, self.total, ns));
         }
     }
 
     pub(super) fn observe(&self) -> Observation {
-        let steps = self.steps.load(Relaxed);
+        // Read in reverse publication order. Seeing decode also makes the worker's
+        // last step visible, and seeing a step makes encode and admission visible.
+        let decoded = self.decoded.load(Acquire);
+        let steps = self.steps.load(Acquire);
+        let encoded = self.encoded.load(Acquire);
         let stage = match self.output {
             Output::Speech { .. } => Stage::Speech,
             Output::Transcript { .. } => Stage::Transcribe,
-            Output::Diffusion { .. } if self.admitted_ns.load(Relaxed) == 0 => Stage::Queued,
-            Output::Diffusion { .. } if self.decoded.load(Relaxed) => Stage::Finalizing,
+            Output::Diffusion { .. } if self.admitted_ns.load(Acquire) == 0 => Stage::Queued,
+            Output::Diffusion { .. } if decoded => Stage::Finalizing,
             Output::Diffusion { .. } if steps >= self.total.into() => Stage::Decode,
-            Output::Diffusion { .. } if self.encoded.load(Relaxed) => Stage::Denoise,
+            Output::Diffusion { .. } if encoded => Stage::Denoise,
             Output::Diffusion {
                 conditioned: true, ..
             } => Stage::Conditioning,
@@ -433,8 +449,8 @@ impl HttpState {
 }
 
 #[cfg(test)]
-pub(super) fn test_video_job() -> Arc<Job> {
-    MediaMetrics::default().begin(
+pub(super) fn test_video_job(media: &MediaMetrics) -> Arc<Job> {
+    media.begin(
         Output::Diffusion {
             resolution: DiffusionResolution {
                 width: 640,
@@ -466,16 +482,19 @@ mod tests {
     #[test]
     fn video_estimate_uses_only_a_finished_matching_output_and_excludes_queue_time() {
         let media = MediaMetrics::default();
-        let output = test_video_job().output;
-        let first = media.begin(output, Instant::now() - Duration::from_secs(100), 8);
-        assert_eq!(first.service_ns(), None);
-        first.admitted();
-        let queued = media.begin(output, Instant::now(), 8);
-        first.finish();
+        let first = test_video_job(&media);
+        let output = first.output;
+        assert_eq!(first.service_ns(100), None);
+        first.admitted_ns.store(100, Release);
+        let queued = test_video_job(&media);
+        first.finish_at(170);
+        first.finish_at(240);
         assert_eq!(queued.expected_video_ns, None);
-        let next = media.begin(output, Instant::now(), 8);
-        let measured = next.expected_video_ns.unwrap();
-        assert!(measured > 0 && measured < 100_000_000_000);
+        let next = test_video_job(&media);
+        assert_eq!(next.expected_video_ns, Some(70));
+        assert_eq!(next.video_timing(), None);
+        next.admitted();
+        assert_eq!(next.video_timing().unwrap().1, 70);
         assert_eq!(media.begin(output, Instant::now(), 4).expected_video_ns, None);
         let Output::Diffusion { resolution, .. } = output else { unreachable!() };
         let edit = Output::Diffusion { resolution, conditioned: true };

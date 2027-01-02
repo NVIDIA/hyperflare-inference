@@ -118,6 +118,15 @@ struct ActiveVideoJob {
     deleted: Arc<AtomicBool>,
 }
 
+fn timed_progress(elapsed: u64, expected: u64) -> (u8, Option<u64>) {
+    let percent = (u128::from(elapsed) * 100 / u128::from(expected)).min(99) as u8;
+    let remaining = expected
+        .checked_sub(elapsed)
+        .filter(|&ns| ns > 0)
+        .map(|ns| ns.div_ceil(1_000_000_000));
+    (percent, remaining)
+}
+
 impl ActiveVideoJob {
     fn view(&self) -> VideoJobView {
         let mut record = self.record.clone();
@@ -125,19 +134,15 @@ impl ActiveVideoJob {
         let mut remaining = None;
         if sample.stage != Stage::Queued {
             record.status = VideoJobStatus::InProgress;
-            record.progress = match (self.job.service_ns(), self.job.expected_video_ns) {
-                (Some(elapsed), Some(expected)) => {
-                    remaining = expected.checked_sub(elapsed)
-                        .filter(|&ns| ns > 0)
-                        .map(|ns| ns.div_ceil(1_000_000_000));
-                    (u128::from(elapsed) * 100 / u128::from(expected)).min(99) as u8
-                }
+            (record.progress, remaining) = match self.job.video_timing() {
+                Some((elapsed, expected)) => timed_progress(elapsed, expected),
                 // Without a prior duration, count completed encode and denoise graphs.
                 // Reserve the decode unit until the MP4 and its metadata are published.
-                _ if matches!(sample.stage, Stage::Denoise | Stage::Decode | Stage::Finalizing) => {
-                    ((sample.steps + 1) * 100 / (u64::from(sample.total) + 2)).min(99) as u8
+                None if matches!(sample.stage, Stage::Denoise | Stage::Decode | Stage::Finalizing) => {
+                    let percent = (sample.steps + 1) * 100 / (u64::from(sample.total) + 2);
+                    (percent.min(99) as u8, None)
                 }
-                _ => 0,
+                None => (0, None),
             };
         }
         VideoJobView {
@@ -384,12 +389,16 @@ impl VideoStore {
         // is retired and subtracts the recorded on-disk bytes cleanly.
         let completed = {
             let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            if deleted.load(Ordering::Acquire) || active.remove(id).is_none() {
-                false
-            } else {
+            if !deleted.load(Ordering::Acquire)
+                && let Some(entry) = active.remove(id)
+            {
+                // A reader that sees completion must also see the timing for its next job.
+                entry.job.finish();
                 self.completed_jobs.fetch_add(1, Ordering::Relaxed);
                 self.record_written_bytes(mp4_bytes.len() as u64 + json_bytes as u64);
                 true
+            } else {
+                false
             }
         };
 
@@ -1737,7 +1746,6 @@ async fn drive_video_job(
     let bg_store = store.clone();
     let bg_id = id.clone();
     let bg_deleted = deleted.clone();
-    let job = generation.job.clone();
     let mux_metrics = _ingress.state.as_ref().map(|s| s.runtime.metrics_handle());
     let bg_res = tokio::task::spawn_blocking(move || {
         let mux_started_ns = super::observation::monotonic_ns();
@@ -1755,7 +1763,6 @@ async fn drive_video_job(
                         metrics.observe_video_mux(elapsed_ns);
                     }
                     bg_store.maybe_sweep();
-                    job.finish();
                 }
             }
             Err(err) => bg_store.fail_job(&bg_id, "mux_failed", err.to_string(), &bg_deleted),
@@ -2118,7 +2125,20 @@ mod tests {
     use super::*;
     use crate::model::{Modality, contract::OutputKind};
 
-    use super::super::media::test_video_job as video_job;
+    use super::super::media::{MediaMetrics, test_video_job};
+
+    fn video_job() -> Arc<Job> {
+        test_video_job(&MediaMetrics::default())
+    }
+
+    #[test]
+    fn timed_progress_rounds_remaining_seconds_up_and_waits_for_publication() {
+        assert_eq!(timed_progress(23_310_000_000, 69_630_000_000), (33, Some(47)));
+        assert_eq!(timed_progress(0, 1_000_000_000), (0, Some(1)));
+        assert_eq!(timed_progress(99, 100), (99, Some(1)));
+        assert_eq!(timed_progress(100, 100), (99, None));
+        assert_eq!(timed_progress(u64::MAX, 1), (99, None));
+    }
 
     fn test_video_caps() -> CoreCapabilities {
         CoreCapabilities {
@@ -2246,7 +2266,8 @@ mod tests {
             completed_at: None,
             error: None,
         };
-        let job = video_job();
+        let media = MediaMetrics::default();
+        let job = test_video_job(&media);
         let del1 = reopened
             .register_active(
                 rec1,
@@ -2263,7 +2284,13 @@ mod tests {
         assert_eq!(view["completed_steps"], 8);
         assert_eq!(view["progress"], 90);
         assert!(view.get("estimated_seconds_remaining").is_none());
+        job.completed(crate::execution::GraphKind::DiffusionDecode, 8);
+        let finalizing = reopened.get("vid_old").unwrap().live.unwrap();
+        assert_eq!(finalizing.stage, Stage::Finalizing);
+        assert_eq!(finalizing.completed_steps, 8);
+        assert_eq!(media.snapshot().videos_ready, 0);
         assert!(reopened.persist_completed_job("vid_old", &vec![0u8; 700], &del1));
+        assert_eq!(media.snapshot().videos_ready, 1);
         reopened.maybe_sweep();
         std::thread::sleep(Duration::from_millis(20));
 
