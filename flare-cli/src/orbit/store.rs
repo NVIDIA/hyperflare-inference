@@ -54,6 +54,36 @@ fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
 }
 
+/// Create a missing directory with owner-only permissions (`0700`), leaving any
+/// pre-existing directory's mode and ownership untouched.
+fn create_private_dir_if_missing(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a directory", path.display()),
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    if let Some(ancestor) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(ancestor)?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Atomically create a secret file with mode `0600` before writing any bytes, eliminating any
 /// window where another local user could open the temporary file before `chmod`.
 pub(crate) fn atomic_write_private(
@@ -64,16 +94,20 @@ pub(crate) fn atomic_write_private(
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let parent = path.parent().ok_or("secret path has no parent directory")?;
-    if protect_parent {
-        ensure_private_dir(parent)?;
-    } else {
-        fs::create_dir_all(parent)?;
-    }
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or("secret path has no filename")?;
+    let parent = match path.parent() {
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
+        None => return Err("secret path has no parent directory".into()),
+    };
+    if protect_parent {
+        create_private_dir_if_missing(parent)?;
+    } else {
+        fs::create_dir_all(parent)?;
+    }
     let nonce = hex(&super::random(8)?);
     let temporary = parent.join(format!(".{name}.tmp.{}.{nonce}", std::process::id()));
     let write_result = (|| -> Result<(), Failure> {
@@ -994,6 +1028,136 @@ rank_zero = ["--port", "8080", "--scheduler-terminal-value", "256", "--scheduler
         assert_eq!(
             group.rank_zero,
             vec!["--port", "8080", "--host", "0.0.0.0"]
+        );
+    }
+
+    #[test]
+    fn atomic_write_private_preserves_existing_parent_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let key_path = temp.path().join("controller.key");
+
+        let created = Key::load_or_create(&key_path).unwrap();
+        let reloaded = Key::load_or_create(&key_path).unwrap();
+        assert_eq!(created.public(), reloaded.public());
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(temp.path()).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "existing parent directory permissions must not be overwritten"
+        );
+    }
+
+    #[test]
+    fn atomic_write_private_creates_missing_nested_parent_with_0700() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let nested = temp.path().join("nested");
+        let leaf = nested.join("keys");
+        let key_path = leaf.join("controller.key");
+
+        Key::load_or_create(&key_path).unwrap();
+        assert_eq!(
+            fs::metadata(temp.path()).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&leaf).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn atomic_write_private_handles_bare_relative_filenames_without_mutating_cwd() {
+        struct RemoveFileOnDrop(PathBuf);
+        impl Drop for RemoveFileOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let nonce = hex(&super::super::random(6).unwrap());
+        let key_path = PathBuf::from(format!(
+            ".orbit-bare-key-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        let orbit_path = PathBuf::from(format!(
+            ".orbit-bare-state-{}-{nonce}.toml",
+            std::process::id()
+        ));
+        assert_eq!(key_path.parent(), Some(Path::new("")));
+        assert_eq!(orbit_path.parent(), Some(Path::new("")));
+        let _key_guard = RemoveFileOnDrop(key_path.clone());
+        let _orbit_guard = RemoveFileOnDrop(orbit_path.clone());
+
+        let cwd_mode_before = fs::metadata(".").unwrap().permissions().mode() & 0o777;
+
+        let created = Key::load_or_create(&key_path).unwrap();
+        let reloaded = Key::load_or_create(&key_path).unwrap();
+        assert_eq!(created.public(), reloaded.public());
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        Orbit::default().save(&orbit_path).unwrap();
+        assert_eq!(
+            fs::metadata(&orbit_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(".").unwrap().permissions().mode() & 0o777,
+            cwd_mode_before,
+            "writing bare relative paths must not change current working directory permissions"
+        );
+    }
+
+    #[test]
+    fn atomic_write_private_rejects_file_as_parent_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let file_parent = temp.path().join("not-a-dir");
+        fs::write(&file_parent, b"plain file").unwrap();
+
+        let result = atomic_write_private(&file_parent.join("controller.key"), b"secret", true);
+        assert!(
+            result.is_err(),
+            "regular file at parent path must fail instead of succeeding"
+        );
+    }
+
+    #[test]
+    fn atomic_write_private_succeeds_in_shared_temp_dir() {
+        struct RemoveFileOnDrop(PathBuf);
+        impl Drop for RemoveFileOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let nonce = hex(&super::super::random(6).unwrap());
+        let key_path = std::env::temp_dir().join(format!(
+            ".orbit-shared-tmp-key-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        let _guard = RemoveFileOnDrop(key_path.clone());
+
+        let created = Key::load_or_create(&key_path).unwrap();
+        let reloaded = Key::load_or_create(&key_path).unwrap();
+        assert_eq!(created.public(), reloaded.public());
+        assert_eq!(
+            fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }
