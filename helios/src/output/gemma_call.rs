@@ -338,6 +338,7 @@ impl super::tagged::ToolDialect for GemmaCall {
             Candidate::Complete(calls) => Ok(calls),
             Candidate::IncompleteValue => Err("unterminated tool call string".into()),
             Candidate::InJsonString => Err("incomplete JSON argument".into()),
+            Candidate::RawContent => Err("malformed tool call".into()),
         }
     }
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
@@ -354,6 +355,7 @@ impl super::tagged::ToolDialect for GemmaCall {
             Candidate::Complete(calls) => Ok(calls),
             Candidate::IncompleteValue => Err("unterminated tool call string".into()),
             Candidate::InJsonString => Err("incomplete JSON argument".into()),
+            Candidate::RawContent => Err("malformed tool call".into()),
         }
     }
 }

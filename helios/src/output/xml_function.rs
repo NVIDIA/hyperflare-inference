@@ -446,6 +446,7 @@ impl ToolDialect for XmlFunctionElements {
             Candidate::Complete(calls) => Ok(calls),
             Candidate::InJsonString => Err("incomplete JSON parameter".into()),
             Candidate::IncompleteValue => Err("unterminated XML <param> value".into()),
+            Candidate::RawContent => Err("malformed XML tool call".into()),
         }
     }
 

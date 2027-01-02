@@ -132,6 +132,7 @@ fn parse_tool(
         Candidate::Complete(calls) => Ok(calls),
         Candidate::InJsonString => Err("incomplete JSON parameter".into()),
         Candidate::IncompleteValue => Err("unterminated tool parameter value".into()),
+        Candidate::RawContent => Err("malformed tool call".into()),
     }
 }
 
