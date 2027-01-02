@@ -1626,7 +1626,8 @@ Enabled on cores whose `CoreCapabilities` declare `video` output
   Content`, and `416 Range Not Satisfiable`). Returns `409 Conflict` while the
   job is still queued or running.
 - **`DELETE /v1/videos/{id}`.** Cancels an active job if still running and
-  deletes its on-disk metadata and MP4 file, returning
+  removes its on-disk metadata and MP4 file. Already submitted GPU work
+  drains before the runtime reuses its resources. The response is
   `{"id": "...", "object": "video.deleted", "deleted": true}`.
 - **Filesystem index and retention.** Jobs and completed MP4 files are indexed
   on disk under `--video-dir` (`[paths].video_dir`, default

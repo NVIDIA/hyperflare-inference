@@ -1554,7 +1554,8 @@ async fn register_and_spawn_video_job(
         state: activity_state,
         _ingress: ingress,
     };
-    let cancel_flag = Arc::new(AtomicBool::new(false));
+    // DELETE must reach the worker even when the async driver has not polled its wakeup.
+    let cancel_flag = generation.cancelled_handle();
     let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<Result<()>>();
     let job_id = record.id.clone();
@@ -1698,6 +1699,9 @@ async fn drive_video_job(
     let job = generation.job.clone();
     let mux_metrics = _ingress.state.as_ref().map(|s| s.runtime.metrics_handle());
     let bg_res = tokio::task::spawn_blocking(move || {
+        if bg_deleted.load(Ordering::Acquire) {
+            return;
+        }
         let mux_started_ns = super::observation::monotonic_ns();
         let audio = video.audio.as_ref().map(|a| tinymp4::AudioPcmF32 {
             sample_rate: a.sample_rate,
