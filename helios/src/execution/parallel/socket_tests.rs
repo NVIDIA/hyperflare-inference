@@ -5482,3 +5482,213 @@ fn peer_apply_adapter_non_base_all_reject_rolls_peers_back_to_base_and_drain_poi
     let shutdown1 = t1.join().unwrap();
     assert!(shutdown1.error.is_some());
 }
+
+#[test]
+fn peer_level2_sleep_partial_rollback_reconciles_all_peers_to_base_and_poisons_on_restore_failure() {
+    use crate::execution::{
+        AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+        ResolvedAdapter, SleepController, SleepLevel, SleepOutcome, SleepStatus, WakeOutcome,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct PartialPeerSleep {
+        reject_sleep: AtomicBool,
+        sleeping: Mutex<Option<SleepLevel>>,
+    }
+
+    impl SleepController for PartialPeerSleep {
+        fn validate(&self, _level: SleepLevel) -> Result<()> {
+            Ok(())
+        }
+        fn status(&self) -> SleepStatus {
+            let level = *self.sleeping.lock().unwrap();
+            SleepStatus {
+                is_sleeping: level.is_some(),
+                level: level.map(SleepLevel::as_u8),
+                ..Default::default()
+            }
+        }
+        fn sleep(&self, level: SleepLevel) -> Result<SleepOutcome> {
+            if self.reject_sleep.load(Ordering::Acquire) {
+                return Err(Error::admission(
+                    AdmissionError::Capacity,
+                    "simulated peer sleep admission rejection",
+                ));
+            }
+            *self.sleeping.lock().unwrap() = Some(level);
+            Ok(SleepOutcome {
+                level: level.as_u8(),
+                reclaimed_bytes: 1024,
+                kept_mapped_bytes: 0,
+                host_backup_bytes: 0,
+            })
+        }
+        fn wake(&self) -> Result<WakeOutcome> {
+            let prev = self.sleeping.lock().unwrap().take();
+            Ok(WakeOutcome {
+                restored_bytes: if prev.is_some() { 1024 } else { 0 },
+            })
+        }
+    }
+
+    struct TrackingPeerAdapter {
+        active: Mutex<AdapterCohort>,
+        restored_notes: AtomicUsize,
+        fail_base_restore: AtomicBool,
+    }
+
+    impl AdapterController for TrackingPeerAdapter {
+        fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+            Ok(Vec::new())
+        }
+        fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+            Ok(AdapterCohort::base())
+        }
+        fn active_cohort(&self) -> AdapterCohort {
+            self.active.lock().unwrap().clone()
+        }
+        fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+            if target.is_base() && self.fail_base_restore.load(Ordering::Acquire) {
+                return Err(Error::execution(
+                    crate::ExecutionError::Worker,
+                    "simulated peer base-weight restore failure",
+                ));
+            }
+            let mut active = self.active.lock().unwrap();
+            let switched = *active != *target;
+            let restored_base = switched && !active.is_base();
+            *active = target.clone();
+            Ok(AdapterSwitchOutcome {
+                switched,
+                restored_base,
+                reloaded_bytes: if switched { 4096 } else { 0 },
+                phases_executed: usize::from(switched),
+                elapsed_ms: 0.1,
+            })
+        }
+        fn note_base_weights_restored(&self) {
+            *self.active.lock().unwrap() = AdapterCohort::base();
+            self.restored_notes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+        id: "a".into(),
+        adapter_name: "a".into(),
+        core_id: [0x11; 32],
+        scale: 1.0,
+    }])
+    .unwrap();
+
+    let manifest = pipelined_manifest();
+    let (r1, p1) = crate::execution::rank_stream::test_pair().unwrap();
+    let (r2, p2) = crate::execution::rank_stream::test_pair().unwrap();
+
+    let peer1_sleep = Arc::new(PartialPeerSleep {
+        reject_sleep: AtomicBool::new(false),
+        sleeping: Mutex::new(None),
+    });
+    let peer2_sleep = Arc::new(PartialPeerSleep {
+        reject_sleep: AtomicBool::new(true),
+        sleeping: Mutex::new(None),
+    });
+    let peer1_adapter = Arc::new(TrackingPeerAdapter {
+        active: Mutex::new(AdapterCohort::base()),
+        restored_notes: AtomicUsize::new(0),
+        fail_base_restore: AtomicBool::new(false),
+    });
+    let peer2_adapter = Arc::new(TrackingPeerAdapter {
+        active: Mutex::new(AdapterCohort::base()),
+        restored_notes: AtomicUsize::new(0),
+        fail_base_restore: AtomicBool::new(false),
+    });
+
+    let m1 = manifest.clone();
+    let s1: Arc<dyn SleepController> = peer1_sleep.clone();
+    let a1: Arc<dyn AdapterController> = peer1_adapter.clone();
+    let t1 = thread::spawn(move || {
+        serve_rank_with_controllers_inner(
+            p1,
+            1,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m1, MockControl::new()),
+            Some(s1),
+            Some(a1),
+        )
+    });
+    let m2 = manifest.clone();
+    let s2: Arc<dyn SleepController> = peer2_sleep.clone();
+    let a2: Arc<dyn AdapterController> = peer2_adapter.clone();
+    let t2 = thread::spawn(move || {
+        serve_rank_with_controllers_inner(
+            p2,
+            2,
+            3,
+            PeerGraphLeases::new(None, Vec::new()),
+            MockEngine::new(m2, MockControl::new()),
+            Some(s2),
+            Some(a2),
+        )
+    });
+
+    let mut coord = ParallelCoordinator::new_with(manifest, vec![r1, r2], move |m| {
+        Ok(MockEngine::new(m, MockControl::new()))
+    })
+    .unwrap();
+
+    // 1. Level-1 partial sleep rollback preserves cohort_a on both peers (Level-1 wake restores
+    //    host backups intact without wiping active adapters).
+    coord
+        .apply_adapter_peers(&cohort_a, Duration::from_secs(30))
+        .unwrap();
+    let l1_err = coord
+        .sleep_peers(SleepLevel::Level1, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(matches!(l1_err, Error::Admission(AdmissionError::Capacity(_))));
+    assert!(coord.poison.is_none());
+    assert_eq!(peer1_adapter.active_cohort(), cohort_a);
+    assert_eq!(peer2_adapter.active_cohort(), cohort_a);
+
+    // 2. Level-2 partial sleep rollback: peer 1 sleeps at Level 2 and wakes onto Base while peer 2
+    //    rejected sleep on cohort_a. Coordinator must reconcile peer 2 onto Base without poisoning.
+    let l2_err = coord
+        .sleep_peers(SleepLevel::Level2, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(matches!(l2_err, Error::Admission(AdmissionError::Capacity(_))));
+    assert!(coord.poison.is_none());
+    assert_eq!(peer1_adapter.restored_notes.load(Ordering::Acquire), 1);
+    assert_eq!(peer2_adapter.restored_notes.load(Ordering::Acquire), 0);
+    assert_eq!(
+        peer1_adapter.active_cohort(),
+        AdapterCohort::base(),
+        "slept peer 1 must be on Base after Level-2 rollback"
+    );
+    assert_eq!(
+        peer2_adapter.active_cohort(),
+        AdapterCohort::base(),
+        "un-slept peer 2 must be reconciled to Base after Level-2 partial sleep rollback"
+    );
+
+    // 3. Re-apply cohort_a and inject a Base-restore failure on peer 2 during Level-2 rollback ->
+    //    coordinator must fail closed and poison rather than returning recoverable Admission.
+    coord
+        .apply_adapter_peers(&cohort_a, Duration::from_secs(30))
+        .unwrap();
+    peer2_adapter
+        .fail_base_restore
+        .store(true, Ordering::Release);
+    let fatal_err = coord
+        .sleep_peers(SleepLevel::Level2, Duration::from_secs(30))
+        .unwrap_err();
+    assert!(
+        matches!(fatal_err, Error::Execution(_)),
+        "failed Level-2 rollback adapter reconciliation must fail closed: {fatal_err:?}"
+    );
+    assert!(coord.poison.is_some());
+
+    let _ = coord.close();
+    drop(coord);
+    let _ = t1.join().unwrap();
+    let _ = t2.join().unwrap();
+}

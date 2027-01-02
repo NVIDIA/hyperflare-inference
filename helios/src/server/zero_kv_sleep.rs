@@ -202,6 +202,11 @@ pub(crate) trait ZeroKvSleepExecutor {
         current_level: SleepLevel,
         timeout: Duration,
     ) -> Result<Option<WakeOutcome>>;
+    fn apply_adapter_peers(
+        &mut self,
+        target: &crate::execution::AdapterCohort,
+        timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>>;
     fn coordinates_wake_tuning(&self) -> bool;
     fn replay_wake_tuning(&mut self, timeout: Duration) -> Result<()>;
 }
@@ -209,6 +214,7 @@ pub(crate) trait ZeroKvSleepExecutor {
 pub(crate) struct ZeroKvSleepHandles<T> {
     pub(crate) admission_gate: Arc<Mutex<AdmissionGate<T>>>,
     pub(crate) sleep_controller: Arc<OnceLock<Arc<dyn SleepController>>>,
+    pub(crate) adapter_controller: Arc<OnceLock<Arc<dyn crate::execution::AdapterController>>>,
     pub(crate) sleep_state: Arc<Mutex<SleepStatus>>,
     pub(crate) sleep_phase: Arc<AtomicU64>,
     pub(crate) adapter_pause_epoch: Arc<AtomicU64>,
@@ -221,6 +227,7 @@ impl<T> Clone for ZeroKvSleepHandles<T> {
         Self {
             admission_gate: self.admission_gate.clone(),
             sleep_controller: self.sleep_controller.clone(),
+            adapter_controller: self.adapter_controller.clone(),
             sleep_state: self.sleep_state.clone(),
             sleep_phase: self.sleep_phase.clone(),
             adapter_pause_epoch: self.adapter_pause_epoch.clone(),
@@ -376,6 +383,14 @@ impl<T> ZeroKvSleepHandles<T> {
             Ok(peer) => peer,
             Err(err) => {
                 if matches!(err, Error::Admission(_)) {
+                    if level == SleepLevel::Level2 {
+                        super::models::reconcile_level2_sleep_rollback_adapters(
+                            self.adapter_controller.get().map(|c| c.as_ref()),
+                            true,
+                            &err,
+                            |target, timeout| executor.apply_adapter_peers(target, timeout),
+                        )?;
+                    }
                     transition.rollback();
                     admission_pause.reopen();
                 }
@@ -402,6 +417,14 @@ impl<T> ZeroKvSleepHandles<T> {
                                     "sleep rollback failed to wake already-sleeping peers after rank 0 rejected ({err}): {wake_err}"
                                 ),
                             ));
+                        }
+                        if level == SleepLevel::Level2 {
+                            super::models::reconcile_level2_sleep_rollback_adapters(
+                                self.adapter_controller.get().map(|c| c.as_ref()),
+                                false,
+                                &err,
+                                |target, timeout| executor.apply_adapter_peers(target, timeout),
+                            )?;
                         }
                     }
                     transition.rollback();

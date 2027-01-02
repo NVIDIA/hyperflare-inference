@@ -535,6 +535,35 @@ CoordApplyAdapterNonBaseReject(before, after) ==
         !.adapterActive = TRUE,
         !.coordCohort = 0]
 
+\* Starting from a non-base cohort, a recoverable Level-2 sleep rollback wakes a subset of peers
+\* (or all peers when rank zero rejects) onto Base (0) while remaining ranks still hold the prior
+\* non-base cohort. The cluster enters `adapterActive` until symmetric rollback restores all ranks
+\* to Base (0) or poisons fail-closed.
+CoordSleepLevel2PartialRollback(before, after, p) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ ~before.adapterActive
+    /\ before.sleepState = "Awake"
+    /\ before.sleepCycle < MaxSleepCycles
+    /\ before.coordCohort \in {1, 2}
+    /\ p \in Peers
+    /\ after = [before EXCEPT
+        !.sleepCycle = @ + 1,
+        !.adapterActive = TRUE,
+        !.peerCohort[p] = 0]
+
+CoordSleepLevel2Rank0Reject(before, after) ==
+    /\ ClusterIdle(before)
+    /\ ~before.resizeActive
+    /\ ~before.adapterActive
+    /\ before.sleepState = "Awake"
+    /\ before.sleepCycle < MaxSleepCycles
+    /\ before.coordCohort \in {1, 2}
+    /\ after = [before EXCEPT
+        !.sleepCycle = @ + 1,
+        !.adapterActive = TRUE,
+        !.peerCohort = [p \in Peers |-> 0]]
+
 \* Symmetric recoverable adapter rollback restores both rank zero and every peer unconditionally
 \* to Base (0) and clears `adapterActive` without poisoning the coordinator.
 CoordApplyAdapterRollbackBase(before, after) ==
@@ -593,6 +622,8 @@ Next ==
     \/ (\E target \in Cohorts : CoordApplyAdapterOk(state, state', target))
     \/ (\E p \in Peers, target \in {1, 2} : CoordApplyAdapterPartialCommit(state, state', p, target))
     \/ CoordApplyAdapterNonBaseReject(state, state')
+    \/ (\E p \in Peers : CoordSleepLevel2PartialRollback(state, state', p))
+    \/ CoordSleepLevel2Rank0Reject(state, state')
     \/ CoordApplyAdapterRollbackBase(state, state')
     \/ CoordApplyAdapterPoison(state, state')
     \/ UNCHANGED state

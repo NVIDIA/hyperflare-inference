@@ -1930,6 +1930,13 @@ impl<E: DiffusionExecutor> ZeroKvSleepExecutor for DiffusionSleepAdapter<'_, E> 
     ) -> Result<Option<WakeOutcome>> {
         self.0.wake_peers(current_level, timeout)
     }
+    fn apply_adapter_peers(
+        &mut self,
+        target: &AdapterCohort,
+        timeout: Duration,
+    ) -> Result<Option<crate::execution::AdapterSwitchOutcome>> {
+        self.0.apply_adapter_peers(target, timeout)
+    }
     fn coordinates_wake_tuning(&self) -> bool {
         self.0.coordinates_wake_tuning()
     }
@@ -2346,6 +2353,7 @@ impl DiffusionWorker {
         ZeroKvSleepHandles {
             admission_gate: self.admission_gate.clone(),
             sleep_controller: self.sleep_controller.clone(),
+            adapter_controller: self.adapter_controller.clone(),
             sleep_state: self.sleep_state.clone(),
             sleep_phase: self.sleep_phase.clone(),
             adapter_pause_epoch: self.adapter_pause_epoch.clone(),
@@ -2373,6 +2381,8 @@ impl DiffusionWorker {
             if let Some(controller) = self.adapter_controller.get() {
                 controller.note_base_weights_restored();
             }
+        } else if let Some(controller) = self.adapter_controller.get() {
+            self.active_cohort = controller.active_cohort();
         }
         result
     }
@@ -7406,5 +7416,301 @@ pub(crate) mod tests {
             ));
         }
         assert_eq!(pause_epoch.load(Ordering::Acquire) & 1, 0);
+    }
+
+    #[tokio::test]
+    async fn diffusion_sleep_level2_rollback_reconciles_adapter_cohort_and_fails_closed() {
+        use crate::execution::{
+            AdapterCohort, AdapterController, AdapterDescriptor, AdapterSpec, AdapterSwitchOutcome,
+            ResolvedAdapter,
+        };
+
+        struct MockDiffAdapter {
+            active: Mutex<AdapterCohort>,
+            switches: Mutex<Vec<AdapterCohort>>,
+            fail_base: AtomicBool,
+        }
+        impl AdapterController for MockDiffAdapter {
+            fn list_adapters(&self) -> Result<Vec<AdapterDescriptor>> {
+                Ok(Vec::new())
+            }
+            fn resolve_cohort(&self, _requested: &[AdapterSpec]) -> Result<AdapterCohort> {
+                Ok(AdapterCohort::base())
+            }
+            fn active_cohort(&self) -> AdapterCohort {
+                self.active.lock().unwrap().clone()
+            }
+            fn apply_cohort(&self, target: &AdapterCohort) -> Result<AdapterSwitchOutcome> {
+                if target.is_base() && self.fail_base.load(Ordering::Acquire) {
+                    return Err(Error::execution(
+                        ExecutionError::Worker,
+                        "simulated diffusion rank-0 base restore failure",
+                    ));
+                }
+                let mut active = self.active.lock().unwrap();
+                let switched = *active != *target;
+                let restored_base = switched && !active.is_base();
+                *active = target.clone();
+                if switched {
+                    self.switches.lock().unwrap().push(target.clone());
+                }
+                Ok(AdapterSwitchOutcome {
+                    switched,
+                    restored_base,
+                    reloaded_bytes: 0,
+                    phases_executed: usize::from(switched),
+                    elapsed_ms: 0.1,
+                })
+            }
+            fn note_base_weights_restored(&self) {
+                *self.active.lock().unwrap() = AdapterCohort::base();
+            }
+        }
+
+        struct PeerAdapterDiffExecutor {
+            inner: MockDiffusionExecutor,
+            peer_sleep_reject: Arc<AtomicBool>,
+            peer_adapter_targets: Arc<Mutex<Vec<AdapterCohort>>>,
+        }
+        impl DiffusionExecutor for PeerAdapterDiffExecutor {
+            fn can_submit_step(&self, g: usize, e: bool, b: bool) -> bool {
+                self.inner.can_submit_step(g, e, b)
+            }
+            fn next_fence(&self) -> Result<Fence> {
+                self.inner.next_fence()
+            }
+            fn submit_step(
+                &mut self,
+                g: usize,
+                u: &[Upload<'_>],
+                e: bool,
+                b: bool,
+            ) -> Result<Option<Fence>> {
+                self.inner.submit_step(g, u, e, b)
+            }
+            fn poll(&mut self) -> Result<Option<FrameCompletion>> {
+                self.inner.poll()
+            }
+            fn park(&self) -> bool {
+                self.inner.park()
+            }
+            fn outstanding(&self) -> usize {
+                self.inner.outstanding()
+            }
+            fn has_async_transfers(&self) -> bool {
+                false
+            }
+            fn synchronize_idle(&self) -> Result<()> {
+                self.inner.synchronize_idle()
+            }
+            fn validate_peers_sleep(&mut self, level: SleepLevel) -> Result<()> {
+                self.inner.validate_peers_sleep(level)
+            }
+            fn sleep_peers(
+                &mut self,
+                level: SleepLevel,
+                timeout: Duration,
+            ) -> Result<Option<SleepOutcome>> {
+                if self.peer_sleep_reject.load(Ordering::Acquire) {
+                    Err(Error::admission(
+                        AdmissionError::Capacity,
+                        "simulated peer sleep OOM rollback",
+                    ))
+                } else {
+                    self.inner.sleep_peers(level, timeout)
+                }
+            }
+            fn downgrade_peers(&mut self, timeout: Duration) -> Result<Option<SleepOutcome>> {
+                self.inner.downgrade_peers(timeout)
+            }
+            fn wake_peers(
+                &mut self,
+                current_level: SleepLevel,
+                timeout: Duration,
+            ) -> Result<Option<WakeOutcome>> {
+                self.inner.wake_peers(current_level, timeout)
+            }
+            fn apply_adapter_peers(
+                &mut self,
+                target: &AdapterCohort,
+                _timeout: Duration,
+            ) -> Result<Option<AdapterSwitchOutcome>> {
+                self.peer_adapter_targets.lock().unwrap().push(target.clone());
+                Ok(Some(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base: target.is_base(),
+                    reloaded_bytes: 0,
+                    phases_executed: 1,
+                    elapsed_ms: 0.1,
+                }))
+            }
+            fn coordinates_wake_tuning(&self) -> bool {
+                false
+            }
+            fn replay_wake_tuning(&mut self, _timeout: Duration) -> Result<()> {
+                Ok(())
+            }
+            fn close(&mut self) -> Shutdown {
+                self.inner.close()
+            }
+        }
+
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "style".into(),
+            adapter_name: "style".into(),
+            core_id: [0x22; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let peer_sleep_reject = Arc::new(AtomicBool::new(false));
+        let peer_targets = Arc::new(Mutex::new(Vec::new()));
+        let exec_manifest = manifest.clone();
+        let peer_sleep_reject_exec = peer_sleep_reject.clone();
+        let peer_targets_exec = peer_targets.clone();
+        let runtime = DiffusionRuntime::start_with_executor(
+            &manifest,
+            config,
+            8,
+            32,
+            DiffusionPolicyConfig::default(),
+            move || {
+                let mut inner = MockDiffusionExecutor::new(
+                    exec_manifest,
+                    Arc::new(|w, h, _| vec![7u8; (w * h * 3) as usize]),
+                );
+                inner.peer_sleep_outcome = Some(SleepOutcome {
+                    level: 2,
+                    reclaimed_bytes: 1 << 20,
+                    kept_mapped_bytes: 0,
+                    host_backup_bytes: 0,
+                });
+                inner.peer_wake_outcome = Some(WakeOutcome {
+                    restored_bytes: 1 << 20,
+                });
+                Ok(PeerAdapterDiffExecutor {
+                    inner,
+                    peer_sleep_reject: peer_sleep_reject_exec,
+                    peer_adapter_targets: peer_targets_exec,
+                })
+            },
+        )
+        .unwrap();
+
+        let sleep_ctrl = TestDiffusionSleep::new();
+        let adapter_ctrl = Arc::new(MockDiffAdapter {
+            active: Mutex::new(AdapterCohort::base()),
+            switches: Mutex::new(Vec::new()),
+            fail_base: AtomicBool::new(false),
+        });
+        runtime.attach_sleep_controller(sleep_ctrl.clone());
+        runtime.attach_adapter_controller(adapter_ctrl.clone());
+
+        let make_req = |seed: u64, cohort: AdapterCohort| DiffusionRequest {
+            prompt_tokens: vec![1, 2, 3],
+            prompt_positions: Vec::new(),
+            vision_token_indices: Vec::new(),
+            vision_images: Vec::new(),
+            resolution_index: 0,
+            total_steps: 2,
+            seed,
+            core_parameters: BTreeMap::new(),
+            partial_images: 0,
+            cohort,
+        };
+        let wait_completed = async |handle: &mut DiffusionGeneration| {
+            while let Some(ev) = handle.events.recv().await {
+                match ev {
+                    DiffusionEvent::Completed(_) => return,
+                    DiffusionEvent::Error(err) => panic!("unexpected diffusion error: {err:?}"),
+                    _ => {}
+                }
+            }
+            panic!("diffusion stream closed before completion");
+        };
+
+        // Activate cohort_a via a real generation request.
+        let mut g1 = runtime
+            .generate(vec![make_req(1, cohort_a.clone())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        wait_completed(&mut g1).await;
+        assert_eq!(adapter_ctrl.active_cohort(), cohort_a);
+
+        // 1. Trigger A: rank-0 Level-2 sleep rejects with Admission after peers slept -> rank 0
+        //    restores Base and resets active_cohort so the next cohort_a request re-applies it.
+        *sleep_ctrl.next_sleep_err.lock().unwrap() = Some(Error::admission(
+            AdmissionError::Capacity,
+            "simulated rank-0 sleep OOM",
+        ));
+        let err = runtime
+            .sleep(SleepLevel::Level2, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Capacity(_))));
+        assert!(runtime.healthy());
+        assert_eq!(adapter_ctrl.active_cohort(), AdapterCohort::base());
+
+        let switches_before = adapter_ctrl.switches.lock().unwrap().len();
+        let peer_len_before = peer_targets.lock().unwrap().len();
+        let mut g2 = runtime
+            .generate(vec![make_req(2, cohort_a.clone())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        wait_completed(&mut g2).await;
+        assert_eq!(adapter_ctrl.active_cohort(), cohort_a);
+        assert_eq!(
+            adapter_ctrl.switches.lock().unwrap().len(),
+            switches_before + 1,
+            "worker active_cohort must have reset to Base so cohort_a re-applies"
+        );
+        assert_eq!(
+            peer_targets.lock().unwrap().len(),
+            peer_len_before + 1,
+            "peers must re-apply cohort_a after Level-2 rollback"
+        );
+
+        // 2. Trigger B: sleep_peers(Level2) returns Admission -> reconciles both peers and rank 0
+        //    to Base and keeps runtime healthy.
+        peer_sleep_reject.store(true, Ordering::Release);
+        *sleep_ctrl.next_sleep_err.lock().unwrap() = None;
+        let peer_len_before_b = peer_targets.lock().unwrap().len();
+        let err_b = runtime
+            .sleep(SleepLevel::Level2, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(matches!(
+            err_b,
+            Error::Admission(AdmissionError::Capacity(_))
+        ));
+        assert!(runtime.healthy());
+        assert_eq!(adapter_ctrl.active_cohort(), AdapterCohort::base());
+        assert_eq!(
+            peer_targets.lock().unwrap()[peer_len_before_b],
+            AdapterCohort::base()
+        );
+
+        // 3. Re-activate cohort_a, then fail local Base restore on rank-0 rollback -> fail closed.
+        let mut g3 = runtime
+            .generate(vec![make_req(3, cohort_a.clone())])
+            .unwrap()
+            .pop()
+            .unwrap();
+        wait_completed(&mut g3).await;
+        assert_eq!(adapter_ctrl.active_cohort(), cohort_a);
+        peer_sleep_reject.store(false, Ordering::Release);
+        *sleep_ctrl.next_sleep_err.lock().unwrap() = Some(Error::admission(
+            AdmissionError::Capacity,
+            "simulated rank-0 sleep OOM",
+        ));
+        adapter_ctrl.fail_base.store(true, Ordering::Release);
+        let fatal = runtime
+            .sleep(SleepLevel::Level2, Duration::from_secs(2))
+            .unwrap_err();
+        assert!(matches!(fatal, Error::Execution(_)), "{fatal:?}");
+        assert!(!runtime.healthy());
+        let shutdown = runtime.close();
+        assert!(shutdown.drained);
     }
 }

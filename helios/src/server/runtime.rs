@@ -5226,10 +5226,23 @@ impl<'a> Worker<'a> {
             Err(err) => {
                 // `ParallelCoordinator::sleep_peers_inner` may wake already-sleeping peers on a
                 // recoverable peer rejection (`world >= 3`), zeroing their device mask buffers
-                // while rank zero stayed awake. Invalidate rank-0 upload-skip caches so resumed
-                // serving re-uploads unconstrained masks to every rank.
+                // and (on Level-2) restoring clean Base weights while rank zero stayed awake.
+                // Invalidate rank-0 upload-skip caches and reconcile dynamic adapters onto Base
+                // so resumed serving never splits weights across ranks.
                 if matches!(err, Error::Admission(_)) {
                     self.invalidate_wake_device_caches();
+                    if level == crate::execution::SleepLevel::Level2 {
+                        if let Err(rb_err) = super::models::reconcile_level2_sleep_rollback_adapters(
+                            self.adapter_controller.get().map(|c| c.as_ref()),
+                            true,
+                            &err,
+                            |target, timeout| executor.apply_adapter_peers(target, timeout),
+                        ) {
+                            self.sleep_state().set_geometry(None);
+                            return Err(rb_err);
+                        }
+                        self.active_cohort = crate::execution::AdapterCohort::base();
+                    }
                 }
                 return Err(err);
             }
@@ -5269,6 +5282,20 @@ impl<'a> Worker<'a> {
                     // Peers remapped and zeroed device buffers on wake; invalidate rank-0
                     // host-side upload-skip caches so resumed serving re-uploads masks to peers.
                     self.invalidate_wake_device_caches();
+                    // Level-2 wake reloaded Base weights on every peer; restore rank 0 to Base
+                    // so the cluster never resumes serving with rank 0 on a stale adapter cohort.
+                    if level == crate::execution::SleepLevel::Level2 {
+                        if let Err(rb_err) = super::models::reconcile_level2_sleep_rollback_adapters(
+                            self.adapter_controller.get().map(|c| c.as_ref()),
+                            false,
+                            &err,
+                            |target, timeout| executor.apply_adapter_peers(target, timeout),
+                        ) {
+                            self.sleep_state().set_geometry(None);
+                            return Err(rb_err);
+                        }
+                        self.active_cohort = crate::execution::AdapterCohort::base();
+                    }
                     self.sync_cluster_balloon_status(executor, controller.as_ref())?;
                 } else if peer.is_none() {
                     self.sync_cluster_balloon_status(executor, controller.as_ref())?;
