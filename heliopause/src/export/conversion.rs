@@ -117,6 +117,21 @@ pub(crate) fn payload_publishers(profiles: &str) -> Result<Vec<helios_core::runt
         .collect()
 }
 
+fn staging_parent(destination: &Path) -> &Path {
+    destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn create_packed_staging(destination: &Path) -> std::io::Result<tempfile::TempDir> {
+    let parent = staging_parent(destination);
+    std::fs::create_dir_all(parent)?;
+    tempfile::Builder::new()
+        .prefix(".flare-packed-")
+        .tempdir_in(parent)
+}
+
 /// Combine independently prepared TP cores into one signed core.
 #[pyfunction]
 fn export_payload_combine(
@@ -148,11 +163,7 @@ fn export_payload_combine(
         // Packed output is published to native staging then converted by the
         // shared keyless container writer; Python never touches the tree.
         let published = if form == "packed" {
-            let parent = destination.parent().unwrap_or(Path::new("."));
-            std::fs::create_dir_all(parent)?;
-            let staging = tempfile::Builder::new()
-                .prefix(".flare-packed-")
-                .tempdir_in(parent)?;
+            let staging = create_packed_staging(destination)?;
             let directory = staging.path().join("core");
             let published = conversion::combine_with(
                 &conversion::CombineRequest {
@@ -226,11 +237,7 @@ fn export_payload_assemble(
         let publisher = request.publisher()?;
         let destination = Path::new(&destination);
         let published = if form_owned == "packed" {
-            let parent = destination.parent().unwrap_or(Path::new("."));
-            std::fs::create_dir_all(parent)?;
-            let staging = tempfile::Builder::new()
-                .prefix(".flare-packed-")
-                .tempdir_in(parent)?;
+            let staging = create_packed_staging(destination)?;
             let directory = staging.path().join("core");
             let published = conversion::assemble_deployments(&conversion::CombineRequest {
                 sources: &source_paths,
@@ -1738,6 +1745,42 @@ mod tests {
         .unwrap();
         let candidate = converted_core_candidate(&[verified], SystemTime::UNIX_EPOCH).unwrap();
         assert!(candidate.starts_with("gb202-tp2-"), "{candidate}");
+    }
+
+    #[test]
+    fn packed_staging_handles_bare_relative_and_nested_destinations() {
+        assert_eq!(
+            staging_parent(Path::new("combined.safetensors")),
+            Path::new(".")
+        );
+        assert_eq!(
+            staging_parent(Path::new("nested/dir/combined.safetensors")),
+            Path::new("nested/dir")
+        );
+        assert_eq!(
+            staging_parent(Path::new("/abs/dir/assembled.safetensors")),
+            Path::new("/abs/dir")
+        );
+
+        // Bare relative filename: `Path::parent` yields `Some("")`, which must resolve to `"."`
+        // so `create_dir_all` and `tempdir_in` succeed instead of failing with ENOENT.
+        let bare_staging = create_packed_staging(Path::new("combined.safetensors"))
+            .expect("bare relative destination must stage in current directory");
+        assert!(bare_staging.path().is_dir());
+        assert_eq!(
+            bare_staging.path().parent(),
+            Some(std::env::current_dir().unwrap().as_path())
+        );
+        drop(bare_staging);
+
+        // Nested non-existent parent directory is created before staging.
+        let scratch = tempfile::tempdir().unwrap();
+        let nested_dest = scratch.path().join("out/sub/assembled.safetensors");
+        let nested_staging = create_packed_staging(&nested_dest)
+            .expect("nested destination must create parent directories before staging");
+        assert!(nested_staging.path().is_dir());
+        assert_eq!(nested_staging.path().parent(), nested_dest.parent());
+        drop(nested_staging);
     }
 
 }
