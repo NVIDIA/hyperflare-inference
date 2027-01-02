@@ -2548,7 +2548,7 @@ pub(crate) mod tests {
                             let val = if row_nan {
                                 f32::NAN
                             } else if self.output_mode == OutputKind::ScoreF32 {
-                                (sum as f32) / 100.0
+                                (sum as f32) / 100.0 + (d as f32) * 0.5
                             } else {
                                 (sum as f32) + (d as f32) * 0.25
                             };
@@ -3834,28 +3834,44 @@ pub(crate) mod tests {
             assert!(err.to_string().contains("RequestGeneration"), "{err}");
         }
 
-        // 6. Multi-dimensional score-only cores (score_dim > 1) remain valid for native
-        // EncodeRuntime callers per model-contract.md (S > 0), but HTTP server startup rejects
-        // them because /v1/rerank requires scalar (S=1) scores and no HTTP endpoint is servable.
+        // 6. Multi-dimensional score-only cores (score_dim >= 2) require a compiled Jinja
+        // decision template to serve /v1/systemone and /v1/decisions over HTTP; raw-text
+        // multi-dimensional score-only cores without a Jinja template fail HTTP startup.
         let (multi_score_cfg, multi_score_manifest) =
             encode_fixture(&[(1, 8, 8)], OutputKind::ScoreF32, 2, false, None);
         assert!(crate::model::catalog::validate(&multi_score_cfg, &multi_score_manifest).is_ok());
         let multi_caps =
             CoreCapabilities::from_contract(&multi_score_cfg.contract, &multi_score_manifest)
                 .unwrap();
-        let err = super::super::validate_encode_http_capabilities(true, &multi_caps)
-            .err()
-            .expect("multi-dim score-only encode core must be rejected by HTTP startup");
-        assert!(err.to_string().contains("scalar (S=1) SCORE_F32"), "{err}");
+        let err = super::super::validate_encode_http_capabilities(
+            true,
+            &multi_caps,
+            Err(Error::execution(
+                ExecutionError::Manifest,
+                "multi-option SCORE_F32 encode decision core requires PromptEncoder::PROMPT_JINJA",
+            )),
+        )
+        .err()
+        .expect("raw-text multi-dim score-only encode core must be rejected by HTTP startup");
+        assert!(
+            err.to_string().contains("PROMPT_JINJA"),
+            "{err}"
+        );
+        assert!(super::super::validate_encode_http_capabilities(true, &multi_caps, Ok(())).is_ok());
 
-        // Scalar score-only cores (score_dim == 1) remain servable over HTTP.
+        // Scalar score-only cores (score_dim == 1) remain servable over HTTP without a Jinja template.
         let (scalar_score_cfg, scalar_score_manifest) =
             encode_fixture(&[(1, 8, 8)], OutputKind::ScoreF32, 1, false, None);
         assert!(crate::model::catalog::validate(&scalar_score_cfg, &scalar_score_manifest).is_ok());
         let scalar_caps =
             CoreCapabilities::from_contract(&scalar_score_cfg.contract, &scalar_score_manifest)
                 .unwrap();
-        assert!(super::super::validate_encode_http_capabilities(true, &scalar_caps).is_ok());
+        assert!(super::super::validate_encode_http_capabilities(
+            true,
+            &scalar_caps,
+            Err(Error::execution(ExecutionError::Manifest, "unused")),
+        )
+        .is_ok());
 
         // 7. EncodeRuntime clamps runtime-advertised max_sequence_tokens to the surviving
         // prepared encode bucket capacity so /v1/models and /v1/model/info agree with submit().

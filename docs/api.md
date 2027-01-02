@@ -16,7 +16,7 @@ Clients execute tools and return results in subsequent turns.
 | `POST /v1/responses` | Responses input items, optional `previous_response_id`, `store` (default `false`), and `instructions` | Ordered output items or named SSE events |
 | `GET /v1/responses/{id}` / `DELETE /v1/responses/{id}` | Stored response ID (`store: true`) | Stored `response` object or `response.deleted` confirmation |
 | `GET /v1/responses` | WebSocket upgrade (`response.create`, `response.cancel`) | Named Responses JSON events over the persistent socket |
-| `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob probabilities and scores |
+| `POST /v1/systemone` / `POST /v1/decisions` | Structured classification questions | Exact-ID logprob or stateless readout probabilities and scores |
 | `POST /v1/embeddings` | String, string array, or (when `allow_pretokenized` is enabled) token-ID array(s), optional `encoding_format` (`float` or `base64`), Matryoshka `dimensions`, `core_parameters` | OpenAI-compatible embedding list with float32 or base64 vectors and token usage |
 | `POST /v1/rerank` / `POST /rerank` | Query string, document strings or `{"text": ...}` objects, optional `top_n`, `return_documents` (default `true`), `instruct`, `core_parameters` | Relevance-sorted document scores with optional document echo and token usage |
 | `GET /v1/adapters` | — | Discovered compatible signed weight-patching adapters and active cohort |
@@ -80,7 +80,7 @@ admission rules, counts every request that reaches it toward
   slashes supported on `{model}`; unknown names return HTTP 404
   `model_not_found`). `GET /v1/model/info` (also at `/model/info`) serves
   LiteLLM-compatible `mode` (`chat`, `image_generation`, `video_generation`,
-  `audio_speech`, `audio_transcription`, `embedding`, or `rerank`),
+  `audio_speech`, `audio_transcription`, `embedding`, `rerank`, or `decisions`),
   `supported_endpoints`, `supports_vision`, `max_input_tokens`, and prepared
   image size metadata derived from `CoreCapabilities`. The `flare` sub-object
   exposes `vocab_size`, `max_concurrency`, `core_parameters`,
@@ -98,7 +98,7 @@ admission rules, counts every request that reaches it toward
   unsupported media type), reporting contract-derived capabilities
   (`completion`, `vision`, `tools`, `thinking`, `image_generation`,
   `video_generation`, `audio_speech`, `audio_transcription`,
-  `audio_translation`, `embedding`, `rerank`),
+  `audio_translation`, `embedding`, `rerank`, `decisions`),
   `model_info` (`general.name`, `flare.context_length`, `flare.vocab_size`),
   `details.format: "flare"`, and a SHA-256 discovery cache key as `digest`.
   `/api/chat` and `/api/generate` are unsupported.
@@ -843,6 +843,8 @@ goodbye on stop/failure (killed processes leave SRV/address cached up to 120 s
 and PTR/TXT up to 75 min). Startup failures (UDP 5353, no multicast interface,
 hostname error) log `Could not advertise over mDNS: REASON` once without
 delaying serving. mDNS does not cross routers or Docker bridge networks.
+Multi-option `SCORE_F32` (`S >= 2`) encoder decision cores additionally include
+`systemone,decisions` in `protocols`.
 
 ### Orbit agent advertisement (`_flare-agent._tcp.local.`)
 
@@ -1732,46 +1734,67 @@ service with 4 slots and 4,096-token prefill chunk).
 ## System One decisions
 
 `POST /v1/systemone` implements the
-[TypeSafe System One schema](https://api.typesafe.ai/openapi.json) for `noul`,
-`choice` (1–128 criteria), and `score` (1–10 nonnull levels) across 1–64 named
+[TypeSafe System One schema](https://api.typesafe.ai/openapi.json) for `noul`
+(accepting omitted, `null`, `{}`, or `{"false", "true"}` `criteria`),
+`choice` (`1–128` criteria on autoregressive text cores; `1–min(S, 1024)`
+criteria on stateless `ENCODE` decision cores), and `score` (`1–10` nonnull
+levels) across `1–64` named
 questions over a string/object/array `state`, returning `model`, `answers`
 (confidence via [Jev formulas](https://docs.typesafe.ai/confidence), first-option
 tie break, singleton confidence 1; uncalibrated), and `usage: {input_tokens,
 output_tokens}` (HTTP 422 `detail` on schema errors; 400 on malformed JSON or
-unsupported cores). Decision scoring requires explicit-ID generation logprobs:
-a core whose manifest declares `logprob_token_ids` (non-zero
-`logprob_token_id_capacity`). Standard exported text cores include
-`logprob_token_ids` by default. `--prompt-logprobs` is not required; it only
-adds prompt-scoring graphs and buffers. Cores without `logprob_token_ids` return
-HTTP 400.
-Questions run sequentially after a shared state message (reusing prefix) with
-thinking disabled where supported, an `Answer:` cue, and verified single-token
-labels (`A`..`Z`, `AA`..`ZZ`, no leading space) read via one-token
-`logprob_token_ids`. PNG/JPEG image assets require
-`TypeSafe-Danger-Zone-Images: true`, a vision core, and
-base64 or uncompressed `multipart/form-data` (`request` JSON part first,
-uniquely named image parts each referenced once; `part` takes precedence over
-`data_base64`; unused assets are rejected; compressed multipart returns
-415). Box, audio/video, and custom question types are unsupported.
+unsupported cores). Two core classes serve this endpoint:
+
+- **Stateless `ENCODE` decision cores (`SCORE_F32` `[B, S]`, `S >= 2` with
+  `PromptEncoder::PROMPT_JINJA` and `TemplateEncoding::TEMPLATE_TEXT`):** Each
+  question (`1 <= options <= S`) is rendered through the core's compiled Jinja
+  `chat_template` (`decision_state` and `decision_question` context, preserving
+  tokenizer/recipe `defaults` control tokens while encoding all interpolated
+  request text strictly as ordinary tokens so `state`, `instructions`, and
+  `criteria` cannot inject control tokens) and evaluated together in one batched
+  stateless `ENCODE` forward pass (`output_tokens = 0`), applying softmax over
+  each question's leading option logits. Dedicated decision cores report
+  `mode: "decisions"` and `supported_endpoints: ["/v1/systemone",
+  "/v1/decisions"]` on `/v1/model/info`, `"decisions"` in Ollama `capabilities`,
+  and `"systemone,decisions"` in mDNS `protocols` (dual `EMBEDDING_F32` +
+  multi-option `SCORE_F32` cores retain single-valued `mode: "embedding"` while
+  listing `/v1/embeddings`, `/v1/systemone`, and `/v1/decisions` in
+  `supported_endpoints` and `"embeddings,systemone,decisions"` in mDNS
+  `protocols`).
+- **Autoregressive text cores (`logprob_token_ids`):** Requires non-zero
+  `logprob_token_id_capacity` (included on standard exported text cores by
+  default; `--prompt-logprobs` is not required). Questions run sequentially
+  after a shared state message (reusing prefix) with thinking disabled where
+  supported, an `Answer:` cue, and verified single-token labels (`A`..`Z`,
+  `AA`..`ZZ`, no leading space) read via one-token `logprob_token_ids`
+  (`output_tokens = 1` per question).
+
+Cores declaring neither capability return HTTP 400. PNG/JPEG image assets
+require `TypeSafe-Danger-Zone-Images: true`, a vision core, and base64 or
+uncompressed `multipart/form-data` (`request` JSON part first, uniquely named
+image parts each referenced once; `part` takes precedence over `data_base64`;
+unused assets are rejected; compressed multipart returns 415). Box,
+audio/video, and custom question types are unsupported.
 
 ## Decisions
 
 `POST /v1/decisions` adapts the shared System One scorer to the text-only vLLM
 Decisions protocol (`model`, text `input` or user text/`input_text` messages,
-nullable `safety_identifier` `<= 128` chars, 1–64 ordered `questions`:
-`predicate`, `choice` with 2–128 distinct string/boolean values, `score` with
-2–10 labeled levels; optional non-null `name`; 400 on unknown fields, images,
-non-user roles, or multipart). Choice/Score `confidence` is the winning label's
-full-vocabulary probability (uncalibrated). Usage sums logical prompt and
-generated read tokens (`input_tokens_details.cached_tokens`,
-`output_tokens_details.reasoning_tokens: 0`, `total_tokens`). Input/instruction
-text spelling control tokens tokenizes as ordinary text, and every label is
-verified against the rendered prompt suffix to encode as one additional
-non-special token. Decision scoring requires the same explicit-ID generation
-logprob capability as `POST /v1/systemone`: a core whose manifest declares
-`logprob_token_ids` (non-zero `logprob_token_id_capacity`), which standard
-exported text cores include by default. `--prompt-logprobs` is not required,
-and cores without `logprob_token_ids` return HTTP 400.
+nullable `safety_identifier` `<= 128` chars, `1–64` ordered `questions`:
+`predicate`, `choice` with `2–128` distinct string/boolean values on
+autoregressive text cores or `2–min(S, 1024)` on stateless `ENCODE` decision
+cores, `score` with
+`2–10` labeled levels; optional non-null `name`; 400 on unknown fields, images,
+non-user roles, or multipart). On autoregressive text cores (`logprob_token_ids`),
+Choice/Score `confidence` is the winning label's full-vocabulary probability
+(uncalibrated) and `usage` sums logical prompt and generated read tokens
+(`input_tokens_details.cached_tokens`, `output_tokens_details.reasoning_tokens:
+0`, `total_tokens`), with input/instruction text tokenized as ordinary text and
+every label verified to encode as one additional non-special token. On stateless
+`ENCODE` decision cores (`SCORE_F32` `[B, S]`, `S >= 2`), Choice/Score
+`confidence` is the winning option's normalized readout probability (`mass =
+1.0`) and `output_tokens` is `0`. Cores declaring neither capability return HTTP
+400.
 
 ## Transactional continuations (HTTP/2 gRPC)
 

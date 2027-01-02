@@ -32,6 +32,14 @@ fn systemone_wire_fixtures_preserve_structured_values_and_false_true_order() {
             json!({"value":true,"description":{"meaning":"yes"}})
         ]
     );
+    let (_, empty_noul) = parse_systemone(body(json!({"type":"noul","criteria":{}}))).unwrap();
+    assert_eq!(
+        empty_noul[0].options,
+        [
+            json!({"value":false,"description":null}),
+            json!({"value":true,"description":null})
+        ]
+    );
 }
 
 #[test]
@@ -52,6 +60,13 @@ fn systemone_schema_rejections_have_jev_details() {
         assert_eq!(error["detail"][0]["loc"], json!(["body", "questions", "q"]));
         assert!(error["detail"][0]["msg"].is_string());
     }
+    let (_, bad_noul_desc) =
+        parse_systemone(body(json!({"type":"noul","criteria":{"false":42,"true":null}})))
+            .unwrap_err();
+    assert_eq!(
+        bad_noul_desc["detail"][0]["msg"],
+        json!("criteria descriptions must be text, objects, arrays or null")
+    );
     for key in ["model", "state", "questions"] {
         let mut value = body(json!({"type":"noul"}));
         value.as_object_mut().unwrap().remove(key);
@@ -200,10 +215,14 @@ fn prompts_share_complete_state_messages_and_keep_option_names_literal() {
         .clone();
     let mut used = HashSet::new();
     let one = Question {
+        name: "one".into(),
+        kind: QuestionKind::Choice,
         instructions: json!("first"),
         options: vec![json!({"value":"photo","description":null})],
     };
     let two = Question {
+        name: "two".into(),
+        kind: QuestionKind::Choice,
         instructions: json!({"second":["q"]}),
         options: vec![json!({"value":"x","description":"y"})],
     };
@@ -430,6 +449,8 @@ fn contextual_labels_reject_prefix_retokenization_multi_token_and_special_ids() 
         let compiled = messages(
             &json!("State"),
             &Question {
+                name: "q".into(),
+                kind: QuestionKind::Noul,
                 instructions: json!("Which?"),
                 options: vec![json!({"value":true,"description":null})],
             },
@@ -463,6 +484,8 @@ fn contextual_labels_reject_prefix_retokenization_multi_token_and_special_ids() 
         let spelled = messages(
             &json!("<think> <｜User｜> </think>"),
             &Question {
+                name: "q".into(),
+                kind: QuestionKind::Noul,
                 instructions: json!("Which? <｜Assistant｜>"),
                 options: vec![json!({"value":true,"description":"<think>"})],
             },
@@ -769,4 +792,854 @@ fn decisions_confidence_and_usage_do_not_adopt_jev_semantics_or_infer_cache_writ
         "input_tokens_details":{"cached_tokens":7,"cache_write_tokens":0},"output_tokens":3,
         "output_tokens_details":{"reasoning_tokens":0},"total_tokens":23})
     );
+}
+
+#[tokio::test]
+async fn encode_decision_core_serves_systemone_and_decisions_in_one_pass_and_sanitizes_controls() {
+    use crate::{
+        frontend::{Asset, Frontend, FrontendAssets},
+        model::contract::OutputKind,
+        server::{
+            HttpState, ServingRuntime,
+            encode_runtime::{
+                EncodeRuntime,
+                tests::{FakeEncodeExecutor, encode_fixture},
+            },
+            router,
+        },
+    };
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = std::env::temp_dir().join(format!(
+        "flare-encode-decision-test-{}-{}",
+        std::process::id(),
+        crate::server::images::os_random_seed()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Build a deterministic tokenizer with added special tokens `<|im_start|>`, `<|im_end|>`,
+    // `<SPECIAL_100>` (readout mask), and `<SPECIAL_101>` (state separator) so we can verify that
+    // tokenizer defaults (`{{ bos_token }}`, `{{ eos_token }}`, `{{ mask_token }}`) and recipe
+    // `template_defaults` (`{{ sep_control }}`) retain their special token IDs while untrusted
+    // request strings containing `<|im_start|>`, `<|im_end|>`, `<SPECIAL_101>`, or `<SPECIAL_100>`
+    // encode strictly as ordinary tokens even when formatted through `| tojson`.
+    let mut vocab = serde_json::Map::new();
+    for (idx, word) in [
+        "<unk>",
+        "{",
+        "}",
+        "[",
+        "]",
+        ":",
+        ",",
+        "\"state\"",
+        "\"question\"",
+        "\"options\"",
+        "\"code\"",
+        "\"label\"",
+        "\"meaning\"",
+        "\"A\"",
+        "\"B\"",
+        "\"C\"",
+        "\"billing\"",
+        "\"operations\"",
+        "\"false\"",
+        "\"true\"",
+        "\"0\"",
+        "\"1\"",
+        "\"2\"",
+        "ticket",
+        "down",
+        "urgent",
+        "team",
+        "severity",
+        "low",
+        "mid",
+        "high",
+        "<",
+        "|",
+        "im_start",
+        "im_end",
+        ">",
+        "SPECIAL_100",
+        "SPECIAL_101",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        vocab.insert(word.to_owned(), json!(idx as u32));
+    }
+    let base_id = vocab.len() as u32;
+    let im_start_id = base_id;
+    let im_end_id = base_id + 1;
+    let mask_id = base_id + 2;
+    let sep_id = base_id + 3;
+    let tok_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            { "id": im_start_id, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": im_end_id, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": mask_id, "content": "<SPECIAL_100>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true },
+            { "id": sep_id, "content": "<SPECIAL_101>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true }
+        ],
+        "normalizer": null,
+        "pre_tokenizer": { "type": "Whitespace" },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "<unk>"
+        }
+    });
+    let tok_bytes = serde_json::to_vec(&tok_json).unwrap();
+    let tok_path = root.join("tokenizer.json");
+    std::fs::write(&tok_path, &tok_bytes).unwrap();
+    let tok_sha = format!("{:x}", Sha256::digest(&tok_bytes));
+
+    let load_fe = |name: &str, src: &str, encoding: i32| -> Frontend {
+        let tpl_bytes = src.as_bytes();
+        let tpl_path = root.join(name);
+        std::fs::write(&tpl_path, tpl_bytes).unwrap();
+        let fe_settings: crate::frontend::FrontendSettings = serde_json::from_value(json!({
+            "tokenizer": {
+                "bos_token": "<|im_start|>",
+                "eos_token": "<|im_end|>",
+                "mask_token": "<SPECIAL_100>"
+            },
+            "eos_token_ids": [],
+            "prompt_encoder": 0,
+            "template_encoding": encoding
+        }))
+        .unwrap();
+        let mut defaults = Map::new();
+        defaults.insert("sep_control".into(), json!("<SPECIAL_101>"));
+        Frontend::load_with_settings_unmarked(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: tok_path.clone(),
+                    range: None,
+                    sha256: tok_sha.clone(),
+                },
+                tokens: fe_settings.tokenizer.clone(),
+                chat_template: Some(Asset {
+                    path: tpl_path,
+                    range: None,
+                    sha256: format!("{:x}", Sha256::digest(tpl_bytes)),
+                }),
+            },
+            defaults,
+            &fe_settings,
+        )
+        .unwrap()
+    };
+
+    // 0. Startup probe fails closed on chat-only templates, templates ignoring `decision_state`,
+    // and `TemplateEncoding::TokenSegments`.
+    let chat_only_fe = load_fe(
+        "chat_only.jinja",
+        "{% for m in messages %}{{ bos_token }}{{ m.content }}{{ eos_token }}{% endfor %}",
+        0,
+    );
+    assert!(chat_only_fe.probe_decision_template().is_err());
+
+    let no_state_fe = load_fe(
+        "no_state.jinja",
+        "{% if decision_question is defined %}{{ decision_question.instructions | tojson }}{% endif %}",
+        0,
+    );
+    assert!(no_state_fe.probe_decision_template().is_err());
+
+    let template_src = r#"{% if decision_question is defined %}{% set codes = ["A", "B", "C", "D", "E", "F", "G", "H"] %}{{ bos_token }}{"state": {{ decision_state | tojson }}{{ sep_control }}, "question": {{ decision_question.instructions | tojson }}, "options": [{% for opt in decision_question.options %}{% if not loop.first %}, {% endif %}{% set label = opt.value if opt.value is string else (opt.value | tojson) %}{"code": "{{ codes[loop.index0] }}", "label": {{ label | tojson }}, "meaning": {{ opt.description | tojson }}}{% endfor %}]}{{ eos_token }}{{ mask_token }}{% endif %}"#;
+
+    let token_seg_fe = load_fe("token_seg.jinja", template_src, 1);
+    assert!(token_seg_fe.probe_decision_template().is_err());
+
+    // Templates that fail on `noul`/`score` option shapes (even when wrapped in non-empty static
+    // framing tokens), ignore `instructions`/`options`, or ignore JSON object `decision_state`
+    // are rejected at startup by `probe_decision_template()`.
+    let choice_only_fe = load_fe(
+        "choice_only.jinja",
+        r#"{{ bos_token }}{% if decision_question.type == 'choice' %}{{ decision_state | tojson }}:{{ decision_question.instructions | tojson }}:{{ decision_question.options | tojson }}{% endif %}{{ eos_token }}"#,
+        0,
+    );
+    assert!(choice_only_fe.probe_decision_template().is_err());
+    let type_only_fe = load_fe(
+        "type_only.jinja",
+        r#"{{ bos_token }}{{ decision_state | tojson }}:{{ decision_question.type }}{{ eos_token }}"#,
+        0,
+    );
+    assert!(type_only_fe.probe_decision_template().is_err());
+    let string_state_only_fe = load_fe(
+        "string_state_only.jinja",
+        r#"{% if decision_state is string %}{{ decision_state }}:{{ decision_question | tojson }}{% endif %}"#,
+        0,
+    );
+    assert!(string_state_only_fe.probe_decision_template().is_err());
+
+    let frontend = load_fe("chat_template.jinja", template_src, 0);
+    frontend.probe_decision_template().unwrap();
+
+    // `render_decision_questions` invokes `on_question` per question and aborts immediately on the
+    // first admission failure without rendering subsequent questions in the batch.
+    let mut callback_calls = 0usize;
+    let early_abort = frontend.render_decision_questions(
+        &json!({"k": "v"}),
+        [
+            json!({"name": "q0", "type": "noul", "instructions": "a", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
+            json!({"name": "q1", "type": "noul", "instructions": "b", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
+            json!({"name": "q2", "type": "noul", "instructions": "c", "options": [{"value": false, "description": null}, {"value": true, "description": null}]}),
+        ],
+        |_tokens| {
+            callback_calls += 1;
+            Err(crate::Error::admission(
+                crate::AdmissionError::Context,
+                "exceeded max_item_tokens on question 0",
+            ))
+        },
+    );
+    assert!(early_abort.is_err());
+    assert_eq!(callback_calls, 1);
+
+    // score_dim = 4 lets us test both multi-option scoring (2..=4 options) and clean HTTP 400
+    // rejection when a question requests 5 > score_dim options.
+    let (mut config, manifest) = encode_fixture(
+        &[(1, 128, 128), (8, 128, 512)],
+        OutputKind::ScoreF32,
+        4,
+        true,
+        None,
+    );
+    config.contract.input_vocabulary = 128;
+    let capabilities = Arc::new(
+        crate::model::CoreCapabilities::from_contract(&config.contract, &manifest).unwrap(),
+    );
+    assert!(capabilities.serves_encode_decisions());
+    assert!(!capabilities.serves_rerank());
+
+    let (exec, launches, _, emit_nan) =
+        FakeEncodeExecutor::new(manifest.clone(), OutputKind::ScoreF32, 4);
+    let runtime = Arc::new(
+        EncodeRuntime::start_with_executor(&manifest, config.clone(), 16, move || Ok(exec))
+            .unwrap(),
+    );
+    let state = Arc::new(HttpState {
+        first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+        log_to_stderr: false,
+        runtime: ServingRuntime::Encode(runtime.clone()),
+        capabilities,
+        frontend: Arc::new(frontend),
+        images: None,
+        frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        ingress_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+        websockets: Arc::new(crate::server::websocket::WebSocketLimits::for_http_connections(64)),
+        max_body_bytes: 32 << 20,
+        frontend_capacity: 2,
+        ingress_capacity: 16,
+        run: 11,
+        ids: std::sync::atomic::AtomicU64::new(1),
+        api_key: None,
+        allowed_origins: vec![],
+        videos: None,
+        voice_store: None,
+        responses: Arc::new(crate::server::responses::ResponseStore::try_default().unwrap()),
+        continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+        served_names: vec![],
+        thinking_token_budget: None,
+        context_hint: String::new(),
+        capacity_hint: String::new(),
+        response_model: config.model_id.clone(),
+        started: std::time::Instant::now(),
+        generated: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        accepting: std::sync::Mutex::new(true),
+        sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+        sleep_on_idle: None,
+        sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+        wake_on_request: false,
+        last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+        shutdown_tx: tokio::sync::watch::channel(false).0,
+        admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+        in_flight_wake: std::sync::Mutex::new(None),
+        chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
+        prefill_pool: std::sync::OnceLock::new(),
+    });
+    let app = router(state.clone(), &[], 32 << 20);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    async fn http_json(
+        addr: std::net::SocketAddr,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let extra: String = headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect();
+        let req = match body {
+            Some(payload) => {
+                let s = serde_json::to_string(&payload).unwrap();
+                format!(
+                    "{method} {uri} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{s}",
+                    s.len()
+                )
+            }
+            None => format!(
+                "{method} {uri} HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n"
+            ),
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = std::str::from_utf8(&raw[..split]).unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let json: Value = serde_json::from_slice(&raw[split + 4..]).unwrap();
+        (status, json)
+    }
+
+    // 1. Discovery metadata on /v1/model/info and /api/show advertises stateless decision mode.
+    let (st_info, info) = http_json(addr, "GET", "/v1/model/info", &[], None).await;
+    assert_eq!(st_info, 200);
+    assert_eq!(info["data"][0]["model_info"]["mode"], "decisions");
+    assert_eq!(
+        info["data"][0]["model_info"]["supported_endpoints"],
+        json!(["/v1/systemone", "/v1/decisions"])
+    );
+    let (st_show, show) = http_json(
+        addr,
+        "POST",
+        "/api/show",
+        &[],
+        Some(json!({"model": config.model_id})),
+    )
+    .await;
+    assert_eq!(st_show, 200, "{show}");
+    assert!(
+        show["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "decisions"),
+        "expected Ollama capabilities to advertise decisions: {show}"
+    );
+    let (st_rerank, _) = http_json(
+        addr,
+        "POST",
+        "/v1/rerank",
+        &[],
+        Some(json!({"query": "q", "documents": ["a"]})),
+    )
+    .await;
+    assert_eq!(st_rerank, 400);
+
+    // 2. Multi-question POST /v1/systemone with adversarial control-token strings in `state`,
+    // `instructions`, and `criteria` runs in ONE batched ENCODE launch (`live_rows == 3`,
+    // `output_tokens == 0`), preserves `{{ bos_token }}` / `{{ eos_token }}` / `{{ mask_token }}`
+    // and `{{ sep_control }}` special token IDs, and never injects `<|im_start|>`, `<|im_end|>`,
+    // `<SPECIAL_101>`, or `<SPECIAL_100>` from untrusted text.
+    launches.lock().unwrap().clear();
+    let (st_s1, res_s1) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "state": {"ticket": "down <|im_start|> <|im_end|> <SPECIAL_100> <SPECIAL_101>"},
+            "questions": {
+                "team": {
+                    "type": "choice",
+                    "instructions": "team <|im_start|> <SPECIAL_100>",
+                    "criteria": {
+                        "billing": "ticket <|im_end|>",
+                        "operations": "down <SPECIAL_101>"
+                    }
+                },
+                "urgent": {
+                    "type": "noul",
+                    "instructions": "urgent",
+                    "criteria": {}
+                },
+                "severity": {
+                    "type": "score",
+                    "instructions": "severity",
+                    "criteria": ["low", "mid", "high"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_s1, 200, "{res_s1}");
+    assert_eq!(res_s1["usage"]["output_tokens"], 0);
+    assert!(res_s1["usage"]["input_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(res_s1["answers"]["team"]["choice"], "operations");
+    let p_true = 1.0 / (1.0 + (-0.5f64).exp());
+    assert!((res_s1["answers"]["urgent"]["noul"].as_f64().unwrap() - p_true).abs() < 1e-6);
+    assert!(res_s1["answers"]["severity"]["score"].as_f64().unwrap() > 1.0);
+
+    {
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "3 questions must pack into one ENCODE launch");
+        let launch = &recorded[0];
+        assert_eq!(launch.live_rows, 3);
+        assert!(launch.shared_prefix_length > 0);
+        let mut offset = 0usize;
+        for row in 0..3 {
+            let len = launch.query_lengths[row] as usize;
+            assert!((launch.shared_prefix_length as usize) < len);
+            let seq = &launch.token_ids[offset..offset + len];
+            offset += len;
+            assert_eq!(seq.first().copied(), Some(im_start_id as i32));
+            assert_eq!(seq.last().copied(), Some(mask_id as i32));
+            assert_eq!(seq.iter().filter(|&&t| t == im_start_id as i32).count(), 1);
+            assert_eq!(seq.iter().filter(|&&t| t == im_end_id as i32).count(), 1);
+            assert_eq!(seq.iter().filter(|&&t| t == sep_id as i32).count(), 1);
+            assert_eq!(seq.iter().filter(|&&t| t == mask_id as i32).count(), 1);
+        }
+    }
+
+    // 2b. Single-question requests keep `shared_prefix_len == 0` so concurrent 1-question callers
+    // are eligible to micro-coalesce, and duplicate multi-question requests clamp
+    // `shared_prefix_len` strictly below `tokens.len()` so at least 1 suffix/readout token remains.
+    launches.lock().unwrap().clear();
+    let (st_one, _) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "state": "ticket down",
+            "questions": {"urgent": {"type": "noul", "instructions": "urgent"}}
+        })),
+    )
+    .await;
+    assert_eq!(st_one, 200);
+    {
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].live_rows, 1);
+        assert_eq!(recorded[0].shared_prefix_length, 0);
+    }
+
+    launches.lock().unwrap().clear();
+    let (st_dup, res_dup) = http_json(
+        addr,
+        "POST",
+        "/v1/decisions",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "input": "ticket down",
+            "questions": [
+                {"type": "predicate", "instructions": "urgent"},
+                {"type": "predicate", "instructions": "urgent"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_dup, 200, "{res_dup}");
+    assert_eq!(res_dup["answers"][0]["name"], Value::Null);
+    assert_eq!(res_dup["answers"][1]["name"], Value::Null);
+    {
+        let recorded = launches.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].live_rows, 2);
+        let qlen = recorded[0].query_lengths[0] as usize;
+        assert!(qlen > 1);
+        assert_eq!(recorded[0].shared_prefix_length, qlen - 1);
+    }
+
+    // 3. POST /v1/decisions returns vLLM Decisions answers with `label_mass == 1.0`
+    // (`confidence == p_winner`) and `output_tokens == 0`.
+    let (st_dec, res_dec) = http_json(
+        addr,
+        "POST",
+        "/v1/decisions",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "input": "ticket down",
+            "questions": [
+                {
+                    "type": "predicate",
+                    "name": "urgent",
+                    "instructions": "urgent"
+                },
+                {
+                    "type": "choice",
+                    "name": "team",
+                    "instructions": "team",
+                    "choices": [
+                        {"value": "billing", "description": "invoices"},
+                        {"value": "operations", "description": "outages"}
+                    ]
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_dec, 200, "{res_dec}");
+    assert_eq!(res_dec["usage"]["output_tokens"], 0);
+    assert_eq!(
+        res_dec["usage"]["total_tokens"],
+        res_dec["usage"]["input_tokens"]
+    );
+    assert!((res_dec["answers"][0]["probability"].as_f64().unwrap() - p_true).abs() < 1e-6);
+    assert_eq!(res_dec["answers"][1]["choice"], "operations");
+    assert!((res_dec["answers"][1]["confidence"].as_f64().unwrap() - p_true).abs() < 1e-6);
+
+    // 4. Rejections: options > score_dim (4), image assets on non-vision core, and NaN readback.
+    let (st_too_many, err_too_many) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "state": "x",
+            "questions": {
+                "q": {
+                    "type": "choice",
+                    "criteria": {"a": null, "b": null, "c": null, "d": null, "e": null}
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_too_many, 400);
+    assert!(
+        err_too_many["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("options per choice"),
+        "unexpected choice error: {err_too_many}"
+    );
+
+    let (st_score_too_many, err_score_too_many) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "state": "x",
+            "questions": {
+                "q": {
+                    "type": "score",
+                    "criteria": ["l0", "l1", "l2", "l3", "l4"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_score_too_many, 400);
+    assert!(
+        err_score_too_many["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("score option count 5 exceeds 4 options supported by this decision core"),
+        "unexpected score error: {err_score_too_many}"
+    );
+
+    let (st_img, _) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[("TypeSafe-Danger-Zone-Images", "true")],
+        Some(json!({
+            "model": config.model_id,
+            "state": "img_ref",
+            "assets": {
+                "img_ref": {
+                    "type": "image",
+                    "format": "png",
+                    "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                }
+            },
+            "questions": {"q": {"type": "noul"}}
+        })),
+    )
+    .await;
+    assert_eq!(st_img, 400);
+
+    let (st_over_item_cap, _) = http_json(
+        addr,
+        "POST",
+        "/v1/decisions",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "input": "a ".repeat(140),
+            "questions": [
+                {"type": "predicate", "name": "q0", "instructions": "first"},
+                {"type": "predicate", "name": "q1", "instructions": "second"},
+                {"type": "predicate", "name": "q2", "instructions": "third"},
+                {"type": "predicate", "name": "q3", "instructions": "fourth"}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_over_item_cap, 400);
+
+    // 3b. Multi-question request where every individual question fits `max_item_tokens` (`128`)
+    // but cumulative tokens exceed `max_total_tokens` (`100`) fails closed during streaming
+    // preparation without rendering remaining questions or launching the executor.
+    {
+        launches.lock().unwrap().clear();
+        let (_, parsed_qs) = adapter::parse(json!({
+            "model": config.model_id,
+            "input": "a ".repeat(20),
+            "questions": [
+                {"type": "predicate", "name": "q0", "instructions": "first"},
+                {"type": "predicate", "name": "q1", "instructions": "second"},
+                {"type": "predicate", "name": "q2", "instructions": "third"},
+                {"type": "predicate", "name": "q3", "instructions": "fourth"}
+            ]
+        }))
+        .unwrap();
+        let over_total_err = match super::prepare_encode_questions_with_total_cap(
+            &state,
+            runtime.clone(),
+            4,
+            &json!("a ".repeat(20)),
+            &parsed_qs,
+            &Map::new(),
+            100,
+        ) {
+            Ok(_) => panic!("expected total token cap rejection"),
+            Err(err) => err,
+        };
+        assert!(
+            over_total_err
+                .to_string()
+                .contains("total decision tokens exceed maximum of 100 per request"),
+            "unexpected error: {over_total_err}"
+        );
+        assert!(launches.lock().unwrap().is_empty());
+    }
+
+    // 3c. Stateless ENCODE decision cores with `score_dim = 256` accept >128-way `choice`
+    // questions (such as 151-way CLINC150+OOS or 255-way POP909 on Jev Decision Index) up to
+    // `score_dim`, and reject `score_dim + 1` with HTTP 400 mentioning `options per choice`.
+    {
+        let mut wide_codes: Vec<String> = Vec::with_capacity(256);
+        for a in b'A'..=b'Z' {
+            wide_codes.push((a as char).to_string());
+        }
+        for a in b'A'..=b'Z' {
+            for b in b'A'..=b'Z' {
+                if wide_codes.len() == 256 {
+                    break;
+                }
+                wide_codes.push(format!("{}{}", a as char, b as char));
+            }
+            if wide_codes.len() == 256 {
+                break;
+            }
+        }
+        let codes_json = serde_json::to_string(&wide_codes).unwrap();
+        let wide_tpl = format!(
+            "{{% if decision_question is defined %}}{{% set codes = {codes_json} %}}{{{{ bos_token }}}}{{{{ decision_state | tojson }}}}{{{{ sep_control }}}}{{{{ decision_question.instructions | tojson }}}}[{{% for opt in decision_question.options %}}{{{{ codes[loop.index0] }}}}:{{{{ opt.value | tojson }}}}{{% endfor %}}]{{{{ eos_token }}}}{{{{ mask_token }}}}{{% endif %}}"
+        );
+        let wide_fe = load_fe("chat_template_256.jinja", &wide_tpl, 0);
+        wide_fe.probe_decision_template().unwrap();
+
+        let (mut wide_config, wide_manifest) = encode_fixture(
+            &[(1, 2048, 2048)],
+            OutputKind::ScoreF32,
+            256,
+            true,
+            None,
+        );
+        wide_config.contract.input_vocabulary = 128;
+        let wide_caps = Arc::new(
+            crate::model::CoreCapabilities::from_contract(&wide_config.contract, &wide_manifest)
+                .unwrap(),
+        );
+        let (wide_exec, _, _, _) =
+            FakeEncodeExecutor::new(wide_manifest.clone(), OutputKind::ScoreF32, 256);
+        let wide_runtime = Arc::new(
+            EncodeRuntime::start_with_executor(&wide_manifest, wide_config.clone(), 16, move || {
+                Ok(wide_exec)
+            })
+            .unwrap(),
+        );
+        let wide_state = Arc::new(HttpState {
+            first_response: Arc::new(crate::server::latency::FirstResponseSamples::default()),
+            log_to_stderr: false,
+            runtime: ServingRuntime::Encode(wide_runtime.clone()),
+            capabilities: wide_caps,
+            frontend: Arc::new(wide_fe),
+            images: None,
+            frontend_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            ingress_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            websockets: Arc::new(crate::server::websocket::WebSocketLimits::for_http_connections(
+                64,
+            )),
+            max_body_bytes: 32 << 20,
+            frontend_capacity: 2,
+            ingress_capacity: 16,
+            run: 13,
+            ids: std::sync::atomic::AtomicU64::new(1),
+            api_key: None,
+            allowed_origins: vec![],
+            videos: None,
+            voice_store: None,
+            responses: Arc::new(crate::server::responses::ResponseStore::try_default().unwrap()),
+            continuations: Arc::new(crate::server::continuations::ContinuationStore::default()),
+            served_names: vec![],
+            thinking_token_budget: None,
+            context_hint: String::new(),
+            capacity_hint: String::new(),
+            response_model: wide_config.model_id.clone(),
+            started: std::time::Instant::now(),
+            generated: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            accepting: std::sync::Mutex::new(true),
+            sleep_paused_admission: std::sync::atomic::AtomicBool::new(false),
+            sleep_on_idle: None,
+            sleep_on_idle_level: crate::execution::IdleSleepLevel::Auto,
+            wake_on_request: false,
+            last_activity_ms: std::sync::atomic::AtomicU64::new(0),
+            shutdown_tx: tokio::sync::watch::channel(false).0,
+            admin_lock: Arc::new(tokio::sync::Mutex::new(())),
+            in_flight_wake: std::sync::Mutex::new(None),
+            chat_prefixes: std::sync::Mutex::new(crate::server::http::ChatPrefixCache::default()),
+            prefill_pool: std::sync::OnceLock::new(),
+        });
+        let wide_app = router(wide_state, &[], 32 << 20);
+        let wide_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wide_addr = wide_listener.local_addr().unwrap();
+        let wide_serving = tokio::spawn(async move {
+            let _ = axum::serve(wide_listener, wide_app).await;
+        });
+
+        let mut criteria_200 = Map::new();
+        for i in 0..200 {
+            criteria_200.insert(format!("intent_{i}"), Value::Null);
+        }
+        let (st_200, res_200) = http_json(
+            wide_addr,
+            "POST",
+            "/v1/systemone",
+            &[],
+            Some(json!({
+                "model": wide_config.model_id,
+                "state": "transfer funds",
+                "questions": {
+                    "intent": {
+                        "type": "choice",
+                        "criteria": criteria_200
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_200, 200, "{res_200}");
+        assert_eq!(
+            res_200["answers"]["intent"]["probabilities"]
+                .as_object()
+                .unwrap()
+                .len(),
+            200
+        );
+
+        let choices_200: Vec<Value> = (0..200)
+            .map(|i| json!({"value": format!("intent_{i}"), "description": null}))
+            .collect();
+        let (st_dec_200, res_dec_200) = http_json(
+            wide_addr,
+            "POST",
+            "/v1/decisions",
+            &[],
+            Some(json!({
+                "model": wide_config.model_id,
+                "input": "transfer funds",
+                "questions": [{
+                    "type": "choice",
+                    "name": "intent",
+                    "instructions": "pick intent",
+                    "choices": choices_200
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(st_dec_200, 200, "{res_dec_200}");
+        assert_eq!(
+            res_dec_200["answers"][0]["probabilities"]
+                .as_array()
+                .unwrap()
+                .len(),
+            200
+        );
+
+        let mut criteria_257 = Map::new();
+        for i in 0..257 {
+            criteria_257.insert(format!("intent_{i}"), Value::Null);
+        }
+        let (st_257, err_257) = http_json(
+            wide_addr,
+            "POST",
+            "/v1/systemone",
+            &[],
+            Some(json!({
+                "model": wide_config.model_id,
+                "state": "transfer funds",
+                "questions": {
+                    "intent": {
+                        "type": "choice",
+                        "criteria": criteria_257
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st_257, 400, "{err_257}");
+        assert!(
+            err_257["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("options per choice"),
+            "unexpected error body: {err_257}"
+        );
+        wide_serving.abort();
+        let _ = wide_runtime.close();
+    }
+
+    emit_nan.store(true, std::sync::atomic::Ordering::Release);
+    let (st_nan, _) = http_json(
+        addr,
+        "POST",
+        "/v1/systemone",
+        &[],
+        Some(json!({
+            "model": config.model_id,
+            "state": "x",
+            "questions": {"q": {"type": "noul"}}
+        })),
+    )
+    .await;
+    assert_eq!(st_nan, 500);
+
+    serving.abort();
+    let _ = runtime.close();
+    let _ = std::fs::remove_dir_all(&root);
 }

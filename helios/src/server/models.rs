@@ -273,6 +273,8 @@ impl ModelCatalog {
             "embedding"
         } else if capabilities.serves_rerank() {
             "rerank"
+        } else if capabilities.serves_encode_decisions() {
+            "decisions"
         } else {
             "chat"
         };
@@ -304,6 +306,10 @@ impl ModelCatalog {
         if capabilities.serves_rerank() {
             supported_endpoints.push("/v1/rerank");
             supported_endpoints.push("/rerank");
+        }
+        if capabilities.serves_encode_decisions() {
+            supported_endpoints.push("/v1/systemone");
+            supported_endpoints.push("/v1/decisions");
         }
         if capabilities.serves_audio_transcription() {
             supported_endpoints.push("/v1/audio/transcriptions");
@@ -378,6 +384,9 @@ impl ModelCatalog {
         }
         if capabilities.serves_rerank() {
             ollama_capabilities.push("rerank");
+        }
+        if capabilities.serves_encode_decisions() {
+            ollama_capabilities.push("decisions");
         }
         if capabilities.serves_audio_transcription() {
             ollama_capabilities.push("audio_transcription");

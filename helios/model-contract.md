@@ -228,17 +228,56 @@ graphs exclusively, with zero paged KV storage (`pages == 0`, `page_tokens == 0`
 `snapshots == 0`), zero continuation state rows (`state_rows == 0`, empty
 `GraphContract.state`, absent `draft_cursor` and `pending_token`), zero output
 vocabulary (`vocabulary == 0`, positive `input_vocabulary`), omitted
-`sampling_defaults`, and `PromptEncoder::PROMPT_RAW_TEXT` (`4`) with only the
-`tokenizer` payload asset. Each `ENCODE` graph declares at least one bulk
-float32 output—`EMBEDDING_F32` (`10`, `float32 [B, D]`, `D > 0`, `rate_hz == 0`)
-and/or `SCORE_F32` (`11`, `float32 [B, S]`, `S > 0`, `rate_hz == 0`)—matched 1:1
+`sampling_defaults`, and either `PromptEncoder::PROMPT_RAW_TEXT` (`4`, bundling
+only the `tokenizer` payload asset, as used by HTTP `/v1/embeddings` and scalar
+`S == 1` `/v1/rerank` cores) or `PromptEncoder::PROMPT_JINJA` (`0`,
+`TemplateEncoding::TEMPLATE_TEXT` (`0`), bundling both `tokenizer` and
+`chat_template` payload assets). Archive and catalog validation admit either
+prompt encoder on any `ENCODE` core, while HTTP server startup (`flare run`)
+requires `PROMPT_JINJA` / `TEMPLATE_TEXT` whenever the core declares
+`SCORE_F32` with `S >= 2` (including dual `EMBEDDING_F32` + `SCORE_F32 (S >= 2)`
+cores serving `/v1/systemone` and `/v1/decisions`). Each
+`ENCODE` graph declares at least one bulk float32 output—`EMBEDDING_F32` (`10`,
+`float32 [B, D]`, `D > 0`, `rate_hz == 0`) and/or `SCORE_F32` (`11`,
+`float32 [B, S]`, `S > 0`, `rate_hz == 0`)—matched 1:1
 by `ExecutionGraph.output_bindings`, and all `ENCODE` graphs in one core declare
 identical output kinds and dimensions. `ENCODE` graphs may bind `LIVE_ROWS`,
 `REQUEST_SLOT`, `REQUEST_GENERATION`, `QUERY_LENGTH`, `PROMPT_TOKEN`,
 `PROMPT_POSITION`, `CORE_PARAMETER`, and optional scalar `SHARED_PREFIX_LENGTH`
 (`ValueSource` 53, `int32`/`int64 [1]`, carrying the verified leading token
 count shared identically across every active item in a packed cross-encoder
-batch, or `0` when items do not share a prefix).
+batch, clamped below each item's full token length so at least one per-item
+suffix/readout token remains, or `0` on single-item requests and batches without
+a common prefix).
+
+Core archive and catalog validation accept general `SCORE_F32` `ENCODE`
+manifests (`S >= 1`) for direct `EncodeRuntime` consumers, whereas HTTP server
+startup (`flare run`) requires multi-option `SCORE_F32` (`S >= 2`; HTTP `choice`
+questions admit `1..=min(S, 1024)` options on `/v1/systemone` and
+`2..=min(S, 1024)` on `/v1/decisions`, `score` questions admit `1..=min(S, 10)`
+levels, and `noul` questions evaluate `2` options) `ENCODE`
+cores to pass a startup `chat_template` probe verifying non-empty text output
+sensitive to both `decision_state` (string and JSON object) and
+`decision_question` across all three question kinds (`choice`, `noul`, and
+`score`). At request time,
+Helios evaluates `chat_template` once per question with trusted tokenizer and
+recipe `defaults` retaining control-token semantics and the following untrusted
+request bindings (every string interpolated from `decision_state` or
+`decision_question`, including through `| tojson`, tokenizes strictly via the
+ordinary tokenizer):
+
+- `messages`: `[{"role": "user", "content": ""}]`.
+- `decision_state`: the request `state` (`POST /v1/systemone`) or normalized
+  text `input` (`POST /v1/decisions`), shared across all questions in the
+  request.
+- `decision_question`: `{"name": <string>, "type": "noul" | "choice" | "score",
+  "instructions": <JSON>, "options": [{"value": <JSON>, "description": <JSON>},
+  ...]}`. On `POST /v1/decisions`, questions omitting `name` populate
+  `decision_question.name` with their zero-based decimal index string while
+  preserving `"name": null` in HTTP responses, and `score` levels carrying an
+  optional description populate `options[i].description` with
+  `{"label": <string>, "description": <string>}` (or `<label>` string when no
+  level description is provided).
 
 `FrontendContract.encode` (`EncodeFrontendContract`, field 13) declares
 recipe-owned framing token slices (`single_prefix_tokens`,

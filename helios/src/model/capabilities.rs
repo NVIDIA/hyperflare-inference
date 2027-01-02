@@ -584,6 +584,12 @@ impl CoreCapabilities {
         self.produces(Modality::Score) && self.score_dim == Some(1)
     }
 
+    /// Whether this core exposes multi-option stateless `ENCODE` decision logits
+    /// (`SCORE_F32` `[B, S]` with `S >= 2`) for `POST /v1/systemone` and `POST /v1/decisions`.
+    pub fn serves_encode_decisions(&self) -> bool {
+        self.produces(Modality::Score) && self.score_dim.is_some_and(|dim| dim >= 2)
+    }
+
     /// Whether this core exposes at least one servable NV12 video output variant (`/v1/videos`).
     pub fn serves_video(&self) -> bool {
         self.produces(Modality::Video) && !self.video_outputs.is_empty()
