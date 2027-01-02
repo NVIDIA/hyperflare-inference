@@ -318,11 +318,13 @@ impl ProbeVerbs for LiveProbeVerbs {
         cq: Self::CqHandle,
         out: &mut [ProbeWorkCompletion],
     ) -> Result<usize, i32> {
+        use core::mem::MaybeUninit;
         use flare_helios::execution::roce_proxy::verbs::{VerbsBackend, WorkCompletion};
-        let mut raw = [WorkCompletion::default(); 4];
+        let mut raw = [MaybeUninit::<WorkCompletion>::uninit(); 4];
         let limit = out.len().min(raw.len());
-        let n = self.0.poll_cq(cq, &mut raw[..limit])?;
-        for (dst, src) in out.iter_mut().zip(raw.iter()).take(n) {
+        let filled = self.0.poll_cq(cq, &mut raw[..limit])?;
+        let n = filled.len();
+        for (dst, src) in out.iter_mut().zip(filled.iter()) {
             *dst = ProbeWorkCompletion {
                 wr_id: src.wr_id,
                 status: src.status,
