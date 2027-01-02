@@ -8,7 +8,7 @@ Flare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs (named Hyper
 - `flare/` & `flare-cli/`: application library and `flare` CLI (including Orbit controller/agent in `flare-cli/src/orbit/`).
 - `selene/`, `selene-manager/`, `eos/`: host/disk prefix-cache checkpoint storage, shared pool manager library (`flare selene` / `flare cache-server`), and OS primitives.
 - `flare-winui/`: Windows desktop client on `flare/`.
-- `tests/`, `scripts/` (`scripts/scheduling_sim/`), `verification/helios-lifecycle/`: core Python tests, scheduling simulator, and TLA+ lifecycle models.
+- `tests/`, `scripts/` (`scripts/scheduling_sim/`), `verification/helios-lifecycle/`, `verification/helios-stops/`: core Python tests, scheduling simulator, and TLA+ lifecycle and streaming-stop models.
 - Each Rust crate owns its own `Cargo.lock`; there is no Cargo workspace.
 
 ## Required setup, commit review, and prose rules
