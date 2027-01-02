@@ -808,6 +808,10 @@ pub struct DiffusionGeneration {
 }
 
 impl DiffusionGeneration {
+    pub(super) fn cancelled_handle(&self) -> Arc<AtomicBool> {
+        self.cancelled.clone()
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -1092,7 +1096,7 @@ pub(super) fn reap_cancelled_diffusion(
     waiting: &mut VecDeque<IncomingDiffusion>,
     active: &mut [Option<ActiveDiffusion>],
     metrics: &super::metrics::Metrics,
-    mut preparing_image: Option<&mut Option<RequestHandle>>,
+    preparing_image: Option<&mut Option<RequestHandle>>,
 ) -> bool {
     let mut changed = false;
     let mut idx = 0;
@@ -1105,6 +1109,16 @@ pub(super) fn reap_cancelled_diffusion(
             idx += 1;
         }
     }
+    reap_cancelled_active(scheduler, active, metrics, preparing_image) || changed
+}
+
+fn reap_cancelled_active(
+    scheduler: &mut RequestScheduler,
+    active: &mut [Option<ActiveDiffusion>],
+    metrics: &super::metrics::Metrics,
+    mut preparing_image: Option<&mut Option<RequestHandle>>,
+) -> bool {
+    let mut changed = false;
     for slot in active {
         if let Some(entry) = slot.as_ref()
             && entry.incoming.is_cancelled()
@@ -1736,6 +1750,16 @@ where
         return Ok(());
     }
     diffusion_inputs.pack_active(&plan.step, active, catalog)?;
+    // Cancellation can race planning and input packing. Discard the entire uncommitted
+    // batch so the scheduler can repack surviving lanes without consuming a fence.
+    if plan.step.lanes.iter().any(|lane| {
+        active[lane.slot].as_ref().is_some_and(|entry| {
+            entry.handle == lane.handle && entry.incoming.is_cancelled()
+        })
+    }) {
+        reap_cancelled_active(scheduler, active, metrics, Some(preparing_image));
+        return Ok(());
+    }
     scheduler.commit_diffusion(plan, fence)?;
     let uploads = diffusion_inputs.uploads();
     let submitted = submit_step(
@@ -5350,6 +5374,75 @@ pub(crate) mod tests {
             partial_images: 0,
             cohort: AdapterCohort::base(),
         }
+    }
+
+    #[test]
+    fn cancellation_after_planning_skips_decode_and_preserves_fence() {
+        let (manifest, config) = test_diffusion_manifest_and_config(Vec::new());
+        let catalog = DiffusionCatalog::from_contract(&manifest, &config.contract).unwrap();
+        let mut scheduler =
+            DiffusionScheduler::new(catalog.clone(), DiffusionPolicyConfig::throughput()).unwrap();
+        // Give the scheduler the mock executor's one millisecond cost for every
+        // graph so it can plan a pair without probing the solo graph first.
+        for graph in catalog.encode_graphs.iter()
+            .chain(&catalog.denoise_graphs)
+            .chain(&catalog.decode_graphs)
+        {
+            scheduler.set_measured_cost(graph.cost_key(), 1_000_000);
+        }
+        let metrics = crate::server::metrics::Metrics::new(0, 0, 0, config.completion_token_capacity);
+        metrics.scheduler_trace.configure(&manifest.graphs);
+        let mut inputs = DiffusionInputs::new(&config, &manifest).unwrap();
+        let mut executor = MockDiffusionExecutor::new(manifest, Arc::new(|_, _, _| Vec::new()));
+        let permits = Arc::new(tokio::sync::Semaphore::new(2));
+        let (incoming, generations) = build_diffusion_generations(
+            vec![simple_diffusion_request(7), simple_diffusion_request(8)],
+            (0..2).map(|_| Arc::new(permits.clone().try_acquire_owned().unwrap())).collect(),
+            8, &metrics.media, &catalog,
+        );
+        let mut waiting = incoming.into();
+        let mut active: Vec<_> = (0..catalog.state_rows).map(|_| None).collect();
+        for _ in 0..2 {
+            assert!(admit_one_diffusion_for_cohort(
+                scheduler.as_request_scheduler_mut(), &mut waiting, &mut active, &metrics, 0, None,
+            ).unwrap());
+        }
+        // Cancel one lane of the planned pair. The survivor still needs both denoise
+        // steps and can be cancelled independently just before decode.
+        use GraphKind::{DiffusionDecode, DiffusionDenoise, DiffusionEncode};
+        for (kind, width, cancel) in [
+            (DiffusionEncode, 1, None),
+            (DiffusionEncode, 1, None),
+            (DiffusionDenoise, 2, Some(0usize)),
+            (DiffusionDenoise, 1, None),
+            (DiffusionDenoise, 1, None),
+            (DiffusionDecode, 1, Some(1)),
+        ] {
+            let plan = scheduler.plan(0).unwrap();
+            assert_eq!(plan.step.kind, kind);
+            assert_eq!(plan.step.lanes.len(), width);
+            let fence = executor.next_fence().unwrap();
+            if let Some(index) = cancel {
+                generations[index].cancel();
+            }
+            submit_diffusion_plan(
+                scheduler.as_request_scheduler_mut(), &plan, fence, &config, &catalog, &mut active,
+                &mut None, None, &mut inputs, &metrics,
+                |graph, uploads, empty, blocks| executor.submit_step(graph, uploads, empty, blocks),
+            ).unwrap();
+            if cancel.is_some() {
+                assert_eq!(executor.next_fence().unwrap(), fence);
+                assert_eq!(scheduler.outstanding_frames(), 0);
+            } else {
+                apply_diffusion_completion(
+                    scheduler.as_request_scheduler_mut(), &mut active, &metrics,
+                    executor.poll().unwrap().unwrap(), 0,
+                ).unwrap();
+            }
+        }
+        assert!(!scheduler.has_active_or_queued());
+        assert!(active.iter().all(Option::is_none));
+        assert_eq!(metrics.cancelled.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
