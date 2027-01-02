@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -45,10 +45,18 @@ use crate::{
     },
 };
 
-/// Maximum aggregate bytes retained in the custom voice store (1 GiB).
+/// Maximum aggregate bytes retained in the custom voice store (1 GiB across WAV and metadata files).
 pub const DEFAULT_VOICE_STORE_MAX_BYTES: u64 = 1 << 30;
 /// Maximum number of stored custom voices.
 pub const DEFAULT_VOICE_STORE_MAX_VOICES: usize = 256;
+/// Maximum UTF-8 byte length of a custom voice name.
+pub const MAX_VOICE_NAME_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a custom voice `ref_text` transcript.
+pub const MAX_VOICE_REF_TEXT_BYTES: usize = 16 * 1024;
+/// Upper bound on a single `<id>.json` metadata file read from disk.
+/// Covers worst-case JSON escaping (`\u00xx`, 6x expansion) of [`MAX_VOICE_NAME_BYTES`] +
+/// [`MAX_VOICE_REF_TEXT_BYTES`] plus record fields while bounding reads against tampered files.
+const MAX_VOICE_METADATA_FILE_BYTES: u64 = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceRecord {
@@ -199,13 +207,30 @@ impl VoiceStore {
         let trimmed = name.trim();
         if trimmed.is_empty()
             || trimmed != name
+            || name.len() > MAX_VOICE_NAME_BYTES
             || name.contains('/')
             || name.contains('\\')
             || name.contains("..")
         {
             return Err(Error::admission(
                 AdmissionError::Invalid,
-                "invalid voice name: must be non-empty and must not contain '/', '\\', or '..'",
+                format!(
+                    "invalid voice name: must be 1..={MAX_VOICE_NAME_BYTES} bytes, trimmed, and must not contain '/', '\\', or '..'"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_ref_text(ref_text: Option<&str>) -> Result<()> {
+        if let Some(text) = ref_text
+            && text.len() > MAX_VOICE_REF_TEXT_BYTES
+        {
+            return Err(Error::admission(
+                AdmissionError::Invalid,
+                format!(
+                    "ref_text exceeds maximum length of {MAX_VOICE_REF_TEXT_BYTES} bytes"
+                ),
             ));
         }
         Ok(())
@@ -246,6 +271,9 @@ impl VoiceStore {
                 AdmissionError::Invalid,
                 "invalid voice identifier",
             ));
+        }
+        if key.len() > MAX_VOICE_NAME_BYTES {
+            return Ok(None);
         }
         if Self::validate_id(key).is_ok()
             && let Some(found) = self.load_by_id(key)?
@@ -310,8 +338,9 @@ impl VoiceStore {
 
     fn read_metadata_by_id(&self, id: &str) -> Result<Option<VoiceRecord>> {
         let meta_path = self.meta_path(id);
-        let Some(meta_bytes) = read_optional_file(&meta_path)
-            .map_err(|e| Error::from(format!("failed to read voice metadata: {e}")))?
+        let Some(meta_bytes) =
+            read_optional_file_bounded(&meta_path, MAX_VOICE_METADATA_FILE_BYTES)
+                .map_err(|e| Error::from(format!("failed to read voice metadata: {e}")))?
         else {
             return Ok(None);
         };
@@ -432,7 +461,7 @@ impl VoiceStore {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             return None;
         }
-        let bytes = fs::read(path).ok()?;
+        let bytes = read_optional_file_bounded(path, MAX_VOICE_METADATA_FILE_BYTES).ok()??;
         let record = serde_json::from_slice::<VoiceRecord>(&bytes).ok()?;
         if Self::validate_id(&record.id).is_err()
             || path.file_stem().and_then(|s| s.to_str()) != Some(record.id.as_str())
@@ -449,6 +478,7 @@ impl VoiceStore {
         audio: &PreparedAudioInput,
     ) -> Result<VoiceRecord> {
         Self::validate_name(&name)?;
+        Self::validate_ref_text(ref_text.as_deref())?;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let existing = self.list_on_disk();
         if existing.iter().any(|r| r.name == name) {
@@ -469,16 +499,6 @@ impl VoiceStore {
             planar: &audio.planar,
         })
         .map_err(|e| Error::from(format!("failed to encode reference WAV: {e}")))?;
-        let current_bytes: u64 = existing
-            .iter()
-            .filter_map(|r| fs::metadata(self.wav_path(&r.id)).ok().map(|m| m.len()))
-            .sum();
-        if current_bytes.saturating_add(wav_bytes.len() as u64) > self.max_bytes {
-            return Err(Error::admission(
-                AdmissionError::Capacity,
-                "custom voice store byte quota exceeded; delete unused voices first",
-            ));
-        }
         let mut id = self.next_id();
         for _ in 0..16 {
             if !self.wav_path(&id).exists() && !self.meta_path(&id).exists() {
@@ -503,6 +523,21 @@ impl VoiceStore {
         };
         let meta_bytes = serde_json::to_vec_pretty(&record)
             .map_err(|e| Error::from(format!("failed to serialize voice metadata: {e}")))?;
+        let current_bytes: u64 = existing
+            .iter()
+            .map(|r| {
+                let wav = fs::metadata(self.wav_path(&r.id)).map_or(0, |m| m.len());
+                let meta = fs::metadata(self.meta_path(&r.id)).map_or(0, |m| m.len());
+                wav.saturating_add(meta)
+            })
+            .fold(0u64, u64::saturating_add);
+        let new_entry_bytes = (wav_bytes.len() as u64).saturating_add(meta_bytes.len() as u64);
+        if current_bytes.saturating_add(new_entry_bytes) > self.max_bytes {
+            return Err(Error::admission(
+                AdmissionError::Capacity,
+                "custom voice store byte quota exceeded; delete unused voices first",
+            ));
+        }
         atomic_write(&wav_path, &wav_bytes)?;
         if let Err(error) = atomic_write(&meta_path, &meta_bytes) {
             remove_voice_file(&wav_path);
@@ -530,6 +565,9 @@ impl VoiceStore {
                 AdmissionError::Invalid,
                 "invalid voice identifier",
             ));
+        }
+        if key.len() > MAX_VOICE_NAME_BYTES {
+            return Ok(None);
         }
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut stale_cached_id: Option<String> = None;
@@ -629,6 +667,52 @@ fn read_optional_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
         }
         Err(e) => Err(e),
     }
+}
+
+fn read_optional_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
+    let open = || -> io::Result<Option<fs::File>> {
+        match fs::File::open(path) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            #[cfg(windows)]
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                for attempt in 0..7 {
+                    if attempt == 0 {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(1 << (attempt - 1)));
+                    }
+                    match fs::File::open(path) {
+                        Ok(file) => return Ok(Some(file)),
+                        Err(retry) if retry.kind() == io::ErrorKind::NotFound => return Ok(None),
+                        Err(retry) if retry.kind() == io::ErrorKind::PermissionDenied => continue,
+                        Err(retry) => return Err(retry),
+                    }
+                }
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    };
+    let Some(file) = open()? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("voice metadata exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("voice metadata exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn remove_voice_file(path: &Path) {
@@ -1265,6 +1349,9 @@ async fn create_voice_with_timeout(
             AdmissionError::Feature,
             "ref_text is not supported by this model core",
         ));
+    }
+    if let Err(error) = VoiceStore::validate_ref_text(ref_text.as_deref()) {
+        return error_response(&error);
     }
 
     let inserted = tokio::task::spawn_blocking(move || {
@@ -3619,6 +3706,91 @@ mod tests {
     }
 
     #[test]
+    fn voice_store_enforces_name_ref_text_and_metadata_quota_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-voice-store-bounds-test-{}-{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = VoiceStore::new(dir.clone()).unwrap();
+        let audio = PreparedAudioInput {
+            sample_rate: 24_000,
+            channels: 1,
+            samples_per_channel: 16,
+            planar: vec![0.1; 16],
+        };
+
+        // Name length boundary: MAX_VOICE_NAME_BYTES succeeds, +1 rejects with AdmissionError::Invalid.
+        let max_name = "a".repeat(MAX_VOICE_NAME_BYTES);
+        let max_name_rec = store.insert(max_name.clone(), None, &audio).unwrap();
+        assert_eq!(store.resolve(&max_name).unwrap().unwrap().0.id, max_name_rec.id);
+        let over_name = "b".repeat(MAX_VOICE_NAME_BYTES + 1);
+        let err = store.insert(over_name.clone(), None, &audio).unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+        assert!(store.resolve(&over_name).unwrap().is_none());
+
+        // ref_text boundary: worst-case JSON-escaped MAX_VOICE_REF_TEXT_BYTES round-trips cleanly
+        // within MAX_VOICE_METADATA_FILE_BYTES, while +1 rejects with AdmissionError::Invalid.
+        let worst_case_ref = "\u{0001}".repeat(MAX_VOICE_REF_TEXT_BYTES);
+        let escaped_rec = store
+            .insert("escaped_max".to_owned(), Some(worst_case_ref.clone()), &audio)
+            .unwrap();
+        let meta_len = fs::metadata(store.meta_path(&escaped_rec.id)).unwrap().len();
+        assert!(meta_len <= MAX_VOICE_METADATA_FILE_BYTES, "meta_len={meta_len}");
+        assert_eq!(
+            store.get(&escaped_rec.id).unwrap().unwrap().0.ref_text.as_deref(),
+            Some(worst_case_ref.as_str())
+        );
+        assert!(store.list().iter().any(|r| r.id == escaped_rec.id));
+        let over_ref = "x".repeat(MAX_VOICE_REF_TEXT_BYTES + 1);
+        let err = store
+            .insert("over_ref".to_owned(), Some(over_ref), &audio)
+            .unwrap_err();
+        assert!(matches!(err, Error::Admission(AdmissionError::Invalid(_))), "{err}");
+
+        // Clear entries and verify byte quota includes BOTH .wav and .json metadata sizes.
+        store.delete(&max_name_rec.id).unwrap();
+        store.delete(&escaped_rec.id).unwrap();
+        let ref_4k = "r".repeat(4096);
+        let first = store
+            .insert("quota_one".to_owned(), Some(ref_4k.clone()), &audio)
+            .unwrap();
+        let first_wav_len = fs::metadata(store.wav_path(&first.id)).unwrap().len();
+        let first_meta_len = fs::metadata(store.meta_path(&first.id)).unwrap().len();
+        assert!(first_meta_len > 4096);
+        // Set quota large enough for >10 WAVs alone, but smaller than 2 full (WAV + JSON) entries.
+        store.max_bytes = first_wav_len + first_meta_len + first_wav_len + 1024;
+        let quota_err = store
+            .insert("quota_two".to_owned(), Some(ref_4k), &audio)
+            .unwrap_err();
+        assert!(
+            matches!(quota_err, Error::Admission(AdmissionError::Capacity(_))),
+            "{quota_err}"
+        );
+        assert_eq!(store.list().len(), 1);
+
+        // Pre-existing oversized .json files (> MAX_VOICE_METADATA_FILE_BYTES) are skipped by
+        // list/resolve without affecting valid voices and fail cleanly on direct get().
+        let oversized_id = "voice_deadbeef_00000001_0001";
+        let oversized_payload = format!(
+            "{{\"id\":\"{oversized_id}\",\"object\":\"audio.voice\",\"name\":\"huge\",\"created_at\":1,\"sample_rate\":24000,\"channels\":1,\"samples\":16,\"ref_text\":\"{}\"}}",
+            "z".repeat(MAX_VOICE_METADATA_FILE_BYTES as usize + 128)
+        );
+        fs::write(store.meta_path(oversized_id), oversized_payload).unwrap();
+        assert_eq!(store.list().len(), 1);
+        assert_eq!(store.list()[0].id, first.id);
+        assert!(store.resolve("huge").unwrap().is_none());
+        let get_err = store.get(oversized_id).unwrap_err();
+        assert!(
+            get_err.to_string().contains("exceeds maximum size"),
+            "{get_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prepare_reference_audio_bounds_length_before_resampling() {
         let speech = SpeechCapabilities {
             languages: vec![],
@@ -4805,7 +4977,7 @@ mod tests {
             true,
             true,
             64,
-            16 * 1024,
+            64 * 1024,
             4,
         )
         .await;
@@ -4920,6 +5092,53 @@ mod tests {
         )
         .await;
         assert_eq!(st, 400);
+
+        let over_name = "n".repeat(MAX_VOICE_NAME_BYTES + 1);
+        let over_name_body = build_multipart(
+            boundary,
+            &[
+                ("name", None, over_name.as_bytes()),
+                ("audio_sample", Some("ref.wav"), &wav_16k_stereo),
+            ],
+        );
+        let (st, _, b) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/voices",
+            &[("Content-Type", &ct)],
+            &over_name_body,
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert!(
+            String::from_utf8_lossy(&b).contains("invalid voice name"),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&b)
+        );
+
+        let over_ref = "t".repeat(MAX_VOICE_REF_TEXT_BYTES + 1);
+        let over_ref_body = build_multipart(
+            boundary,
+            &[
+                ("name", None, b"over_ref_http"),
+                ("audio_sample", Some("ref.wav"), &wav_16k_stereo),
+                ("ref_text", None, over_ref.as_bytes()),
+            ],
+        );
+        let (st, _, b) = http_call(
+            srv.addr,
+            "POST",
+            "/v1/audio/voices",
+            &[("Content-Type", &ct)],
+            &over_ref_body,
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert!(
+            String::from_utf8_lossy(&b).contains("ref_text exceeds maximum length"),
+            "unexpected body: {}",
+            String::from_utf8_lossy(&b)
+        );
 
         // DELETE /v1/audio/voices/{id} deletes once, then returns 404; path traversal returns 400.
         let (st, _, b) =
