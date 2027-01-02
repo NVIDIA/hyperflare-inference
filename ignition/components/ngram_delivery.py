@@ -112,6 +112,12 @@ def _ple_lookup_planes(
         if scale is None:
             raise ValueError("fp8_e4m3_per_tensor PLE lookup requires a global scale tensor")
         return weight.view(torch.float8_e4m3fn), scale, None
+    if mode == "exl3_ngram_4bit":
+        if scales is not None:
+            raise ValueError("exl3_ngram_4bit PLE lookup does not accept a scales plane")
+        if scale is None:
+            raise ValueError("exl3_ngram_4bit PLE lookup requires a head_bias tensor")
+        return weight.view(torch.int16), scale, None
     if mode == "nvfp4_group16":
         if scales is None:
             raise ValueError("nvfp4_group16 PLE lookup requires a scales plane")

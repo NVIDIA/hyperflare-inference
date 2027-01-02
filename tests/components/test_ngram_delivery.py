@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Unit tests for staged PLE lookup views across NVFP4, FP8, and BF16 encodings."""
+"""Unit tests for staged PLE lookup views across NVFP4, FP8, BF16, and EXL3 n-gram encodings."""
 
 from types import SimpleNamespace
 
@@ -144,6 +144,8 @@ def test_prepared_ple_lookup_views_and_fx_tracing(
         ("nvfp4_group16", True, False, "requires a global scale tensor"),
         ("fp8_e4m3_per_tensor", True, True, "does not accept a scales plane"),
         ("fp8_e4m3_per_tensor", False, False, "requires a global scale tensor"),
+        ("exl3_ngram_4bit", True, True, "does not accept a scales plane"),
+        ("exl3_ngram_4bit", False, False, "requires a head_bias tensor"),
         ("bf16", True, False, "does not accept scales or global scale"),
         ("bf16", False, True, "does not accept scales or global scale"),
     ],
@@ -154,3 +156,16 @@ def test_ple_lookup_planes_rejects_invalid_mode_or_planes(mode, has_scales, has_
     scale = torch.tensor([0.25], dtype=torch.float32) if has_scale else None
     with pytest.raises(ValueError, match=match):
         ngram_delivery._ple_lookup_planes(mode, weight, scales, scale)
+
+
+def test_ple_lookup_planes_exl3_ngram_4bit_returns_int16_weight_and_head_bias():
+    weight = torch.zeros((4, 82), dtype=torch.uint8)
+    head_bias = torch.zeros((4, 160), dtype=torch.float16)
+    lookup_weight, lookup_scale, lookup_scale_2 = ngram_delivery._ple_lookup_planes(
+        "exl3_ngram_4bit", weight, None, head_bias
+    )
+    assert lookup_weight.dtype == torch.int16
+    assert lookup_weight.shape == (4, 41)
+    assert lookup_weight.data_ptr() == weight.data_ptr()
+    assert lookup_scale is head_bias
+    assert lookup_scale_2 is None
