@@ -1,9 +1,10 @@
 # GPU prefix cache
 
 Helios retains immutable, content-addressed GPU checkpoints at exact consumed
-token endpoints: complete message boundaries, the final prompt boundary, and the
-terminal consumed boundary. Equal endpoints share one checkpoint through
-parent-linked complete-page chains, ancestor pinning, and fenced retirement.
+token endpoints: complete message boundaries, the end of the last full prefill
+chunk, the final prompt boundary, and the terminal consumed boundary. Equal
+endpoints share one checkpoint through parent-linked complete-page chains,
+ancestor pinning, and fenced retirement.
 [Prefix-cache offload](prefix-cache-offload.md) extends this cache into host
 RAM, local disk, and shared pool tiers; live output page growth and preemption
 are specified in
@@ -113,6 +114,31 @@ the same fraction of measured decode time for a distinct terminal endpoint; a
 coincident prompt and terminal endpoint uses one capture. Mandatory
 conditioned-input state transfers do not charge this allowance, and preemption
 preserves earned and spent allowance.
+
+A prefill step can also capture the end of the last full prefill chunk before the
+last eligible message boundary, or before the prompt end when no boundary is
+eligible. A later prompt that shares a long message and differs near its end can
+then restore the shared chunks. The endpoint is the end of the chunk that graph
+selection already chose, so the capture changes neither the prefill chunks nor
+their graphs. It requires all of the following:
+
+- Prefill and snapshot-copy durations are measured, and the predicted copy fits
+  the remaining allowance. A request that already spent fallback token work on
+  splits before prefill was measured does not qualify.
+- The remaining interval needs more than one graph before the chunk and less than
+  the largest prefill capacity after it.
+- The chunk leaves complete state: it runs a terminal graph, or its capacity has
+  no terminal variant.
+- The chunk ends at least two chunk lengths after admission reuse. The capture
+  drains replay, and a prompt with one full chunk would lose its only two-frame
+  overlap.
+- The step prefills no other request, so the capture never drains a packed chunk.
+- Free snapshot rows and free backing pages hold the capture together with every
+  selected cut, both when the step is planned and when it is committed.
+
+The checkpoint has the `Endpoint` retention role. Neither its row nor the anchor
+guard reserved with it evicts a checkpoint. Requests with conditioned windows and
+schedulers with `prefill_tail_balance` do not capture it.
 
 Snapshot rows come from the global allocator, which tracks physical KV-page
 aliases. Selection checks a conservative feasible set of rows for future cuts
