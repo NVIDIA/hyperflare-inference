@@ -146,8 +146,7 @@ fn peer_registration_budget_fails_startup() {
         let service = thread::spawn(move || {
             super::super::shard::join_peer(
                 Some(&shared),
-                Vec::new(),
-                None,
+                Default::default(),
                 &mut RankStream::Tcp(stream),
                 1,
                 2,

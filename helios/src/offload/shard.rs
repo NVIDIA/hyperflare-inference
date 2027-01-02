@@ -29,33 +29,33 @@ pub fn join_rank_zero(store: Option<&Shared>, peers: &mut [RankStream]) -> Resul
     )?)
 }
 
-pub fn join_peer(
-    store: Option<&Shared>,
-    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
-    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
-    stream: &mut RankStream,
-    rank: usize,
-    world: usize,
-) -> Result<Option<Service>> {
-    join_peer_with_codecs(store, gpu_cubins, copy_gate, None, stream, rank, world)
+#[derive(Default)]
+pub struct PeerOffload<'a> {
+    pub gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+    pub copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    pub gpu_codecs: Option<&'a super::GpuCodecSleepHandle>,
+    pub hub: std::sync::Arc<super::transfer::RankHub>,
 }
 
-pub fn join_peer_with_codecs(
+pub fn join_peer(
     store: Option<&Shared>,
-    gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
-    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
-    gpu_codecs: Option<&super::GpuCodecSleepHandle>,
+    offload: PeerOffload<'_>,
     stream: &mut RankStream,
     rank: usize,
     world: usize,
 ) -> Result<Option<Service>> {
-    let copiers = match gpu_codecs {
-        Some(codecs) => super::transfer::Copiers::with_shared_gpu_codecs(
-            gpu_cubins,
+    let copiers = match offload.gpu_codecs {
+        Some(codecs) => super::transfer::Copiers::with_shared_gpu_codecs_and_hub(
+            offload.gpu_cubins,
             codecs.shared(),
-            copy_gate,
+            offload.copy_gate,
+            offload.hub,
         ),
-        None => super::transfer::Copiers::with_gate(gpu_cubins, copy_gate),
+        None => super::transfer::Copiers::with_gate_and_hub(
+            offload.gpu_cubins,
+            offload.copy_gate,
+            offload.hub,
+        ),
     };
     Ok(flare_selene::offload::sharded::join_peer(
         store,

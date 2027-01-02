@@ -2210,12 +2210,13 @@ impl ModelRuntime {
                     .and_then(|binding| {
                         let copy_gate = binding.copy_gate();
                         let gpu_codecs = binding.gpu_codecs();
-                        binding
-                            .take()
-                            .map(|(prepared, gpu_cubins)| (prepared, gpu_cubins, copy_gate, gpu_codecs))
+                        let offload_hub = binding.offload_hub();
+                        binding.take().map(|(prepared, gpu_cubins)| {
+                            (prepared, gpu_cubins, copy_gate, gpu_codecs, offload_hub)
+                        })
                     })
                 {
-                    Some((prepared, gpu_cubins, copy_gate, gpu_codecs)) => {
+                    Some((prepared, gpu_cubins, copy_gate, gpu_codecs, offload_hub)) => {
                         let meta = OffloadScopeMeta {
                             offload_identity: prepared.identity,
                             layout_fingerprint: prepared.fingerprint,
@@ -2234,6 +2235,7 @@ impl ModelRuntime {
                             gpu_cubins,
                             copy_gate,
                             gpu_codecs,
+                            offload_hub,
                         )?;
                         (Some(store), Some(meta))
                     }
