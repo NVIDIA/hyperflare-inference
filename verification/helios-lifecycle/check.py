@@ -1162,6 +1162,31 @@ def main():
                  "                }",
                  "                let _ = migration_error;",
                  "close must report the drained KV migration error"),
+                ("poisoned close drains peers before abandoning rank 0",
+                 "                let shutdown = self.local.abandon(error);\n"
+                 "                self.watchdog_state.record_progress();\n"
+                 "                // Best-effort drain and join of any peers that can still exit cleanly so live\n"
+                 "                // peer threads are not detached on poisoned teardown.\n"
+                 "                best_effort_drain_peers(\n"
+                 "                    &self.ring,\n"
+                 "                    &mut self.peers,\n"
+                 "                    self.started,\n"
+                 "                    self.timeout,\n"
+                 "                    Some(&self.watchdog_state),\n"
+                 "                );\n"
+                 "                self.watchdog_state.record_progress();\n"
+                 "                shutdown",
+                 "                self.watchdog_state.record_progress();\n"
+                 "                best_effort_drain_peers(\n"
+                 "                    &self.ring,\n"
+                 "                    &mut self.peers,\n"
+                 "                    self.started,\n"
+                 "                    self.timeout,\n"
+                 "                    Some(&self.watchdog_state),\n"
+                 "                );\n"
+                 "                self.watchdog_state.record_progress();\n"
+                 "                self.local.abandon(error)",
+                 "poisoned rank 0 must retire Engram targets before draining so healthy peer 1 joins cleanly"),
                 ("threaded poll_ranks enforces deadline before draining completions",
                  "    fn poll_ranks(&mut self) -> Result<Option<FrameCompletion>> {\n"
                  "        if let Some(completion) = self.local.poll()? {\n"

@@ -185,7 +185,7 @@ pub(crate) struct Reachability {
     blobs: HashMap<(Vec<u8>, Vec<(usize, usize)>), Vec<(usize, u64)>>,
     unresolved: HashMap<u64, UnresolvedEntry>,
     tail: Option<(String, u64, Vec<u8>)>,
-    alloc_reverse_refs: HashMap<String, HashSet<String>>,
+    alloc_reverse_refs: HashMap<String, HashMap<String, HashSet<u64>>>,
 }
 
 impl Reachability {
@@ -195,14 +195,17 @@ impl Reachability {
         inactive: &[(u64, u64)],
         roots: &[String],
     ) -> ExportResult<Self> {
-        let mut alloc_reverse_refs: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut alloc_reverse_refs: HashMap<String, HashMap<String, HashSet<u64>>> =
+            HashMap::new();
         for alloc in allocations {
             for reloc in &alloc.relocations {
                 if alloc.name != reloc.target.allocation {
                     alloc_reverse_refs
                         .entry(reloc.target.allocation.clone())
                         .or_default()
-                        .insert(alloc.name.clone());
+                        .entry(alloc.name.clone())
+                        .or_default()
+                        .insert(reloc.target.offset);
                 }
             }
         }
@@ -359,13 +362,33 @@ impl Reachability {
         None
     }
 
-    /// Expands `cross_rank_allocs` backward across all allocation-to-allocation
-    /// references discovered from explicit relocations and scanned payload bytes.
-    pub(crate) fn expand_cross_rank_allocations(&self, cross_rank_allocs: &mut HashSet<String>) {
+    /// Expands `cross_rank_allocs` backward across allocation-to-allocation
+    /// references targeting either a whole allocation in `cross_rank_allocs` or
+    /// an explicit sub-allocation byte span `(allocation, start, end)` in
+    /// `cross_rank_spans`.
+    pub(crate) fn expand_cross_rank_targets(
+        &self,
+        cross_rank_allocs: &mut HashSet<String>,
+        cross_rank_spans: &[(&str, u64, u64)],
+    ) {
         let mut stack: Vec<String> = cross_rank_allocs.iter().cloned().collect();
+        for &(alloc, start, end) in cross_rank_spans {
+            if let Some(sources) = self.alloc_reverse_refs.get(alloc) {
+                for (src, offsets) in sources {
+                    if !cross_rank_allocs.contains(src)
+                        && offsets
+                            .iter()
+                            .any(|&target_offset| target_offset >= start && target_offset < end)
+                        && cross_rank_allocs.insert(src.clone())
+                    {
+                        stack.push(src.clone());
+                    }
+                }
+            }
+        }
         while let Some(target) = stack.pop() {
             if let Some(sources) = self.alloc_reverse_refs.get(&target) {
-                for src in sources {
+                for src in sources.keys() {
                     if cross_rank_allocs.insert(src.clone()) {
                         stack.push(src.clone());
                     }
@@ -391,18 +414,22 @@ impl Reachability {
             .intervals
             .partition_point(|&(start, _, _)| start <= value);
         if index > 0 && value < self.intervals[index - 1].1 {
-            let target = &self.intervals[index - 1].2;
+            let (start, _, ref target) = self.intervals[index - 1];
+            let target_offset = value - start;
             if let Some(src) = source_alloc
                 && src != target
                 && !self
                     .alloc_reverse_refs
                     .get(target)
-                    .is_some_and(|sources| sources.contains(src))
+                    .and_then(|sources| sources.get(src))
+                    .is_some_and(|offsets| offsets.contains(&target_offset))
             {
                 self.alloc_reverse_refs
                     .entry(target.clone())
                     .or_default()
-                    .insert(src.to_owned());
+                    .entry(src.to_owned())
+                    .or_default()
+                    .insert(target_offset);
             }
             if !self.reached.contains_key(target) {
                 let name = target.clone();

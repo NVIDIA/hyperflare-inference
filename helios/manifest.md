@@ -717,15 +717,19 @@ and event record on a dedicated transfer stream, waiting on the compute-stream
 start event following graph `N` to protect reusable scratch. A host frame is
 reused only after every participating rank completes its consumer. Shutdown
 drains row-copy, model, and completion streams, retaining owners on unconfirmed
-drain. The host memory budget counts the two-frame staging ring (once per shared
-rank group or per rank when `per_rank` is true) plus each rank's in-graph
-readiness wait words and 64-byte-aligned pinned host staging slices for
-`Memory::Device` planes (omitted on Windows single-engine WDDM).
+drain; abandoned or undrained teardown marks that rank's host targets retired
+non-blockingly before retaining owners so Engram workers exit their delivery
+guards without stalling healthy sibling ranks. The host memory budget counts
+the two-frame staging ring (once per shared rank group or per rank when
+`per_rank` is true) plus each rank's in-graph readiness wait words and
+64-byte-aligned pinned host staging slices for `Memory::Device` planes (omitted
+on Windows single-engine WDDM).
 
 Captured graphs that use `request_buffer` delivery must publish every Engram
 request mailbox before any cross-rank peer or RoCE transport node; Heliopause
 rejects exports where a request-mailbox write depends transitively on a peer,
-imported-peer, RoCE, or indirect peer-pointer-table node.
+imported-peer, RoCE transport `region`/`counters` byte span, or indirect
+pointer-table node targeting those allocations or spans.
 
 An `EngramTable` using GPU `request_buffer` delivery may optionally declare
 `prefetch_buffer` (field `16`, unique buffer name up to 64 bytes). Every rank

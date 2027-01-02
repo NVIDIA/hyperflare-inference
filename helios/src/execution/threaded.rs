@@ -1921,31 +1921,36 @@ impl<E: ThreadedRankEngine> ThreadedCoordinator<E> {
                 Some(&self.watchdog_state),
             )
         })();
-        if result.is_err() {
-            if let Some(gd) = &self.local.manifest().grammar_delivery {
-                gd.controller.cancel();
-            }
-            self.watchdog_state.record_progress();
-            // Best-effort drain and join of any peers that can still exit cleanly so live
-            // peer threads are not detached on poisoned teardown.
-            best_effort_drain_peers(
-                &self.ring,
-                &mut self.peers,
-                self.started,
-                self.timeout,
-                Some(&self.watchdog_state),
-            );
-        }
-        self.watchdog_state.record_progress();
         let shutdown = match result {
             Ok(()) => {
+                self.watchdog_state.record_progress();
                 let mut shutdown = self.local.close();
                 if shutdown.error.is_none() {
                     shutdown.error = migration_error;
                 }
                 shutdown
             }
-            Err(error) => self.local.abandon(error),
+            Err(error) => {
+                if let Some(gd) = &self.local.manifest().grammar_delivery {
+                    gd.controller.cancel();
+                }
+                // Retire rank 0's Engram host targets non-blockingly and retain unconfirmed
+                // local owners before draining sibling peers so an Engram worker stalled on
+                // rank 0's `free_word` cannot block healthy peers during teardown.
+                let shutdown = self.local.abandon(error);
+                self.watchdog_state.record_progress();
+                // Best-effort drain and join of any peers that can still exit cleanly so live
+                // peer threads are not detached on poisoned teardown.
+                best_effort_drain_peers(
+                    &self.ring,
+                    &mut self.peers,
+                    self.started,
+                    self.timeout,
+                    Some(&self.watchdog_state),
+                );
+                self.watchdog_state.record_progress();
+                shutdown
+            }
         };
         drop(self.watchdog.take());
         self.shutdown = Some(shutdown.clone());

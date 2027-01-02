@@ -1547,6 +1547,47 @@ impl HostTargets {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_test_in_graph(
+        per_rank: bool,
+        words: &[(Arc<AtomicU32>, Arc<AtomicU32>)],
+    ) -> Arc<Self> {
+        let targets = Arc::new(Self::new(words.len(), per_rank));
+        for (rank, (ready, free)) in words.iter().enumerate() {
+            targets.register(
+                rank,
+                HostTarget {
+                    weights: None,
+                    scales: None,
+                    free_word: FreeWord::Atomic(Arc::clone(free)),
+                    ready_word: Some(ready.as_ptr() as usize),
+                    retired: Arc::new(AtomicBool::new(false)),
+                },
+            );
+        }
+        targets
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_rank_for_test(&self, rank: usize) {
+        self.retire_rank(rank);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retire_all_for_test(&self) {
+        self.retire_all();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unregister_and_drain_for_test(&self, rank: usize) {
+        self.unregister_and_drain(rank);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signal_ready_for_test(&self, lane: usize, sequence: u64, succeeded: bool) {
+        self.signal_ready(lane, sequence, succeeded);
+    }
+
     fn unregister_and_drain(&self, rank: usize) {
         let removed = {
             let mut slots = self
@@ -1657,34 +1698,7 @@ impl HostTargets {
         let Some((targets, _guard)) = self.begin_delivery(lane) else {
             return;
         };
-        if succeeded {
-            for target in &targets {
-                if let Some(ready_word_host) = target.ready_word {
-                    // SAFETY: `ready_word_host` is owned by `NativeResources` for the
-                    // entire lifetime of `_guard`, and `gather_and_deliver` already
-                    // observed `free_word >= sequence` and completed all plane writes.
-                    unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
-                }
-            }
-            return;
-        }
-        let pending: Vec<(usize, usize, &AtomicBool)> = targets
-            .iter()
-            .filter_map(|target| {
-                target.ready_word.map(|ready_word_host| {
-                    (
-                        ready_word_host,
-                        target.free_word.address(),
-                        target.retired.as_ref(),
-                    )
-                })
-            })
-            .collect();
-        // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
-        // kept alive by `targets` for the entire lifetime of `_guard`.
-        unsafe {
-            signal_ready_words(&pending, sequence, false);
-        }
+        signal_ready_for_targets(&targets, sequence, succeeded);
     }
 
     /// Release in-graph readiness words for all coalesced lanes under one delivery guard,
@@ -1697,35 +1711,86 @@ impl HostTargets {
         let Some((per_lane, _guard)) = self.begin_delivery_lanes(lanes) else {
             return;
         };
-        if succeeded {
-            for target in per_lane.iter().flat_map(|targets| targets.iter()) {
-                if let Some(ready_word_host) = target.ready_word {
-                    // SAFETY: `ready_word_host` is owned by `NativeResources` for the
-                    // entire lifetime of `_guard`, and `gather_and_deliver_batch` already
-                    // observed `free_word >= sequence` and completed all plane writes.
-                    unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
-                }
+        signal_ready_for_lane_targets(&per_lane, sequence, succeeded);
+    }
+}
+
+/// Release in-graph readiness words for an already-held `HostTarget` snapshot while the
+/// caller's `DeliveryGuard` keeps target storage alive.
+fn signal_ready_for_targets(targets: &[HostTarget], sequence: u64, succeeded: bool) {
+    if succeeded {
+        for target in targets {
+            if let Some(ready_word_host) = target.ready_word {
+                // SAFETY: `ready_word_host` is owned by `NativeResources` for the
+                // entire lifetime of the caller's `DeliveryGuard`, and
+                // `gather_and_deliver_with_targets` already observed `free_word >= sequence`
+                // and completed all plane writes.
+                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
             }
-            return;
         }
-        let pending: Vec<(usize, usize, &AtomicBool)> = per_lane
-            .iter()
-            .flat_map(|targets| targets.iter())
-            .filter_map(|target| {
-                target.ready_word.map(|ready_word_host| {
-                    (
-                        ready_word_host,
-                        target.free_word.address(),
-                        target.retired.as_ref(),
-                    )
-                })
+        return;
+    }
+    if targets.iter().all(|target| target.ready_word.is_none()) {
+        return;
+    }
+    let pending: Vec<(usize, usize, &AtomicBool)> = targets
+        .iter()
+        .filter_map(|target| {
+            target.ready_word.map(|ready_word_host| {
+                (
+                    ready_word_host,
+                    target.free_word.address(),
+                    target.retired.as_ref(),
+                )
             })
-            .collect();
-        // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
-        // kept alive by `per_lane` for the entire lifetime of `_guard`.
-        unsafe {
-            signal_ready_words(&pending, sequence, false);
+        })
+        .collect();
+    // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
+    // kept alive by `targets` for the entire lifetime of the caller's `DeliveryGuard`.
+    unsafe {
+        signal_ready_words(&pending, sequence, false);
+    }
+}
+
+/// Release in-graph readiness words across coalesced lanes for an already-held target
+/// snapshot while the caller's `DeliveryGuard` keeps target storage alive.
+fn signal_ready_for_lane_targets(per_lane: &[Vec<HostTarget>], sequence: u64, succeeded: bool) {
+    if succeeded {
+        for target in per_lane.iter().flat_map(|targets| targets.iter()) {
+            if let Some(ready_word_host) = target.ready_word {
+                // SAFETY: `ready_word_host` is owned by `NativeResources` for the
+                // entire lifetime of the caller's `DeliveryGuard`, and
+                // `gather_and_deliver_batch_with_targets` already observed
+                // `free_word >= sequence` and completed all plane writes.
+                unsafe { &*(ready_word_host as *const AtomicU32) }.store(1, Ordering::Release);
+            }
         }
+        return;
+    }
+    if per_lane
+        .iter()
+        .flat_map(|targets| targets.iter())
+        .all(|target| target.ready_word.is_none())
+    {
+        return;
+    }
+    let pending: Vec<(usize, usize, &AtomicBool)> = per_lane
+        .iter()
+        .flat_map(|targets| targets.iter())
+        .filter_map(|target| {
+            target.ready_word.map(|ready_word_host| {
+                (
+                    ready_word_host,
+                    target.free_word.address(),
+                    target.retired.as_ref(),
+                )
+            })
+        })
+        .collect();
+    // SAFETY: `ready_word_host` is owned by `NativeResources` and `free_word` is
+    // kept alive by `per_lane` for the entire lifetime of the caller's `DeliveryGuard`.
+    unsafe {
+        signal_ready_words(&pending, sequence, false);
     }
 }
 
@@ -2006,19 +2071,18 @@ fn gather_and_deliver_ptrs_checked(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gather_and_deliver(
+fn gather_and_deliver_with_targets(
     reader: &mut reader::Reader,
     planes: &Planes,
     ids: &[i64],
     staging_output: &mut [u8],
-    registry: &HostTargets,
-    lane: usize,
+    targets: &[HostTarget],
     sequence: u64,
     stop: &AtomicBool,
     direct_host_used: &mut bool,
 ) -> Result<bool> {
-    let Some((targets, _guard)) = registry.begin_delivery(lane) else {
-        return gather_and_deliver_ptrs_checked(
+    match targets {
+        [] => gather_and_deliver_ptrs_checked(
             reader,
             planes,
             ids,
@@ -2028,9 +2092,7 @@ fn gather_and_deliver(
             sequence,
             stop,
             direct_host_used,
-        );
-    };
-    match targets.as_slice() {
+        ),
         [single] => gather_and_deliver_ptrs_checked(
             reader,
             planes,
@@ -2238,19 +2300,18 @@ fn gather_and_deliver_batch_ptrs_checked(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gather_and_deliver_batch(
+fn gather_and_deliver_batch_with_targets(
     reader: &mut reader::Reader,
     planes: &Planes,
     lane_ids: &[&[i64]],
     staging_outputs: &mut [&mut [u8]],
-    registry: &HostTargets,
-    job_lanes: &[usize],
+    per_lane: Option<&[Vec<HostTarget>]>,
     sequence: u64,
     stop: &AtomicBool,
     direct_host_used: &mut [bool],
 ) -> Result<bool> {
-    let count = job_lanes.len();
-    let Some((per_lane, _guard)) = registry.begin_delivery_lanes(job_lanes) else {
+    let count = lane_ids.len();
+    let Some(per_lane) = per_lane else {
         let empty_targets = vec![&[][..]; count];
         let empty_retired = vec![&[][..]; count];
         return gather_and_deliver_batch_ptrs_checked(
@@ -2338,24 +2399,36 @@ fn serve<S: StagingSlot>(
     debug_assert!(output_bytes <= buffers.data_bytes());
     let output = unsafe { std::slice::from_raw_parts_mut(buffers.data_ptr(), output_bytes) };
     let mut direct_host_used = false;
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let read_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if stop.load(Ordering::Acquire) {
             return Err("n-gram request cancelled".into());
         }
-        job.requests.read_into(stop, ids_buf)?;
-        gather_and_deliver(
-            reader,
-            planes,
-            ids_buf,
-            output,
-            host_targets,
-            job.lane,
-            job.sequence,
-            stop,
-            &mut direct_host_used,
-        )
+        job.requests.read_into(stop, ids_buf)
     }))
     .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+    let (delivery, result) = match read_result {
+        Ok(()) => {
+            let delivery = host_targets.begin_delivery(job.lane);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                gather_and_deliver_with_targets(
+                    reader,
+                    planes,
+                    ids_buf,
+                    output,
+                    delivery
+                        .as_ref()
+                        .map(|(targets, _)| targets.as_slice())
+                        .unwrap_or(&[]),
+                    job.sequence,
+                    stop,
+                    &mut direct_host_used,
+                )
+            }))
+            .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+            (Some(delivery), result)
+        }
+        Err(error) => (None, Err(error)),
+    };
     let (succeeded, has_pending_misses) = match result {
         Ok(pending) => (true, pending),
         Err(error) => {
@@ -2371,7 +2444,13 @@ fn serve<S: StagingSlot>(
             (false, false)
         }
     };
-    host_targets.signal_ready(job.lane, job.sequence, succeeded);
+    match delivery {
+        Some(Some((targets, _guard))) => {
+            signal_ready_for_targets(&targets, job.sequence, succeeded);
+        }
+        Some(None) => {}
+        None => host_targets.signal_ready(job.lane, job.sequence, succeeded),
+    }
     buffers.signal(job.generation);
     if has_pending_misses {
         commit_gathered_misses_to_error(reader, buffers.error(), stop, || {});
@@ -2580,27 +2659,28 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         batch_id_ranges.push((start, start));
                     }
                 }
-                let result = if let Some(err) = read_err {
-                    Err(err)
+                let (delivery, result) = if let Some(err) = read_err {
+                    (None, Err(err))
                 } else {
                     let lane_id_slices: Vec<&[i64]> = batch_id_ranges
                         .iter()
                         .map(|&(s, e)| &batch_ids_buf[s..e])
                         .collect();
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        gather_and_deliver_batch(
+                    let delivery = targets.begin_delivery_lanes(&batch_lanes);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        gather_and_deliver_batch_with_targets(
                             reader,
                             planes,
                             &lane_id_slices,
                             &mut staging_outputs,
-                            targets,
-                            &batch_lanes,
+                            delivery.as_ref().map(|(per_lane, _)| per_lane.as_slice()),
                             target_seq,
                             stop,
                             &mut batch_direct_used,
                         )
                     }))
-                    .unwrap_or_else(|_| Err("Engram reader panicked".into()))
+                    .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+                    (Some(delivery), result)
                 };
                 let (batch_succeeded, has_pending_misses) = match result {
                     Ok(pending) => {
@@ -2632,7 +2712,13 @@ fn run_multi_lane_worker<S: StagingSlot>(
                     }
                 };
                 // Signal all collected ranks together (zero rank skew).
-                targets.signal_ready_lanes(&batch_lanes, target_seq, batch_succeeded);
+                match delivery {
+                    Some(Some((per_lane, _guard))) => {
+                        signal_ready_for_lane_targets(&per_lane, target_seq, batch_succeeded);
+                    }
+                    Some(None) => {}
+                    None => targets.signal_ready_lanes(&batch_lanes, target_seq, batch_succeeded),
+                }
                 for &(lane, frame, generation) in &job_meta {
                     all_buffers[lane][frame].signal(generation);
                 }
@@ -2713,24 +2799,36 @@ fn run_multi_lane_worker<S: StagingSlot>(
                 let output =
                     unsafe { std::slice::from_raw_parts_mut(buffers.data_ptr(), output_bytes) };
                 let mut direct_host_used = false;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let read_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if stop.load(Ordering::Acquire) {
                         return Err("n-gram request cancelled".into());
                     }
-                    job.requests.read_into(stop, &mut ids_buf)?;
-                    gather_and_deliver(
-                        reader,
-                        planes,
-                        &ids_buf,
-                        output,
-                        targets,
-                        job.lane,
-                        job.sequence,
-                        stop,
-                        &mut direct_host_used,
-                    )
+                    job.requests.read_into(stop, &mut ids_buf)
                 }))
                 .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+                let (delivery, result) = match read_result {
+                    Ok(()) => {
+                        let delivery = targets.begin_delivery(job.lane);
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            gather_and_deliver_with_targets(
+                                reader,
+                                planes,
+                                &ids_buf,
+                                output,
+                                delivery
+                                    .as_ref()
+                                    .map(|(targets, _)| targets.as_slice())
+                                    .unwrap_or(&[]),
+                                job.sequence,
+                                stop,
+                                &mut direct_host_used,
+                            )
+                        }))
+                        .unwrap_or_else(|_| Err("Engram reader panicked".into()));
+                        (Some(delivery), result)
+                    }
+                    Err(error) => (None, Err(error)),
+                };
                 let (succeeded, has_pending_misses) = match result {
                     Ok(pending) => {
                         warm.finish_gather(job.sequence, job.lane, advisory);
@@ -2750,7 +2848,13 @@ fn run_multi_lane_worker<S: StagingSlot>(
                         (false, false)
                     }
                 };
-                targets.signal_ready(job.lane, job.sequence, succeeded);
+                match delivery {
+                    Some(Some((targets, _guard))) => {
+                        signal_ready_for_targets(&targets, job.sequence, succeeded);
+                    }
+                    Some(None) => {}
+                    None => targets.signal_ready(job.lane, job.sequence, succeeded),
+                }
                 buffers.signal(job.generation);
                 if has_pending_misses {
                     commit_gathered_misses_to_error(reader, buffers.error(), stop, || warm.clear());
