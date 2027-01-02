@@ -174,16 +174,29 @@ impl Drop for LoadedAdapterRank {
                 }
             }
         }
+        if executables.is_empty() && self.modules.is_empty() {
+            return;
+        }
         unsafe {
+            let mut previous = null_mut();
+            if (self.driver.context_get)(&mut previous) != 0 {
+                return;
+            }
+            let mut current = previous;
             if !executables.is_empty() && (self.driver.context_set)(self.execution_context) == 0 {
+                current = self.execution_context;
                 for exec in executables {
                     let _ = (self.driver.executable_destroy)(exec);
                 }
             }
             if !self.modules.is_empty() && (self.driver.context_set)(self.context) == 0 {
+                current = self.context;
                 for (_, module) in self.modules.drain(..) {
                     let _ = (self.driver.module_unload)(module);
                 }
+            }
+            if current != previous {
+                let _ = (self.driver.context_set)(previous);
             }
         }
     }
@@ -191,6 +204,85 @@ impl Drop for LoadedAdapterRank {
 
 struct LoadedAdapter {
     ranks: Vec<LoadedAdapterRank>,
+}
+
+/// CPU-verified adapter rank metadata and plans ready for paused CUDA module loading.
+struct PreparedAdapterRank {
+    rank_vmm: Weak<Mutex<RankVmmState>>,
+    driver: Arc<Driver>,
+    context: Handle,
+    execution_context: Handle,
+    device: i32,
+    rank: usize,
+    host_vmm: bool,
+    partition_cluster: Option<PartitionClusterContext>,
+    rank_core: super::format::Core,
+    source_path: PathBuf,
+    base_va_spans: Vec<(u64, u64)>,
+    allocations: Vec<AdapterAllocationSpec>,
+    reference_allocations: HashMap<String, ResolvedAllocation>,
+    device_plan: DeviceLoadPlan,
+    relocations: Vec<ResolvedDeviceRelocation>,
+    scale_address: Option<u64>,
+    direct_phases: HashMap<PatchPhase, PhaseGraphState>,
+    staged_targets: BTreeMap<String, StagedTargetGraphs>,
+    retained_files: Vec<Arc<std::fs::File>>,
+}
+
+// SAFETY: CUDA handles are only used on the scoped adapter CUDA thread after `pause_workers()`
+// binds `self.context` via `cuCtxSetCurrent`.
+unsafe impl Send for PreparedAdapterRank {}
+
+struct PreparedAdapter {
+    source: super::protection::PayloadSource,
+    ranks: Vec<PreparedAdapterRank>,
+}
+
+impl PreparedAdapter {
+    /// Load cubins, initialized globals, and kernel functions for every local rank into its CUDA
+    /// context while persistent workers and async-transfer channels are paused.
+    fn load_modules_paused(self) -> Result<LoadedAdapter> {
+        let Self { source, ranks } = self;
+        let mut loaded_ranks = Vec::with_capacity(ranks.len());
+        for prepared in ranks {
+            let (modules, functions, function_symbols) = unsafe {
+                super::load_adapter_rank_modules(
+                    &prepared.driver,
+                    prepared.context,
+                    &source,
+                    &prepared.rank_core,
+                    &prepared.reference_allocations,
+                )?
+            };
+            loaded_ranks.push(LoadedAdapterRank {
+                rank_vmm: prepared.rank_vmm,
+                driver: prepared.driver,
+                context: prepared.context,
+                execution_context: prepared.execution_context,
+                device: prepared.device,
+                rank: prepared.rank,
+                host_vmm: prepared.host_vmm,
+                partition_cluster: prepared.partition_cluster,
+                source_path: prepared.source_path,
+                base_va_spans: prepared.base_va_spans,
+                allocations: prepared.allocations,
+                reference_allocations: prepared.reference_allocations,
+                device_plan: prepared.device_plan,
+                relocations: prepared.relocations,
+                scale_address: prepared.scale_address,
+                modules,
+                functions,
+                function_symbols,
+                direct_phases: prepared.direct_phases,
+                staged_targets: prepared.staged_targets,
+                _retained_files: prepared.retained_files,
+                undrained: false,
+            });
+        }
+        Ok(LoadedAdapter {
+            ranks: loaded_ranks,
+        })
+    }
 }
 
 /// Physical VMM backing for one adapter rank retained in VRAM across one cohort switch.
@@ -1050,14 +1142,15 @@ impl NativeAdapterController {
         out
     }
 
-    /// Open, fully verify (signature + stored adapter payloads + base VA disjointness + signed
-    /// base-span metadata commitment), and load persistent CUDA modules & functions (keeping VMM
-    /// weights unmapped).
-    fn load_and_verify_adapter(
+    /// Open and fully verify on the CPU (signature + stored adapter payloads + base VA
+    /// disjointness + signed base-span metadata commitment + graph node decoding) without issuing
+    /// any CUDA driver calls, returning a `PreparedAdapter` whose CUDA modules load strictly
+    /// after persistent workers are paused.
+    fn verify_and_prepare_adapter(
         &self,
         info: &DiscoveredAdapter,
         rank_locks: &[Arc<Mutex<RankVmmState>>],
-    ) -> Result<LoadedAdapter> {
+    ) -> Result<PreparedAdapter> {
         let verified = VerifiedCore::open_tensor_parallel(
             &info.path,
             &self.trust.publishers,
@@ -1170,7 +1263,7 @@ impl NativeAdapterController {
             );
         }
 
-        let mut loaded_ranks = Vec::with_capacity(local_rank_cores.len());
+        let mut prepared_ranks = Vec::with_capacity(local_rank_cores.len());
         for (rank_idx, (rank_core, base_spans)) in
             local_rank_cores.into_iter().zip(rank_base_spans).enumerate()
         {
@@ -1470,8 +1563,8 @@ impl NativeAdapterController {
                 ));
             }
 
-            // 7. Load cubins, module globals, and functions persistently into the base rank's
-            // CUDA context (adapter device VMM weights remain unmapped until execution).
+            // Capture rank handles for paused CUDA module loading without binding any CUDA
+            // context or issuing driver calls while persistent workers are still running.
             let driver = Arc::clone(view.driver);
             let context = view.context;
             let execution_context = view.execution_context;
@@ -1479,18 +1572,9 @@ impl NativeAdapterController {
             let rank = view.rank;
             let host_vmm = view.host_vmm;
             let partition_cluster = view.compute_partition;
-            let (modules, functions, function_symbols) = unsafe {
-                super::load_adapter_rank_modules(
-                    &driver,
-                    context,
-                    &source,
-                    &rank_core,
-                    &ref_allocs,
-                )?
-            };
             drop(vmm);
 
-            loaded_ranks.push(LoadedAdapterRank {
+            prepared_ranks.push(PreparedAdapterRank {
                 rank_vmm: Arc::downgrade(&rank_locks[rank_idx]),
                 driver,
                 context,
@@ -1499,6 +1583,7 @@ impl NativeAdapterController {
                 rank,
                 host_vmm,
                 partition_cluster,
+                rank_core,
                 source_path: info.path.clone(),
                 base_va_spans,
                 allocations: adapter_allocs,
@@ -1506,18 +1591,15 @@ impl NativeAdapterController {
                 device_plan,
                 relocations,
                 scale_address,
-                modules,
-                functions,
-                function_symbols,
                 direct_phases,
                 staged_targets,
-                _retained_files: retained_files.clone(),
-                undrained: false,
+                retained_files: retained_files.clone(),
             });
         }
 
-        Ok(LoadedAdapter {
-            ranks: loaded_ranks,
+        Ok(PreparedAdapter {
+            source,
+            ranks: prepared_ranks,
         })
     }
 }
@@ -1903,9 +1985,11 @@ impl AdapterController for NativeAdapterController {
             }
         }
 
-        // Pre-load and verify every target adapter BEFORE mutating base weights so invalid
-        // adapters reject cleanly without leaving base weights dirty or paying a reload cost.
+        // Open and fully verify every cold target adapter on the CPU BEFORE spawning the CUDA
+        // helper thread, pausing persistent workers, or mutating base weights so invalid adapters
+        // reject cleanly without pausing workers or paying a reload cost.
         // Skip discovery completely when every target adapter is already loaded (warm switch).
+        let mut prepared_adapters: Vec<([u8; 32], PreparedAdapter)> = Vec::new();
         if !target.is_base()
             && target
                 .entries()
@@ -1925,202 +2009,52 @@ impl AdapterController for NativeAdapterController {
                         format!("adapter '{}' is no longer present in cache", entry.id),
                     )
                 })?;
-                let loaded = self.load_and_verify_adapter(info, &rank_locks)?;
-                state.loaded.insert(entry.core_id, loaded);
+                let prepared = self.verify_and_prepare_adapter(info, &rank_locks)?;
+                prepared_adapters.push((entry.core_id, prepared));
             }
         }
 
-        // Pause persistent workers and async-transfer channels across every rank before any
-        // `cuCtxSynchronize`, in-place base weight reload, or adapter VMM mapping runs.
-        // Any pause error fails closed (poisoning the controller and marking undrained work on
-        // `ExecutionError::Drain`) matching VMM sleep/ballooning invariants.
-        for rank in &rank_locks {
-            let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = vmm.pause_workers() {
+        // Run all CUDA work on a dedicated scoped thread so the calling serving thread's bound
+        // CUDA context (primary or Green Context on rank 0) is never clobbered across single-host
+        // multi-rank TP or Green Context switches.
+        enum ScopedOutcome<T> {
+            Completed(Result<T>),
+            Panicked,
+        }
+        let scoped = std::thread::scope(|scope| {
+            let state_ref: &mut AdapterControllerState = &mut state;
+            let rank_locks_ref: &[Arc<Mutex<RankVmmState>>] = &rank_locks;
+            let handle = std::thread::Builder::new()
+                .name("flare-adapter-cuda".into())
+                .spawn_scoped(scope, move || {
+                    apply_cohort_paused(
+                        state_ref,
+                        rank_locks_ref,
+                        target,
+                        prepared_adapters,
+                        started,
+                    )
+                });
+            match handle {
+                Ok(handle) => match handle.join() {
+                    Ok(res) => ScopedOutcome::Completed(res),
+                    Err(_) => ScopedOutcome::Panicked,
+                },
+                Err(err) => ScopedOutcome::Completed(Err(Error::execution(
+                    ExecutionError::Worker,
+                    format!("failed to spawn adapter CUDA helper thread: {err}"),
+                ))),
+            }
+        });
+        match scoped {
+            ScopedOutcome::Completed(res) => res,
+            ScopedOutcome::Panicked => {
                 state.poisoned = true;
-                if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
-                    state.undrained = true;
-                }
-                return Err(err);
-            }
-        }
-
-        let resume_all_workers = |state: &mut AdapterControllerState| -> Result<()> {
-            let mut first_err: Option<Error> = None;
-            for rank in &rank_locks {
-                let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(err) = vmm.resume_workers() {
-                    if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
-                        state.undrained = true;
-                    }
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-            if let Some(err) = first_err {
-                state.poisoned = true;
-                return Err(err);
-            }
-            Ok(())
-        };
-
-        let mut restored_base = false;
-        let mut reloaded_bytes = 0u64;
-        let needs_restore = !state.active.is_base()
-            || state
-                .dirty_va_ranges
-                .iter()
-                .any(|slot| slot.as_ref().is_none_or(|ranges| !ranges.is_empty()));
-        if needs_restore {
-            for (rank_idx, rank) in rank_locks.iter().enumerate() {
-                let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-                let dirty_slice = state
-                    .dirty_va_ranges
-                    .get(rank_idx)
-                    .and_then(Option::as_deref);
-                let reload_res = match vmm.reload_base_weights_in_place_paused(dirty_slice) {
-                    Ok(bytes) => Ok(bytes),
-                    Err(selective_err)
-                        if dirty_slice.is_some()
-                            && !matches!(
-                                selective_err,
-                                Error::Execution(
-                                    ExecutionError::Drain(_) | ExecutionError::Driver(_)
-                                )
-                            ) =>
-                    {
-                        vmm.reload_base_weights_in_place_paused(None)
-                    }
-                    Err(err) => Err(err),
-                };
-                match reload_res {
-                    Ok(bytes) => {
-                        reloaded_bytes = reloaded_bytes.saturating_add(bytes);
-                        if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
-                            *slot = Some(Vec::new());
-                        }
-                    }
-                    Err(err) => {
-                        state.poisoned = true;
-                        if matches!(
-                            err,
-                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
-                        ) {
-                            state.undrained = true;
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            restored_base = true;
-            state.active = AdapterCohort::base();
-        }
-
-        if target.is_base() {
-            resume_all_workers(&mut state)?;
-            return Ok(AdapterSwitchOutcome {
-                switched: true,
-                restored_base,
-                reloaded_bytes,
-                phases_executed: 0,
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            });
-        }
-
-        // Record the union of every target adapter's touched base VA spans BEFORE executing any
-        // patch graph so an interrupted switch still tracks every byte that may have been written.
-        {
-            let state = &mut *state;
-            for entry in target.entries() {
-                let Some(adapter) = state.loaded.get(&entry.core_id) else {
-                    let _ = resume_all_workers(state);
-                    return Err(invalid(format!(
-                        "loaded adapter '{}' missing from cache",
-                        entry.id
-                    )));
-                };
-                for (rank_idx, rank) in adapter.ranks.iter().enumerate() {
-                    if let Some(Some(dirty)) = state.dirty_va_ranges.get_mut(rank_idx) {
-                        union_va_ranges(dirty, &rank.base_va_spans);
-                    }
-                }
-            }
-        }
-
-        let mut phases_executed = 0usize;
-        let apply_result: Result<()> = (|| {
-            // Pull cohort adapters temporarily out of `state.loaded` so we can mutably borrow
-            // all cohort adapters simultaneously on each rank, then unconditionally re-insert.
-            let core_ids: Vec<[u8; 32]> = target.entries().iter().map(|e| e.core_id).collect();
-            let scales: Vec<f32> = target.entries().iter().map(|e| e.scale).collect();
-            let mut taken: Vec<([u8; 32], LoadedAdapter)> = Vec::with_capacity(core_ids.len());
-            for (entry, &core_id) in target.entries().iter().zip(core_ids.iter()) {
-                let adapter = state.loaded.remove(&core_id).ok_or_else(|| {
-                    invalid(format!("loaded adapter '{}' missing from cache", entry.id))
-                })?;
-                taken.push((core_id, adapter));
-            }
-            let exec_res: Result<()> = (|| {
-                let rank_count = rank_locks.len();
-                for rank_idx in 0..rank_count {
-                    let mut rank_muts: Vec<&mut LoadedAdapterRank> = taken
-                        .iter_mut()
-                        .map(|(_, adapter)| &mut adapter.ranks[rank_idx])
-                        .collect();
-                    phases_executed += execute_cohort_rank(&mut rank_muts, &scales)?;
-                }
-                Ok(())
-            })();
-            for (core_id, adapter) in taken {
-                state.loaded.insert(core_id, adapter);
-            }
-            exec_res
-        })();
-
-        match apply_result {
-            Ok(()) => {
-                state.active = target.clone();
-                resume_all_workers(&mut state)?;
-                Ok(AdapterSwitchOutcome {
-                    switched: true,
-                    restored_base,
-                    reloaded_bytes,
-                    phases_executed,
-                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-                })
-            }
-            Err(err) => {
-                let any_undrained = state
-                    .loaded
-                    .values()
-                    .any(|a| a.ranks.iter().any(|r| r.undrained));
-                if any_undrained {
-                    state.undrained = true;
-                    state.poisoned = true;
-                    return Err(err);
-                }
-                // Fail closed: perform a full base-weight restore on unexpected patch execution
-                // error so no out-of-span or partial write can survive.
-                for (rank_idx, rank) in rank_locks.iter().enumerate() {
-                    let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Err(reload_err) = vmm.reload_base_weights_in_place_paused(None) {
-                        state.poisoned = true;
-                        if matches!(
-                            reload_err,
-                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
-                        ) {
-                            state.undrained = true;
-                        }
-                        return Err(err);
-                    }
-                    if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
-                        *slot = Some(Vec::new());
-                    }
-                }
-                state.active = AdapterCohort::base();
-                let _ = resume_all_workers(&mut state);
-                Err(err)
+                state.undrained = true;
+                Err(Error::execution(
+                    ExecutionError::Worker,
+                    "adapter CUDA helper thread panicked",
+                ))
             }
         }
     }
@@ -2145,6 +2079,227 @@ impl AdapterController for NativeAdapterController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .poisoned
+    }
+}
+
+/// Execute the CUDA portion of an adapter cohort transition on a dedicated helper thread: pause
+/// persistent workers and async-transfer channels across all local ranks, load any cold adapter
+/// modules, restore dirty base weights, apply the target cohort's patch graphs (or roll back to
+/// clean base weights on recoverable error), and resume workers.
+fn apply_cohort_paused(
+    state: &mut AdapterControllerState,
+    rank_locks: &[Arc<Mutex<RankVmmState>>],
+    target: &AdapterCohort,
+    prepared_adapters: Vec<([u8; 32], PreparedAdapter)>,
+    started: Instant,
+) -> Result<AdapterSwitchOutcome> {
+    // Pause persistent workers and async-transfer channels across every rank before any
+    // `cuModuleLoadData`, `cuMemcpyHtoD_v2`, `cuCtxSynchronize`, in-place base weight reload, or
+    // adapter VMM mapping runs. Any pause error fails closed (poisoning the controller and marking
+    // undrained work on `ExecutionError::Drain`) matching VMM sleep/ballooning invariants.
+    for rank in rank_locks {
+        let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(err) = vmm.pause_workers() {
+            state.poisoned = true;
+            if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
+                state.undrained = true;
+            }
+            return Err(err);
+        }
+    }
+
+    let resume_all_workers = |state: &mut AdapterControllerState| -> Result<()> {
+        let mut first_err: Option<Error> = None;
+        for rank in rank_locks {
+            let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = vmm.resume_workers() {
+                if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
+                    state.undrained = true;
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            state.poisoned = true;
+            return Err(err);
+        }
+        Ok(())
+    };
+
+    // Load cold adapter cubins and module globals strictly while persistent workers are paused and
+    // BEFORE mutating base weights. Any partial modules unload while workers are still paused.
+    if !prepared_adapters.is_empty() {
+        let mut newly_loaded: Vec<([u8; 32], LoadedAdapter)> =
+            Vec::with_capacity(prepared_adapters.len());
+        for (core_id, prepared) in prepared_adapters {
+            match prepared.load_modules_paused() {
+                Ok(loaded) => newly_loaded.push((core_id, loaded)),
+                Err(err) => {
+                    drop(newly_loaded);
+                    let _ = resume_all_workers(state);
+                    return Err(err);
+                }
+            }
+        }
+        for (core_id, loaded) in newly_loaded {
+            state.loaded.insert(core_id, loaded);
+        }
+    }
+
+    let mut restored_base = false;
+    let mut reloaded_bytes = 0u64;
+    let needs_restore = !state.active.is_base()
+        || state
+            .dirty_va_ranges
+            .iter()
+            .any(|slot| slot.as_ref().is_none_or(|ranges| !ranges.is_empty()));
+    if needs_restore {
+        for (rank_idx, rank) in rank_locks.iter().enumerate() {
+            let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+            let dirty_slice = state
+                .dirty_va_ranges
+                .get(rank_idx)
+                .and_then(Option::as_deref);
+            let reload_res = match vmm.reload_base_weights_in_place_paused(dirty_slice) {
+                Ok(bytes) => Ok(bytes),
+                Err(selective_err)
+                    if dirty_slice.is_some()
+                        && !matches!(
+                            selective_err,
+                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                        ) =>
+                {
+                    vmm.reload_base_weights_in_place_paused(None)
+                }
+                Err(err) => Err(err),
+            };
+            match reload_res {
+                Ok(bytes) => {
+                    reloaded_bytes = reloaded_bytes.saturating_add(bytes);
+                    if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
+                        *slot = Some(Vec::new());
+                    }
+                }
+                Err(err) => {
+                    state.poisoned = true;
+                    if matches!(
+                        err,
+                        Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                    ) {
+                        state.undrained = true;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        restored_base = true;
+        state.active = AdapterCohort::base();
+    }
+
+    if target.is_base() {
+        resume_all_workers(state)?;
+        return Ok(AdapterSwitchOutcome {
+            switched: true,
+            restored_base,
+            reloaded_bytes,
+            phases_executed: 0,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    // Record the union of every target adapter's touched base VA spans BEFORE executing any patch
+    // graph so an interrupted switch still tracks every byte that may have been written.
+    for entry in target.entries() {
+        let Some(adapter) = state.loaded.get(&entry.core_id) else {
+            let _ = resume_all_workers(state);
+            return Err(invalid(format!(
+                "loaded adapter '{}' missing from cache",
+                entry.id
+            )));
+        };
+        for (rank_idx, rank) in adapter.ranks.iter().enumerate() {
+            if let Some(Some(dirty)) = state.dirty_va_ranges.get_mut(rank_idx) {
+                union_va_ranges(dirty, &rank.base_va_spans);
+            }
+        }
+    }
+
+    let mut phases_executed = 0usize;
+    let apply_result: Result<()> = (|| {
+        // Pull cohort adapters temporarily out of `state.loaded` so we can mutably borrow all
+        // cohort adapters simultaneously on each rank, then unconditionally re-insert.
+        let core_ids: Vec<[u8; 32]> = target.entries().iter().map(|e| e.core_id).collect();
+        let scales: Vec<f32> = target.entries().iter().map(|e| e.scale).collect();
+        let mut taken: Vec<([u8; 32], LoadedAdapter)> = Vec::with_capacity(core_ids.len());
+        for (entry, &core_id) in target.entries().iter().zip(core_ids.iter()) {
+            let adapter = state.loaded.remove(&core_id).ok_or_else(|| {
+                invalid(format!("loaded adapter '{}' missing from cache", entry.id))
+            })?;
+            taken.push((core_id, adapter));
+        }
+        let exec_res: Result<()> = (|| {
+            let rank_count = rank_locks.len();
+            for rank_idx in 0..rank_count {
+                let mut rank_muts: Vec<&mut LoadedAdapterRank> = taken
+                    .iter_mut()
+                    .map(|(_, adapter)| &mut adapter.ranks[rank_idx])
+                    .collect();
+                phases_executed += execute_cohort_rank(&mut rank_muts, &scales)?;
+            }
+            Ok(())
+        })();
+        for (core_id, adapter) in taken {
+            state.loaded.insert(core_id, adapter);
+        }
+        exec_res
+    })();
+
+    match apply_result {
+        Ok(()) => {
+            state.active = target.clone();
+            resume_all_workers(state)?;
+            Ok(AdapterSwitchOutcome {
+                switched: true,
+                restored_base,
+                reloaded_bytes,
+                phases_executed,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            })
+        }
+        Err(err) => {
+            let any_undrained = state
+                .loaded
+                .values()
+                .any(|a| a.ranks.iter().any(|r| r.undrained));
+            if any_undrained {
+                state.undrained = true;
+                state.poisoned = true;
+                return Err(err);
+            }
+            // Fail closed: perform a full base-weight restore on unexpected patch execution error
+            // so no out-of-span or partial write can survive.
+            for (rank_idx, rank) in rank_locks.iter().enumerate() {
+                let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(reload_err) = vmm.reload_base_weights_in_place_paused(None) {
+                    state.poisoned = true;
+                    if matches!(
+                        reload_err,
+                        Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                    ) {
+                        state.undrained = true;
+                    }
+                    return Err(err);
+                }
+                if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
+                    *slot = Some(Vec::new());
+                }
+            }
+            state.active = AdapterCohort::base();
+            let _ = resume_all_workers(state);
+            Err(err)
+        }
     }
 }
 
@@ -2697,6 +2852,10 @@ mod tests {
         static EVENTS: StdMutex<Vec<(&'static str, usize, usize)>> = StdMutex::new(Vec::new());
         static CURRENT_CTX: StdMutex<usize> = StdMutex::new(0);
 
+        unsafe extern "C" fn rec_ctx_get(out: *mut Handle) -> c_int {
+            unsafe { *out = (*CURRENT_CTX.lock().unwrap()) as Handle };
+            0
+        }
         unsafe extern "C" fn rec_ctx_set(ctx: Handle) -> c_int {
             *CURRENT_CTX.lock().unwrap() = ctx as usize;
             EVENTS.lock().unwrap().push(("ctx_set", ctx as usize, 0));
@@ -2720,6 +2879,7 @@ mod tests {
         }
 
         let mut stub = Driver::test_stub();
+        stub.context_get = rec_ctx_get;
         stub.context_set = rec_ctx_set;
         stub.executable_destroy = rec_exec_destroy;
         stub.module_unload = rec_mod_unload;
@@ -2772,8 +2932,10 @@ mod tests {
             }
         };
 
-        // 1. Live non-poisoned rank: destroys executables on execution_context, unloads modules on context.
+        // 1. Live non-poisoned rank: destroys executables on execution_context, unloads modules on
+        //    context, and restores the dropping thread's prior context.
         EVENTS.lock().unwrap().clear();
+        *CURRENT_CTX.lock().unwrap() = 0;
         let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
             Arc::clone(&driver),
             primary_ctx,
@@ -2791,6 +2953,7 @@ mod tests {
                 ("exec_destroy", 0x2000, 0x3001),
                 ("ctx_set", 0x1000, 0),
                 ("mod_unload", 0x1000, 0x4001),
+                ("ctx_set", 0, 0),
             ]
         );
 
@@ -3695,5 +3858,825 @@ mod tests {
 
         FAIL_PATCH_MEM_CREATE.store(false, Ordering::SeqCst);
         FAIL_RELOAD_SYNC.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn apply_cohort_and_drop_preserve_caller_cuda_context_across_tp_and_green_contexts() {
+        use super::super::sleep::DeviceReloadPlan;
+        use std::cell::Cell;
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        thread_local! {
+            static CURRENT_CTX: Cell<usize> = const { Cell::new(0) };
+        }
+        static FAIL_CTX_GET: AtomicBool = AtomicBool::new(false);
+        static FAIL_PHYS_CREATE: AtomicBool = AtomicBool::new(false);
+        static HELPER_SAW_CTX0: AtomicBool = AtomicBool::new(false);
+        static HELPER_SAW_EXEC0: AtomicBool = AtomicBool::new(false);
+        static HELPER_SAW_CTX1: AtomicBool = AtomicBool::new(false);
+        static HELPER_SAW_EXEC1: AtomicBool = AtomicBool::new(false);
+        static EXEC_DESTROY_CTX: AtomicUsize = AtomicUsize::new(0);
+        static MOD_UNLOAD_CTX: AtomicUsize = AtomicUsize::new(0);
+        static EXEC_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MOD_UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        const CTX0: usize = 0x1000;
+        const EXEC0: usize = 0x1100;
+        const CTX1: usize = 0x2000;
+        const EXEC1: usize = 0x2100;
+
+        unsafe extern "C" fn stub_ctx_get(out: *mut Handle) -> c_int {
+            if FAIL_CTX_GET.load(Ordering::SeqCst) {
+                return 201; // CUDA_ERROR_INVALID_CONTEXT
+            }
+            CURRENT_CTX.with(|c| unsafe { *out = c.get() as Handle });
+            0
+        }
+        unsafe extern "C" fn stub_ctx_set(ctx: Handle) -> c_int {
+            let v = ctx as usize;
+            CURRENT_CTX.with(|c| c.set(v));
+            match v {
+                CTX0 => HELPER_SAW_CTX0.store(true, Ordering::SeqCst),
+                EXEC0 => HELPER_SAW_EXEC0.store(true, Ordering::SeqCst),
+                CTX1 => HELPER_SAW_CTX1.store(true, Ordering::SeqCst),
+                EXEC1 => HELPER_SAW_EXEC1.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+            0
+        }
+        unsafe extern "C" fn stub_gran(
+            out: *mut usize,
+            _: *const AllocationProperties,
+            _: c_int,
+        ) -> c_int {
+            unsafe { *out = 4096 };
+            0
+        }
+        unsafe extern "C" fn stub_reserve(
+            out: *mut u64,
+            _: usize,
+            _: usize,
+            addr: u64,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = addr };
+            0
+        }
+        unsafe extern "C" fn stub_phys_create(
+            out: *mut u64,
+            _: usize,
+            _: *const AllocationProperties,
+            _: u64,
+        ) -> c_int {
+            if FAIL_PHYS_CREATE.load(Ordering::SeqCst) {
+                return 2; // CUDA_ERROR_OUT_OF_MEMORY
+            }
+            unsafe { *out = 0x7777 };
+            0
+        }
+        unsafe extern "C" fn stub_stream_create(
+            out: *mut Handle,
+            _: std::ffi::c_uint,
+        ) -> c_int {
+            unsafe { *out = 0x8888usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_exec_destroy(_exec: Handle) -> c_int {
+            EXEC_DESTROY_CALLS.fetch_add(1, Ordering::SeqCst);
+            CURRENT_CTX.with(|c| EXEC_DESTROY_CTX.store(c.get(), Ordering::SeqCst));
+            0
+        }
+        unsafe extern "C" fn stub_mod_unload(_module: Handle) -> c_int {
+            MOD_UNLOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            CURRENT_CTX.with(|c| MOD_UNLOAD_CTX.store(c.get(), Ordering::SeqCst));
+            0
+        }
+
+        FAIL_CTX_GET.store(false, Ordering::SeqCst);
+        FAIL_PHYS_CREATE.store(false, Ordering::SeqCst);
+        HELPER_SAW_CTX0.store(false, Ordering::SeqCst);
+        HELPER_SAW_EXEC0.store(false, Ordering::SeqCst);
+        HELPER_SAW_CTX1.store(false, Ordering::SeqCst);
+        HELPER_SAW_EXEC1.store(false, Ordering::SeqCst);
+        EXEC_DESTROY_CTX.store(0, Ordering::SeqCst);
+        MOD_UNLOAD_CTX.store(0, Ordering::SeqCst);
+        EXEC_DESTROY_CALLS.store(0, Ordering::SeqCst);
+        MOD_UNLOAD_CALLS.store(0, Ordering::SeqCst);
+
+        let mut stub = Driver::test_stub();
+        stub.context_get = stub_ctx_get;
+        stub.context_set = stub_ctx_set;
+        stub.granularity = stub_gran;
+        stub.reserve = stub_reserve;
+        stub.physical_create = stub_phys_create;
+        stub.stream_create = stub_stream_create;
+        stub.executable_destroy = stub_exec_destroy;
+        stub.module_unload = stub_mod_unload;
+        let driver = Arc::new(stub);
+
+        let make_rank_vmm = |rank: usize, ctx: usize, exec_ctx: usize| {
+            Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+                Arc::clone(&driver),
+                ctx as Handle,
+                exec_ctx as Handle,
+                rank,
+                Vec::new(),
+                Some(DeviceReloadPlan {
+                    source_path: PathBuf::from("/nonexistent"),
+                    device_plan: DeviceLoadPlan::empty(),
+                    relocations: Vec::new(),
+                    capacity_target: None,
+                    tuning_output_spans: Vec::new(),
+                    cold_wake: None,
+                }),
+            )))
+        };
+
+        let rank0_vmm = make_rank_vmm(0, CTX0, EXEC0);
+        let rank1_vmm = make_rank_vmm(1, CTX1, EXEC1);
+        let make_loaded_rank = |rank_vmm: &Arc<Mutex<RankVmmState>>,
+                                rank: usize,
+                                ctx: usize,
+                                exec_ctx: usize,
+                                with_handles: bool| {
+            let mut direct_phases = HashMap::new();
+            if with_handles {
+                direct_phases.insert(
+                    PatchPhase::Accumulate,
+                    PhaseGraphState {
+                        graph_header: Graph {
+                            name: "patch".into(),
+                            flags: 0,
+                            resource: String::new(),
+                            node_count: 0,
+                            edge_count: 0,
+                            functions: Vec::new(),
+                            min_compute_sms: 0,
+                            max_cluster_size: 0,
+                        },
+                        graph_bytes: Vec::new(),
+                        executable: Some(0x9001usize as Handle),
+                    },
+                );
+            }
+            LoadedAdapterRank {
+                rank_vmm: Arc::downgrade(rank_vmm),
+                driver: Arc::clone(&driver),
+                context: ctx as Handle,
+                execution_context: exec_ctx as Handle,
+                device: rank as i32,
+                rank,
+                host_vmm: false,
+                partition_cluster: None,
+                source_path: PathBuf::new(),
+                base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
+                allocations: vec![AdapterAllocationSpec {
+                    name: "adapter_private".into(),
+                    fixed_va: 0xA00_0000_0000,
+                    nbytes: 4096,
+                    has_payload: false,
+                    is_staging: false,
+                    is_private: true,
+                }],
+                reference_allocations: HashMap::new(),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                scale_address: None,
+                modules: if with_handles {
+                    vec![("m0".into(), 0x9002usize as Handle)]
+                } else {
+                    Vec::new()
+                },
+                functions: HashMap::new(),
+                function_symbols: HashMap::new(),
+                direct_phases,
+                staged_targets: BTreeMap::new(),
+                _retained_files: Vec::new(),
+                undrained: false,
+            }
+        };
+
+        let ctrl = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            2,
+            vec![0, 1],
+            vec![Arc::downgrade(&rank0_vmm), Arc::downgrade(&rank1_vmm)],
+            vec![HashMap::new(), HashMap::new()],
+            vec![Vec::new(), Vec::new()],
+            vec![
+                RankSignedInitializers::default(),
+                RankSignedInitializers::default(),
+            ],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        )
+        .unwrap();
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x22; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        ctrl.state.lock().unwrap().loaded.insert(
+            [0x22; 32],
+            LoadedAdapter {
+                ranks: vec![
+                    make_loaded_rank(&rank0_vmm, 0, CTX0, EXEC0, false),
+                    make_loaded_rank(&rank1_vmm, 1, CTX1, EXEC1, false),
+                ],
+            },
+        );
+
+        // Bind serving thread to rank 0's Green Context (`EXEC0`) before switching cohorts.
+        CURRENT_CTX.with(|c| c.set(EXEC0));
+
+        // 1. Apply cohort across both local TP ranks: helper touches all four contexts while
+        //    the caller thread stays bound to `EXEC0`.
+        assert!(ctrl.apply_cohort(&cohort_a).unwrap().switched);
+        assert_eq!(CURRENT_CTX.with(Cell::get), EXEC0);
+        assert!(HELPER_SAW_CTX0.load(Ordering::SeqCst));
+        assert!(HELPER_SAW_EXEC0.load(Ordering::SeqCst));
+        assert!(HELPER_SAW_CTX1.load(Ordering::SeqCst));
+        assert!(HELPER_SAW_EXEC1.load(Ordering::SeqCst));
+
+        // 2. Restore back to Base across both ranks: caller thread stays bound to `EXEC0`.
+        assert!(ctrl.apply_cohort(&AdapterCohort::base()).unwrap().restored_base);
+        assert_eq!(CURRENT_CTX.with(Cell::get), EXEC0);
+
+        // 3. Rolled-back patch execution failure (OOM): caller thread still stays on `EXEC0`.
+        FAIL_PHYS_CREATE.store(true, Ordering::SeqCst);
+        assert!(ctrl.apply_cohort(&cohort_a).is_err());
+        assert_eq!(CURRENT_CTX.with(Cell::get), EXEC0);
+        FAIL_PHYS_CREATE.store(false, Ordering::SeqCst);
+
+        // 4. Drop for `LoadedAdapterRank` destroys executables on `execution_context` and unloads
+        //    modules on `context`, then restores the dropping thread's prior context (`EXEC0`).
+        let drop_rank = make_loaded_rank(&rank1_vmm, 1, CTX1, EXEC1, true);
+        drop(drop_rank);
+        assert_eq!(EXEC_DESTROY_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(EXEC_DESTROY_CTX.load(Ordering::SeqCst), EXEC1);
+        assert_eq!(MOD_UNLOAD_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(MOD_UNLOAD_CTX.load(Ordering::SeqCst), CTX1);
+        assert_eq!(CURRENT_CTX.with(Cell::get), EXEC0);
+
+        // 5. Dropping on an unbound thread (`0`) restores back to unbound (`0`).
+        CURRENT_CTX.with(|c| c.set(0));
+        drop(make_loaded_rank(&rank1_vmm, 1, CTX1, EXEC1, true));
+        assert_eq!(CURRENT_CTX.with(Cell::get), 0);
+
+        // 6. If `cuCtxGetCurrent` fails during Drop, fail closed without clobbering context.
+        CURRENT_CTX.with(|c| c.set(EXEC0));
+        FAIL_CTX_GET.store(true, Ordering::SeqCst);
+        let before_destroy = EXEC_DESTROY_CALLS.load(Ordering::SeqCst);
+        let before_unload = MOD_UNLOAD_CALLS.load(Ordering::SeqCst);
+        drop(make_loaded_rank(&rank1_vmm, 1, CTX1, EXEC1, true));
+        assert_eq!(EXEC_DESTROY_CALLS.load(Ordering::SeqCst), before_destroy);
+        assert_eq!(MOD_UNLOAD_CALLS.load(Ordering::SeqCst), before_unload);
+        assert_eq!(CURRENT_CTX.with(Cell::get), EXEC0);
+        FAIL_CTX_GET.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn cold_apply_cohort_loads_and_unloads_adapter_modules_only_while_persistent_worker_is_paused() {
+        use super::super::sleep::{DeviceReloadPlan, FixedVmmAllocation};
+        use crate::core::PayloadId;
+        use crate::core::export::{
+            self, Destination, PublishDeployment, PublishPayload, PublishRank, PublishRequest,
+            PublishResource,
+        };
+        use crate::core::schema::wire as pw;
+        use ring::signature::KeyPair;
+        use std::cell::Cell;
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        thread_local! {
+            static CALLER_CTX: Cell<usize> = const { Cell::new(0) };
+        }
+        static STOP_FLAG_PTR: AtomicUsize = AtomicUsize::new(0);
+        static STREAM_QUERY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static FAIL_SECOND_MODULE_LOAD: AtomicBool = AtomicBool::new(false);
+        static MODULE_LOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MODULE_LOAD_UNPAUSED: AtomicUsize = AtomicUsize::new(0);
+        static UPLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static UPLOAD_UNPAUSED: AtomicUsize = AtomicUsize::new(0);
+        static MODULE_UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MODULE_UNLOAD_UNPAUSED: AtomicUsize = AtomicUsize::new(0);
+        static CTX_SYNC_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn is_worker_paused() -> bool {
+            let ptr = STOP_FLAG_PTR.load(Ordering::SeqCst) as *const AtomicU32;
+            !ptr.is_null() && unsafe { (&*ptr).load(Ordering::Acquire) } == 1
+        }
+
+        unsafe extern "C" fn stub_ctx_get(out: *mut Handle) -> c_int {
+            CALLER_CTX.with(|c| unsafe { *out = c.get() as Handle });
+            0
+        }
+        unsafe extern "C" fn stub_ctx_set(ctx: Handle) -> c_int {
+            CALLER_CTX.with(|c| c.set(ctx as usize));
+            0
+        }
+        unsafe extern "C" fn stub_stream_query(_stream: Handle) -> c_int {
+            STREAM_QUERY_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_module_load(out: *mut Handle, _image: *const std::ffi::c_void) -> c_int {
+            let n = MODULE_LOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            if !is_worker_paused() {
+                MODULE_LOAD_UNPAUSED.fetch_add(1, Ordering::SeqCst);
+            }
+            if FAIL_SECOND_MODULE_LOAD.load(Ordering::SeqCst) && n % 2 == 1 {
+                return 209; // CUDA_ERROR_NO_BINARY_FOR_GPU
+            }
+            unsafe { *out = (0x5000 + n) as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_module_global(
+            addr: *mut u64,
+            size: *mut usize,
+            _module: Handle,
+            _symbol: *const std::ffi::c_char,
+        ) -> c_int {
+            unsafe {
+                *addr = 0xC00_0000_0000;
+                *size = 16;
+            }
+            0
+        }
+        unsafe extern "C" fn stub_upload(
+            _dst: u64,
+            _src: *const std::ffi::c_void,
+            _nbytes: usize,
+        ) -> c_int {
+            UPLOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            if !is_worker_paused() {
+                UPLOAD_UNPAUSED.fetch_add(1, Ordering::SeqCst);
+            }
+            0
+        }
+        unsafe extern "C" fn stub_module_unload(_module: Handle) -> c_int {
+            MODULE_UNLOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            if !is_worker_paused() {
+                MODULE_UNLOAD_UNPAUSED.fetch_add(1, Ordering::SeqCst);
+            }
+            0
+        }
+        unsafe extern "C" fn stub_function(
+            out: *mut Handle,
+            _module: Handle,
+            _symbol: *const std::ffi::c_char,
+        ) -> c_int {
+            unsafe { *out = 0x6000usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_gran(
+            out: *mut usize,
+            _: *const AllocationProperties,
+            _: c_int,
+        ) -> c_int {
+            unsafe { *out = 4096 };
+            0
+        }
+        unsafe extern "C" fn stub_reserve(
+            out: *mut u64,
+            _: usize,
+            _: usize,
+            addr: u64,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = addr };
+            0
+        }
+        unsafe extern "C" fn stub_phys_create(
+            out: *mut u64,
+            _: usize,
+            _: *const AllocationProperties,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = 0x7777 };
+            0
+        }
+        unsafe extern "C" fn stub_stream_create(
+            out: *mut Handle,
+            _: std::ffi::c_uint,
+        ) -> c_int {
+            unsafe { *out = 0x8888usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_graph_create(out: *mut Handle, _: std::ffi::c_uint) -> c_int {
+            unsafe { *out = 0x8900usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_graph_instantiate(
+            out: *mut Handle,
+            _: Handle,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = 0x8910usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_device_attr(out: *mut c_int, _: c_int, _: c_int) -> c_int {
+            unsafe { *out = 128 };
+            0
+        }
+        unsafe extern "C" fn stub_ctx_sync() -> c_int {
+            CTX_SYNC_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        // Reset shared test counters.
+        STREAM_QUERY_CALLS.store(0, Ordering::SeqCst);
+        FAIL_SECOND_MODULE_LOAD.store(false, Ordering::SeqCst);
+        MODULE_LOAD_CALLS.store(0, Ordering::SeqCst);
+        MODULE_LOAD_UNPAUSED.store(0, Ordering::SeqCst);
+        UPLOAD_CALLS.store(0, Ordering::SeqCst);
+        UPLOAD_UNPAUSED.store(0, Ordering::SeqCst);
+        MODULE_UNLOAD_CALLS.store(0, Ordering::SeqCst);
+        MODULE_UNLOAD_UNPAUSED.store(0, Ordering::SeqCst);
+        CTX_SYNC_CALLS.store(0, Ordering::SeqCst);
+
+        let base_va: u64 = 0x800_0000_0000;
+        let base_payload_id = [0xAB; 32];
+        let base_inits = RankSignedInitializers::from_spans(vec![
+            crate::core::schema::SignedInitializerSpan {
+                allocation: "base-0".into(),
+                destination_offset: 0,
+                payload_id: base_payload_id,
+                source_offset: 0,
+                nbytes: 4096,
+            },
+        ]);
+        let base_commitment =
+            base_span_metadata_commitment(&base_inits, "base-0", 0, 4096).unwrap();
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public_key: [u8; 32] = key.public_key().as_ref().try_into().unwrap();
+        let publisher = Publisher {
+            name: "Test".into(),
+            namespace: "test-pub".into(),
+            public_key,
+            development: false,
+        };
+
+        let unique = format!(
+            "flare-adapter-cold-pause-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root_dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&root_dir).unwrap();
+        let _tmp = TempDir(root_dir.clone());
+
+        let publish_adapter = |subdir: &str, name: &str, core_id: [u8; 32], alloc_va: u64| {
+            let staging = root_dir.join(format!("staging-{subdir}"));
+            fs::create_dir_all(&staging).unwrap();
+            let cubin0 = b"\x7fELFstub-cubin-0".to_vec();
+            let cubin1 = b"\x7fELFstub-cubin-1".to_vec();
+            let global_bytes = [0x5Au8; 16];
+            let global_id = PayloadId::of(&global_bytes);
+            let cubin0_path = staging.join("m0.cubin");
+            let cubin1_path = staging.join("m1.cubin");
+            let graph_path = staging.join("g0.graph");
+            let global_path = staging.join("g0.bin");
+            let empty_node = crate::runtime_core::wire::Node {
+                operation: Some(crate::runtime_core::wire::node::Operation::Empty(
+                    crate::runtime_core::wire::Empty {},
+                )),
+            };
+            let node_body = prost::Message::encode_to_vec(&empty_node);
+            let mut graph_bytes = Vec::with_capacity(4 + node_body.len());
+            graph_bytes.extend_from_slice(&(node_body.len() as u32).to_le_bytes());
+            graph_bytes.extend_from_slice(&node_body);
+            fs::write(&cubin0_path, &cubin0).unwrap();
+            fs::write(&cubin1_path, &cubin1).unwrap();
+            fs::write(&graph_path, &graph_bytes).unwrap();
+            fs::write(&global_path, global_bytes).unwrap();
+
+            let rank_body = pw::RankBody {
+                deployment_id: "sm120-tp1".into(),
+                rank: 0,
+                context: Some(Default::default()),
+                allocations: vec![pw::Allocation {
+                    name: "adapter-0".into(),
+                    memory: crate::runtime_core::wire::Memory::Device as i32,
+                    nbytes: 4096,
+                    alignment: 4096,
+                    address: Some(alloc_va),
+                    ..Default::default()
+                }],
+                modules: vec![
+                    pw::Module {
+                        name: "m0".into(),
+                        cubin: 0,
+                        globals: vec![pw::ModuleGlobal {
+                            symbol: "g0".into(),
+                            nbytes: global_bytes.len() as u64,
+                            contents: Some(pw::PayloadUse {
+                                slice: Some(pw::PayloadSlice {
+                                    payload_id: global_id.as_bytes().to_vec(),
+                                    offset: 0,
+                                    nbytes: global_bytes.len() as u64,
+                                }),
+                                role: pw::PayloadRole::InitialState as i32,
+                            }),
+                            relocations: Vec::new(),
+                        }],
+                    },
+                    pw::Module {
+                        name: "m1".into(),
+                        cubin: 1,
+                        globals: Vec::new(),
+                    },
+                ],
+                functions: vec![pw::Function {
+                    module: "m0".into(),
+                    symbol: "patch_fn".into(),
+                    parameter_sizes: Vec::new(),
+                    attributes: Vec::new(),
+                }],
+                graphs: vec![pw::Graph {
+                    name: "patch_acc".into(),
+                    flags: 0,
+                    resource: 2,
+                    node_count: 1,
+                    edge_count: 0,
+                    functions: Vec::new(),
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
+                }],
+                execution: Some(crate::runtime_core::wire::Execution {
+                    abi_version: 2,
+                    max_active: 1,
+                    graphs: vec![crate::runtime_core::wire::ExecutionGraph {
+                        name: "patch_acc".into(),
+                        kind: "patch_accumulate".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                adapter_base_spans: vec![crate::runtime_core::wire::AdapterBaseSpan {
+                    allocation: "base-0".into(),
+                    fixed_va: base_va,
+                    byte_offset: 0,
+                    byte_length: 4096,
+                    base_payload_sha256: base_commitment.to_vec(),
+                }],
+                ..Default::default()
+            };
+
+            let request = PublishRequest {
+                core: pw::CoreBody {
+                    format_version: 1,
+                    core_id: core_id.to_vec(),
+                    model_identity: "org/model".into(),
+                    hardware_identity: "sm120".into(),
+                    publisher: Some(pw::PublisherMetadata {
+                        namespace: "test-pub".into(),
+                        official_source: "https://huggingface.co/test-pub/adapter".into(),
+                        development: false,
+                        license_name: "Apache-2.0".into(),
+                        license_link: String::new(),
+                        ranks: 0,
+                    }),
+                    frontend: None,
+                    sampling_defaults: None,
+                    adapter: Some(crate::runtime_core::wire::AdapterInfo {
+                        base_model_identity: "org/model".into(),
+                        adapter_name: name.into(),
+                        source_base_core_id: Vec::new(),
+                        default_scale: 1.0,
+                        staging_buffer: String::new(),
+                    }),
+                    ..Default::default()
+                },
+                payloads: Vec::new(),
+                deployments: vec![PublishDeployment {
+                    body: pw::DeploymentBody {
+                        deployment_id: "sm120-tp1".into(),
+                        architecture: vec![12, 0],
+                        tensor_parallel: 1,
+                        contract: Some(crate::runtime_core::wire::ServingContract {
+                            model_contract: Some(crate::runtime_core::wire::ModelContract {
+                                version: 1,
+                                graphs: vec![crate::runtime_core::wire::GraphContract {
+                                    graph: "patch_acc".into(),
+                                    kind: crate::runtime_core::wire::GraphOperation::PatchAccumulate
+                                        as i32,
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    payloads: Vec::new(),
+                    ranks: vec![PublishRank {
+                        body: rank_body,
+                        payloads: vec![PublishPayload {
+                            role: pw::PayloadRole::InitialState,
+                            relative: "weights/global.safetensors".into(),
+                            source: export::pin_file(&global_path, global_bytes.len() as u64)
+                                .unwrap()
+                                .into(),
+                            id: global_id,
+                            tensor: None,
+                        }],
+                        resources: vec![
+                            PublishResource {
+                                kind: pw::ExecutableKind::Cubin,
+                                path: cubin0_path,
+                                nbytes: cubin0.len() as u64,
+                            },
+                            PublishResource {
+                                kind: pw::ExecutableKind::Cubin,
+                                path: cubin1_path,
+                                nbytes: cubin1.len() as u64,
+                            },
+                            PublishResource {
+                                kind: pw::ExecutableKind::Graph,
+                                path: graph_path,
+                                nbytes: graph_bytes.len() as u64,
+                            },
+                        ],
+                    }],
+                }],
+                core_id,
+                public_key,
+                accepted: "test-pub".into(),
+                no_weights: false,
+            };
+
+            let out_dir = root_dir.join("adapters").join(subdir);
+            fs::create_dir_all(&out_dir).unwrap();
+            export::publish(&request, &key, Destination::Directory(&out_dir)).unwrap();
+        };
+
+        // Adapter 1: 1 GiB reservation window overlaps base VA (passes publish and discovery,
+        // fails CPU VA-disjointness verification before pausing workers).
+        let bad_core_id = [0x31; 32];
+        publish_adapter("bad-overlap", "bad-overlap", bad_core_id, base_va + 0x10_0000);
+        // Adapter 2: valid disjoint VA (`0xA00_0000_0000`), loads two cubins + one global.
+        let good_core_id = [0x32; 32];
+        publish_adapter("good-adapter", "good-adapter", good_core_id, 0xA00_0000_0000);
+
+        let mut stub = Driver::test_stub();
+        stub.context_get = stub_ctx_get;
+        stub.context_set = stub_ctx_set;
+        stub.stream_query = stub_stream_query;
+        stub.module_load = stub_module_load;
+        stub.module_global = stub_module_global;
+        stub.upload = stub_upload;
+        stub.module_unload = stub_module_unload;
+        stub.function = stub_function;
+        stub.granularity = stub_gran;
+        stub.reserve = stub_reserve;
+        stub.physical_create = stub_phys_create;
+        stub.stream_create = stub_stream_create;
+        stub.graph_create = stub_graph_create;
+        stub.graph_instantiate = stub_graph_instantiate;
+        stub.device_attribute = stub_device_attr;
+        stub.context_sync = stub_ctx_sync;
+        let driver = Arc::new(stub);
+
+        let stop_flag = Box::new(AtomicU32::new(0));
+        let stop_flag_addr = (&*stop_flag as *const AtomicU32) as usize;
+        STOP_FLAG_PTR.store(stop_flag_addr, Ordering::SeqCst);
+
+        let worker = super::super::persistent_worker::PersistentWorkerRuntime::new_with_timeout(
+            "cold_adapter_worker".into(),
+            2,
+            Arc::clone(&driver),
+            0x1000usize as Handle,
+            0x3000usize as Handle,
+            0x4000usize as Handle,
+            stop_flag_addr,
+            0,
+            0,
+            std::time::Duration::from_millis(50),
+        );
+        worker.start().unwrap();
+        assert_eq!(worker.state(), super::super::WorkerState::Running);
+
+        let rank_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            0x1000usize as Handle,
+            0x2000usize as Handle,
+            0,
+            vec![FixedVmmAllocation {
+                name: "base-0".into(),
+                address: base_va,
+                nbytes: 4096,
+                pinned: false,
+                preserve_in_level1: true,
+                zero_on_level2_wake: false,
+            }],
+            Some(DeviceReloadPlan {
+                source_path: PathBuf::from("/nonexistent"),
+                device_plan: DeviceLoadPlan::empty(),
+                relocations: Vec::new(),
+                capacity_target: None,
+                tuning_output_spans: Vec::new(),
+                cold_wake: None,
+            }),
+        )));
+        rank_vmm
+            .lock()
+            .unwrap()
+            .test_set_persistent_worker(Some(Arc::clone(&worker)));
+
+        let ctrl = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            1,
+            vec![0],
+            vec![Arc::downgrade(&rank_vmm)],
+            vec![HashMap::from([("base-0".to_owned(), (base_va, 4096))])],
+            vec![Vec::new()],
+            vec![base_inits],
+            vec![root_dir.join("adapters")],
+            AdapterTrustPolicy::new(vec![publisher], vec!["test-pub".into()]),
+        )
+        .unwrap();
+
+        let bad_cohort = ctrl
+            .resolve_cohort(&[AdapterSpec {
+                id: "bad-overlap".into(),
+                scale: None,
+            }])
+            .unwrap();
+        let good_cohort = ctrl
+            .resolve_cohort(&[AdapterSpec {
+                id: "good-adapter".into(),
+                scale: None,
+            }])
+            .unwrap();
+
+        const SERVING_EXEC_CTX: usize = 0x2000;
+        CALLER_CTX.with(|c| c.set(SERVING_EXEC_CTX));
+
+        // 1. CPU verification failure (VA overlap) rejects BEFORE pause_workers() or any CUDA call.
+        let bad_err = ctrl.apply_cohort(&bad_cohort).unwrap_err();
+        assert!(matches!(bad_err, Error::Admission(AdmissionError::Invalid(_))));
+        assert_eq!(STREAM_QUERY_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(MODULE_LOAD_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.state(), super::super::WorkerState::Running);
+        assert!(!ctrl.is_poisoned());
+        assert_eq!(CALLER_CTX.with(Cell::get), SERVING_EXEC_CTX);
+
+        // 2. Module load failure on second cubin: m0 load, global upload, m1 failed load, and m0
+        //    unload ALL run while persistent worker is paused; worker resumes cleanly without
+        //    reloading base weights or poisoning the controller.
+        FAIL_SECOND_MODULE_LOAD.store(true, Ordering::SeqCst);
+        let load_err = ctrl.apply_cohort(&good_cohort).unwrap_err();
+        assert!(matches!(load_err, Error::Execution(ExecutionError::Driver(_))));
+        assert_eq!(MODULE_LOAD_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(UPLOAD_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(MODULE_UNLOAD_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(MODULE_LOAD_UNPAUSED.load(Ordering::SeqCst), 0);
+        assert_eq!(UPLOAD_UNPAUSED.load(Ordering::SeqCst), 0);
+        assert_eq!(MODULE_UNLOAD_UNPAUSED.load(Ordering::SeqCst), 0);
+        assert_eq!(CTX_SYNC_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.state(), super::super::WorkerState::Running);
+        assert_eq!(ctrl.active_cohort(), AdapterCohort::base());
+        assert!(!ctrl.is_poisoned());
+        assert!(!ctrl.has_undrained_work());
+        assert_eq!(CALLER_CTX.with(Cell::get), SERVING_EXEC_CTX);
+
+        // 3. Successful cold switch loads both cubins and uploads module globals strictly while
+        //    the persistent worker is paused, then resumes the worker and preserves caller ctx.
+        FAIL_SECOND_MODULE_LOAD.store(false, Ordering::SeqCst);
+        let outcome = ctrl.apply_cohort(&good_cohort).unwrap();
+        assert!(outcome.switched);
+        assert_eq!(outcome.phases_executed, 1);
+        assert_eq!(MODULE_LOAD_CALLS.load(Ordering::SeqCst), 4);
+        assert_eq!(UPLOAD_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(MODULE_LOAD_UNPAUSED.load(Ordering::SeqCst), 0);
+        assert_eq!(UPLOAD_UNPAUSED.load(Ordering::SeqCst), 0);
+        assert_eq!(worker.state(), super::super::WorkerState::Running);
+        assert_eq!(ctrl.active_cohort(), good_cohort);
+        assert!(!ctrl.is_poisoned());
+        assert_eq!(CALLER_CTX.with(Cell::get), SERVING_EXEC_CTX);
+
+        // Tear down controller and verify Drop also preserves caller context, then clear pointer.
+        drop(ctrl);
+        assert_eq!(CALLER_CTX.with(Cell::get), SERVING_EXEC_CTX);
+        STOP_FLAG_PTR.store(0, Ordering::SeqCst);
     }
 }
