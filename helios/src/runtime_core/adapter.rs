@@ -229,8 +229,9 @@ struct PreparedAdapterRank {
     retained_files: Vec<Arc<std::fs::File>>,
 }
 
-// SAFETY: CUDA handles are only used on the scoped adapter CUDA thread after `pause_workers()`
-// binds `self.context` via `cuCtxSetCurrent`.
+// SAFETY: CUDA handles are only dereferenced on the scoped adapter CUDA thread after
+// `super::load_adapter_rank_modules` binds `self.context` via `cuCtxSetCurrent` while persistent
+// workers are paused.
 unsafe impl Send for PreparedAdapterRank {}
 
 struct PreparedAdapter {
@@ -795,6 +796,24 @@ struct AdapterControllerState {
     dirty_va_ranges: Vec<Option<Vec<(u64, u64)>>>,
     poisoned: bool,
     undrained: bool,
+}
+
+impl AdapterControllerState {
+    fn mark_all_loaded_undrained(&mut self) {
+        for adapter in self.loaded.values_mut() {
+            for rank in &mut adapter.ranks {
+                rank.undrained = true;
+            }
+        }
+    }
+}
+
+impl Drop for AdapterControllerState {
+    fn drop(&mut self) {
+        if self.undrained {
+            self.mark_all_loaded_undrained();
+        }
+    }
 }
 
 /// Native Helios adapter controller executing signed weight-patching adapter cores against a
@@ -1602,6 +1621,253 @@ impl NativeAdapterController {
             ranks: prepared_ranks,
         })
     }
+
+    /// Execute the CUDA portion of an adapter cohort transition on a dedicated helper thread:
+    /// pause persistent workers and async-transfer channels across all local ranks, load any cold
+    /// adapter modules, restore dirty base weights, apply the target cohort's patch graphs (or
+    /// roll back to clean base weights on recoverable error), and resume workers.
+    fn apply_cohort_paused(
+        state: &mut AdapterControllerState,
+        rank_locks: &[Arc<Mutex<RankVmmState>>],
+        target: &AdapterCohort,
+        prepared_adapters: Vec<([u8; 32], PreparedAdapter)>,
+        started: Instant,
+    ) -> Result<AdapterSwitchOutcome> {
+        // Pause persistent workers and async-transfer channels across every rank before any
+        // `cuModuleLoadData`, `cuMemcpyHtoD_v2`, `cuCtxSynchronize`, in-place base weight reload,
+        // or adapter VMM mapping runs. Any pause error fails closed (poisoning the controller and
+        // marking undrained work on `ExecutionError::Drain`) matching VMM sleep/ballooning
+        // invariants.
+        for rank in rank_locks {
+            let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = vmm.pause_workers() {
+                state.poisoned = true;
+                if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
+                    state.undrained = true;
+                }
+                return Err(err);
+            }
+        }
+
+        let resume_all_workers = |state: &mut AdapterControllerState| -> Result<()> {
+            let mut first_err: Option<Error> = None;
+            for rank in rank_locks {
+                let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(err) = vmm.resume_workers() {
+                    if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
+                        state.undrained = true;
+                    }
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                state.poisoned = true;
+                return Err(err);
+            }
+            Ok(())
+        };
+
+        // Load cold adapter cubins and module globals strictly while persistent workers are paused
+        // and BEFORE mutating base weights. Any partial modules unload while workers remain paused.
+        if !prepared_adapters.is_empty() {
+            let mut newly_loaded: Vec<([u8; 32], LoadedAdapter)> =
+                Vec::with_capacity(prepared_adapters.len());
+            for (core_id, prepared) in prepared_adapters {
+                match prepared.load_modules_paused() {
+                    Ok(loaded) => newly_loaded.push((core_id, loaded)),
+                    Err(err) => {
+                        drop(newly_loaded);
+                        let _ = resume_all_workers(state);
+                        return Err(err);
+                    }
+                }
+            }
+            for (core_id, loaded) in newly_loaded {
+                state.loaded.insert(core_id, loaded);
+            }
+        }
+
+        let mut restored_base = false;
+        let mut reloaded_bytes = 0u64;
+        let needs_restore = !state.active.is_base()
+            || state
+                .dirty_va_ranges
+                .iter()
+                .any(|slot| slot.as_ref().is_none_or(|ranges| !ranges.is_empty()));
+        if needs_restore {
+            for (rank_idx, rank) in rank_locks.iter().enumerate() {
+                let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+                let dirty_slice = state
+                    .dirty_va_ranges
+                    .get(rank_idx)
+                    .and_then(Option::as_deref);
+                let reload_res = match vmm.reload_base_weights_in_place_paused(dirty_slice) {
+                    Ok(bytes) => Ok(bytes),
+                    Err(selective_err)
+                        if dirty_slice.is_some()
+                            && !matches!(
+                                selective_err,
+                                Error::Execution(
+                                    ExecutionError::Drain(_) | ExecutionError::Driver(_)
+                                )
+                            ) =>
+                    {
+                        vmm.reload_base_weights_in_place_paused(None)
+                    }
+                    Err(err) => Err(err),
+                };
+                match reload_res {
+                    Ok(bytes) => {
+                        reloaded_bytes = reloaded_bytes.saturating_add(bytes);
+                        if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
+                            *slot = Some(Vec::new());
+                        }
+                    }
+                    Err(err) => {
+                        state.poisoned = true;
+                        if matches!(
+                            err,
+                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                        ) {
+                            state.undrained = true;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            restored_base = true;
+            state.active = AdapterCohort::base();
+        }
+
+        if target.is_base() {
+            resume_all_workers(state)?;
+            return Ok(AdapterSwitchOutcome {
+                switched: true,
+                restored_base,
+                reloaded_bytes,
+                phases_executed: 0,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+
+        // Record the union of every target adapter's touched base VA spans BEFORE executing any
+        // patch graph so an interrupted switch still tracks every byte that may have been written.
+        for entry in target.entries() {
+            let Some(adapter) = state.loaded.get(&entry.core_id) else {
+                let _ = resume_all_workers(state);
+                return Err(invalid(format!(
+                    "loaded adapter '{}' missing from cache",
+                    entry.id
+                )));
+            };
+            for (rank_idx, rank) in adapter.ranks.iter().enumerate() {
+                if let Some(Some(dirty)) = state.dirty_va_ranges.get_mut(rank_idx) {
+                    union_va_ranges(dirty, &rank.base_va_spans);
+                }
+            }
+        }
+
+        struct TakenAdaptersGuard {
+            items: Vec<([u8; 32], LoadedAdapter)>,
+            armed: bool,
+        }
+        impl Drop for TakenAdaptersGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    for (_, adapter) in &mut self.items {
+                        for rank in &mut adapter.ranks {
+                            rank.undrained = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut phases_executed = 0usize;
+        let apply_result: Result<()> = (|| {
+            // Pull cohort adapters temporarily out of `state.loaded` so we can mutably borrow all
+            // cohort adapters simultaneously on each rank, then unconditionally re-insert. If a
+            // panic unwinds during execution, `TakenAdaptersGuard` marks every rank `undrained`
+            // before dropping so `LoadedAdapterRank::drop` skips CUDA destroys and unloads.
+            let core_ids: Vec<[u8; 32]> = target.entries().iter().map(|e| e.core_id).collect();
+            let scales: Vec<f32> = target.entries().iter().map(|e| e.scale).collect();
+            let mut taken = TakenAdaptersGuard {
+                items: Vec::with_capacity(core_ids.len()),
+                armed: true,
+            };
+            for (entry, &core_id) in target.entries().iter().zip(core_ids.iter()) {
+                let adapter = state.loaded.remove(&core_id).ok_or_else(|| {
+                    invalid(format!("loaded adapter '{}' missing from cache", entry.id))
+                })?;
+                taken.items.push((core_id, adapter));
+            }
+            let exec_res: Result<()> = (|| {
+                let rank_count = rank_locks.len();
+                for rank_idx in 0..rank_count {
+                    let mut rank_muts: Vec<&mut LoadedAdapterRank> = taken
+                        .items
+                        .iter_mut()
+                        .map(|(_, adapter)| &mut adapter.ranks[rank_idx])
+                        .collect();
+                    phases_executed += execute_cohort_rank(&mut rank_muts, &scales)?;
+                }
+                Ok(())
+            })();
+            taken.armed = false;
+            for (core_id, adapter) in taken.items.drain(..) {
+                state.loaded.insert(core_id, adapter);
+            }
+            exec_res
+        })();
+
+        match apply_result {
+            Ok(()) => {
+                state.active = target.clone();
+                resume_all_workers(state)?;
+                Ok(AdapterSwitchOutcome {
+                    switched: true,
+                    restored_base,
+                    reloaded_bytes,
+                    phases_executed,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                })
+            }
+            Err(err) => {
+                let any_undrained = state
+                    .loaded
+                    .values()
+                    .any(|a| a.ranks.iter().any(|r| r.undrained));
+                if any_undrained {
+                    state.undrained = true;
+                    state.poisoned = true;
+                    return Err(err);
+                }
+                // Fail closed: perform a full base-weight restore on unexpected patch execution
+                // error so no out-of-span or partial write can survive.
+                for (rank_idx, rank) in rank_locks.iter().enumerate() {
+                    let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(reload_err) = vmm.reload_base_weights_in_place_paused(None) {
+                        state.poisoned = true;
+                        if matches!(
+                            reload_err,
+                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
+                        ) {
+                            state.undrained = true;
+                        }
+                        return Err(err);
+                    }
+                    if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
+                        *slot = Some(Vec::new());
+                    }
+                }
+                state.active = AdapterCohort::base();
+                let _ = resume_all_workers(state);
+                Err(err)
+            }
+        }
+    }
 }
 
 impl LoadedAdapterRank {
@@ -2027,7 +2293,7 @@ impl AdapterController for NativeAdapterController {
             let handle = std::thread::Builder::new()
                 .name("flare-adapter-cuda".into())
                 .spawn_scoped(scope, move || {
-                    apply_cohort_paused(
+                    Self::apply_cohort_paused(
                         state_ref,
                         rank_locks_ref,
                         target,
@@ -2051,6 +2317,7 @@ impl AdapterController for NativeAdapterController {
             ScopedOutcome::Panicked => {
                 state.poisoned = true;
                 state.undrained = true;
+                state.mark_all_loaded_undrained();
                 Err(Error::execution(
                     ExecutionError::Worker,
                     "adapter CUDA helper thread panicked",
@@ -2079,227 +2346,6 @@ impl AdapterController for NativeAdapterController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .poisoned
-    }
-}
-
-/// Execute the CUDA portion of an adapter cohort transition on a dedicated helper thread: pause
-/// persistent workers and async-transfer channels across all local ranks, load any cold adapter
-/// modules, restore dirty base weights, apply the target cohort's patch graphs (or roll back to
-/// clean base weights on recoverable error), and resume workers.
-fn apply_cohort_paused(
-    state: &mut AdapterControllerState,
-    rank_locks: &[Arc<Mutex<RankVmmState>>],
-    target: &AdapterCohort,
-    prepared_adapters: Vec<([u8; 32], PreparedAdapter)>,
-    started: Instant,
-) -> Result<AdapterSwitchOutcome> {
-    // Pause persistent workers and async-transfer channels across every rank before any
-    // `cuModuleLoadData`, `cuMemcpyHtoD_v2`, `cuCtxSynchronize`, in-place base weight reload, or
-    // adapter VMM mapping runs. Any pause error fails closed (poisoning the controller and marking
-    // undrained work on `ExecutionError::Drain`) matching VMM sleep/ballooning invariants.
-    for rank in rank_locks {
-        let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(err) = vmm.pause_workers() {
-            state.poisoned = true;
-            if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
-                state.undrained = true;
-            }
-            return Err(err);
-        }
-    }
-
-    let resume_all_workers = |state: &mut AdapterControllerState| -> Result<()> {
-        let mut first_err: Option<Error> = None;
-        for rank in rank_locks {
-            let vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-            if let Err(err) = vmm.resume_workers() {
-                if matches!(err, Error::Execution(ExecutionError::Drain(_))) {
-                    state.undrained = true;
-                }
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            state.poisoned = true;
-            return Err(err);
-        }
-        Ok(())
-    };
-
-    // Load cold adapter cubins and module globals strictly while persistent workers are paused and
-    // BEFORE mutating base weights. Any partial modules unload while workers are still paused.
-    if !prepared_adapters.is_empty() {
-        let mut newly_loaded: Vec<([u8; 32], LoadedAdapter)> =
-            Vec::with_capacity(prepared_adapters.len());
-        for (core_id, prepared) in prepared_adapters {
-            match prepared.load_modules_paused() {
-                Ok(loaded) => newly_loaded.push((core_id, loaded)),
-                Err(err) => {
-                    drop(newly_loaded);
-                    let _ = resume_all_workers(state);
-                    return Err(err);
-                }
-            }
-        }
-        for (core_id, loaded) in newly_loaded {
-            state.loaded.insert(core_id, loaded);
-        }
-    }
-
-    let mut restored_base = false;
-    let mut reloaded_bytes = 0u64;
-    let needs_restore = !state.active.is_base()
-        || state
-            .dirty_va_ranges
-            .iter()
-            .any(|slot| slot.as_ref().is_none_or(|ranges| !ranges.is_empty()));
-    if needs_restore {
-        for (rank_idx, rank) in rank_locks.iter().enumerate() {
-            let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-            let dirty_slice = state
-                .dirty_va_ranges
-                .get(rank_idx)
-                .and_then(Option::as_deref);
-            let reload_res = match vmm.reload_base_weights_in_place_paused(dirty_slice) {
-                Ok(bytes) => Ok(bytes),
-                Err(selective_err)
-                    if dirty_slice.is_some()
-                        && !matches!(
-                            selective_err,
-                            Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
-                        ) =>
-                {
-                    vmm.reload_base_weights_in_place_paused(None)
-                }
-                Err(err) => Err(err),
-            };
-            match reload_res {
-                Ok(bytes) => {
-                    reloaded_bytes = reloaded_bytes.saturating_add(bytes);
-                    if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
-                        *slot = Some(Vec::new());
-                    }
-                }
-                Err(err) => {
-                    state.poisoned = true;
-                    if matches!(
-                        err,
-                        Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
-                    ) {
-                        state.undrained = true;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        restored_base = true;
-        state.active = AdapterCohort::base();
-    }
-
-    if target.is_base() {
-        resume_all_workers(state)?;
-        return Ok(AdapterSwitchOutcome {
-            switched: true,
-            restored_base,
-            reloaded_bytes,
-            phases_executed: 0,
-            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-        });
-    }
-
-    // Record the union of every target adapter's touched base VA spans BEFORE executing any patch
-    // graph so an interrupted switch still tracks every byte that may have been written.
-    for entry in target.entries() {
-        let Some(adapter) = state.loaded.get(&entry.core_id) else {
-            let _ = resume_all_workers(state);
-            return Err(invalid(format!(
-                "loaded adapter '{}' missing from cache",
-                entry.id
-            )));
-        };
-        for (rank_idx, rank) in adapter.ranks.iter().enumerate() {
-            if let Some(Some(dirty)) = state.dirty_va_ranges.get_mut(rank_idx) {
-                union_va_ranges(dirty, &rank.base_va_spans);
-            }
-        }
-    }
-
-    let mut phases_executed = 0usize;
-    let apply_result: Result<()> = (|| {
-        // Pull cohort adapters temporarily out of `state.loaded` so we can mutably borrow all
-        // cohort adapters simultaneously on each rank, then unconditionally re-insert.
-        let core_ids: Vec<[u8; 32]> = target.entries().iter().map(|e| e.core_id).collect();
-        let scales: Vec<f32> = target.entries().iter().map(|e| e.scale).collect();
-        let mut taken: Vec<([u8; 32], LoadedAdapter)> = Vec::with_capacity(core_ids.len());
-        for (entry, &core_id) in target.entries().iter().zip(core_ids.iter()) {
-            let adapter = state.loaded.remove(&core_id).ok_or_else(|| {
-                invalid(format!("loaded adapter '{}' missing from cache", entry.id))
-            })?;
-            taken.push((core_id, adapter));
-        }
-        let exec_res: Result<()> = (|| {
-            let rank_count = rank_locks.len();
-            for rank_idx in 0..rank_count {
-                let mut rank_muts: Vec<&mut LoadedAdapterRank> = taken
-                    .iter_mut()
-                    .map(|(_, adapter)| &mut adapter.ranks[rank_idx])
-                    .collect();
-                phases_executed += execute_cohort_rank(&mut rank_muts, &scales)?;
-            }
-            Ok(())
-        })();
-        for (core_id, adapter) in taken {
-            state.loaded.insert(core_id, adapter);
-        }
-        exec_res
-    })();
-
-    match apply_result {
-        Ok(()) => {
-            state.active = target.clone();
-            resume_all_workers(state)?;
-            Ok(AdapterSwitchOutcome {
-                switched: true,
-                restored_base,
-                reloaded_bytes,
-                phases_executed,
-                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
-            })
-        }
-        Err(err) => {
-            let any_undrained = state
-                .loaded
-                .values()
-                .any(|a| a.ranks.iter().any(|r| r.undrained));
-            if any_undrained {
-                state.undrained = true;
-                state.poisoned = true;
-                return Err(err);
-            }
-            // Fail closed: perform a full base-weight restore on unexpected patch execution error
-            // so no out-of-span or partial write can survive.
-            for (rank_idx, rank) in rank_locks.iter().enumerate() {
-                let mut vmm = rank.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(reload_err) = vmm.reload_base_weights_in_place_paused(None) {
-                    state.poisoned = true;
-                    if matches!(
-                        reload_err,
-                        Error::Execution(ExecutionError::Drain(_) | ExecutionError::Driver(_))
-                    ) {
-                        state.undrained = true;
-                    }
-                    return Err(err);
-                }
-                if let Some(slot) = state.dirty_va_ranges.get_mut(rank_idx) {
-                    *slot = Some(Vec::new());
-                }
-            }
-            state.active = AdapterCohort::base();
-            let _ = resume_all_workers(state);
-            Err(err)
-        }
     }
 }
 
@@ -4678,5 +4724,205 @@ mod tests {
         drop(ctrl);
         assert_eq!(CALLER_CTX.with(Cell::get), SERVING_EXEC_CTX);
         STOP_FLAG_PTR.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn apply_cohort_helper_panic_marks_adapters_undrained_and_skips_cuda_cleanup() {
+        use std::cell::Cell;
+        use std::ffi::c_int;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        thread_local! {
+            static CALLER_CTX: Cell<usize> = const { Cell::new(0) };
+        }
+        static EXEC_DESTROY_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static MOD_UNLOAD_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        const CTX0: usize = 0x1000;
+        const EXEC0: usize = 0x1100;
+
+        unsafe extern "C" fn stub_ctx_get(out: *mut Handle) -> c_int {
+            CALLER_CTX.with(|c| unsafe { *out = c.get() as Handle });
+            0
+        }
+        unsafe extern "C" fn stub_ctx_set(ctx: Handle) -> c_int {
+            CALLER_CTX.with(|c| c.set(ctx as usize));
+            0
+        }
+        unsafe extern "C" fn stub_gran(
+            out: *mut usize,
+            _: *const AllocationProperties,
+            _: c_int,
+        ) -> c_int {
+            unsafe { *out = 4096 };
+            0
+        }
+        unsafe extern "C" fn stub_reserve(
+            out: *mut u64,
+            _: usize,
+            _: usize,
+            addr: u64,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = addr };
+            0
+        }
+        unsafe extern "C" fn stub_phys_create(
+            out: *mut u64,
+            _: usize,
+            _: *const AllocationProperties,
+            _: u64,
+        ) -> c_int {
+            unsafe { *out = 0x7777 };
+            0
+        }
+        unsafe extern "C" fn stub_stream_create(
+            out: *mut Handle,
+            _: std::ffi::c_uint,
+        ) -> c_int {
+            unsafe { *out = 0x8888usize as Handle };
+            0
+        }
+        unsafe extern "C" fn stub_exec_destroy(_exec: Handle) -> c_int {
+            EXEC_DESTROY_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn stub_mod_unload(_module: Handle) -> c_int {
+            MOD_UNLOAD_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+
+        EXEC_DESTROY_CALLS.store(0, Ordering::SeqCst);
+        MOD_UNLOAD_CALLS.store(0, Ordering::SeqCst);
+
+        let mut stub = Driver::test_stub();
+        stub.context_get = stub_ctx_get;
+        stub.context_set = stub_ctx_set;
+        stub.granularity = stub_gran;
+        stub.reserve = stub_reserve;
+        stub.physical_create = stub_phys_create;
+        stub.stream_create = stub_stream_create;
+        stub.executable_destroy = stub_exec_destroy;
+        stub.module_unload = stub_mod_unload;
+        let driver = Arc::new(stub);
+
+        let rank0_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            CTX0 as Handle,
+            EXEC0 as Handle,
+            0,
+            Vec::new(),
+            None,
+        )));
+        let rank1_vmm = Arc::new(Mutex::new(RankVmmState::test_for_adapter(
+            Arc::clone(&driver),
+            0x2000usize as Handle,
+            0x2100usize as Handle,
+            1,
+            Vec::new(),
+            None,
+        )));
+        let make_loaded = |exec_handle: usize, mod_handle: usize| {
+            let mut direct_phases = HashMap::new();
+            direct_phases.insert(
+                PatchPhase::Accumulate,
+                PhaseGraphState {
+                    graph_header: Graph {
+                        name: "patch".into(),
+                        flags: 0,
+                        resource: String::new(),
+                        node_count: 0,
+                        edge_count: 0,
+                        functions: Vec::new(),
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
+                    },
+                    graph_bytes: Vec::new(),
+                    executable: Some(exec_handle as Handle),
+                },
+            );
+            LoadedAdapter {
+                ranks: vec![LoadedAdapterRank {
+                    rank_vmm: Arc::downgrade(&rank0_vmm),
+                    driver: Arc::clone(&driver),
+                    context: CTX0 as Handle,
+                    execution_context: EXEC0 as Handle,
+                    device: 0,
+                    rank: 0,
+                    host_vmm: false,
+                    partition_cluster: None,
+                    source_path: PathBuf::new(),
+                    base_va_spans: vec![(0x800_0000_0000, 0x800_0000_1000)],
+                    allocations: vec![AdapterAllocationSpec {
+                        name: "adapter_private".into(),
+                        fixed_va: 0xA00_0000_0000,
+                        nbytes: 4096,
+                        has_payload: false,
+                        is_staging: false,
+                        is_private: true,
+                    }],
+                    reference_allocations: HashMap::new(),
+                    device_plan: DeviceLoadPlan::empty(),
+                    relocations: Vec::new(),
+                    scale_address: None,
+                    modules: vec![("m0".into(), mod_handle as Handle)],
+                    functions: HashMap::new(),
+                    function_symbols: HashMap::new(),
+                    direct_phases,
+                    staged_targets: BTreeMap::new(),
+                    _retained_files: Vec::new(),
+                    undrained: false,
+                }],
+            }
+        };
+
+        // Two local ranks on the controller while loaded adapters carry only rank 0 so the helper
+        // thread executes rank 0 and then unwinds with a Rust panic indexing rank 1 while adapter A
+        // is in `taken` and adapter B remains in `state.loaded`.
+        let ctrl = NativeAdapterController::new(
+            "org/model".into(),
+            [12, 0],
+            2,
+            vec![0, 1],
+            vec![Arc::downgrade(&rank0_vmm), Arc::downgrade(&rank1_vmm)],
+            vec![HashMap::new(), HashMap::new()],
+            vec![Vec::new(), Vec::new()],
+            vec![
+                RankSignedInitializers::default(),
+                RankSignedInitializers::default(),
+            ],
+            Vec::new(),
+            AdapterTrustPolicy::new(Vec::new(), Vec::new()),
+        )
+        .unwrap();
+        let cohort_a = AdapterCohort::from_resolved(vec![ResolvedAdapter {
+            id: "a".into(),
+            adapter_name: "a".into(),
+            core_id: [0x41; 32],
+            scale: 1.0,
+        }])
+        .unwrap();
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            // Adapter A is moved into `taken` during execution; adapter B remains in `state.loaded`.
+            st.loaded.insert([0x41; 32], make_loaded(0x9101, 0x9201));
+            st.loaded.insert([0x42; 32], make_loaded(0x9102, 0x9202));
+        }
+
+        CALLER_CTX.with(|c| c.set(EXEC0));
+        let err = ctrl.apply_cohort(&cohort_a).unwrap_err();
+        assert!(matches!(err, Error::Execution(ExecutionError::Worker(_))));
+        assert!(ctrl.is_poisoned());
+        assert!(ctrl.has_undrained_work());
+        assert_eq!(CALLER_CTX.with(Cell::get), EXEC0);
+        // Unwinding `taken` (adapter A) must not destroy executables or unload modules.
+        assert_eq!(EXEC_DESTROY_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(MOD_UNLOAD_CALLS.load(Ordering::SeqCst), 0);
+
+        // Dropping the controller (adapter B in `state.loaded`) must also skip CUDA cleanup.
+        drop(ctrl);
+        assert_eq!(EXEC_DESTROY_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(MOD_UNLOAD_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(CALLER_CTX.with(Cell::get), EXEC0);
     }
 }
