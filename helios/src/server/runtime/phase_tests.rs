@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 use std::sync::atomic::AtomicUsize;
 
+#[path = "decisions_tests.rs"]
+mod decisions_tests;
+
 #[cfg(target_os = "linux")]
 #[path = "capture_pressure_tests.rs"]
 mod capture_pressure_tests;
